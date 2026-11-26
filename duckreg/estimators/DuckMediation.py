@@ -33,7 +33,7 @@ import pandas as pd
 from .base import DuckEstimator, SEMethod
 from ..core.fitters.numpy_fitter import NumpyFitter
 from ..core.fitters.base import FitterResult
-from ..core.transformers import IterativeDemeanTransformer, MundlakTransformer
+from ..core.transformers import IterativeDemeanTransformer
 from ..core.vcov import VcovSpec
 from ..core.results import RegressionResults, MediationEffects, MediationResults
 from ..utils.api import MUNDLAK_DISABLED_MESSAGE
@@ -243,17 +243,38 @@ class DuckMediation(DuckEstimator):
         )
 
         # ── variable blocks ─────────────────────────────────────────────
-        self.outcome_col    = outcome
-        # Keep raw names (may be expressions like "(col == 1)") for SELECT
+        self._formula       = formula  # FormulaParser result; preserves transforms/interactions
+        self._display_map: Dict[str, str] = {}
         self._exposures_raw = list(exposures)
         self._mediators_raw = list(mediators or [])
         self._controls_raw  = list(controls or [])
-        # SQL-safe aliases used as column names everywhere after staging
-        self.exposures_sql  = [self._col_alias(v) for v in self._exposures_raw]
-        self.mediators_sql  = [self._col_alias(v) for v in self._mediators_raw]
-        self.controls_sql   = [self._col_alias(v) for v in self._controls_raw]
+
+        if self._formula is not None:
+            out_var = self._formula.outcomes[0]
+            self.outcome_col = out_var.sql_name
+            self._display_map[out_var.sql_name] = out_var.display_name
+            med_names_set = {v.name for v in self._formula.mediators}
+            exp_vars = [
+                v for v in self._formula.covariates
+                if not v.is_intercept() and v.name not in med_names_set
+            ]
+            self.exposures_sql = [v.sql_name for v in exp_vars] + [
+                inter.sql_name for inter in self._formula.interactions
+            ]
+            for v in exp_vars:
+                self._display_map[v.sql_name] = v.display_name
+            for inter in self._formula.interactions:
+                self._display_map[inter.sql_name] = inter.name
+            self.mediators_sql = [v.sql_name for v in self._formula.mediators]
+            for v in self._formula.mediators:
+                self._display_map[v.sql_name] = v.display_name
+            self.controls_sql = [self._col_alias(v) for v in self._controls_raw]
+        else:
+            self.outcome_col   = outcome
+            self.exposures_sql = [self._col_alias(v) for v in self._exposures_raw]
+            self.mediators_sql = [self._col_alias(v) for v in self._mediators_raw]
+            self.controls_sql  = [self._col_alias(v) for v in self._controls_raw]
         self.fe_cols        = list(fe_cols or [])
-        self._formula       = formula  # FormulaParser result; needed for interaction FE SELECT
         self.cluster_col    = cluster_col
         self.fe_method      = fe_method if self.fe_cols else None
         self.subset         = subset
@@ -379,25 +400,40 @@ class DuckMediation(DuckEstimator):
         # Detect boolean columns in source table
         try:
             desc = self.conn.execute(
-                f"SELECT column_name, data_type FROM (DESCRIBE {self.table_name})"
+                f"SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {self.table_name})"
             ).fetchdf()
             bool_cols: set = set(
-                desc[desc["data_type"].str.upper() == "BOOLEAN"]["column_name"].tolist()
+                desc[desc["column_type"].str.upper() == "BOOLEAN"]["column_name"].tolist()
             )
         except Exception:
             bool_cols = set()
         self._boolean_cols = bool_cols
 
         eff_cluster = self._effective_cluster_col
+        unit_col = self.fe_cols[0] if self.fe_cols else None
 
         select_parts = []
-        for raw in all_raw:
-            select_parts.append(self._col_select_expr(raw, bool_cols))
+        if self._formula is not None:
+            med_names_set = {v.name for v in self._formula.mediators}
+            select_parts.append(
+                self._formula.outcomes[0].get_select_sql(unit_col, "year", bool_cols)
+            )
+            for v in self._formula.covariates:
+                if not v.is_intercept() and v.name not in med_names_set:
+                    select_parts.append(v.get_select_sql(unit_col, "year", bool_cols))
+            for inter in self._formula.interactions:
+                select_parts.append(inter.get_select_sql(unit_col, "year", bool_cols))
+            for v in self._formula.mediators:
+                select_parts.append(v.get_select_sql(unit_col, "year", bool_cols))
+            for raw in self._controls_raw:
+                select_parts.append(self._col_select_expr(raw, bool_cols))
+        else:
+            for raw in all_raw:
+                select_parts.append(self._col_select_expr(raw, bool_cols))
 
         # Add FE columns.  When a parsed Formula is available, use its
         # get_fe_select_sql() so that merged FE terms like country^year are
-        # properly expanded to country || '_' || CAST(year AS VARCHAR) AS country_year
-        # rather than being referenced as a non-existent plain column.
+        # properly expanded.
         if self.fe_cols:
             if self._formula is not None:
                 fe_sql = self._formula.get_fe_select_sql(bool_cols)
@@ -407,7 +443,6 @@ class DuckMediation(DuckEstimator):
                 if dependency_sql:
                     select_parts.append(dependency_sql)
             else:
-                # Fallback: plain columns only (no interaction support)
                 for fe_col in self.fe_cols:
                     select_parts.append(fe_col)
 
@@ -417,7 +452,18 @@ class DuckMediation(DuckEstimator):
 
         select_parts.append("ROW_NUMBER() OVER () AS _row_idx")
 
-        where_clause = f"WHERE {self.subset}" if self.subset else ""
+        if self._formula is not None:
+            where_clause = self._formula.get_where_clause_sql(self.subset)
+        else:
+            from ..utils.formula_parser import quote_identifier
+            null_cols = [
+                c for c in all_raw + self.fe_cols + ([eff_cluster] if eff_cluster else [])
+                if c and not c.startswith("(")
+            ]
+            null_checks = [f"{quote_identifier(c)} IS NOT NULL" for c in dict.fromkeys(null_cols)]
+            if self.subset:
+                null_checks.append(f"({self.subset})")
+            where_clause = f"WHERE {' AND '.join(null_checks)}" if null_checks else ""
 
         self.conn.execute(f"""
         CREATE OR REPLACE TABLE {self._STAGING_TABLE} AS
@@ -428,7 +474,10 @@ class DuckMediation(DuckEstimator):
 
         # Singleton removal
         if self.remove_singletons and self.fe_cols:
-            self._remove_singleton_observations(self._STAGING_TABLE, self.fe_cols)
+            fe_sql_names = (
+                self._formula.get_fe_sql_names() if self._formula is not None else self.fe_cols
+            )
+            self._remove_singleton_observations(self._STAGING_TABLE, fe_sql_names)
 
         self.n_obs = self.conn.execute(
             f"SELECT COUNT(*) FROM {self._STAGING_TABLE}"
@@ -439,10 +488,8 @@ class DuckMediation(DuckEstimator):
         """Apply FE transforms and build per-equation numpy arrays."""
         if not self.fe_cols or self.fe_method is None:
             self._stage_no_fe()
-        elif self.fe_method == "demean":
-            self._stage_demean()
         else:
-            self._stage_mundlak()
+            self._stage_demean()
 
     def estimate(self) -> np.ndarray:
         """Run OLS for each equation; return outcome-equation coefficients."""
@@ -470,6 +517,31 @@ class DuckMediation(DuckEstimator):
             raw = fitter.fit(X=eq["X"], y=eq["y"], weights=np.ones(len(eq["y"])))
             self._eq_raw["__outcome__"] = (fitter, raw, eq)
 
+        # Populate point-estimate MediationResults so se_method="none" has full results.
+        eq_results: Dict[str, RegressionResults] = {}
+        for eq_name, (_, raw, eq) in self._eq_raw.items():
+            spec: EquationSpec = eq["eq_spec"]
+            eq_results[eq_name] = RegressionResults(
+                coefficients=raw.coefficients.reshape(-1, 1),
+                coef_names=spec.coef_names,
+                vcov=None,
+                n_obs=self.n_obs,
+                se_type=SEMethod.NONE,
+            )
+        med_results = {k: v for k, v in eq_results.items() if k != "__outcome__"}
+        outcome_result = eq_results.get("__outcome__")
+        effects = (
+            self._compute_effects(med_results, outcome_result)
+            if outcome_result is not None else None
+        )
+        self.mediation_results = MediationResults(
+            mediator_results=med_results,
+            outcome_result=outcome_result,
+            effects=effects,
+            n_obs=self.n_obs,
+            se_type=SEMethod.NONE,
+        )
+
         if "__outcome__" in self._eq_data:
             out_eq = self._eq_data["__outcome__"]
             _, raw_out, _ = self._eq_raw["__outcome__"]
@@ -490,6 +562,15 @@ class DuckMediation(DuckEstimator):
 
         k_fe  = self._df_correction if self.fe_method == "demean" else 0
         n_fe  = len(self.fe_cols)    if self.fe_method == "demean" else 0
+        if self.fe_method == "demean" and self.fe_cols:
+            fe_sql_names = (
+                self._formula.get_fe_sql_names() if self._formula is not None else self.fe_cols
+            )
+            k_fe_nested, n_fe_fully_nested = self._compute_fe_nesting_for_table(
+                self._STAGING_TABLE, fe_sql_names, self._cluster_staging_col
+            )
+        else:
+            k_fe_nested, n_fe_fully_nested = 0, 0
 
         eq_results: Dict[str, RegressionResults] = {}
 
@@ -504,6 +585,8 @@ class DuckMediation(DuckEstimator):
                 cluster_ids=ids,
                 vcov_spec=vcov_spec,
                 k_fe=k_fe, n_fe=n_fe,
+                k_fe_nested=k_fe_nested,
+                n_fe_fully_nested=n_fe_fully_nested,
                 existing_result=raw,
             )
             eq_results[eq_name] = RegressionResults(
@@ -630,10 +713,13 @@ class DuckMediation(DuckEstimator):
         if backend == "numpy":
             from ..core.transformers.numpy_demean import NumpyDemeanTransformer
             transformer_cls = NumpyDemeanTransformer
+        fe_sql_names = (
+            self._formula.get_fe_sql_names() if self._formula is not None else self.fe_cols
+        )
         transformer = transformer_cls(
             conn=self.conn,
             table_name=self._STAGING_TABLE,
-            fe_cols=self.fe_cols,
+            fe_cols=fe_sql_names,
             cluster_col=cluster_col,
             remove_singletons=False,   # singletons already handled in prepare_data
             fe_nesting=self._formula.get_fe_nesting() if self._formula is not None else [],
@@ -651,11 +737,12 @@ class DuckMediation(DuckEstimator):
 
         # Build renaming view: ``resid_v AS v``
         rename_frag = transformer.transform_query(all_vars)
+        from ..utils.formula_parser import quote_identifier
         parts: List[str] = []
-        if self.fe_cols:
-            parts.append(", ".join(self.fe_cols))
-        if cluster_col:
-            parts.append(cluster_col)
+        if fe_sql_names:
+            parts.append(", ".join(quote_identifier(c) for c in fe_sql_names))
+        if cluster_col and cluster_col not in fe_sql_names:
+            parts.append(quote_identifier(cluster_col))
         parts.append(rename_frag)
 
         self.conn.execute(f"""
@@ -712,89 +799,6 @@ class DuckMediation(DuckEstimator):
         logger.debug(
             f"_stage_demean: n_obs={self.n_obs}, "
             f"df_correction={self._df_correction}"
-        )
-
-    def _stage_mundlak(self):
-        """Mundlak FE absorption; one transformer run, subsetted per equation."""
-        all_cov_cols = self.exposures_sql + self.mediators_sql + self.controls_sql
-        cluster_col  = self._cluster_staging_col
-        variables    = [self.outcome_col] + all_cov_cols
-
-        transformer  = MundlakTransformer(
-            conn=self.conn,
-            table_name=self._STAGING_TABLE,
-            fe_cols=self.fe_cols,
-            cluster_col=cluster_col,
-            covariate_cols=all_cov_cols,
-            remove_singletons=False,
-            fe_types=self.fe_types,
-            cardinality_threshold=self.cardinality_threshold,
-            max_fixed_fe_levels=self.max_fixed_fe_levels,
-        )
-        result_table         = transformer.fit_transform(variables, where_clause="")
-        self._extra_regressors = transformer.extra_regressors
-
-        df = (
-            self.conn.execute(f"SELECT * FROM {result_table}")
-            .fetchdf()
-            .dropna(subset=[self.outcome_col] + all_cov_cols)
-        )
-        self.n_obs = len(df)
-        ids = (
-            df[cluster_col].values
-            if cluster_col and cluster_col in df.columns
-            else None
-        )
-
-        # Extras for mediator equations: exclude group means of mediators.
-        med_mean_prefixes  = {f"avg_{m}_fe" for m in self.mediators_sql}
-        extras_for_med  = [
-            x for x in self._extra_regressors
-            if not any(x.startswith(p) for p in med_mean_prefixes)
-        ]
-        extras_for_out  = self._extra_regressors  # all extras
-
-        # ── mediator equations ────────────────────────────────────────
-        for med in self.mediators_sql:
-            regressors  = self.exposures_sql + self.controls_sql + extras_for_med
-            valid_cols  = [c for c in regressors if c in df.columns]
-            exp_idx     = list(range(len(self.exposures_sql)))
-            X           = self._build_X(df, valid_cols, intercept=True)
-            y           = df[med].values.reshape(-1, 1)
-            spec        = self._make_eq_spec(
-                name=med, dependent=med,
-                regressors=valid_cols, has_intercept=True,
-                exposure_indices=exp_idx, mediator_indices=[],
-                fe_correction=0, n_fe=0,
-            )
-            self._eq_data[med] = dict(X=X, y=y, cluster_ids=ids, eq_spec=spec)
-
-        # ── outcome equation ──────────────────────────────────────────
-        regressors_out  = (
-            self.exposures_sql + self.mediators_sql
-            + self.controls_sql + extras_for_out
-        )
-        valid_cols_out  = [c for c in regressors_out if c in df.columns]
-        exp_idx_out     = list(range(len(self.exposures_sql)))
-        med_idx_out     = list(range(
-            len(self.exposures_sql),
-            len(self.exposures_sql) + len(self.mediators_sql),
-        ))
-        X_out  = self._build_X(df, valid_cols_out, intercept=True)
-        y_out  = df[self.outcome_col].values.reshape(-1, 1)
-        spec_out = self._make_eq_spec(
-            name="__outcome__", dependent=self.outcome_col,
-            regressors=valid_cols_out, has_intercept=True,
-            exposure_indices=exp_idx_out, mediator_indices=med_idx_out,
-            fe_correction=0, n_fe=0,
-        )
-        self._eq_data["__outcome__"] = dict(
-            X=X_out, y=y_out, cluster_ids=ids, eq_spec=spec_out
-        )
-
-        logger.debug(
-            f"_stage_mundlak: n_obs={self.n_obs}, "
-            f"extra_regressors={self._extra_regressors}"
         )
 
     # ------------------------------------------------------------------
@@ -944,8 +948,8 @@ class DuckMediation(DuckEstimator):
             de_se = None
 
         return MediationEffects(
-            exposure_names=list(self.exposures_sql),
-            mediator_names=list(self.mediators_sql),
+            exposure_names=[self._display_map.get(c, c) for c in self.exposures_sql],
+            mediator_names=[self._display_map.get(c, c) for c in self.mediators_sql],
             direct=DE,
             direct_se=de_se,
             indirect=IE,
@@ -988,8 +992,8 @@ class DuckMediation(DuckEstimator):
             cols = np.empty((n, 0))
         return np.c_[np.ones(n), cols] if intercept else cols
 
-    @staticmethod
     def _make_eq_spec(
+        self,
         name: str,
         dependent: str,
         regressors: List[str],
@@ -999,7 +1003,7 @@ class DuckMediation(DuckEstimator):
         fe_correction: int,
         n_fe: int,
     ) -> EquationSpec:
-        """Factory for :class:`~duckreg.utils.mediation_spec.EquationSpec`."""
+        """Factory for :class:`EquationSpec`."""
         return EquationSpec(
             name=name,
             dependent=dependent,
@@ -1007,6 +1011,7 @@ class DuckMediation(DuckEstimator):
             has_intercept=has_intercept,
             exposure_indices=exposure_indices,
             mediator_indices=mediator_indices,
+            display_map=dict(self._display_map),
             fe_correction=fe_correction,
             n_fe=n_fe,
         )

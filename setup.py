@@ -37,6 +37,9 @@ setup(
     version=get_version(),
     packages=find_packages(exclude=("benchmarks", "benchmarks.*")),
     install_requires=read_requirements(),
+    extras_require={
+        "docs": ["pdoc"],
+    },
     author="Apoorva Lal",
     author_email="lal.apoorva@gmail.com",
     description="A package for Regression in compressed representation powered by DuckDB",
@@ -54,7 +57,7 @@ setup(
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
     ],
-    python_requires='>=3.7',
+    python_requires='>=3.9',
     include_package_data=True,
     package_data={
         'duckreg': ['*.py'],

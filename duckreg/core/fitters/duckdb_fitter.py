@@ -203,7 +203,17 @@ class DuckDBFitter(BaseFitter):
             })
 
         elif vcov_spec.vcov_type == 'iid':
-            rss = (result.rss if result and result.rss is not None
+            can_reuse_rss = (
+                result is not None
+                and result.rss is not None
+                and residual_x_cols is None
+                and not is_iv
+                and (
+                    coefficients is None
+                    or np.allclose(theta, result.coefficients.flatten())
+                )
+            )
+            rss = (result.rss if can_reuse_rss
                    else compute_residual_aggregates_sql(
                        theta=theta, conn=self.conn, table_name=table_name,
                        x_cols=x_cols, y_col=y_col, weight_col=weight_col,
@@ -244,13 +254,14 @@ class DuckDBFitter(BaseFitter):
                 x_cols=x_cols, y_col=y_col, weight_col=weight_col,
                 add_intercept=add_intercept, residual_x_cols=residual_x_cols,
                 XtX_inv=XtX_inv if compute_lev else None,
-                compute_meat=True, compute_leverages=compute_lev,
+                compute_meat=True, compute_leverages=False,
                 z_cols=z_cols, is_iv=is_iv,
                 sum_y_sq_col=sum_y_sq_col_for_meat,
+                hc_type=vcov_spec.vcov_detail if compute_lev else None,
             )
             vcov, vcov_meta = compute_hetero_vcov(
                 bread=XtX_inv, meat=agg['meat'],
-                leverages=agg.get('leverages'),
+                leverages=None,  # already incorporated into SQL meat for HC2/HC3
                 vcov_type_detail=vcov_spec.vcov_detail,
                 ssc_config=vcov_spec.ssc,
                 N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
@@ -258,8 +269,6 @@ class DuckDBFitter(BaseFitter):
                 is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
             )
             aggregates['meat'] = agg['meat']
-            if 'leverages' in agg:
-                aggregates['leverages'] = agg['leverages']
 
         return vcov, vcov_meta, aggregates
 

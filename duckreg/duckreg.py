@@ -207,7 +207,9 @@ def duckreg(
     # ------------------------------------------------------------------
     # 2. Compression settings
     # ------------------------------------------------------------------
-    if compression != "auto" and compression is not None and not isinstance(compression, int):
+    if isinstance(compression, bool) or (
+        compression != "auto" and compression is not None and not isinstance(compression, int)
+    ):
         raise TypeError(
             f"compression must be 'auto', an integer, or None, got {type(compression)!r}"
         )
@@ -283,16 +285,17 @@ def duckreg(
     if parsed_formula.has_mediators():
         from .estimators import DuckMediation
 
-        # All non-intercept, non-mediator covariates are treated as exposures.
-        med_names    = parsed_formula.get_mediator_names()
+        # All non-intercept, non-mediator covariates (and interactions) are treated as exposures.
+        med_vars = list(parsed_formula.mediators)
+        med_names = [v.name for v in med_vars]
         exposure_names = [
-            v for v in parsed_formula.get_non_intercept_simple_covariate_names()
-            if v not in med_names
-        ]
+            v.name for v in parsed_formula.covariates
+            if not v.is_intercept() and v.name not in med_names
+        ] + [i.name for i in parsed_formula.interactions]
 
         # Resolve cluster column (first cluster var from VcovSpec, if present)
         _cluster_col: Optional[str] = None
-        if vcov_spec.is_clustered and vcov_spec.cluster_vars:
+        if vcov_spec is not None and vcov_spec.is_clustered and vcov_spec.cluster_vars:
             _cluster_col = vcov_spec.cluster_vars[0]
 
         # Mediation currently supports only the demean FE path.

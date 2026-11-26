@@ -26,8 +26,6 @@ from .DuckLinearModel import DuckLinearModel
 # Concrete estimators
 from .DuckRegression import DuckRegression
 from .Duck2SLS import Duck2SLS
-from .DuckMundlakEventStudy import DuckMundlakEventStudy
-from .DuckRidge import DuckRidge
 from .DuckFE import DuckFE
 from .DuckMediation import DuckMediation
 
@@ -46,7 +44,6 @@ __all__ = [
     # Estimators
     'DuckRegression',
     'Duck2SLS',
-    'DuckMundlakEventStudy',
-    'DuckRidge',
     'DuckFE',
+    'DuckMediation',
 ]

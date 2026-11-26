@@ -35,8 +35,8 @@ import numpy as np
 import pandas as pd
 
 from .DuckLinearModel import DuckLinearModel
-from ..core.transformers import AutoFETransformer, IterativeDemeanTransformer, MundlakTransformer
-from ..utils.formula_parser import TransformType, quote_identifier
+from ..core.transformers import IterativeDemeanTransformer
+from ..utils.formula_parser import TransformType
 from ..utils.api import MUNDLAK_DISABLED_MESSAGE
 
 logger = logging.getLogger(__name__)
@@ -195,6 +195,12 @@ class DuckFE(DuckLinearModel):
             )
         return result
 
+    def _get_rhs_cov_sql_names(self) -> List[str]:
+        """SQL names of all non-intercept RHS regressors, including interactions."""
+        return [
+            v.sql_name for v in self.formula.covariates if not v.is_intercept()
+        ] + [inter.sql_name for inter in self.formula.interactions]
+
     def _get_transformer_carry_cols(self) -> List[str]:
         """Columns needed for FE nesting validation/decomposition."""
         return self.formula.get_fe_dependency_sql_names()
@@ -233,55 +239,39 @@ class DuckFE(DuckLinearModel):
             carry_cols=self._get_transformer_carry_cols(),
             merged_fe_component_map=self.formula.get_merged_fe_component_map(),
         )
-        if self.method == "iterative_demean":
-            backend = self.demean_backend
-            if backend == "auto":
-                try:
-                    n_rows = int(self.conn.execute(f"SELECT COUNT(*) FROM {source_table}").fetchone()[0])
-                except Exception:
-                    n_rows = 0
-                projected = 3 * n_rows * 8 * max(1, len(fe_sql_names) + len(cov_sql_names) + len(self.outcome_vars))
-                backend = "numpy" if projected < min(2 * 1024**3, self._duckdb_memory_budget()) else "duckdb"
-                self.estimated_memory = projected
-            self.resolved_demean_backend = backend
-            if backend == "numpy":
-                from ..core.transformers.numpy_demean import NumpyDemeanTransformer
-                return NumpyDemeanTransformer(
-                    **common,
-                    max_iterations=self.max_iterations,
-                    tolerance=self.tolerance,
-                    singleton_pruning=self.singleton_pruning,
-                    residual_type=self.residual_type,
-                )
-            return IterativeDemeanTransformer(
+        backend = self.demean_backend
+        if backend == "auto":
+            try:
+                n_rows = int(self.conn.execute(f"SELECT COUNT(*) FROM {source_table}").fetchone()[0])
+            except Exception:
+                n_rows = 0
+            projected = 3 * n_rows * 8 * max(1, len(fe_sql_names) + len(cov_sql_names) + len(self.outcome_vars))
+            backend = "numpy" if projected < min(2 * 1024**3, self._duckdb_memory_budget()) else "duckdb"
+            self.estimated_memory = projected
+        self.resolved_demean_backend = backend
+        if backend == "numpy":
+            from ..core.transformers.numpy_demean import NumpyDemeanTransformer
+            return NumpyDemeanTransformer(
                 **common,
                 max_iterations=self.max_iterations,
                 tolerance=self.tolerance,
-                check_interval=self.check_interval,
-                convergence_sample=self.convergence_sample,
-                min_iterations_before_check=self.min_iterations_before_check,
-                check_interval_growth=self.check_interval_growth,
-                max_check_interval=self.max_check_interval,
                 singleton_pruning=self.singleton_pruning,
-                fe_order=self.fe_order,
-                drop_constant_variables=self.drop_constant_variables,
                 residual_type=self.residual_type,
             )
-        elif self.method == "auto_fe":
-            return AutoFETransformer(
-                **common,
-                covariate_cols=cov_sql_names,
-                **self.auto_fe_kwargs,
-            )
-        else:  # mundlak
-            return MundlakTransformer(
-                **common,
-                covariate_cols=cov_sql_names,
-                fe_types=self.fe_types,
-                cardinality_threshold=self.cardinality_threshold,
-                singleton_threshold=self.singleton_threshold,
-                max_fixed_fe_levels=self.max_fixed_fe_levels,
-            )
+        return IterativeDemeanTransformer(
+            **common,
+            max_iterations=self.max_iterations,
+            tolerance=self.tolerance,
+            check_interval=self.check_interval,
+            convergence_sample=self.convergence_sample,
+            min_iterations_before_check=self.min_iterations_before_check,
+            check_interval_growth=self.check_interval_growth,
+            max_check_interval=self.max_check_interval,
+            singleton_pruning=self.singleton_pruning,
+            fe_order=self.fe_order,
+            drop_constant_variables=self.drop_constant_variables,
+            residual_type=self.residual_type,
+        )
 
     # -------------------------------------------------------------------------
     # Estimation pipeline
@@ -309,121 +299,57 @@ class DuckFE(DuckLinearModel):
         fe_sql_names = self._resolve_fe_sql_names()
 
         outcome_sql = [v.sql_name for v in self.formula.outcomes]
-        cov_sql = [
-            v.sql_name for v in self.formula.covariates
-            if not v.is_intercept()
-        ]
+        cov_sql = self._get_rhs_cov_sql_names()
 
-        if self.method == "mundlak":
-            # Build a staging table via formula helpers so that boolean
-            # casting, interaction columns, and the cluster alias are all
-            # handled correctly before the transformer sees the data.
-            eff_cluster = self._effective_cluster_col
-            cluster_alias = self._CLUSTER_ALIAS if eff_cluster else None
+        extra_select_exprs = []
 
-            select_parts = [
-                self.formula.get_fe_select_sql(boolean_cols),
-                self.formula.get_fe_dependency_select_sql(boolean_cols),
-                self.formula.get_outcomes_select_sql(
-                    unit_col, "year", boolean_cols
-                ),
-                self.formula.get_covariates_select_sql(
-                    unit_col, "year", boolean_cols, include_interactions=True
-                ),
-            ]
-            # Pass eff_cluster as fallback so clusters specified via
-            # se_method={'CRV1': 'var'} (not in formula) are also included.
-            cluster_sql = self.formula.get_cluster_select_sql(
-                boolean_cols, self._CLUSTER_ALIAS, eff_cluster
+        # Merged FE expressions (e.g. country_year from country^year)
+        for mfe in self.formula.merged_fes:
+            extra_select_exprs.append(mfe.get_select_sql())
+
+        dependency_sql = self.formula.get_fe_dependency_select_sql(boolean_cols)
+        if dependency_sql:
+            extra_select_exprs.append(dependency_sql)
+
+        # Transformed outcome/covariate expressions and interaction terms.
+        for var in self.formula.outcomes:
+            if var.transform != TransformType.NONE or var.is_expr():
+                extra_select_exprs.append(
+                    var.get_select_sql(unit_col, "year", boolean_cols)
+                )
+        for var in self.formula.covariates:
+            if not var.is_intercept() and (var.transform != TransformType.NONE or var.is_expr()):
+                extra_select_exprs.append(
+                    var.get_select_sql(unit_col, "year", boolean_cols)
+                )
+        for inter in self.formula.interactions:
+            extra_select_exprs.append(
+                inter.get_select_sql(unit_col, "year", boolean_cols)
             )
-            if cluster_sql:
-                select_parts.append(cluster_sql)
 
-            # Drop whatever type of object currently holds this name;
-            # _drop_staging_if_exists handles the TABLE vs VIEW type lookup.
+        if extra_select_exprs:
             self._drop_staging_if_exists()
-            # Use a VIEW (not TABLE) so MundlakTransformer immediately materialises
-            # it into design_matrix — the ~320 GB staging copy is never stored.
             self.conn.execute(f"""
             CREATE OR REPLACE VIEW {self._STAGING_TABLE} AS
-            SELECT {', '.join(p for p in select_parts if p)}
+            SELECT *, {', '.join(extra_select_exprs)}
             FROM {self.table_name}
-            {self._build_where_clause(self.subset)}
             """)
+            source_table = self._STAGING_TABLE
+        else:
+            source_table = self.table_name
 
-            self._transformer = self._make_transformer(
-                fe_sql_names=fe_sql_names,
-                cov_sql_names=cov_sql,
-                cluster_col=cluster_alias,
-                source_table=self._STAGING_TABLE,
-            )
-            # Staging view has all columns; transformer reads from it with no
-            # extra WHERE clause (filtering applied via view definition).
-            variables = outcome_sql + cov_sql
-            self._result_table = self._transformer.fit_transform(
-                variables, where_clause=""
-            )
-            # design_matrix has been materialised; drop the staging view now.
-            self._drop_staging_if_exists()
-
-        else:  # iterative_demean or auto_fe
-            # Create a staging view whenever any computed expression is needed:
-            # merged FEs (e.g. country^year) or transformed variables
-            # (e.g. log(viirs_annual + 0.01)).  The view uses SELECT * so all
-            # original columns remain accessible, plus extra aliases for each
-            # computed expression so the transformer can reference them by
-            # their sql_name.
-            extra_select_exprs = []
-
-            # Merged FE expressions (e.g. country_year from country^year)
-            for mfe in self.formula.merged_fes:
-                extra_select_exprs.append(mfe.get_select_sql())
-
-            dependency_sql = self.formula.get_fe_dependency_select_sql(boolean_cols)
-            if dependency_sql:
-                extra_select_exprs.append(dependency_sql)
-
-            # Transformed outcome/covariate expressions
-            # (only needed when a transform is applied or when the variable is
-            # a parenthesised expression like (col == 190); plain columns already
-            # exist in the source table under their original name)
-            for var in self.formula.outcomes:
-                if var.transform != TransformType.NONE or var.is_expr():
-                    extra_select_exprs.append(
-                        var.get_select_sql(unit_col, "year", boolean_cols)
-                    )
-            for var in self.formula.covariates:
-                if not var.is_intercept() and (var.transform != TransformType.NONE or var.is_expr()):
-                    extra_select_exprs.append(
-                        var.get_select_sql(unit_col, "year", boolean_cols)
-                    )
-
-            if extra_select_exprs:
-                # Drop whatever type of object currently holds this name;
-                # see _drop_staging_if_exists for the rationale.
-                self._drop_staging_if_exists()
-                self.conn.execute(f"""
-                CREATE OR REPLACE VIEW {self._STAGING_TABLE} AS
-                SELECT *, {', '.join(extra_select_exprs)}
-                FROM {self.table_name}
-                """)
-                source_table = self._STAGING_TABLE
-            else:
-                source_table = self.table_name
-
-            self._transformer = self._make_transformer(
-                fe_sql_names=fe_sql_names,
-                cov_sql_names=cov_sql,
-                cluster_col=self._effective_cluster_col,
-                source_table=source_table,
-            )
-            variables = outcome_sql + cov_sql
-            self._result_table = self._transformer.fit_transform(
-                variables,
-                where_clause=self._build_where_clause(self.subset),
-            )
-            # demeaned_data has been materialised; drop the staging view now.
-            self._drop_staging_if_exists()
+        self._transformer = self._make_transformer(
+            fe_sql_names=fe_sql_names,
+            cov_sql_names=cov_sql,
+            cluster_col=self._effective_cluster_col,
+            source_table=source_table,
+        )
+        variables = outcome_sql + cov_sql
+        self._result_table = self._transformer.fit_transform(
+            variables,
+            where_clause=self._build_where_clause(self.subset),
+        )
+        self._drop_staging_if_exists()
 
         self.n_rows_dropped_singletons = getattr(
             self._transformer, "n_rows_dropped_singletons", 0
@@ -446,93 +372,38 @@ class DuckFE(DuckLinearModel):
         approximation.
         """
         outcome_sql = [v.sql_name for v in self.formula.outcomes]
-        cov_sql = [
-            v.sql_name for v in self.formula.covariates
-            if not v.is_intercept()
-        ]
+        cov_sql = self._get_rhs_cov_sql_names()
         all_variables = outcome_sql + cov_sql
         extra = self._transformer.extra_regressors
 
-        _uses_map_path = not self._is_pure_mundlak()
+        transformed_select = self._transformer.transform_query(all_variables + extra)
+        eff_cluster = self._effective_cluster_col
+        cluster_part_select = f", {eff_cluster}" if eff_cluster else ""
+        rhs_cols = cov_sql + extra
+        self.strata_cols = list(rhs_cols)
+        self._rhs_cols = list(rhs_cols)
 
         if self.compression_disabled:
-            if _uses_map_path:
-                transformed_select = self._transformer.transform_query(all_variables + extra)
-                eff_cluster = self._effective_cluster_col
-                cluster_part_select = (
-                    f", {eff_cluster}" if eff_cluster else ""
+            outcome_select = []
+            for v in self.formula.outcomes:
+                outcome_select.append(f"{v.sql_name} AS sum_{v.sql_name}")
+                outcome_select.append(
+                    f"{v.sql_name} * {v.sql_name} AS sum_{v.sql_name}_sq"
                 )
-                rhs_cols = cov_sql + extra
-
-                self.strata_cols = list(rhs_cols)
-                self._rhs_cols = list(rhs_cols)
-
-                outcome_select = []
-                for v in self.formula.outcomes:
-                    outcome_select.append(f"{v.sql_name} AS sum_{v.sql_name}")
-                    outcome_select.append(
-                        f"{v.sql_name} * {v.sql_name} AS sum_{v.sql_name}_sq"
-                    )
-                select_cols = list(rhs_cols)
-                if eff_cluster:
-                    select_cols.append(eff_cluster)
-                leading_select = f"{', '.join(select_cols)}, " if select_cols else ""
-                self.agg_query = f"""
-                SELECT {leading_select}1 AS count,
-                       {', '.join(outcome_select)}
-                FROM (
-                    SELECT {transformed_select}{cluster_part_select}
-                    FROM {self._result_table}
-                ) _t
-                """
-            else:
-                _eff = self._effective_cluster_col
-                cluster_alias = (
-                    self._CLUSTER_ALIAS if self.method == "mundlak" and _eff
-                    else _eff if self.method == "auto_fe" and _eff
-                    else None
-                )
-                rhs_cols = cov_sql + extra
-                self.strata_cols = list(rhs_cols)
-                self._rhs_cols = list(rhs_cols)
-                select_cols = rhs_cols + ([cluster_alias] if cluster_alias else [])
-                outcome_select = []
-                for v in self.formula.outcomes:
-                    outcome_select.append(f"{v.sql_name} AS sum_{v.sql_name}")
-                    outcome_select.append(
-                        f"{v.sql_name} * {v.sql_name} AS sum_{v.sql_name}_sq"
-                    )
-                leading_select = f"{', '.join(select_cols)}, " if select_cols else ""
-                self.agg_query = f"""
-                SELECT {leading_select}1 AS count,
-                       {', '.join(outcome_select)}
+            select_cols = list(rhs_cols)
+            if eff_cluster:
+                select_cols.append(eff_cluster)
+            leading_select = f"{', '.join(select_cols)}, " if select_cols else ""
+            self.agg_query = f"""
+            SELECT {leading_select}1 AS count,
+                   {', '.join(outcome_select)}
+            FROM (
+                SELECT {transformed_select}{cluster_part_select}
                 FROM {self._result_table}
-                """
-        elif _uses_map_path:
-            # Group the demeaned data by unique covariate patterns (strata).
-            # transform_query aliases resid_v → v, so the subquery exposes
-            # original column names that the GROUP BY can reference directly.
-            # compression rounding (inherited from DuckEstimator) is applied here to
-            # improve deduplication of demeaned continuous covariates.
+            ) _t
+            """
+        else:
             from ..core.sql_builders import build_round_expr
-            # Include extra_regressors in transform_query so that Mundlak-added
-            # columns (hybrid auto_fe) appear as real columns inside the _t
-            # subquery.  Without this, they are only referenced as outer-SELECT
-            # aliases and DuckDB rejects ROUND(alias, n) in GROUP BY.
-            transformed_select = self._transformer.transform_query(all_variables + extra)
-            # Use the effective cluster col (formula or vcov_spec fallback) so
-            # CRV1 requested via se_method={'CRV1': 'unit'} is preserved.
-            eff_cluster = self._effective_cluster_col
-            cluster_part_select = (
-                f", {eff_cluster}" if eff_cluster else ""
-            )
-            rhs_cols = cov_sql + extra
-
-            # Expose for tests / callers (mirrors mundlak convention)
-            self.strata_cols = list(rhs_cols)
-            self._rhs_cols = list(rhs_cols)
-
-            # Build SELECT and GROUP BY with optional rounding for covariates.
             select_parts, group_parts = [], []
             for col in rhs_cols:
                 sel, grp = build_round_expr(col, col, self.round_strata)
@@ -557,36 +428,6 @@ class DuckFE(DuckLinearModel):
                 FROM {self._result_table}
             ) _t
             {group_by_clause}
-            """
-
-        else:  # mundlak or auto_fe pure-mundlak
-            # Mundlak: group by all RHS columns + cluster col; aggregate outcomes.
-            # For 'mundlak', the cluster column was aliased to __cluster__ during
-            # staging; for 'auto_fe' pure-Mundlak we use the original column name.
-            _eff = self._effective_cluster_col
-            cluster_alias = (
-                self._CLUSTER_ALIAS if self.method == "mundlak" and _eff
-                else _eff if self.method == "auto_fe" and _eff
-                else None
-            )
-            rhs_cols = cov_sql + extra
-            group_cols = rhs_cols + ([cluster_alias] if cluster_alias else [])
-            group_by = ", ".join(group_cols)
-
-            # Expose for tests / callers
-            self.strata_cols = list(rhs_cols)
-            self._rhs_cols   = list(rhs_cols)
-
-            outcome_aggs = []
-            for v in self.formula.outcomes:
-                outcome_aggs.append(f"SUM({v.sql_name}) AS sum_{v.sql_name}")
-                outcome_aggs.append(f"SUM({v.sql_name} * {v.sql_name}) AS sum_{v.sql_name}_sq")
-
-            self.agg_query = f"""
-            SELECT {group_by}, COUNT(*) AS count,
-                   {', '.join(outcome_aggs)}
-            FROM {self._result_table}
-            GROUP BY {group_by}
             """
 
         self._create_compressed_view()
@@ -706,37 +547,15 @@ class DuckFE(DuckLinearModel):
     def collect_data(
         self, data: pd.DataFrame
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Extract *y*, *X*, and weights from the compressed data frame.
-
-        Both methods produce a compressed view whose outcomes are stored as
-        ``sum_{v}`` columns.  This method divides by ``count`` to recover
-        per-stratum means used in WLS, with ``count`` as the weight vector.
-        For ``'mundlak'`` an intercept column is prepended to *X*.
-        """
+        """Extract *y*, *X*, and weights from the compressed data frame."""
         outcome_sql = [v.sql_name for v in self.formula.outcomes]
-        cov_sql = [
-            v.sql_name for v in self.formula.covariates
-            if not v.is_intercept()
-        ]
-        extra = self._transformer.extra_regressors
-
-        _uses_map_path = not self._is_pure_mundlak()
-
-        rhs_cols = cov_sql + extra
+        rhs_cols = self._get_rhs_cov_sql_names() + self._transformer.extra_regressors
         y_cols = [f"sum_{v}" for v in outcome_sql]
         n = data["count"].values
         y = data[y_cols].values / n.reshape(-1, 1)
-        if not _uses_map_path:
-            # pure-Mundlak: data is in levels, always needs intercept
-            X = np.c_[np.ones(len(data)), data[rhs_cols].values]
-        elif self._transformer.has_intercept:
-            # Future path: any MAP-based transformer that explicitly keeps
-            # an intercept would land here.  Currently unused.
+        if self._transformer.has_intercept:
             X = np.c_[np.ones(len(data)), data[rhs_cols].values]
         else:
-            # pure-MAP, iterative_demean, or hybrid auto_fe:
-            # MAP demeaning absorbs the constant — no intercept column.
-            # For hybrid, rhs_cols = covariates + Mundlak mean cols (demeaned).
             X = data[rhs_cols].values
 
         y = y.reshape(-1, 1) if y.ndim == 1 else y
@@ -747,244 +566,60 @@ class DuckFE(DuckLinearModel):
     # -------------------------------------------------------------------------
 
     def _is_pure_mundlak(self) -> bool:
-        """True only when no MAP transformer is involved.
-
-        - method='mundlak'                         → True
-        - method='auto_fe', all FEs → Mundlak      → True
-        - method='auto_fe', hybrid or pure-MAP     → False
-        - method='iterative_demean'                → False
-        """
-        if self.method == "mundlak":
-            return True
-        if self.method == "auto_fe":
-            return bool(self._transformer._mundlak_fe_cols) and \
-                   not bool(self._transformer._map_fe_cols)
         return False
-
-    def _is_demean_coef_path(self) -> bool:
-        """True for pure-MAP and iterative_demean only.
-
-        Hybrid auto_fe uses the Mundlak coefficient-name path because it
-        includes an intercept and Mundlak mean column names.
-        """
-        if self.method == "iterative_demean":
-            return True
-        if self.method == "auto_fe":
-            return (
-                bool(self._transformer._map_fe_cols)
-                and not bool(self._transformer._mundlak_fe_cols)
-            )
-        return False  # mundlak
 
     def _needs_intercept_for_duckdb(self) -> bool:
         return self._transformer.has_intercept
 
     def _get_vcov_fe_params(self) -> Tuple[int, int, int, int]:
         """Return (k_fe, n_fe, k_fe_nested, n_fe_fully_nested) for VcovContext."""
-        uses_map = not self._is_pure_mundlak()
-        if not uses_map:
-            return 0, 0, 0, 0
-
-        # Be robust to attribute naming (vcovspec vs vcov_spec, isclustered vs is_clustered)
-        vc = getattr(self, "vcovspec", None)
-        if vc is None:
-            vc = getattr(self, "vcov_spec", None)
-
-        is_clustered = False
-        if vc is not None:
-            is_clustered = bool(getattr(vc, "isclustered", getattr(vc, "is_clustered", False)))
-
-        active = getattr(self._transformer, "_active_transformer", self._transformer)
-        n_fe = len(active.fe_cols) if active is not None else len(self._transformer.fe_cols)
-
-        # Always compute nesting regardless of SE method, as it affects DOF
-        k_fe_nested = 0
-        n_fe_fully_nested = 0
+        n_fe = len(self._transformer.fe_cols)
         k_fe_nested, n_fe_fully_nested = self._compute_fe_nesting()
-
         return (
-            self._transformer.df_correction,  # k_fe
+            self._transformer.df_correction,
             n_fe,
             k_fe_nested,
             n_fe_fully_nested,
         )
 
-
     def _compute_fe_nesting(self) -> Tuple[int, int]:
-        """Detect nested FE structure for the nonnested SSC path.
-
-        A FE dimension B is fully nested in A when every B-group is contained
-        within exactly one A-group.  This is detected by checking whether
-        COUNT(DISTINCT a) == 1 for every level of b (i.e. each b value maps
-        to a single a value).
-
-        Returns
-        -------
-        k_fe_nested : int
-            Total number of FE levels belonging to fully-nested dimensions
-            (sum of distinct levels for each nested dimension).
-        n_fe_fully_nested : int
-            Number of FE dimensions that are fully nested within another.
-        """
-        # Return cached result (computed during fit, before connection closes)
+        """Detect nested FE structure for the nonnested SSC path."""
         if hasattr(self, '_fe_nesting_cache'):
             return self._fe_nesting_cache
-
         if self._transformer is None or self._result_table is None:
             return 0, 0
-        # For auto_fe, use the active (MAP) transformer's fe_cols, since those
-        # are the dimensions whose group structure lives in demeaned_data.
-        active = getattr(self._transformer, "_active_transformer", self._transformer)
-        effective_transformer = active if active is not None else self._transformer
 
-        fe_cols = effective_transformer.fe_cols
-        result_table = self._result_table
-        k_fe_nested = 0
-        n_fe_fully_nested = 0
-        already_nested = set()
-
-        # --- (A) FE-to-FE nesting: B nested in A (B levels map to one A level) ---
-        if len(fe_cols) >= 2:
-            for i, fe_b in enumerate(fe_cols):
-                is_nested = False
-                n_levels_b = 0
-                for j, fe_a in enumerate(fe_cols):
-                    if i == j:
-                        continue
-                    # B is nested in A iff every B-level maps to exactly one A-level
-                    fe_b_sql, fe_a_sql = quote_identifier(fe_b), quote_identifier(fe_a)
-                    row = self.conn.execute(f"""
-                        SELECT MAX(cnt) AS max_a_per_b,
-                               COUNT(DISTINCT {fe_b_sql}) AS n_levels_b
-                        FROM (
-                            SELECT {fe_b_sql}, COUNT(DISTINCT {fe_a_sql}) AS cnt
-                            FROM {result_table}
-                            GROUP BY {fe_b_sql}
-                        ) t
-                    """).fetchone()
-                    if row is not None and row[0] == 1:
-                        is_nested = True
-                        n_levels_b = int(row[1]) if row[1] is not None else 0
-                        break
-                if is_nested:
-                    already_nested.add(i)
-                    n_fe_fully_nested += 1
-                    k_fe_nested += n_levels_b
-
-        # --- (B) FE-to-cluster nesting: B nested in the CRV cluster column ---
-        # pyfixest's kfixef='nonnested' also subtracts FE dimensions that are
-        # fully nested *within the cluster*.  The unit FE is trivially nested
-        # in a CRV1 cluster-by-unit because every unit level maps to exactly
-        # one cluster level (they are the same identifier).  Only check this
-        # when a cluster column is available and not already counted above.
-        cluster_col = self._effective_cluster_col
-        if cluster_col:
-            for i, fe_b in enumerate(fe_cols):
-                if i in already_nested:
-                    continue
-                fe_b_sql = quote_identifier(fe_b)
-                cluster_sql = quote_identifier(cluster_col)
-                row = self.conn.execute(f"""
-                    SELECT MAX(cnt) AS max_c_per_b,
-                           COUNT(DISTINCT {fe_b_sql}) AS n_levels_b
-                    FROM (
-                        SELECT {fe_b_sql}, COUNT(DISTINCT {cluster_sql}) AS cnt
-                        FROM {result_table}
-                        GROUP BY {fe_b_sql}
-                    ) t
-                """).fetchone()
-                if row is not None and row[0] == 1:
-                    n_fe_fully_nested += 1
-                    k_fe_nested += int(row[1]) if row[1] is not None else 0
-
-        result = (k_fe_nested, n_fe_fully_nested)
+        result = self._compute_fe_nesting_for_table(
+            self._result_table,
+            self._transformer.fe_cols,
+            self._effective_cluster_col,
+        )
         self._fe_nesting_cache = result
         return result
 
     def _get_y_col_for_duckdb(self) -> str:
         main_outcome = self.formula.outcomes[0].sql_name
-        return f"sum_{main_outcome}"  # both methods now store aggregated outcomes
+        return f"sum_{main_outcome}"
 
     def _get_x_cols_for_duckdb(self) -> List[str]:
-        cov_sql = [
-            v.sql_name for v in self.formula.covariates
-            if not v.is_intercept()
-        ]
-        return cov_sql + self._transformer.extra_regressors
+        return self._get_rhs_cov_sql_names() + self._transformer.extra_regressors
 
     def _get_cluster_col_for_vcov(self) -> Optional[str]:
-        if self.method == "mundlak":
-            return self._CLUSTER_ALIAS if self._effective_cluster_col else None
-        if self.method in ("iterative_demean", "auto_fe"):
-            # Return the cluster col that the transformer was given; it honours
-            # both formula-level clusters and vcov_spec.cluster_vars fallback.
-            eff = self._effective_cluster_col
-            if eff:
-                return getattr(self._transformer, "cluster_col", eff)
+        eff = self._effective_cluster_col
+        if eff:
+            return getattr(self._transformer, "cluster_col", eff)
         return None
-
-    def _get_cluster_data_for_bootstrap(self) -> Tuple[pd.DataFrame, str]:
-        if self.method in ("iterative_demean", "auto_fe"):
-            # Use the SQL-safe FE name so merged FEs (e.g. country_year for
-            # country^year) resolve correctly against the demeaned_data table.
-            fe_sql_names = self._resolve_fe_sql_names()
-            sampling_col = self.cluster_col or (fe_sql_names[0] if fe_sql_names else self.fe_cols[0])
-            cluster_df = self.conn.execute(
-                f"SELECT DISTINCT {sampling_col} FROM {self._result_table}"
-            ).fetchdf()
-            return cluster_df, sampling_col
-        else:
-            self._ensure_data_fetched()
-            return self.df_compressed, self._CLUSTER_ALIAS
 
     def _build_coef_names_from_formula(self) -> List[str]:
         from ..utils.name_utils import build_coef_name_lists
 
-        if self._is_demean_coef_path():
-            display_names, sql_names = build_coef_name_lists(
-                formula=self.formula,
-                fe_method="demean",
-                include_intercept=False,
-                fe_cols=None,
-                is_iv=False,
-            )
-        else:  # mundlak, pure-mundlak auto_fe, AND hybrid auto_fe
-            # For auto_fe, fe_metadata lives on the active MundlakTransformer.
-            active = getattr(self._transformer, "_active_transformer", self._transformer)
-            fe_metadata = getattr(active, "fe_metadata", None) or getattr(
-                self._transformer, "fe_metadata", None
-            )
-            fe_cols_for_names = self.fe_cols
-
-            # Hybrid auto_fe: active is the MAP transformer (no fe_metadata).
-            # Use the inner MundlakTransformer's metadata and only the
-            # Mundlak-routed FE cols so that MAP-routed FEs (not in the table)
-            # do not generate spurious avg_*_feN names — which would produce
-            # more coef names than actual coefficients.
-            is_hybrid = (
-                self.method == "auto_fe"
-                and bool(getattr(self._transformer, "_mundlak_fe_cols", []))
-                and bool(getattr(self._transformer, "_map_fe_cols", []))
-            )
-            if is_hybrid:
-                mundlak_ref = getattr(self._transformer, "_mundlak_transformer_ref", None)
-                if mundlak_ref is not None:
-                    fe_metadata = mundlak_ref.fe_metadata
-                    fe_cols_for_names = self._transformer._mundlak_fe_cols
-
-            # Hybrid: MAP demeaning absorbs the constant; no intercept term.
-            # Pure Mundlak (auto_fe or method='mundlak'): data in levels, needs intercept.
-            include_intercept = not is_hybrid
-
-            display_names, sql_names = build_coef_name_lists(
-                formula=self.formula,
-                fe_method="mundlak",
-                include_intercept=include_intercept,
-                fe_cols=fe_cols_for_names,
-                is_iv=False,
-                fe_metadata=fe_metadata,
-            )
-
+        display_names, sql_names = build_coef_name_lists(
+            formula=self.formula,
+            fe_method="demean",
+            include_intercept=False,
+            fe_cols=None,
+            is_iv=False,
+        )
         self._coef_sql_names = sql_names
         return display_names
 
@@ -1006,7 +641,7 @@ class DuckFE(DuckLinearModel):
         result["model_spec"]["estimator_type"] = "DuckFE"
         result["model_spec"]["fe_method"] = self.method
 
-        if self.method == "iterative_demean" and self._transformer is not None:
+        if self._transformer is not None:
             result.setdefault("estimation_info", {}).update(
                 {
                     "n_iterations": getattr(
@@ -1031,15 +666,4 @@ class DuckFE(DuckLinearModel):
                     ),
                 }
             )
-        if self.method == "auto_fe" and self._transformer is not None:
-            result.setdefault("estimation_info", {})["routing"] = getattr(
-                self._transformer, "routing_", {}
-            )
-            result["estimation_info"]["cardinalities"] = getattr(
-                self._transformer, "cardinalities_", {}
-            )
-            active = getattr(self._transformer, "_active_transformer", None)
-            if active is not None and not self._transformer.has_intercept:
-                n_iter = getattr(active, "n_iterations", None)
-                result["estimation_info"]["n_iterations"] = n_iter
         return result

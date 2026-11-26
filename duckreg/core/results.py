@@ -154,8 +154,8 @@ class RegressionResults:
         
         # Build results table
         if self.std_errors is not None:
-            fmt_str = f"{{:<30}} {{:>12}} {{:>12}} {{:>10}} {{:>10}}"
-            header = fmt_str.format("Variable", "Coefficient", "Std. Error", "t-stat", "p-value")
+            fmt_str = f"{{:<30}} {{:>12}} {{:>12}} {{:>10}} {{:>10}} {{:>3}}"
+            header = fmt_str.format("Variable", "Coefficient", "Std. Error", "t-stat", "p-value", "")
             lines.append(header)
             lines.append("-" * 80)
             
@@ -380,8 +380,14 @@ class FirstStageResults:
         lines.append("=" * 80)
         
         # Instrument diagnostics
-        lines.append(f"F-statistic: {self.f_statistic:.{precision}f}")
-        lines.append(f"P-value: {self.f_pvalue:.{precision}f}")
+        f_stat = self.f_statistic
+        f_pval = self.f_pvalue
+        lines.append(
+            f"F-statistic: {f_stat:.{precision}f}" if f_stat is not None else "F-statistic: N/A"
+        )
+        lines.append(
+            f"P-value: {f_pval:.{precision}f}" if f_pval is not None else "P-value: N/A"
+        )
         if self.is_weak_instrument is not None:
             status = "WEAK (F < 10)" if self.is_weak_instrument else "Strong"
             lines.append(f"Instrument strength: {status}")

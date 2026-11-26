@@ -97,7 +97,8 @@ def compute_sufficient_stats_numpy(
     y: np.ndarray,
     weights: np.ndarray,
     coef_names: Optional[List[str]] = None,
-    alpha: float = DEFAULT_ALPHA
+    alpha: float = DEFAULT_ALPHA,
+    sum_y_sq: Optional[np.ndarray] = None,
 ) -> SuffStats:
     """
     NumPy backend for computing sufficient statistics X'WX, X'Wy, and summary
@@ -152,9 +153,14 @@ def compute_sufficient_stats_numpy(
 
     # Summary statistics
     sum_y_values = (y * weights.reshape(-1, 1)).sum(axis=0)
-    sum_y_sq_values = ((y ** 2) * weights.reshape(-1, 1)).sum(axis=0)
+    if sum_y_sq is not None:
+        sq_arr = np.asarray(sum_y_sq, dtype=np.float64)
+        sq_arr = sq_arr.reshape(-1, 1) if sq_arr.ndim == 1 else sq_arr
+        sum_y_sq_values = sq_arr.sum(axis=0)
+    else:
+        sum_y_sq_values = ((y ** 2) * weights.reshape(-1, 1)).sum(axis=0)
     sum_y = float(sum_y_values[0]) if len(sum_y_values) == 1 else sum_y_values
-    sum_y_sq = float(sum_y_sq_values[0]) if len(sum_y_sq_values) == 1 else sum_y_sq_values
+    sum_y_sq_out = float(sum_y_sq_values[0]) if len(sum_y_sq_values) == 1 else sum_y_sq_values
 
     # Coefficient names
     if coef_names is None:
@@ -165,7 +171,7 @@ def compute_sufficient_stats_numpy(
         Xty=Xty,
         n_obs=n_obs,
         sum_y=sum_y,
-        sum_y_sq=sum_y_sq,
+        sum_y_sq=sum_y_sq_out,
         coef_names=coef_names,
         sum_y_sq_exact=True,  # Exact for observation-level data
     )

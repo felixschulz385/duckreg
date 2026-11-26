@@ -70,9 +70,11 @@ def build_coef_name_lists(
         # Standard OLS case
         simple_covs = [var for var in formula.covariates if not var.is_intercept()]
         
-        # Add covariates
+        # Add covariates and interactions
         display_names.extend([var.display_name for var in simple_covs])
         sql_names.extend([var.sql_name for var in simple_covs])
+        display_names.extend([inter.name for inter in getattr(formula, 'interactions', ())])
+        sql_names.extend([inter.sql_name for inter in getattr(formula, 'interactions', ())])
         
         # Add Mundlak means if using Mundlak device
         if fe_method == "mundlak" and fe_cols:

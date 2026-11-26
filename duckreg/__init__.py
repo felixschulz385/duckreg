@@ -32,7 +32,6 @@ __all__ = [
     "DuckRegression",
     "DuckMediation",
     # Mediation spec
-    "MediationSpec",
     "EquationSpec",
     # Result containers
     "RegressionResults",

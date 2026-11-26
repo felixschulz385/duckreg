@@ -191,8 +191,6 @@ def _make_sql_safe_name(name: str) -> str:
     safe = safe.replace('*', '_').replace(':', '_').replace('.', '_').replace(' ', '_')
     safe = safe.replace('^', '_pow_')
     safe = safe.replace('/', '_').replace(',', '_').replace(';', '_')
-    safe = safe.replace('=', '_eq_').replace('!', '_not_')
-    safe = safe.replace('<', '_lt_').replace('>', '_gt_')
     safe = safe.replace('&', '_and_').replace('|', '_or_')
     
     # Remove consecutive underscores
@@ -299,7 +297,7 @@ def _replace_power_operator(expr: str) -> str:
     left = expr[left_start:idx].strip()
     right = expr[idx + 1:right_end].strip()
     if not left or not right:
-        return expr.replace('^', ' ^ ', 1)
+        raise ValueError(f"Invalid power expression: {expr!r}")
 
     return f"{expr[:left_start]}POW({left}, {right}){expr[right_end:]}"
 
@@ -839,10 +837,18 @@ class Formula:
         
         # Interaction components
         for interaction in self.interactions:
-            if not interaction.var1.is_intercept():
-                cols.add(interaction.var1.name)
-            if not interaction.var2.is_intercept():
-                cols.add(interaction.var2.name)
+            for comp in (interaction.var1, interaction.var2):
+                if comp.is_intercept():
+                    continue
+                if comp.is_expr():
+                    for ident in _EXPR_COLUMN_RE.findall(comp.name):
+                        if (
+                            ident.upper() not in _SQL_RESERVED_WORDS
+                            and ident.lower() not in _FORMULA_FUNCTION_NAMES
+                        ):
+                            cols.add(ident)
+                else:
+                    cols.add(comp.name)
         
         # Merged FE components
         for mfe in self.merged_fes:
@@ -1458,76 +1464,3 @@ class FormulaParser:
             new_mfes.append(_dc_replace(mfe, use_numeric_merge=use_numeric))
 
         return _dc_replace(formula, merged_fes=tuple(new_mfes))
-
-    def _find_instrument_paren_start(self, iv_string: str) -> int:
-        """Find the opening parenthesis that starts the instrument list.
-        
-        The instrument list paren is distinguished from function parens by:
-        1. It's preceded by whitespace (after the endogenous variables)
-        2. OR it's at a position where parentheses are balanced before it
-        
-        Examples:
-        - "log(x + 0.01) (inst1 + inst2)" -> returns index of " (" after ")"
-        - "x (inst1)" -> returns index of " (" after "x"
-        - "log(x) + y (inst1 + inst2)" -> returns index of " (" after "y"
-        """
-        # Track parenthesis depth as we scan
-        depth = 0
-        last_balanced_pos = -1
-        
-        for i, char in enumerate(iv_string):
-            if char == '(':
-                # Check if this could be the instrument paren
-                # It should be preceded by whitespace when depth is 0
-                if depth == 0 and i > 0:
-                    # Check if preceded by whitespace
-                    prev_char = iv_string[i - 1]
-                    if prev_char.isspace():
-                        # This is likely the instrument list paren
-                        return i
-                depth += 1
-            elif char == ')':
-                depth -= 1
-                if depth == 0:
-                    last_balanced_pos = i
-        
-        # If we didn't find a paren preceded by whitespace at depth 0,
-        # look for the last opening paren that comes after balanced parens
-        depth = 0
-        for i, char in enumerate(iv_string):
-            if char == '(':
-                if depth == 0 and i > last_balanced_pos and last_balanced_pos >= 0:
-                    # Found an opening paren after all previous parens are balanced
-                    return i
-                depth += 1
-            elif char == ')':
-                depth -= 1
-        
-        # Fallback: find first '(' preceded by space, or first '(' if no functions
-        for i, char in enumerate(iv_string):
-            if char == '(' and i > 0 and iv_string[i-1].isspace():
-                return i
-        
-        # Last resort: if there's only one set of parens and no functions, use it
-        if '(' in iv_string:
-            first_paren = iv_string.index('(')
-            # Check if this looks like a function call (preceded by alphanumeric)
-            if first_paren > 0 and iv_string[first_paren - 1].isalnum():
-                # This is a function call, look for the next paren
-                rest = iv_string[first_paren + 1:]
-                depth = 1
-                for i, char in enumerate(rest):
-                    if char == '(':
-                        depth += 1
-                    elif char == ')':
-                        depth -= 1
-                        if depth == 0:
-                            # Found end of function, look for next paren
-                            remaining = rest[i + 1:]
-                            if '(' in remaining:
-                                return first_paren + 1 + i + 1 + remaining.index('(')
-                            break
-            else:
-                return first_paren
-        
-        return -1

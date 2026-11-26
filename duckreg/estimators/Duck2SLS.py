@@ -46,7 +46,7 @@ import numpy as np
 import pandas as pd
 
 from .base import DuckEstimator
-from ..core.transformers import MundlakTransformer, IterativeDemeanTransformer, AutoFETransformer
+from ..core.transformers import MundlakTransformer, IterativeDemeanTransformer
 from ..core.fitters.numpy_fitter import NumpyFitter
 from ..core.fitters.base import FitterResult
 from ..core.fitters.duckdb_fitter import DuckDBFitter
@@ -136,10 +136,10 @@ class Duck2SLS(DuckEstimator):
         self._df_compressed: Optional[pd.DataFrame] = None
         self._data_fetched: bool = False
 
-        if self.method not in ("mundlak", "demean", "auto_fe"):
+        if self.method not in ("mundlak", "demean"):
             raise ValueError(
                 f"Duck2SLS: unsupported method '{self.method}'.  "
-                "Valid options are 'mundlak', 'demean', and 'auto_fe'."
+                "Valid options are 'mundlak' and 'demean'."
             )
 
         self.max_iterations = max_iterations
@@ -371,22 +371,6 @@ class Duck2SLS(DuckEstimator):
                 merged_fe_component_map=self.formula.get_merged_fe_component_map(),
                 max_iterations=self.max_iterations,
                 tolerance=self.tolerance,
-            )
-        if self.method == "auto_fe":
-            return AutoFETransformer(
-                conn=self.conn,
-                table_name=source_table,
-                fe_cols=fe_sql,
-                cluster_col=cluster_col,
-                covariate_cols=covariate_cols,
-                remove_singletons=False,
-                fe_types=self.fe_types,
-                cardinality_threshold=self.cardinality_threshold,
-                singleton_threshold=self.singleton_threshold,
-                max_fixed_fe_levels=self.max_fixed_fe_levels,
-                max_iterations=self.max_iterations,
-                tolerance=self.tolerance,
-                **self.auto_fe_kwargs,
             )
         return MundlakTransformer(
             conn=self.conn,
@@ -644,9 +628,9 @@ class Duck2SLS(DuckEstimator):
         fe_sql_names    = self._resolve_fe_sql_names()
         select_parts    = []
         if fe_sql_names:
-            select_parts.append(", ".join(fe_sql_names))
+            select_parts.append(", ".join(quote_identifier(c) for c in fe_sql_names))
         if cluster_col and cluster_col not in fe_sql_names:
-            select_parts.append(cluster_col)
+            select_parts.append(quote_identifier(cluster_col))
         select_parts.append(rename_fragment)
 
         self.conn.execute(f"""
@@ -719,10 +703,16 @@ class Duck2SLS(DuckEstimator):
                 if getattr(self, "_no_vcov", False):
                     vcov, meta = None, {}
                 else:
+                    k_fe_nested, n_fe_fully_nested = self._compute_fe_nesting()
                     vcov, meta, _ = np_fitter.fit_vcov(
                         X=X, y=y, weights=w,
                         coefficients=fit.coefficients,
                         cluster_ids=ids,
+                        vcov_spec=self.vcov_spec,
+                        k_fe=self._df_correction,
+                        n_fe=len(self.fe_cols or []),
+                        k_fe_nested=k_fe_nested,
+                        n_fe_fully_nested=n_fe_fully_nested,
                         existing_result=fit,
                     )
                 coefs = fit.coefficients.flatten()
@@ -881,9 +871,9 @@ class Duck2SLS(DuckEstimator):
         fe_sql_names    = self._resolve_fe_sql_names()
         select_parts    = []
         if fe_sql_names:
-            select_parts.append(", ".join(fe_sql_names))
-        if cluster_col:
-            select_parts.append(cluster_col)
+            select_parts.append(", ".join(quote_identifier(c) for c in fe_sql_names))
+        if cluster_col and cluster_col not in fe_sql_names:
+            select_parts.append(quote_identifier(cluster_col))
         select_parts.append(rename_fragment)
         # Expose fitted columns directly.
         for fc in fitted_endog_sql:
@@ -1023,10 +1013,16 @@ class Duck2SLS(DuckEstimator):
         if getattr(self, "_no_vcov", False):
             vcov, meta = None, {}
         else:
+            k_fe_nested, n_fe_fully_nested = self._compute_fe_nesting()
             vcov, meta, _ = fitter.fit_vcov(
                 table_name="_fs_demean_view", x_cols=x_sql, y_col=y_sql,
                 weight_col="count", add_intercept=False,
                 cluster_col=cluster_col, coefficients=fit.coefficients,
+                vcov_spec=self.vcov_spec,
+                k_fe=self._df_correction,
+                n_fe=len(self.fe_cols or []),
+                k_fe_nested=k_fe_nested,
+                n_fe_fully_nested=n_fe_fully_nested,
                 existing_result=fit,
             )
         return fit.coefficients.flatten(), vcov, meta, fit.n_obs
@@ -1218,65 +1214,17 @@ class Duck2SLS(DuckEstimator):
             self._fit_vcov_numpy(vcov_spec)
 
     def _compute_fe_nesting(self) -> Tuple[int, int]:
-        """Compute (k_fe_nested, n_fe_fully_nested) for SSC kfixef='nonnested'.
-
-        Mirrors DuckFE._compute_fe_nesting: detects FE dimensions that are
-        fully nested within another FE dimension or within the cluster column.
-        Results are cached in ``_fe_nesting_cache`` so the DuckDB connection
-        only needs to be open on the first call (during fit_vcov).
-        """
+        """Compute (k_fe_nested, n_fe_fully_nested) for SSC kfixef='nonnested'."""
         if self._fe_nesting_cache is not None:
             return self._fe_nesting_cache
         if not self.fe_cols:
             self._fe_nesting_cache = (0, 0)
             return self._fe_nesting_cache
 
-        fe_cols     = self._resolve_fe_sql_names()
-        staging     = self._STAGING_TABLE
-        cluster_col = self._cluster_staging_col
-
-        k_fe_nested      = 0
-        n_fe_fully_nested = 0
-        already_nested   = set()
-
-        # (A) FE-to-FE nesting
-        if len(fe_cols) >= 2:
-            for i, fe_b in enumerate(fe_cols):
-                for j, fe_a in enumerate(fe_cols):
-                    if i == j:
-                        continue
-                    row = self.conn.execute(f"""
-                        SELECT MAX(cnt) AS max_a_per_b,
-                               COUNT(DISTINCT {fe_b}) AS n_levels_b
-                        FROM (
-                            SELECT {fe_b}, COUNT(DISTINCT {fe_a}) AS cnt
-                            FROM {staging} GROUP BY {fe_b}
-                        ) t
-                    """).fetchone()
-                    if row is not None and row[0] == 1:
-                        already_nested.add(i)
-                        k_fe_nested      += int(row[1]) if row[1] is not None else 0
-                        n_fe_fully_nested += 1
-                        break
-
-        # (B) FE-to-cluster nesting
-        if cluster_col:
-            for i, fe_b in enumerate(fe_cols):
-                if i in already_nested:
-                    continue
-                row = self.conn.execute(f"""
-                    SELECT MAX(cnt) AS max_c_per_b,
-                           COUNT(DISTINCT {fe_b}) AS n_levels_b
-                    FROM (
-                        SELECT {fe_b}, COUNT(DISTINCT {cluster_col}) AS cnt
-                        FROM {staging} GROUP BY {fe_b}
-                    ) t
-                """).fetchone()
-                if row is not None and row[0] == 1:
-                    n_fe_fully_nested += 1
-                    k_fe_nested       += int(row[1]) if row[1] is not None else 0
-
-        self._fe_nesting_cache = (k_fe_nested, n_fe_fully_nested)
+        fe_cols = self._resolve_fe_sql_names()
+        self._fe_nesting_cache = self._compute_fe_nesting_for_table(
+            self._STAGING_TABLE, fe_cols, self._cluster_staging_col
+        )
         return self._fe_nesting_cache
 
     def _fit_vcov_numpy(self, vcov_spec: VcovSpec = None):
@@ -1384,6 +1332,7 @@ class Duck2SLS(DuckEstimator):
                 table_name="_fs_view", x_cols=x_sql, y_col=y_sql,
                 weight_col="count", add_intercept=True,
                 cluster_col=cluster_col, coefficients=fit.coefficients,
+                vcov_spec=self.vcov_spec,
                 existing_result=fit,
             )
         return fit.coefficients.flatten(), vcov, meta, fit.n_obs
@@ -1413,7 +1362,7 @@ class Duck2SLS(DuckEstimator):
         else:
             vcov, meta, _ = fitter.fit_vcov(
                 X=X, y=y, weights=w, coefficients=fit.coefficients,
-                cluster_ids=ids, existing_result=fit,
+                cluster_ids=ids, vcov_spec=self.vcov_spec, existing_result=fit,
             )
         return fit.coefficients.flatten(), vcov, meta, n
 

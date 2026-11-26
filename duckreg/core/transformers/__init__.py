@@ -20,12 +20,10 @@ from .base import FETransformer
 from .iterative_demean import IterativeDemeanTransformer
 from .numpy_demean import NumpyDemeanTransformer
 from .mundlak import MundlakTransformer
-from .auto_fe import AutoFETransformer
 
 __all__ = [
     "FETransformer",
     "IterativeDemeanTransformer",
     "NumpyDemeanTransformer",
     "MundlakTransformer",
-    "AutoFETransformer",
 ]

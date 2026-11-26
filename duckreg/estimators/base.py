@@ -81,7 +81,7 @@ class DuckEstimator(ABC):
         if compression is None and round_strata is not None:
             resolved_compression = round_strata
         if resolved_compression not in (None, "auto"):
-            if not isinstance(resolved_compression, int) or resolved_compression < -1:
+            if isinstance(resolved_compression, bool) or not isinstance(resolved_compression, int) or resolved_compression < -1:
                 raise ValueError(
                     f"compression must be an integer >= -1 or None, got {resolved_compression!r}"
                 )
@@ -183,18 +183,25 @@ class DuckEstimator(ABC):
         logger.debug(f"fit() START with se_method={se_method}")
 
         self._no_vcov = se_method in (SEMethod.NONE, "none")
-        # If se_method is a dict (e.g. {"CRV1": "firm_id"}), build/update
-        # vcov_spec from it BEFORE prepare_data() runs so the staging table
-        # includes the cluster column via _effective_cluster_col.
-        if isinstance(se_method, dict):
+        # Build/update vcov_spec BEFORE prepare_data() runs so staging tables
+        # include cluster columns and first-stage fits honour se_method.
+        if isinstance(se_method, dict) or (
+            getattr(self, "vcov_spec", None) is None
+            and not self._no_vcov
+            and se_method is not None
+        ):
             from ..core.vcov import VcovSpec
             has_fixef = bool(getattr(self, 'fe_cols', None))
             is_iv = bool(getattr(self, 'endogenous_vars', None))
-            self.vcov_spec = VcovSpec.build(
-                se_method=se_method,
-                has_fixef=has_fixef,
-                is_iv=is_iv,
-            )
+            try:
+                self.vcov_spec = VcovSpec.build(
+                    se_method=se_method,
+                    has_fixef=has_fixef,
+                    is_iv=is_iv,
+                )
+            except Exception:
+                if isinstance(se_method, dict):
+                    raise
 
         try:
             try:
@@ -387,7 +394,7 @@ class DuckEstimator(ABC):
         return 2 * 1024**3
 
     def _release_numpy_state(self):
-        for name in ("_numpy_X", "_numpy_y", "_numpy_weights", "_numpy_cluster_ids"):
+        for name in ("_numpy_X", "_numpy_y", "_numpy_weights", "_numpy_cluster_ids", "_numpy_sum_y_sq"):
             setattr(self, name, None)
 
     # -------------------------------------------------------------------------
@@ -477,48 +484,104 @@ class DuckEstimator(ABC):
         partition_clause = ', '.join(fe_col_sql_names)
         return f"QUALIFY count(*) OVER (PARTITION BY {partition_clause}) > 1"
 
+    def _compute_fe_nesting_for_table(
+        self,
+        table_name: str,
+        fe_cols: List[str],
+        cluster_col: Optional[str] = None,
+    ) -> tuple:
+        """Detect FE dimensions fully nested in another FE or in the cluster column."""
+        from ..utils.formula_parser import quote_identifier
+
+        if not fe_cols or self.conn is None:
+            return 0, 0
+
+        k_fe_nested = 0
+        n_fe_fully_nested = 0
+        already_nested = set()
+
+        # (A) FE-to-FE nesting: B nested in A when every B-level maps to one A-level.
+        if len(fe_cols) >= 2:
+            for i, fe_b in enumerate(fe_cols):
+                fe_b_sql = quote_identifier(fe_b)
+                for j, fe_a in enumerate(fe_cols):
+                    if i == j:
+                        continue
+                    fe_a_sql = quote_identifier(fe_a)
+                    row = self.conn.execute(f"""
+                        SELECT MAX(cnt) AS max_a_per_b,
+                               COUNT(DISTINCT {fe_b_sql}) AS n_levels_b
+                        FROM (
+                            SELECT {fe_b_sql}, COUNT(DISTINCT {fe_a_sql}) AS cnt
+                            FROM {table_name}
+                            GROUP BY {fe_b_sql}
+                        ) t
+                    """).fetchone()
+                    if row is not None and row[0] == 1:
+                        already_nested.add(i)
+                        n_fe_fully_nested += 1
+                        k_fe_nested += int(row[1]) if row[1] is not None else 0
+                        break
+
+        # (B) FE-to-cluster nesting: B nested in the CRV cluster column.
+        if cluster_col:
+            cluster_sql = quote_identifier(cluster_col)
+            for i, fe_b in enumerate(fe_cols):
+                if i in already_nested:
+                    continue
+                fe_b_sql = quote_identifier(fe_b)
+                row = self.conn.execute(f"""
+                    SELECT MAX(cnt) AS max_c_per_b,
+                           COUNT(DISTINCT {fe_b_sql}) AS n_levels_b
+                    FROM (
+                        SELECT {fe_b_sql}, COUNT(DISTINCT {cluster_sql}) AS cnt
+                        FROM {table_name}
+                        GROUP BY {fe_b_sql}
+                    ) t
+                """).fetchone()
+                if row is not None and row[0] == 1:
+                    n_fe_fully_nested += 1
+                    k_fe_nested += int(row[1]) if row[1] is not None else 0
+
+        return k_fe_nested, n_fe_fully_nested
+
     def _remove_singleton_observations(self, table_name: str, fe_col_sql_names: List[str]):
-        """Remove observations from singleton FE groups if remove_singletons=True.
-        
-        Strategy:
-        Uses ANTI JOIN to exclude observations from singleton groups (groups with < 2 obs).
-        Processes each FE dimension sequentially since removing singletons in one dimension
-        can create new singletons in another dimension.
-        
-        An observation is removed if it belongs to a singleton group in ANY FE dimension.
-        
-        Args:
-            table_name: Name of the table to filter
-            fe_col_sql_names: List of SQL names of fixed effects columns
-        """
+        """Iteratively remove observations from singleton FE groups."""
         if not self.remove_singletons or not fe_col_sql_names:
             return
-        
+
+        from ..utils.formula_parser import quote_identifier
+
         logger.debug(f"Removing singleton FE observations from {len(fe_col_sql_names)} FE groups")
-        
         rows_before = self.conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
-        
-        # Process each FE dimension sequentially
-        for fe_sql in fe_col_sql_names:
-            # Use ANTI JOIN to exclude singleton groups directly
-            self.conn.execute(f"""
-            CREATE OR REPLACE TABLE {table_name} AS
-            SELECT *
-            FROM {table_name}
-            ANTI JOIN (
-                SELECT {fe_sql}
+        prev_rows = rows_before
+
+        while prev_rows > 0:
+            for fe_sql in fe_col_sql_names:
+                q_fe = quote_identifier(fe_sql)
+                self.conn.execute(f"""
+                CREATE OR REPLACE TABLE {table_name} AS
+                SELECT *
                 FROM {table_name}
-                GROUP BY {fe_sql}
-                HAVING COUNT(*) < 2
-            ) singletons
-            USING ({fe_sql})
-            """)
-        
-        rows_after = self.conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
-        self.n_rows_dropped_singletons = rows_before - rows_after
-        
-        logger.debug(f"After singleton removal: {rows_after} observations "
-                    f"({self.n_rows_dropped_singletons} rows removed)")
+                ANTI JOIN (
+                    SELECT {q_fe}
+                    FROM {table_name}
+                    GROUP BY {q_fe}
+                    HAVING COUNT(*) < 2
+                ) singletons
+                USING ({q_fe})
+                """)
+            curr_rows = self.conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
+            if curr_rows == prev_rows or len(fe_col_sql_names) == 1:
+                prev_rows = curr_rows
+                break
+            prev_rows = curr_rows
+
+        self.n_rows_dropped_singletons = rows_before - prev_rows
+        logger.debug(
+            f"After singleton removal: {prev_rows} observations "
+            f"({self.n_rows_dropped_singletons} rows removed)"
+        )
 
     def summary(self) -> Dict[str, Any]:
         """Provide results summary. Subclasses should override for richer output."""

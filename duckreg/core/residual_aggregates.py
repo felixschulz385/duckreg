@@ -31,6 +31,7 @@ from .sql_builders import (
     build_meat_query,
     build_exact_meat_query,
     build_cluster_scores_query,
+    build_leverage_expr,
     build_leverage_query
 )
 
@@ -51,7 +52,8 @@ def compute_residual_aggregates_numpy(
     compute_cluster_scores: bool = False,
     compute_leverages: bool = False,
     Z: Optional[np.ndarray] = None,
-    is_iv: bool = False
+    is_iv: bool = False,
+    sum_y_sq: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """
     Numpy backend for residual aggregates computation.
@@ -93,14 +95,24 @@ def compute_residual_aggregates_numpy(
     result = {}
     
     # Compute or use provided residuals
+    y_flat = y.flatten()
     if residuals is None:
-        residuals = (y.flatten() - X @ theta)
+        residuals = (y_flat - X @ theta)
     else:
         residuals = residuals.flatten()
-    
-    # RSS: sum((residuals * sqrt(weights))^2)
+
+    # Exact per-stratum residual SS when compressed strata carry sum(y^2):
+    #   ss_g = sum_{i in g} (y_i - y_bar_g)^2 + n_g * (y_bar_g - x_g @ theta)^2
+    if sum_y_sq is not None and not is_iv:
+        sq = np.asarray(sum_y_sq, dtype=np.float64).reshape(-1)
+        within_ss = np.maximum(0.0, sq - weights * (y_flat ** 2))
+        stratum_ss = within_ss + (residuals ** 2) * weights
+    else:
+        stratum_ss = (residuals ** 2) * weights
+
+    # RSS: exact sum of squared residuals across all observations
     if compute_rss:
-        result['rss'] = np.sum((residuals * np.sqrt(weights)) ** 2)
+        result['rss'] = float(np.sum(stratum_ss))
     
     # Scores / meat / cluster-scores all use the same score_matrix (Z for IV, X for OLS).
     score_matrix = None
@@ -113,10 +125,9 @@ def compute_residual_aggregates_numpy(
         if compute_scores:
             result['scores'] = scores
 
-    # Meat: sum_i n_i * (x_i u_i)(x_i u_i)^T — scale by sqrt(n_i) so the outer
-    # product gives the n_i factor without squaring it.
+    # Meat: sum_g X_g' X_g * ss_g
     if compute_meat:
-        meat_scores = score_matrix * (residuals * np.sqrt(weights)).reshape(-1, 1)
+        meat_scores = score_matrix * np.sqrt(stratum_ss).reshape(-1, 1)
         result['meat'] = meat_scores.T @ meat_scores
 
     # Cluster scores
@@ -159,6 +170,7 @@ def compute_residual_aggregates_sql(
     z_cols: Optional[List[str]] = None,
     is_iv: bool = False,
     sum_y_sq_col: Optional[str] = None,
+    hc_type: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     SQL backend for residual aggregates computation.
@@ -280,6 +292,12 @@ def compute_residual_aggregates_sql(
         # Use z_cols for IV, x_cols for OLS
         cols_for_scores = z_cols if (is_iv and z_cols is not None) else x_cols
 
+        row_scale_expr = None
+        if hc_type in ("HC2", "HC3") and XtX_inv is not None and not is_iv:
+            h_expr = build_leverage_expr(x_cols, XtX_inv, add_intercept=add_intercept)
+            denom = f"GREATEST(1.0 - ({h_expr}), 1e-10)"
+            row_scale_expr = f"(1.0 / {denom})" if hc_type == "HC2" else f"(1.0 / POW({denom}, 2))"
+
         # When sum_y_sq_col is available and not IV, use exact meat formula that
         # accounts for within-stratum y variation under grouped compression.
         if sum_y_sq_col is not None and not is_iv:
@@ -292,11 +310,13 @@ def compute_residual_aggregates_sql(
                 weight_col=weight_col,
                 where_clause=where_clause,
                 add_intercept=add_intercept,
+                row_scale_expr=row_scale_expr,
             )
         else:
             # Note: build_meat_query expects cols without intercept and add_intercept parameter
             query = build_meat_query(
-                table_name, cols_for_scores, residual_expr, weight_col, where_clause, add_intercept
+                table_name, cols_for_scores, residual_expr, weight_col, where_clause, add_intercept,
+                row_scale_expr=row_scale_expr,
             )
         
         meat_result = conn.execute(query).fetchone()

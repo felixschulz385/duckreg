@@ -20,6 +20,7 @@ class NumpyDemeanTransformer(FETransformer):
     def __init__(
         self,
         *args,
+        fe_nesting: Optional[List] = None,
         carry_cols: Optional[List[str]] = None,
         max_iterations: int = 1000,
         tolerance: float = 1e-8,
@@ -28,6 +29,7 @@ class NumpyDemeanTransformer(FETransformer):
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        self.fe_nesting = list(fe_nesting or [])
         self.carry_cols = list(carry_cols or [])
         self.max_iterations = max_iterations
         self.tolerance = tolerance
@@ -45,12 +47,30 @@ class NumpyDemeanTransformer(FETransformer):
         cols.extend(self.carry_cols)
         return list(dict.fromkeys(cols))
 
+    def _validate_fe_nesting(self, frame: pd.DataFrame) -> None:
+        if not self.fe_nesting or len(frame) == 0:
+            return
+        for nesting in self.fe_nesting:
+            parents_per_child = frame.groupby(
+                nesting.child_sql_name, dropna=False
+            )[nesting.parent_sql_name].nunique(dropna=False)
+            if not parents_per_child.empty and int(parents_per_child.max()) > 1:
+                raise ValueError(
+                    f"{nesting.child_name} is not nested in {nesting.parent_name}. "
+                    f"Some {nesting.child_name} values map to multiple {nesting.parent_name} values."
+                )
+
     def fit_transform(self, variables: List[str], where_clause: str = "") -> str:
         self._resid_name_map = {v: f"_resid_{i}" for i, v in enumerate(variables)}
         selected = list(dict.fromkeys(self._non_resid_columns() + variables))
         projection = ", ".join(_q(c) for c in selected)
+        null_filter = " AND ".join(f"{_q(c)} IS NOT NULL" for c in selected)
+        if where_clause:
+            combined_where = f"{where_clause} AND {null_filter}" if null_filter else where_clause
+        else:
+            combined_where = f"WHERE {null_filter}" if null_filter else ""
         frame = self.conn.execute(
-            f"SELECT {projection} FROM {self.table_name} {where_clause}"
+            f"SELECT {projection} FROM {self.table_name} {combined_where}"
         ).fetchdf()
         before = len(frame)
 
@@ -66,6 +86,7 @@ class NumpyDemeanTransformer(FETransformer):
                     break
         self.n_rows_dropped_singletons = before - len(frame)
         self._n_obs = len(frame)
+        self._validate_fe_nesting(frame)
 
         codes = []
         counts = []
@@ -79,19 +100,33 @@ class NumpyDemeanTransformer(FETransformer):
         dtype = np.float32 if self.residual_type == "FLOAT" else np.float64
         values = frame[variables].to_numpy(dtype=dtype, copy=True)
         if len(frame) and codes:
-            for iteration in range(self.max_iterations):
-                for code, count in zip(codes, counts):
-                    for j in range(values.shape[1]):
-                        sums = np.bincount(code, weights=values[:, j], minlength=len(count))
-                        values[:, j] -= (sums / count)[code]
-                max_mean = 0.0
-                for code, count in zip(codes, counts):
-                    for j in range(values.shape[1]):
-                        sums = np.bincount(code, weights=values[:, j], minlength=len(count))
-                        max_mean = max(max_mean, float(np.max(np.abs(sums / count))))
-                self.n_iterations = iteration + 1
-                if max_mean <= self.tolerance:
-                    break
+            if len(codes) == 1:
+                code, count = codes[0], counts[0]
+                for j in range(values.shape[1]):
+                    sums = np.bincount(code, weights=values[:, j], minlength=len(count))
+                    values[:, j] -= (sums / count)[code]
+                self.n_iterations = 1
+            else:
+                for iteration in range(self.max_iterations):
+                    max_sweep_mean = 0.0
+                    for code, count in zip(codes, counts):
+                        for j in range(values.shape[1]):
+                            sums = np.bincount(code, weights=values[:, j], minlength=len(count))
+                            means = sums / count
+                            step_max = float(np.max(np.abs(means)))
+                            if step_max > max_sweep_mean:
+                                max_sweep_mean = step_max
+                            values[:, j] -= means[code]
+                    self.n_iterations = iteration + 1
+                    if max_sweep_mean <= self.tolerance:
+                        # Exact verification pass across all dimensions before stopping.
+                        max_mean = 0.0
+                        for code, count in zip(codes, counts):
+                            for j in range(values.shape[1]):
+                                sums = np.bincount(code, weights=values[:, j], minlength=len(count))
+                                max_mean = max(max_mean, float(np.max(np.abs(sums / count))))
+                        if max_mean <= self.tolerance:
+                            break
 
         for j, variable in enumerate(variables):
             frame[self._resid_name_map[variable]] = values[:, j]

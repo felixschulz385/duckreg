@@ -14,7 +14,7 @@ from .sql_builders import (
     # Expression builders
     build_round_expr,
     build_residual_expr,
-    build_fitted_expr,
+    build_leverage_expr,
     # Query builders
     build_agg_columns,
     build_strata_select_sql,
@@ -24,8 +24,6 @@ from .sql_builders import (
     build_meat_query,
     build_cluster_scores_query,
     build_leverage_query,
-    # Pure string helper
-    build_exact_sum_y_sq_sql,
 )
 from .suffstats import (
     SuffStats,
@@ -69,7 +67,7 @@ __all__ = [
     # SQL builders - expressions
     'build_round_expr',
     'build_residual_expr',
-    'build_fitted_expr',
+    'build_leverage_expr',
     # SQL builders - queries
     'build_agg_columns',
     'build_strata_select_sql',
@@ -86,12 +84,10 @@ __all__ = [
     'SuffStats',
     'compute_sufficient_stats_numpy',
     'compute_sufficient_stats_sql',
-    'build_exact_sum_y_sq_sql',
     # FE utilities
     'profile_fe_column',
     'get_fe_unique_levels',
     # Residual aggregates
-    'compute_residual_aggregates',
     'compute_residual_aggregates_numpy',
     'compute_residual_aggregates_sql',
     # VCOV - Configuration

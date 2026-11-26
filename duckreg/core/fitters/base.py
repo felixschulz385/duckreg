@@ -207,6 +207,7 @@ def compute_vcov_dispatch(
     alpha: float = DEFAULT_ALPHA,
     vcov_type: Optional[str] = None,
     ssc_config: Optional[Dict[str, Any]] = None,
+    sum_y_sq: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
     """Unified variance-covariance computation dispatcher.
 
@@ -280,7 +281,7 @@ def compute_vcov_dispatch(
     elif vcov_spec.vcov_type == 'iid':
         agg = compute_residual_aggregates_numpy(
             theta=theta, X=X, y=y, weights=weights, residuals=residuals,
-            compute_rss=True, Z=Z, is_iv=is_iv,
+            compute_rss=True, Z=Z, is_iv=is_iv, sum_y_sq=sum_y_sq,
         )
         context = VcovContext(
             N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
@@ -306,7 +307,7 @@ def compute_vcov_dispatch(
             theta=theta, X=X, y=y, weights=weights, residuals=residuals,
             XtX_inv=XtX_inv if compute_lev else None,
             compute_meat=True, compute_leverages=compute_lev,
-            Z=Z, is_iv=is_iv,
+            Z=Z, is_iv=is_iv, sum_y_sq=sum_y_sq,
         )
         # For HC2/HC3: recompute meat with per-observation leverage adjustment.
         # compute_residual_aggregates_numpy returns the raw (HC1-style) meat;
@@ -318,9 +319,16 @@ def compute_vcov_dispatch(
                 adj_scale = 1.0 / np.sqrt(np.maximum(1.0 - h, 1e-10))
             else:  # HC3
                 adj_scale = 1.0 / np.maximum(1.0 - h, 1e-10)
-            _resid = residuals.flatten() if residuals is not None else (y.flatten() - X @ theta)
+            y_flat = y.flatten()
+            _resid = residuals.flatten() if residuals is not None else (y_flat - X @ theta)
+            if sum_y_sq is not None and not is_iv:
+                sq = np.asarray(sum_y_sq, dtype=np.float64).reshape(-1)
+                stratum_ss = np.maximum(0.0, sq - weights * (y_flat ** 2)) + (_resid ** 2) * weights
+                row_scale = np.sqrt(stratum_ss) * adj_scale
+            else:
+                row_scale = _resid * np.sqrt(weights) * adj_scale
             score_x = Z if (is_iv and Z is not None) else X
-            adj_scores = score_x * (_resid * np.sqrt(weights) * adj_scale).reshape(-1, 1)
+            adj_scores = score_x * row_scale.reshape(-1, 1)
             agg['meat'] = adj_scores.T @ adj_scores
         vcov, vcov_meta = compute_hetero_vcov(
             bread=XtX_inv, meat=agg['meat'],

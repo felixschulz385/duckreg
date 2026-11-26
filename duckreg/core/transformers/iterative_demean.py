@@ -1281,6 +1281,15 @@ class IterativeDemeanTransformer(FETransformer):
         if not required_cols.issubset(set(self._non_resid_columns())):
             return None
 
+        # Per-parent decomposition runs one scan per parent; skip when parent
+        # cardinality is large so O(P * N) I/O cannot degrade below plain MAP.
+        parent_count = self.conn.execute(
+            f"SELECT COUNT(DISTINCT {self.qident(parent_sql)}) "
+            f"FROM {self.qident(self._RESULT_TABLE)}"
+        ).fetchone()[0]
+        if not parent_count or int(parent_count) > 20:
+            return None
+
         return {
             "child_sql": child_sql,
             "parent_sql": parent_sql,
@@ -1308,82 +1317,87 @@ class IterativeDemeanTransformer(FETransformer):
 
         total_iterations = 0
         self.conn.execute(f"DROP TABLE IF EXISTS {accumulator_sql}")
+        temp_tables: List[str] = [accumulator_name]
 
-        for idx, (parent_value,) in enumerate(parent_rows):
-            component_table = f"_nested_component_{idx}"
-            component_result = f"_nested_component_result_{idx}"
-            component_table_sql = self.qident(component_table)
-            component_result_sql = self.qident(component_result)
+        try:
+            for idx, (parent_value,) in enumerate(parent_rows):
+                component_table = f"_nested_component_{idx}"
+                component_result = f"_nested_component_result_{idx}"
+                component_table_sql = self.qident(component_table)
+                component_result_sql = self.qident(component_result)
+                temp_tables.extend([component_table, component_result])
 
+                self.conn.execute(
+                    f"""
+                    CREATE OR REPLACE TABLE {component_table_sql} AS
+                    SELECT *
+                    FROM {result_table_sql}
+                    WHERE {parent_sql} = ?
+                    """,
+                    [parent_value],
+                )
+
+                local_transformer = IterativeDemeanTransformer(
+                    conn=self.conn,
+                    table_name=component_table,
+                    fe_cols=[pattern["child_sql"], pattern["other_sql"]],
+                    cluster_col=self.cluster_col,
+                    remove_singletons=False,
+                    carry_cols=self._dedupe_cols(
+                        self._non_resid_columns(),
+                        exclude=[pattern["child_sql"], pattern["other_sql"], self.cluster_col]
+                        if self.cluster_col
+                        else [pattern["child_sql"], pattern["other_sql"]],
+                    ),
+                    max_iterations=self.max_iterations,
+                    tolerance=self.tolerance,
+                    check_interval=self.check_interval,
+                    convergence_sample=self.convergence_sample,
+                    min_iterations_before_check=self.min_iterations_before_check,
+                    check_interval_growth=self.check_interval_growth,
+                    max_check_interval=self.max_check_interval,
+                    singleton_pruning=self.singleton_pruning,
+                    fe_order=self.fe_order,
+                    drop_constant_variables=self.drop_constant_variables,
+                    residual_type=self.residual_type,
+                )
+                local_transformer._RESULT_TABLE = component_result
+                # The component table already stores the outer residual columns,
+                # not the original variable names, so the local transformer must
+                # operate on those residual columns directly.
+                local_transformer.fit_transform(
+                    list(self._resid_name_map.values()),
+                    where_clause="",
+                )
+                total_iterations += int(local_transformer.n_iterations or 0)
+
+                if idx == 0:
+                    self.conn.execute(
+                        f"""
+                        CREATE OR REPLACE TABLE {accumulator_sql} AS
+                        SELECT {projection_sql}
+                        FROM {component_result_sql}
+                        """
+                    )
+                else:
+                    self.conn.execute(
+                        f"""
+                        INSERT INTO {accumulator_sql}
+                        SELECT {projection_sql}
+                        FROM {component_result_sql}
+                        """
+                    )
+
+                self.conn.execute(f"DROP TABLE IF EXISTS {component_result_sql}")
+                self.conn.execute(f"DROP TABLE IF EXISTS {component_table_sql}")
+
+            self.conn.execute(f"DROP TABLE {result_table_sql}")
             self.conn.execute(
-                f"""
-                CREATE OR REPLACE TABLE {component_table_sql} AS
-                SELECT *
-                FROM {result_table_sql}
-                WHERE {parent_sql} = ?
-                """,
-                [parent_value],
+                f"ALTER TABLE {accumulator_sql} RENAME TO {self.qident(self._RESULT_TABLE)}"
             )
-
-            local_transformer = IterativeDemeanTransformer(
-                conn=self.conn,
-                table_name=component_table,
-                fe_cols=[pattern["child_sql"], pattern["other_sql"]],
-                cluster_col=self.cluster_col,
-                remove_singletons=False,
-                carry_cols=self._dedupe_cols(
-                    self._non_resid_columns(),
-                    exclude=[pattern["child_sql"], pattern["other_sql"], self.cluster_col]
-                    if self.cluster_col
-                    else [pattern["child_sql"], pattern["other_sql"]],
-                ),
-                max_iterations=self.max_iterations,
-                tolerance=self.tolerance,
-                check_interval=self.check_interval,
-                convergence_sample=self.convergence_sample,
-                min_iterations_before_check=self.min_iterations_before_check,
-                check_interval_growth=self.check_interval_growth,
-                max_check_interval=self.max_check_interval,
-                singleton_pruning=self.singleton_pruning,
-                fe_order=self.fe_order,
-                drop_constant_variables=self.drop_constant_variables,
-                residual_type=self.residual_type,
-            )
-            local_transformer._RESULT_TABLE = component_result
-            # The component table already stores the outer residual columns,
-            # not the original variable names, so the local transformer must
-            # operate on those residual columns directly.
-            local_transformer.fit_transform(
-                list(self._resid_name_map.values()),
-                where_clause="",
-            )
-            total_iterations += int(local_transformer.n_iterations or 0)
-
-            if idx == 0:
-                self.conn.execute(
-                    f"""
-                    CREATE OR REPLACE TABLE {accumulator_sql} AS
-                    SELECT {projection_sql}
-                    FROM {component_result_sql}
-                    """
-                )
-            else:
-                self.conn.execute(
-                    f"""
-                    INSERT INTO {accumulator_sql}
-                    SELECT {projection_sql}
-                    FROM {component_result_sql}
-                    """
-                )
-
-            self.conn.execute(f"DROP TABLE IF EXISTS {component_result_sql}")
-            self.conn.execute(f"DROP TABLE IF EXISTS {component_table_sql}")
-
-        self.conn.execute(f"DROP TABLE {result_table_sql}")
-        self.conn.execute(
-            f"ALTER TABLE {accumulator_sql} RENAME TO {self.qident(self._RESULT_TABLE)}"
-        )
-        self.n_iterations = total_iterations
+            self.n_iterations = total_iterations
+        finally:
+            self._drop_tables_if_exist(temp_tables)
         logger.debug(
             "Applied nested component decomposition across %d parent component(s)",
             len(parent_rows),

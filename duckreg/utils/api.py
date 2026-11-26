@@ -2,6 +2,8 @@
 from pathlib import Path
 from typing import Any, Optional, Tuple
 import hashlib
+import os
+import uuid
 
 
 class FEMethod:
@@ -65,27 +67,36 @@ def _resolve_table_name(data_path: Path) -> str:
                 f"Unsupported file format: '{data_path.suffix}'. "
                 f"Supported extensions: {supported}"
             )
-        return f"{reader}('{data_path}')"
+        escaped_path = str(data_path).replace("'", "''")
+        return f"{reader}('{escaped_path}')"
     elif data_path.is_dir():
-        return f"read_parquet('{data_path}/**/*.parquet')"
+        escaped_path = str(data_path).replace("'", "''")
+        return f"read_parquet('{escaped_path}/**/*.parquet')"
     raise ValueError(f"Data path not found: {data_path}")
 
 
 def _resolve_db_path(data: str, cache_dir: Optional[str], db_name: Optional[str]) -> str:
-    """Resolve a persistent DuckDB database path from file-based inputs."""
+    """Resolve a DuckDB database path from file-based inputs.
+
+    Defaults to ``':memory:'`` so parallel runs on the same file never hit
+    DuckDB file-lock contention and read-only data directories work out of the
+    box.  When ``cache_dir`` is given explicitly, creates a unique per-run
+    database path inside it.
+    """
     if db_name is not None:
         db_path = Path(db_name)
         db_path.parent.mkdir(exist_ok=True, parents=True)
         return str(db_path)
 
-    data_path = Path(data).resolve()
-    cache_dir = Path(cache_dir) if cache_dir else (
-        data_path.parent if data_path.is_file() else data_path
-    ) / ".duckreg"
+    if cache_dir is None:
+        return ":memory:"
 
-    cache_dir.mkdir(exist_ok=True, parents=True)
+    data_path = Path(data).resolve()
+    resolved_cache = Path(cache_dir)
+    resolved_cache.mkdir(exist_ok=True, parents=True)
     data_hash = hashlib.md5(str(data_path).encode()).hexdigest()[:8]
-    return str(cache_dir / f"duckreg_{data_hash}.db")
+    run_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
+    return str(resolved_cache / f"duckreg_{data_hash}_{run_id}.db")
 
 
 def _resolve_data_source(

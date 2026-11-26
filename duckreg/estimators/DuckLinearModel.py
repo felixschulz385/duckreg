@@ -351,14 +351,17 @@ class DuckLinearModel(DuckEstimator):
         
         y, X, n = self.collect_data(data=self.df_compressed)
         cluster_ids = self._get_cluster_ids_from_df()
+        sum_y_sq = self._get_sum_y_sq_from_df()
         self._numpy_y, self._numpy_X = y, X
         self._numpy_weights, self._numpy_cluster_ids = n, cluster_ids
+        self._numpy_sum_y_sq = sum_y_sq
         
         numpy_fitter = NumpyFitter(alpha=1e-8, se_type="stata")
         self._fitter_result = numpy_fitter.fit(
             X=X, y=y, weights=n,
             coef_names=getattr(self, 'coef_names_', None),
-            cluster_ids=cluster_ids
+            cluster_ids=cluster_ids,
+            sum_y_sq=sum_y_sq,
         )
         
         self._update_coef_names()
@@ -393,7 +396,9 @@ class DuckLinearModel(DuckEstimator):
 
     def _get_x_cols_for_duckdb(self) -> List[str]:
         """Get x column names for DuckDB fitter"""
-        non_intercept_sql_names = [var.sql_name for var in self.formula.covariates if not var.is_intercept()]
+        non_intercept_sql_names = [
+            var.sql_name for var in self.formula.covariates if not var.is_intercept()
+        ] + [i.sql_name for i in self.formula.interactions]
         return [quote_identifier(col) if needs_quoting(col) else col for col in non_intercept_sql_names]
     
     def _needs_intercept_for_duckdb(self) -> bool:
@@ -406,6 +411,16 @@ class DuckLinearModel(DuckEstimator):
         if cluster_col and self.df_compressed is not None and cluster_col in self.df_compressed.columns:
             return self.df_compressed[cluster_col].values
         return None
+
+    def _get_sum_y_sq_from_df(self) -> Optional[np.ndarray]:
+        """Get exact per-stratum sum(y^2) values from compressed dataframe when available."""
+        if self.df_compressed is None or not self.formula.outcomes:
+            return None
+        sq_cols = [f"sum_{v.sql_name}_sq" for v in self.formula.outcomes]
+        if not all(col in self.df_compressed.columns for col in sq_cols):
+            return None
+        values = self.df_compressed[sq_cols].to_numpy(dtype=np.float64)
+        return values[:, 0] if values.shape[1] == 1 else values
 
     def _update_coef_names(self):
         """Update coefficient names from fitter result or formula.
@@ -464,9 +479,11 @@ class DuckLinearModel(DuckEstimator):
             self._ensure_data_fetched()
             y, X, n = self.collect_data(data=self.df_compressed)
             cluster_ids = self._get_cluster_ids_from_df()
+            sum_y_sq = self._get_sum_y_sq_from_df()
         else:
             y, X, n = self._numpy_y, self._numpy_X, self._numpy_weights
             cluster_ids = self._numpy_cluster_ids
+            sum_y_sq = getattr(self, "_numpy_sum_y_sq", None)
         k_fe, n_fe, k_fe_nested, n_fe_fully_nested = self._get_vcov_fe_params()
         
         # Resolve vcov_spec: use stored spec or default to HC1
@@ -488,6 +505,7 @@ class DuckLinearModel(DuckEstimator):
             k_fe_nested=k_fe_nested,
             n_fe_fully_nested=n_fe_fully_nested,
             existing_result=self._fitter_result,
+            sum_y_sq=sum_y_sq,
         )
 
         self.vcov = vcov
@@ -589,10 +607,6 @@ class DuckLinearModel(DuckEstimator):
     def coef(self) -> pd.Series:
         """Return coefficient estimates."""
         return self._require_results().coef()
-
-    def se(self) -> pd.Series:
-        """Return standard errors."""
-        return self._require_results().se()
 
     def tstat(self) -> pd.Series:
         """Return t-statistics."""

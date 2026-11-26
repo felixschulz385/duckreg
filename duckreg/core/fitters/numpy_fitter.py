@@ -68,12 +68,14 @@ class NumpyFitter(BaseFitter):
         coefficients: Optional[np.ndarray] = None,
         k_fe: int = 0,
         n_fe: int = 0,
+        sum_y_sq: Optional[np.ndarray] = None,
     ) -> FitterResult:
         """Fit WLS model using numpy."""
         X, y, weights, n_rows, n_obs = _validate_and_prepare_data(X, y, weights)
 
-        XtX, Xty, n_obs, sum_y, sum_y_sq, coef_names_ss = compute_sufficient_stats_numpy(
+        XtX, Xty, n_obs, sum_y, sum_y_sq_total, coef_names_ss = compute_sufficient_stats_numpy(
             X=X, y=y, weights=weights, coef_names=coef_names, alpha=self.alpha,
+            sum_y_sq=sum_y_sq,
         )
 
         if coef_names is None:
@@ -85,14 +87,14 @@ class NumpyFitter(BaseFitter):
             theta = np.asarray(theta).flatten()
 
         if np.asarray(theta).ndim == 1:
-            rss = sum_y_sq - theta @ np.asarray(Xty).flatten()
+            rss = sum_y_sq_total - theta @ np.asarray(Xty).flatten()
         else:
-            rss = np.asarray(sum_y_sq) - np.sum(theta * np.asarray(Xty), axis=0)
+            rss = np.asarray(sum_y_sq_total) - np.sum(theta * np.asarray(Xty), axis=0)
         mean_y = sum_y / n_obs
-        tss = sum_y_sq - n_obs * (mean_y ** 2)
-        r_squared_values = np.where(
-            np.asarray(tss) > 0, np.maximum(0.0, 1.0 - np.asarray(rss) / np.asarray(tss)), 0.0
-        )
+        tss = np.asarray(sum_y_sq_total - n_obs * (mean_y ** 2), dtype=float)
+        rss_arr = np.asarray(rss, dtype=float)
+        ratio = np.divide(rss_arr, tss, out=np.ones_like(tss), where=tss > 0)
+        r_squared_values = np.where(tss > 0, np.maximum(0.0, 1.0 - ratio), 0.0)
         r_squared = float(r_squared_values) if np.ndim(r_squared_values) == 0 else r_squared_values
 
         result = FitterResult(
@@ -134,6 +136,7 @@ class NumpyFitter(BaseFitter):
         residual_X: Optional[np.ndarray] = None,
         vcov_type: Optional[str] = None,
         ssc_config: Optional[Dict[str, Any]] = None,
+        sum_y_sq: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
         """Compute variance-covariance matrix."""
         vcov_spec = _resolve_vcov_spec(vcov_spec, vcov_type, ssc_config, cluster_ids is not None)
@@ -171,7 +174,7 @@ class NumpyFitter(BaseFitter):
             cluster_ids=cluster_ids,
             k_fe=k_fe, n_fe=n_fe,
             k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
-            Z=Z, is_iv=is_iv, alpha=self.alpha,
+            Z=Z, is_iv=is_iv, alpha=self.alpha, sum_y_sq=sum_y_sq,
         )
 
 

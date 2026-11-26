@@ -22,9 +22,8 @@ API Design Principles:
 
 import re
 import numpy as np
-import pandas as pd
 import logging
-from typing import List, Optional, Tuple, Set, Dict, Any, Union
+from typing import List, Optional, Tuple, Set, Dict, Any
 
 logger = logging.getLogger(__name__)
 
@@ -147,55 +146,6 @@ def build_residual_expr(
         for i, col in enumerate(x_cols)
     ])
     return f"(({y_col} / {weight_col}) - ({theta_terms}))"
-
-
-def build_fitted_expr(
-    theta: np.ndarray,
-    x_cols: List[str]
-) -> str:
-    """
-    Build SQL expression for fitted values: X @ theta.
-    
-    Pure function: computes expression string from coefficients.
-    Uses full precision (17 decimals) to avoid numerical errors.
-    
-    Parameters
-    ----------
-    theta : np.ndarray
-        Coefficient vector (k,)
-    x_cols : List[str]
-        X column names (k,). Must match length of theta.
-        
-    Returns
-    -------
-    str
-        SQL expression for fitted values
-        
-    Raises
-    ------
-    ValueError
-        If theta and x_cols have mismatched lengths or are empty
-        
-    Examples
-    --------
-    >>> theta = np.array([1.5, 2.3, -0.5])
-    >>> build_fitted_expr(theta, ["1", "age", "income"])
-    '(1.5e+00) * (1) + (2.3e+00) * (age) + (-5.0e-01) * (income)'
-    """
-    if len(theta) == 0:
-        raise ValueError("theta cannot be empty")
-    if len(x_cols) == 0:
-        raise ValueError("x_cols cannot be empty")
-    if len(theta) != len(x_cols):
-        raise ValueError(
-            f"theta length ({len(theta)}) must match x_cols length ({len(x_cols)})"
-        )
-    
-    theta_terms = " + ".join([
-        f"({theta[i]:.17e}) * ({col})"
-        for i, col in enumerate(x_cols)
-    ])
-    return theta_terms
 
 
 # ============================================================================
@@ -608,7 +558,8 @@ def build_meat_query(
     residual_expr: str,
     weight_col: str = "count",
     where_clause: str = "",
-    add_intercept: bool = False
+    add_intercept: bool = False,
+    row_scale_expr: Optional[str] = None,
 ) -> str:
     """
     Build SQL query for meat matrix: sum_i weight_i * (X_i * resid_i)^2.
@@ -661,6 +612,7 @@ def build_meat_query(
     k = len(all_x_cols)
     meat_parts = []
     
+    scale_suffix = f" * ({row_scale_expr})" if row_scale_expr else ""
     for i in range(k):
         for j in range(i, k):
             # Cast X columns to DOUBLE to prevent DECIMAL(38) overflow on
@@ -669,7 +621,7 @@ def build_meat_query(
             col_j = f"CAST(({all_x_cols[j]}) AS DOUBLE)"
             meat_parts.append(
                 f"SUM({col_i} * {col_j} * "
-                f"POW(CAST(({residual_expr}) AS DOUBLE), 2) * ({weight_col})) AS meat_{i}_{j}"
+                f"POW(CAST(({residual_expr}) AS DOUBLE), 2) * ({weight_col}){scale_suffix}) AS meat_{i}_{j}"
             )
     
     return f"""
@@ -687,7 +639,8 @@ def build_exact_meat_query(
     sum_y_sq_col: str,
     weight_col: str = "count",
     where_clause: str = "",
-    add_intercept: bool = False
+    add_intercept: bool = False,
+    row_scale_expr: Optional[str] = None,
 ) -> str:
     """
     Build SQL query for exact meat matrix using stored per-stratum sum-of-squares.
@@ -761,11 +714,12 @@ def build_exact_meat_query(
         f"+ {weight_col} * POW({fitted_expr}, 2))"
     )
 
+    scale_suffix = f" * ({row_scale_expr})" if row_scale_expr else ""
     meat_parts = []
     for i in range(k):
         for j in range(i, k):
             meat_parts.append(
-                f"SUM(({all_x_cols[i]}) * ({all_x_cols[j]}) * {exact_ss}) AS meat_{i}_{j}"
+                f"SUM(({all_x_cols[i]}) * ({all_x_cols[j]}) * {exact_ss}{scale_suffix}) AS meat_{i}_{j}"
             )
 
     return f"""
@@ -844,6 +798,33 @@ def build_cluster_scores_query(
     """
 
 
+def build_leverage_expr(
+    x_cols: List[str],
+    XtX_inv: np.ndarray,
+    add_intercept: bool = False,
+) -> str:
+    """Build SQL expression for leverage values: h_ii = x_i' (X'X)^{-1} x_i."""
+    if not x_cols:
+        raise ValueError("x_cols cannot be empty")
+    if XtX_inv is None:
+        raise ValueError("XtX_inv cannot be None")
+
+    all_x_cols = ["1"] + x_cols if add_intercept else x_cols
+    k = len(all_x_cols)
+
+    if XtX_inv.shape != (k, k):
+        raise ValueError(
+            f"XtX_inv shape {XtX_inv.shape} doesn't match x_cols length {k}"
+        )
+
+    h_terms = [
+        f"({all_x_cols[j]}) * ({XtX_inv[j, l]:.17e}) * ({all_x_cols[l]})"
+        for j in range(k)
+        for l in range(k)
+    ]
+    return " + ".join(h_terms)
+
+
 def build_leverage_query(
     table_name: str,
     x_cols: List[str],
@@ -882,27 +863,7 @@ def build_leverage_query(
     """
     if not table_name or not table_name.strip():
         raise ValueError("table_name cannot be empty")
-    if not x_cols:
-        raise ValueError("x_cols cannot be empty")
-    if XtX_inv is None:
-        raise ValueError("XtX_inv cannot be None")
-    
-    all_x_cols = ["1"] + x_cols if add_intercept else x_cols
-    k = len(all_x_cols)
-    
-    if XtX_inv.shape != (k, k):
-        raise ValueError(
-            f"XtX_inv shape {XtX_inv.shape} doesn't match x_cols length {k}"
-        )
-    
-    h_terms = []
-    for j in range(k):
-        for l in range(k):
-            h_terms.append(
-                f"({all_x_cols[j]}) * ({XtX_inv[j, l]:.17e}) * ({all_x_cols[l]})"
-            )
-    
-    h_expr = " + ".join(h_terms)
+    h_expr = build_leverage_expr(x_cols, XtX_inv, add_intercept=add_intercept)
     
     return f"""
     SELECT {h_expr} AS leverage
@@ -912,158 +873,9 @@ def build_leverage_query(
 
 
 # ============================================================================
-# SECTION 3: Pure Aggregation Helper
-# ============================================================================
-# build_exact_sum_y_sq_sql is a pure string builder that was previously in
-# suffstats.py.  It lives here because it belongs with the other SQL builders.
-
-def _execution_helpers_moved():
-    """Marker: execute_to_matrix and compute_cross_sufficient_stats_sql have
-    been moved to ``duckreg.core.suffstats`` to keep this module conn-free."""
-
-
-def execute_to_matrix(
-    conn,
-    query: str,
-    shape: Tuple[int, int],
-    upper_triangle: bool = False
-) -> np.ndarray:
-    """
-    Execute SQL query and parse result into a numpy matrix.
-    
-    Handles symmetric matrices efficiently by only storing upper triangle.
-    
-    Parameters
-    ----------
-    conn : duckdb.DuckDBPyConnection
-        Active DuckDB connection
-    query : str
-        SQL query to execute
-    shape : Tuple[int, int]
-        Expected shape of output matrix (rows, cols)
-    upper_triangle : bool, default False
-        If True, assumes query returns upper triangle only (for symmetric matrices).
-        Result columns should be in row-major order: (0,0), (0,1), ..., (0,n-1), (1,1), ...
-        
-    Returns
-    -------
-    np.ndarray
-        Parsed matrix of given shape
-        
-    Raises
-    ------
-    ValueError
-        If query result doesn't match expected shape or format
-        
-    Examples
-    --------
-    >>> # Query returns: xtx_0_0, xtx_0_1, xtx_1_1 (upper triangle)
-    >>> XtX = execute_to_matrix(conn, xtx_query, (2, 2), upper_triangle=True)
-    >>> XtX.shape
-    (2, 2)
-    >>> # Result is symmetric: XtX[0,1] == XtX[1,0]
-    """
-    if conn is None:
-        raise ValueError("conn cannot be None")
-    if not query or not query.strip():
-        raise ValueError("query cannot be empty")
-    if len(shape) != 2:
-        raise ValueError("shape must be a 2-tuple")
-    if shape[0] <= 0 or shape[1] <= 0:
-        raise ValueError("shape dimensions must be positive")
-    
-    # Deprecated: this shim keeps the function importable from sql_builders
-    # but the real implementation now lives in duckreg.core.suffstats.
-    # It will be removed in a future version.
-    from .suffstats import execute_to_matrix as _real
-    return _real(conn, query, shape, upper_triangle)
-
-
-def compute_cross_sufficient_stats_sql(
-    conn,
-    table_name: str,
-    x_cols: List[str],
-    z_cols: List[str],
-    weight_col: str = 'count',
-    add_intercept: bool = True,
-    where_clause: str = ""
-) -> Dict[str, Any]:
-    """Deprecated shim — real implementation is in duckreg.core.suffstats."""
-    from .suffstats import compute_cross_sufficient_stats_sql as _real
-    return _real(conn, table_name, x_cols, z_cols, weight_col, add_intercept, where_clause)
-
-
-def build_exact_sum_y_sq_sql(
-    y_cols: List[str],
-    weight_col: str = "count"
-) -> List[str]:
-    """Build SQL expressions for exact sum(y^2) computation during compression.
-
-    Generates SQL expressions to include in GROUP BY queries so that exact
-    sum(y^2) is preserved for each outcome variable.  These columns can then
-    be passed to ``compute_sufficient_stats_sql`` via the ``sum_y_sq_col``
-    parameter.
-
-    Parameters
-    ----------
-    y_cols : List[str]
-        Outcome variable column names (original, not sum_y format).
-    weight_col : str
-        Weight column name (default: ``'count'``).
-
-    Returns
-    -------
-    List[str]
-        SQL expressions for each outcome:
-        ``"SUM(y * y * weight) AS sum_y_sq"``.
-
-    Examples
-    --------
-    >>> sum_y_sq_parts = build_exact_sum_y_sq_sql(['temperature', 'rainfall'], 'count')
-    >>> sum_y_sq_parts[0]
-    'SUM((temperature) * (temperature) * count) AS sum_temperature_sq'
-
-    Notes
-    -----
-    For unweighted data (weight=1), this computes: ``SUM(y * y)``.
-    For weighted/compressed data: ``SUM(y * y * weight)``.
-    This ensures exact variance computation even after aggregation.
-    """
-    return [
-        f"SUM(({col}) * ({col}) * {weight_col}) AS sum_{col}_sq"
-        for col in y_cols
-    ]
-
-
-# ============================================================================
-# SECTION 4: Mundlak Device SQL Builders
+# SECTION 3: Mundlak Device SQL Builders
 # ============================================================================
 # Functions for computing and managing Mundlak group means (fixed effect averages)
-
-def build_mundlak_avg_col_names(
-    var_sql_names: List[str],
-    fe_index: int
-) -> List[str]:
-    """Build column names for Mundlak group means.
-    
-    Parameters
-    ----------
-    var_sql_names : List[str]
-        SQL-safe names of variables to average
-    fe_index : int
-        Fixed effect index (0, 1, 2, ...)
-        
-    Returns
-    -------
-    List[str]
-        List of avg column names like ['avg_x1_fe0', 'avg_x2_fe0', ...]
-        
-    Examples
-    --------
-    >>> build_mundlak_avg_col_names(['gdp', 'pop'], 0)
-    ['avg_gdp_fe0', 'avg_pop_fe0']
-    """
-    return [f"avg_{var}_fe{fe_index}" for var in var_sql_names]
 
 
 def build_add_mundlak_means_sql(
@@ -1144,74 +956,9 @@ JOIN (
 """.strip()
 
 
-def build_add_fitted_mundlak_means_sql(
-    table_name: str,
-    fitted_var_sql_names: List[str],
-    fe_col_sql_name: str,
-    fe_index: int
-) -> str:
-    """Build SQL to add Mundlak means of fitted values.
-    
-    Similar to build_add_mundlak_means_sql, but for fitted_* columns.
-    Used in 2SLS to compute FE-level averages of first-stage predictions.
-    
-    Parameters
-    ----------
-    table_name : str
-        Name of table containing fitted_* columns
-    fitted_var_sql_names : List[str]
-        SQL-safe names of variables (e.g., ['price'] for fitted_price)
-    fe_col_sql_name : str
-        SQL-safe name of the fixed effect column
-    fe_index : int
-        Fixed effect index
-        
-    Returns
-    -------
-    str
-        Complete SQL statement
-        
-    Examples
-    --------
-    >>> sql = build_add_fitted_mundlak_means_sql('data', ['price'], 'country', 0)
-    >>> 'avg_fitted_price_fe0' in sql
-    True
-    """
-    if not fitted_var_sql_names:
-        raise ValueError("fitted_var_sql_names cannot be empty")
-    
-    # Build AVG expressions for fitted_* columns
-    avg_select = ", ".join([
-        f"AVG(fitted_{var}) AS avg_fitted_{var}_fe{fe_index}"
-        for var in fitted_var_sql_names
-    ])
-    
-    # Build column list for join
-    join_cols = ", ".join([
-        f"fe_means.avg_fitted_{var}_fe{fe_index}"
-        for var in fitted_var_sql_names
-    ])
-    
-    return f"""
-CREATE OR REPLACE TABLE {table_name} AS
-SELECT t.*, {join_cols}
-FROM {table_name} t
-JOIN (
-    SELECT {fe_col_sql_name}, {avg_select}
-    FROM {table_name}
-    GROUP BY {fe_col_sql_name}
-) fe_means ON t.{fe_col_sql_name} = fe_means.{fe_col_sql_name}
-""".strip()
-
-
 # ============================================================================
-# SECTION 6: FE Classification and Unbalanced Panel Support
+# SECTION 4: FE Classification and Unbalanced Panel Support
 # ============================================================================
-
-def profile_fe_column(conn, table_name: str, fe_col_sql_name: str) -> Dict[str, Any]:
-    """Deprecated shim — real implementation is in duckreg.core.suffstats."""
-    from .suffstats import profile_fe_column as _real
-    return _real(conn, table_name, fe_col_sql_name)
 
 
 def classify_fe_type(
@@ -1372,274 +1119,17 @@ JOIN (
 """.strip()
 
 
-def get_fe_unique_levels(conn, table_name: str, fe_col_sql_name: str, max_levels: int = 1000) -> List[Any]:
-    """Deprecated shim — real implementation is in duckreg.core.suffstats."""
-    from .suffstats import get_fe_unique_levels as _real
-    return _real(conn, table_name, fe_col_sql_name, max_levels)
-
-
-# ============================================================================
-# SECTION 5: Utility Functions (pure — no conn dependency)
-# ============================================================================
-# Helper utilities for working with formulas
-# Note: conn-requiring helpers (get_boolean_columns, get_table_columns) have
-# been moved to duckreg.core.suffstats.
-
-def get_boolean_columns(conn, table_name: str, column_names: List[str]) -> Set[str]:
-    """Deprecated shim — real implementation is in duckreg.core.suffstats."""
-    from .suffstats import get_boolean_columns as _real
-    return _real(conn, table_name, column_names)
-
-
-def get_table_columns(conn, table_name: str) -> Set[str]:
-    """Deprecated shim — real implementation is in duckreg.core.suffstats."""
-    from .suffstats import get_table_columns as _real
-    return _real(conn, table_name)
-
-
-def build_x_cols_for_duckdb(
-    formula,
-    fe_method: str = "demean",
-    fe_cols: Optional[List[str]] = None,
-    is_iv: bool = False,
-    endogenous_vars: Optional[List[str]] = None
-) -> List[str]:
-    """Build X column names for DuckDB fitter.
-    
-    Parameters
-    ----------
-    formula : Formula
-        Parsed formula object
-    fe_method : str
-        Method for handling fixed effects ('demean' or 'mundlak')
-    fe_cols : List[str], optional
-        List of fixed effect column names
-    is_iv : bool
-        Whether this is IV/2SLS regression
-    endogenous_vars : List[str], optional
-        List of endogenous variable display names (for IV)
-        
-    Returns
-    -------
-    List[str]
-        List of SQL column names for X matrix
-    """
-    x_cols = []
-    
-    if not is_iv:
-        # Standard OLS case
-        for var in formula.covariates:
-            if not var.is_intercept():
-                x_cols.append(var.sql_name)
-        
-        # Mundlak means if applicable
-        if fe_method == "mundlak" and fe_cols:
-            simple_covs = [var for var in formula.covariates if not var.is_intercept()]
-            for i in range(len(fe_cols)):
-                for var in simple_covs:
-                    x_cols.append(f"avg_{var.sql_name}_fe{i}")
-    else:
-        # 2SLS case
-        endogenous_set = set(endogenous_vars or [])
-        
-        # Exogenous covariates
-        for var in formula.covariates:
-            if not var.is_intercept() and var.display_name not in endogenous_set:
-                x_cols.append(var.sql_name)
-        
-        # Mundlak means for exogenous
-        if fe_method == "mundlak" and fe_cols:
-            for var in formula.covariates:
-                if not var.is_intercept() and var.display_name not in endogenous_set:
-                    for i in range(len(fe_cols)):
-                        x_cols.append(f"avg_{var.sql_name}_fe{i}")
-            
-            # Mundlak means for fitted endogenous
-            for var in formula.endogenous:
-                for i in range(len(fe_cols)):
-                    x_cols.append(f"avg_fitted_{var.sql_name}_fe{i}")
-        
-        # Fitted endogenous
-        for var in formula.endogenous:
-            x_cols.append(f"fitted_{var.sql_name}")
-    
-    return x_cols
-
-
-def build_z_cols_for_duckdb(
-    formula,
-    fe_method: str = "demean",
-    fe_cols: Optional[List[str]] = None,
-    endogenous_vars: Optional[List[str]] = None
-) -> List[str]:
-    """Build instrument (Z) column names for first-stage DuckDB fitter.
-    
-    Parameters
-    ----------
-    formula : Formula
-        Parsed formula object
-    fe_method : str
-        Method for handling fixed effects
-    fe_cols : List[str], optional
-        List of fixed effect column names
-    endogenous_vars : List[str], optional
-        List of endogenous variable display names
-        
-    Returns
-    -------
-    List[str]
-        List of SQL column names for Z matrix (exogenous + instruments + Mundlak means)
-    """
-    z_cols = []
-    endogenous_set = set(endogenous_vars or [])
-    
-    # Exogenous covariates
-    for var in formula.covariates:
-        if not var.is_intercept() and var.display_name not in endogenous_set:
-            z_cols.append(var.sql_name)
-    
-    # Instruments
-    for var in formula.instruments:
-        z_cols.append(var.sql_name)
-    
-    # Mundlak means if applicable
-    if fe_method == "mundlak" and fe_cols:
-        # Means of exogenous covariates
-        for var in formula.covariates:
-            if not var.is_intercept() and var.display_name not in endogenous_set:
-                for i in range(len(fe_cols)):
-                    z_cols.append(f"avg_{var.sql_name}_fe{i}")
-        
-        # Means of instruments
-        for var in formula.instruments:
-            for i in range(len(fe_cols)):
-                z_cols.append(f"avg_{var.sql_name}_fe{i}")
-    
-    return z_cols
-
-
-def build_residual_x_cols_for_duckdb(
-    formula,
-    fe_method: str = "demean",
-    fe_cols: Optional[List[str]] = None,
-    endogenous_vars: Optional[List[str]] = None
-) -> List[str]:
-    """Build X column names using ACTUAL endogenous for residual computation (2SLS).
-    
-    This is critical for correct 2SLS standard errors: residuals must use
-    actual endogenous values, not fitted ones. The order matches
-    build_x_cols_for_duckdb so coefficients align correctly.
-    
-    Parameters
-    ----------
-    formula : Formula
-        Parsed formula object
-    fe_method : str
-        Method for handling fixed effects
-    fe_cols : List[str], optional
-        List of fixed effect column names
-    endogenous_vars : List[str], optional
-        List of endogenous variable display names
-        
-    Returns
-    -------
-    List[str]
-        List of SQL column expressions for residual computation
-    """
-    actual_x_cols = []
-    endogenous_set = set(endogenous_vars or [])
-    
-    # Exogenous covariates (same as fitted)
-    for var in formula.covariates:
-        if not var.is_intercept() and var.display_name not in endogenous_set:
-            actual_x_cols.append(var.sql_name)
-    
-    # Mundlak means for exogenous (same as fitted)
-    if fe_method == "mundlak" and fe_cols:
-        for var in formula.covariates:
-            if not var.is_intercept() and var.display_name not in endogenous_set:
-                for i in range(len(fe_cols)):
-                    actual_x_cols.append(f"avg_{var.sql_name}_fe{i}")
-        
-        # Mundlak means for fitted endogenous (keep fitted for consistency)
-        for var in formula.endogenous:
-            for i in range(len(fe_cols)):
-                actual_x_cols.append(f"avg_fitted_{var.sql_name}_fe{i}")
-    
-    # ACTUAL endogenous (key difference: use actual, not fitted)
-    # For compressed data, these are sum columns divided by count
-    for var in formula.endogenous:
-        actual_x_cols.append(f"sum_{var.sql_name} / count")
-    
-    return actual_x_cols
-
-
-def compute_mundlak_means_numpy(
-    df: pd.DataFrame,
-    cov_cols: List[str],
-    fe_cols: List[str],
-    formula
-) -> Tuple[np.ndarray, List[str]]:
-    """Compute group means for Mundlak device (numpy/pandas version).
-    
-    The Mundlak device absorbs fixed effects by including group means
-    of covariates as additional regressors.
-    
-    Parameters
-    ----------
-    df : pd.DataFrame
-        DataFrame with data
-    cov_cols : List[str]
-        Columns to compute means for
-    fe_cols : List[str]
-        Fixed effect column names
-    formula : Formula
-        Parsed formula object (for getting SQL names)
-        
-    Returns
-    -------
-    Tuple[np.ndarray, List[str]]
-        (mean values array, column names)
-    """
-    mean_parts = []
-    mean_names = []
-    
-    for i, fe_name in enumerate(fe_cols):
-        # Get SQL-safe name for FE
-        fe_var = formula.get_fe_by_name(fe_name)
-        if fe_var:
-            fe_col = fe_var.sql_name
-        else:
-            mfe = formula.get_merged_fe_by_name(fe_name)
-            fe_col = mfe.sql_name if mfe else fe_name
-        
-        if fe_col not in df.columns:
-            logger.debug(f"FE column {fe_col} not found in dataframe")
-            continue
-        
-        for cov_col in cov_cols:
-            if cov_col not in df.columns:
-                continue
-            group_means = df.groupby(fe_col)[cov_col].transform('mean')
-            mean_parts.append(group_means.values.reshape(-1, 1))
-            mean_names.append(f"avg_{cov_col}_fe{i}")
-    
-    if mean_parts:
-        return np.hstack(mean_parts), mean_names
-    return np.empty((len(df), 0)), []
-
-
 # ============================================================================
 # Exports
 # ============================================================================
 
 __all__ = [
-    # Section 1: Expression Builders (Pure Functions)
+    # Expression Builders
     'build_round_expr',
     'build_residual_expr',
-    'build_fitted_expr',
+    'build_leverage_expr',
 
-    # Section 2: Query Builders (SQL Statement Generators)
+    # Query Builders
     'build_agg_columns',
     'build_strata_select_sql',
     'build_xtx_query',
@@ -1650,29 +1140,8 @@ __all__ = [
     'build_cluster_scores_query',
     'build_leverage_query',
 
-    # Section 3: Pure string helper (execution helpers moved to suffstats)
-    'build_exact_sum_y_sq_sql',
-    # Deprecated shims (real implementations in duckreg.core.suffstats)
-    'execute_to_matrix',
-    'compute_cross_sufficient_stats_sql',
-
-    # Section 4: Mundlak Device SQL Builders
-    'build_mundlak_avg_col_names',
+    # Mundlak / FE classification helpers
     'build_add_mundlak_means_sql',
-    'build_add_fitted_mundlak_means_sql',
-
-    # Section 5: Utility Functions
-    'get_boolean_columns',
-    'get_table_columns',
-    'build_x_cols_for_duckdb',
-    'build_z_cols_for_duckdb',
-    'build_residual_x_cols_for_duckdb',
-    'compute_mundlak_means_numpy',
-
-    # Section 6: FE Classification and Unbalanced Panel Support
-    # Deprecated shims (real implementations in duckreg.core.suffstats)
-    'profile_fe_column',
     'classify_fe_type',
     'build_add_fixed_fe_dummy_means_sql',
-    'get_fe_unique_levels',
 ]

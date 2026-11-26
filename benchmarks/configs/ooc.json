@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "description": "Out-of-core memory-budget sweep (30 scenarios): 100M rows read from node-local parquet by DuckReg, pyfixest and R fixest under hard SLURM memory caps from ~26x down to ~0.27x the in-memory data size (7.45 GiB).",
+  "packages": ["duckreg", "pyfixest", "fixest"],
+  "seed": 20260714,
+  "warmups": 0,
+  "repetitions": 1,
+  "tracks": [
+    {
+      "kind": "matrix",
+      "name": "ooc_low_fe",
+      "base": {"input_mode": "parquet", "time_minutes": 720},
+      "N": [100000000],
+      "K": [5],
+      "models": ["pooled"],
+      "vcovs": ["HC1"],
+      "threads": [4],
+      "fe_divisors": [100000, 1000000],
+      "memory_gb": [192, 32, 16, 8, 4, 2]
+    },
+    {
+      "kind": "matrix",
+      "name": "ooc_low_fe",
+      "base": {"input_mode": "parquet", "time_minutes": 720},
+      "N": [100000000],
+      "K": [5],
+      "models": ["fe", "iv"],
+      "vcovs": ["CRV1"],
+      "threads": [4],
+      "fe_divisors": [100000, 1000000],
+      "memory_gb": [192, 32, 16, 8, 4, 2]
+    },
+    {
+      "kind": "matrix",
+      "name": "ooc_high_fe",
+      "base": {"input_mode": "parquet", "time_minutes": 720},
+      "N": [100000000],
+      "K": [5],
+      "models": ["fe", "iv"],
+      "vcovs": ["CRV1"],
+      "threads": [4],
+      "fe_divisors": [100, 500],
+      "memory_gb": [192, 32, 16, 8, 4, 2]
+    }
+  ]
+}

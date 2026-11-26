@@ -1,0 +1,34 @@
+{
+  "schema_version": 1,
+  "description": "Plumbing check for the ooc profile (6 scenarios): 1M rows, all three packages, two memory caps.",
+  "packages": ["duckreg", "pyfixest", "fixest"],
+  "seed": 20260714,
+  "warmups": 0,
+  "repetitions": 1,
+  "tracks": [
+    {
+      "kind": "matrix",
+      "name": "ooc_smoke",
+      "base": {"input_mode": "parquet"},
+      "N": [1000000],
+      "K": [5],
+      "models": ["pooled"],
+      "vcovs": ["HC1"],
+      "threads": [4],
+      "fe_divisors": [1000, 10000],
+      "memory_gb": [16, 2]
+    },
+    {
+      "kind": "matrix",
+      "name": "ooc_smoke",
+      "base": {"input_mode": "parquet"},
+      "N": [1000000],
+      "K": [5],
+      "models": ["fe", "iv"],
+      "vcovs": ["CRV1"],
+      "threads": [4],
+      "fe_divisors": [1000, 10000],
+      "memory_gb": [16, 2]
+    }
+  ]
+}

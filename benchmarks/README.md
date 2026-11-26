@@ -1,6 +1,10 @@
 # DuckReg benchmark suite
 
-This suite produces reproducible DuckReg-versus-pyfixest comparisons. It uses
+This suite measures DuckReg's main claim: it fits regressions on data larger
+than memory, at a small cost in speed. The headline `ooc` profile runs DuckReg,
+pyfixest and R fixest from the same parquet file under a sweep of hard memory
+caps. It reports how much slower DuckReg gets as the cap shrinks below the data
+size, and the cap below which each baseline fails. The suite uses
 deterministic workloads, isolated package processes, numerical parity checks,
 and immutable run manifests. Benchmark outputs are written below `runs/` and
 are ignored by Git.
@@ -18,12 +22,63 @@ conda activate duckreg-bench
 | --- | --- | --- |
 | `smoke` | Fast local pooled, FE, and IV coverage for HC1 and CRV1 | One cold fit |
 | `standard` | 28 controlled scaling, width, compression, FE-cardinality, and threading scenarios | One cold fit and five steady fits |
-| `stress` | Opt-in 100M-row and DuckReg file-backed cases | One cold fit |
+| `ooc` | Headline out-of-core sweep: 100M rows, DuckReg vs pyfixest vs R fixest under six memory caps | One cold fit |
+| `ooc-smoke` | 1M-row plumbing check for `ooc` | One cold fit |
 | `diagnostics` | DuckReg MAP, cluster-score, and compression components | One cold measurement |
 
-The standard profile changes one performance dimension at a time. Its scaling
-track covers 100K, 1M, and 10M rows. Additional scenarios isolate 20-covariate
-width, compressible inputs, low/high FE cardinality, and four-thread execution.
+The standard profile is an in-memory speed comparison. It changes one
+performance dimension at a time. Its scaling track covers 100K, 1M, and 10M
+rows. Additional scenarios isolate 20-covariate width, compressible inputs,
+low/high FE cardinality, and four-thread execution.
+
+## Out-of-core profile
+
+`ooc` holds 100M rows with 5 covariates, two FE columns, an endogenous
+regressor and an instrument. That is 7.45 GiB in memory. Each scenario runs
+under a SLURM memory cap (`memory_gb`) of 192, 32, 16, 8, 4 or 2 GB, which is
+about 26x down to 0.27x the data size. The cap is the job's `--mem`, a hard
+cgroup limit, so a package that needs more memory is killed and recorded as
+`oom`. DuckDB gets 60% of the cap as `memory_limit`; the rest covers the Python
+process.
+
+Models: pooled HC1, two-way FE CRV1 and IV with two-way FE CRV1 on
+low-cardinality FEs (1,000 x 100 groups); FE and IV on high-cardinality FEs
+(1M x 200K groups).
+
+- Each package's timer starts from the parquet file: pyfixest
+  (`pd.read_parquet` + `feols`) and fixest (`arrow::read_parquet` + `feols`)
+  include reading, and DuckReg scans the file itself.
+- Each dataset is generated once per run under `runs/<run_id>/data/` and
+  copied to node-local scratch before the timer starts. DuckReg's database
+  and spill files live in that scratch directory, which is deleted afterwards.
+- DuckReg at every cap is checked against DuckReg at the largest cap, and
+  against each baseline that finished.
+- `budget.csv` and the report give, per package and cap, the time,
+  `ooc_penalty` (time over the package's own time at the largest cap) and
+  `vs_best_baseline_unconstrained` (time over the fastest baseline at the
+  largest cap). The plot shows time against cap / data size, with failures
+  marked `x`.
+
+fixest runs through `Rscript`. On sciCORE, R, fixest and arrow come from the
+`R-bundle-CRAN` module. Export the module setup before `prepare`, `run` or
+`submit`; the R child loads it, and the Python process does not:
+
+```bash
+export DUCKREG_BENCH_R_SETUP="source /etc/profile && ml purge && ml R-bundle-CRAN/2026.07-foss-2026.1"
+```
+
+Generate the datasets once on a compute node, then submit with the 1-day QOS
+(scenarios allow 12 hours; the six caps form six resource buckets):
+
+```bash
+python benchmarks/bench.py prepare --profile ooc
+python benchmarks/bench.py submit --profile ooc --run-id RUN_ID \
+  --partition scicore --qos 1day --max-concurrent 6
+```
+
+Run `ooc-smoke` the same way first to check the R setup and the SLURM path.
+Add `--begin 20:00` (any `sbatch --begin` time) to hold the jobs until then,
+e.g. to run overnight.
 
 ## Commands
 
@@ -62,13 +117,18 @@ Use `--dry-run` with `submit` to inspect the generated `sbatch` commands.
 
 - Package imports, formula construction, and deterministic data generation are
   outside the fit timer. Data-generation time is reported separately.
-- Both packages receive the same pandas input in comparison tracks. File-backed
-  scenarios are DuckReg-only and are reported separately.
+- Before the timer starts, each Python package fits the model once on a
+  2,000-row frame. This keeps pyfixest's one-off numba compilation (~40 s) out
+  of the measurement, so "cold" means "first fit on this data".
+- In memory-input tracks, DuckReg and pyfixest receive the same pandas frame.
+  In parquet tracks, every package starts from the same node-local file.
 - Package workers run in isolated processes with the same thread environment.
   On SLURM, they run as independent `srun` steps on the same allocation.
 - The standard profile reports steady-state median and interquartile range.
   Cold-start time remains available in the raw results.
-- Peak process RSS and SLURM accounting data are recorded when available.
+- Peak process RSS (the Rscript child's for fixest) and SLURM accounting data
+  are recorded when available. In memory-input tracks, RSS includes the
+  generated input frame.
 - Pooled/FE coefficients and standard errors use relative tolerances of `1e-6`
   and `1e-3`; IV uses `1e-3` and `1e-2`. Observation counts must match exactly.
   Invalid comparisons retain their timings but are excluded from speedups.
@@ -86,6 +146,9 @@ Each `runs/<run_id>/` directory contains:
 - `tasks.jsonl`: immutable expanded scenarios and resource assignments.
 - `raw/<scenario>/<package>.json`: atomic package-level measurements.
 - `results.csv` and `summary.csv`: normalized raw and aggregated results.
+- `budget.csv`: per-cap times and penalties for memory-budget scenarios.
+- `data/`: generated parquet datasets for parquet tracks (large; delete after
+  the run).
 - `report.html` and `report_assets/`: deterministic tables and plots.
 - `logs/`: SLURM stdout/stderr.
 
@@ -98,9 +161,11 @@ means for track-level summaries.
 
 Scenarios are grouped by CPU, memory, and time requirements. Defaults are 32 GB
 and one hour through 1M rows, 64 GB and four hours at 10M rows, and 192 GB and
-six hours at 100M rows. The collection job uses an `afterany` dependency, so no
-coordinator job polls the queue. Run-specific node-local scratch prevents
-DuckDB spill-file collisions.
+six hours at 100M rows. A scenario's `memory_gb` and `time_minutes` override
+these defaults. Each package step gets the whole job memory (`srun --mem=0`).
+The collection job uses an `afterany` dependency, so no coordinator job polls
+the queue. Run-specific node-local scratch prevents DuckDB spill-file
+collisions, and each worker deletes its scratch directory when it finishes.
 
 The JSON files in `configs/` are the versioned workload definitions. Change or
 add a profile rather than editing the runner for a new experiment.

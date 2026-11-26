@@ -50,7 +50,8 @@ def _success_result(case, package):
 
 
 def test_shipped_profile_sizes_and_unique_ids():
-    expected = {"ci": 3, "smoke": 6, "standard": 28, "stress": 13, "diagnostics": 4}
+    expected = {"ci": 3, "smoke": 6, "standard": 28, "ooc": 30, "ooc-smoke": 6,
+                "diagnostics": 4}
     for name, count in expected.items():
         scenarios = benchlib.expand_profile(benchlib.load_profile(name))
         assert len(scenarios) == count
@@ -88,6 +89,56 @@ def test_resource_buckets():
     assert benchlib.resources_for(_case(N=10_000_000)).memory_gb == 64
     stress = benchlib.resources_for(_case(N=100_000_000, threads=4))
     assert (stress.memory_gb, stress.time_minutes, stress.cpus) == (192, 360, 4)
+    capped = benchlib.resources_for(_case(N=100_000_000, threads=4, memory_gb=2,
+                                          time_minutes=720))
+    assert (capped.memory_gb, capped.time_minutes) == (2, 720)
+
+
+def test_ooc_profile_caps_job_memory_and_shares_datasets():
+    scenarios = benchlib.expand_profile(benchlib.load_profile("ooc"))
+    assert {case["memory_gb"] for case in scenarios} == {192, 32, 16, 8, 4, 2}
+    assert all(case["resources"]["memory_gb"] == case["memory_gb"] for case in scenarios)
+    assert all(case["input_mode"] == "parquet" for case in scenarios)
+    datasets = {benchlib.stable_id({f: c[f] for f in benchlib.DATA_FIELDS}) for c in scenarios}
+    assert len(datasets) == 2  # low- and high-cardinality FE data, reused across caps
+    # Profiles without budgets keep their scenario IDs.
+    assert "memory_gb" not in benchlib.expand_profile(benchlib.load_profile("smoke"))[0]
+
+
+def test_fixest_requires_parquet_input():
+    profile = {"schema_version": 1, "packages": ["duckreg", "fixest"],
+               "tracks": [{"kind": "explicit", "scenarios": [_case(packages=["fixest"])]}]}
+    with pytest.raises(ValueError, match="parquet"):
+        benchlib.expand_profile(profile)
+
+
+def test_budget_runs_are_checked_against_unconstrained_duckreg(tmp_path, monkeypatch):
+    monkeypatch.setattr(benchlib, "RUNS_DIR", tmp_path)
+    (tmp_path / "run").mkdir()
+    profile = {"schema_version": 1, "seed": 7, "packages": ["duckreg"],
+               "tracks": [{"kind": "matrix", "N": [1000], "K": [2],
+                           "memory_gb": [16, 4, 2]}]}
+    cases = benchlib.expand_profile(profile)
+    (tmp_path / "run" / "tasks.jsonl").write_text(
+        "".join(json.dumps(case) + "\n" for case in cases))
+    seconds = {16: 1.0, 4: 2.0, 2: 3.0}
+    for case in cases:
+        result = _success_result(case, "duckreg")
+        result["measurements"][0]["wall_seconds"] = seconds[case["memory_gb"]]
+        if case["memory_gb"] == 2:
+            result["coefficients"] = {"x1": 1.5}
+        benchlib.atomic_json(benchlib.result_path("run", case["scenario_id"], "duckreg"), result)
+
+    frame = benchlib.collect_results("run")
+    by_budget = frame.set_index("memory_gb")
+    assert by_budget.loc[4, "validation_status"] == "valid"
+    assert by_budget.loc[2, "status"] == "numerical_mismatch"
+    assert "duckreg_unconstrained" in by_budget.loc[2, "validation_reason"]
+    assert by_budget.loc[16, "validation_status"] == "not_applicable"
+
+    budgets = benchlib.budget_table(frame).set_index("memory_gb")
+    assert budgets.loc[4, "ooc_penalty"] == pytest.approx(2.0)
+    assert np.isnan(budgets.loc[2, "seconds"])  # mismatched runs never count as fast
 
 
 def test_atomic_result_and_resume(tmp_path, monkeypatch):
@@ -155,6 +206,8 @@ def test_slurm_array_command_and_sacct_parser(tmp_path, monkeypatch):
     command = benchlib.slurm_array_command("run", cases, 4, "scicore")
     assert "--array=0,1%4" in command
     assert "--mem=32G" in command
+    assert "--begin=20:00" in benchlib.slurm_array_command("run", cases, 4, "scicore",
+                                                           begin="20:00")
     rows = benchlib.parse_sacct("JobID|State|MaxRSS\n123|COMPLETED|\n123.batch|COMPLETED|10G\n")
     assert rows["123"]["MaxRSS"] == "10G"
 

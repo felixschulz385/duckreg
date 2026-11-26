@@ -12,7 +12,9 @@ if __package__ in {None, ""}:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from benchmarks.benchlib import (
+    PACKAGES,
     build_report,
+    ensure_dataset,
     collect_results,
     create_run,
     execute_scenario,
@@ -39,6 +41,12 @@ def main(argv: list[str] | None = None) -> int:
     submit.add_argument("--partition", default="scicore")
     submit.add_argument("--qos", default=None)
     submit.add_argument("--dry-run", action="store_true")
+    submit.add_argument("--begin", help="SLURM start time, e.g. 20:00 or 2026-11-27T02:00")
+
+    prepare = commands.add_parser(
+        "prepare", help="Create a run and generate its parquet datasets before submitting")
+    prepare.add_argument("--profile", required=True)
+    prepare.add_argument("--run-id")
 
     collect = commands.add_parser("collect", help="Collect raw task results")
     collect.add_argument("--run-id", required=True)
@@ -50,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     worker = commands.add_parser("worker", help=argparse.SUPPRESS)
     worker.add_argument("--run-id", required=True)
     worker.add_argument("--scenario-id", required=True)
-    worker.add_argument("--package", required=True, choices=["duckreg", "pyfixest"])
+    worker.add_argument("--package", required=True, choices=list(PACKAGES))
     worker.add_argument("--scratch", type=Path)
 
     slurm = commands.add_parser("slurm-worker", help=argparse.SUPPRESS)
@@ -75,10 +83,18 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--max-concurrent must be positive")
         run_id, _ = create_run(args.profile, args.run_id)
         commands_run = submit_run(run_id, args.max_concurrent, args.partition,
-                                  args.qos, args.dry_run)
+                                  args.qos, args.dry_run, args.begin)
         print(f"Run: {run_id}")
         for command in commands_run:
             print(shlex.join(command))
+        return 0
+    if args.command == "prepare":
+        run_id, scenarios = create_run(args.profile, args.run_id)
+        for scenario in scenarios:
+            if scenario["input_mode"] == "parquet":
+                path, _ = ensure_dataset(run_id, scenario)
+                print(f"{scenario['scenario_id'][:12]} {path}")
+        print(f"Run: {run_id}")
         return 0
     if args.command == "collect":
         frame = collect_results(args.run_id)

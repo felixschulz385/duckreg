@@ -13,6 +13,7 @@ import os
 import platform
 import re
 import resource
+import shlex
 import shutil
 import socket
 import subprocess
@@ -34,11 +35,15 @@ REPO_ROOT = BENCH_DIR.parent
 RUNS_DIR = BENCH_DIR / "runs"
 CONFIG_DIR = BENCH_DIR / "configs"
 SCHEMA_VERSION = 1
-PACKAGES = ("duckreg", "pyfixest")
+PACKAGES = ("duckreg", "pyfixest", "fixest")
+BASELINES = ("pyfixest", "fixest")
 IDENTITY_FIELDS = (
     "track", "model", "N", "K", "nFE1", "nFE2", "fe_structure",
     "data_regime", "input_mode", "vcov", "threads", "seed",
 )
+# Fields that define a generated dataset; scenarios sharing them share one parquet file.
+DATA_FIELDS = ("N", "K", "nFE1", "nFE2", "fe_structure", "data_regime", "seed")
+R_SETUP_ENV = "DUCKREG_BENCH_R_SETUP"
 
 
 @dataclass(frozen=True)
@@ -154,6 +159,7 @@ def environment_metadata() -> dict[str, Any]:
         "logical_cpus": os.cpu_count(),
         "cpu_affinity": affinity,
         "thread_environment": thread_environment,
+        "r_setup": os.environ.get(R_SETUP_ENV),
         "packages": package_versions(),
     }
 
@@ -208,23 +214,23 @@ def _expand_track(item: dict[str, Any], profile: dict[str, Any]) -> list[dict[st
     base.update(item.get("base", {}))
     cases: list[dict[str, Any]] = []
 
-    if kind in {"matrix", "comparison", "out_of_core"}:
+    if kind in {"matrix", "comparison"}:
         for n in _values(item, "N", [base["N"]]):
             for k in _values(item, "K", [base["K"]]):
                 for model in _values(item, "models", [base["model"]]):
                     for vcov in _values(item, "vcovs", [base["vcov"]]):
                         for regime in _values(item, "data_regimes", [base["data_regime"]]):
                             for threads in _values(item, "threads", [base["threads"]]):
-                                case = dict(base, N=int(n), K=int(k), model=model,
-                                            vcov=vcov, data_regime=regime,
-                                            threads=int(threads))
-                                divisor1, divisor2 = item.get("fe_divisors", [100, 500])
-                                case["nFE1"] = max(2, int(n) // int(divisor1))
-                                case["nFE2"] = max(2, int(n) // int(divisor2))
-                                if kind == "out_of_core":
-                                    case["input_mode"] = "parquet"
-                                    case["packages"] = ["duckreg"]
-                                cases.append(case)
+                                for budget in _values(item, "memory_gb", [None]):
+                                    case = dict(base, N=int(n), K=int(k), model=model,
+                                                vcov=vcov, data_regime=regime,
+                                                threads=int(threads))
+                                    divisor1, divisor2 = item.get("fe_divisors", [100, 500])
+                                    case["nFE1"] = max(2, int(n) // int(divisor1))
+                                    case["nFE2"] = max(2, int(n) // int(divisor2))
+                                    if budget is not None:
+                                        case["memory_gb"] = int(budget)
+                                    cases.append(case)
     elif kind == "fe_cardinality":
         for pair in item["levels"]:
             cases.append(dict(base, nFE1=int(pair[0]), nFE2=int(pair[1])))
@@ -242,12 +248,15 @@ def _expand_track(item: dict[str, Any], profile: dict[str, Any]) -> list[dict[st
 
 def resources_for(case: dict[str, Any]) -> Resources:
     n = int(case["N"])
-    cpus = int(case["threads"])
     if n <= 1_000_000:
-        return Resources(32, 60, cpus)
-    if n <= 10_000_000:
-        return Resources(64, 240, cpus)
-    return Resources(192, 360, cpus)
+        memory, minutes = 32, 60
+    elif n <= 10_000_000:
+        memory, minutes = 64, 240
+    else:
+        memory, minutes = 192, 360
+    # A budget scenario's memory_gb is the hard SLURM cap the packages must fit in.
+    return Resources(int(case.get("memory_gb") or memory),
+                     int(case.get("time_minutes") or minutes), int(case["threads"]))
 
 
 def expand_profile(profile: dict[str, Any]) -> list[dict[str, Any]]:
@@ -259,8 +268,9 @@ def expand_profile(profile: dict[str, Any]) -> list[dict[str, Any]]:
     for case in cases:
         _validate_case(case)
         identity = {field: case[field] for field in IDENTITY_FIELDS}
-        if case.get("diagnostic"):
-            identity["diagnostic"] = case["diagnostic"]
+        for optional in ("diagnostic", "memory_gb"):
+            if case.get(optional) is not None:
+                identity[optional] = case[optional]
         scenario_id = stable_id(identity)
         resources = resources_for(case)
         case.update(
@@ -300,8 +310,10 @@ def _validate_case(case: dict[str, Any]) -> None:
         raise ValueError("Diagnostic scenarios must use vcov='none'")
     if case["model"] != "diagnostic" and case["vcov"] == "none":
         raise ValueError("Comparison scenarios must use HC1 or CRV1")
-    if case["input_mode"] == "parquet" and case["packages"] != ["duckreg"]:
-        raise ValueError("Parquet scenarios must be DuckReg-only")
+    if "fixest" in case["packages"] and case["input_mode"] != "parquet":
+        raise ValueError("fixest scenarios must use parquet input")
+    if case.get("memory_gb") is not None and int(case["memory_gb"]) < 1:
+        raise ValueError(f"memory_gb must be positive: {case!r}")
 
 
 def run_dir(run_id: str) -> Path:
@@ -515,6 +527,51 @@ def generate_parquet(case: dict[str, Any], path: Path, chunk_size: int = 250_000
     return truth, digest.hexdigest(), time.perf_counter() - started
 
 
+def ensure_dataset(run_id: str, case: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
+    """Generate a scenario's parquet once per run on shared storage and reuse it."""
+    dataset_id = stable_id({field: case[field] for field in DATA_FIELDS}, 16)
+    path = run_dir(run_id) / "data" / f"{dataset_id}.parquet"
+    meta_path = path.with_suffix(".json")
+    if not meta_path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{socket.gethostname()}.{os.getpid()}.tmp")
+        try:
+            truth, digest, seconds = generate_parquet(case, tmp)
+            os.replace(tmp, path)  # concurrent writers produce identical bytes
+        finally:
+            tmp.unlink(missing_ok=True)
+        atomic_json(meta_path, {"truth": truth, "data_digest": digest,
+                                "data_generation_seconds": seconds})
+    return path, load_json(meta_path)
+
+
+def run_fixest(case: dict[str, Any], parquet: str, scratch: Path) -> dict[str, Any]:
+    """Time R fixest in a child Rscript; parquet reading is inside its timer."""
+    request = scratch / "fixest_request.json"
+    output = scratch / "fixest_result.json"
+    atomic_json(request, {
+        "parquet": parquet, "formula": formulas(case)[1], "vcov": case["vcov"],
+        "cluster": "fe1", "threads": int(case["threads"]),
+        "warmups": int(case["warmups"]), "repetitions": int(case["repetitions"]),
+        "output": str(output),
+    })
+    command = ["Rscript", str(BENCH_DIR / "fixest_worker.R"), str(request)]
+    setup = os.environ.get(R_SETUP_ENV)
+    if setup:  # e.g. module loads; kept out of the Python process's environment
+        command = ["bash", "-c", f"{setup} && exec {shlex.join(command)}"]
+    proc = subprocess.run(command, capture_output=True, text=True)
+    if proc.returncode:
+        tail = (proc.stderr or "").strip()[-2000:]
+        if proc.returncode in {-9, 137}:
+            raise MemoryError(f"fixest worker killed (exit {proc.returncode}): {tail}")
+        raise RuntimeError(f"fixest worker exited with {proc.returncode}: {tail}")
+    result = load_json(output)
+    result["coefficients"] = _normalise_series(pd.Series(result["coefficients"], dtype=float))
+    result["standard_errors"] = _normalise_series(pd.Series(result["standard_errors"], dtype=float))
+    result["nobs"] = int(result["nobs"])
+    return result
+
+
 def formulas(case: dict[str, Any]) -> tuple[str, str]:
     x_vars = " + ".join(f"x{i + 1}" for i in range(int(case["K"])))
     model = case["model"]
@@ -530,8 +587,8 @@ def formulas(case: dict[str, Any]) -> tuple[str, str]:
     raise ValueError(f"Unknown model: {model}")
 
 
-def _peak_rss_mb() -> float:
-    value = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+def _peak_rss_mb(who: int = resource.RUSAGE_SELF) -> float:
+    value = resource.getrusage(who).ru_maxrss
     return value / (1024 * 1024 if sys.platform == "darwin" else 1024)
 
 
@@ -582,13 +639,15 @@ def prepare_fit(package: str, case: dict[str, Any]):
         se_method: str | dict[str, str] = case["vcov"]
         if case["vcov"] == "CRV1":
             se_method = {"CRV1": "fe1"}
-        memory_gb = int(case["resources"]["memory_gb"] * 0.75)
+        job_gb = int(case["resources"]["memory_gb"])
+        # DuckDB gets 60% of the job cap; the rest covers Python, numpy and pyarrow.
+        memory_mb = int(job_gb * 0.6 * 1024)
         def fit(data: Any):
             return duckreg(
                 duck_formula, data, se_method=se_method, fe_method="demean",
                 fitter="duckdb", threads=int(case["threads"]),
-                memory_limit=f"{memory_gb}GB",
-                max_temp_directory_size=f"{case['resources']['memory_gb']}GB",
+                memory_limit=f"{memory_mb}MB",
+                max_temp_directory_size=f"{max(job_gb, 100)}GB",
             )
         return fit
 
@@ -598,6 +657,8 @@ def prepare_fit(package: str, case: dict[str, Any]):
     numba.set_num_threads(int(case["threads"]))
     vcov: str | dict[str, str] = "hetero" if case["vcov"] == "HC1" else {"CRV1": "fe1"}
     def fit(data: Any):
+        if isinstance(data, str):  # file input: reading is part of the timed fit
+            data = pd.read_parquet(data)
         return pf.feols(fixest_formula, data, vcov=vcov)
     return fit
 
@@ -631,7 +692,7 @@ def _run_diagnostic(case: dict[str, Any], frame: pd.DataFrame) -> dict[str, Any]
 
 def classify_exception(exc: BaseException) -> str:
     text = f"{type(exc).__name__}: {exc}".lower()
-    if isinstance(exc, MemoryError) or any(word in text for word in ("out of memory", "oom", "bad_alloc")):
+    if isinstance(exc, MemoryError) or any(word in text for word in ("out of memory", "oom", "bad_alloc", "cannot allocate")):
         return "oom"
     if isinstance(exc, TimeoutError) or "time limit" in text or "timeout" in text:
         return "timeout"
@@ -678,10 +739,11 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
     exit_code = 0
     try:
         if case["input_mode"] == "parquet":
-            if package != "duckreg":
-                raise ValueError("File-backed scenarios are DuckReg-only")
+            source, meta = ensure_dataset(run_id, case)
             parquet = scratch_root / "data.parquet"
-            truth, digest, generation_seconds = generate_parquet(case, parquet)
+            shutil.copyfile(source, parquet)  # node-local copy so reads and spills avoid shared storage
+            truth, digest = meta["truth"], meta["data_digest"]
+            generation_seconds = meta["data_generation_seconds"]
             data = str(parquet)
         else:
             frame, truth, digest, generation_seconds = generate_data(case)
@@ -692,10 +754,16 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
         if case["model"] == "diagnostic":
             record["measurements"] = [_run_diagnostic(case, data)]
             record.update(status="success", coefficients={}, standard_errors={}, nobs=case["N"])
+        elif package == "fixest":
+            record.update(status="success", **run_fixest(case, data, scratch_root))
         else:
             total = int(case["warmups"]) + int(case["repetitions"])
             last_model = None
             fit = prepare_fit(package, case)
+            # Untimed fit on a tiny frame: pyfixest's numba JIT otherwise costs ~40 s
+            # inside the first timed fit, which would dominate single cold runs.
+            fit(generate_data(dict(case, N=2000, nFE1=min(int(case["nFE1"]), 50),
+                                   nFE2=min(int(case["nFE2"]), 20)))[0])
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 for iteration in range(total):
@@ -720,17 +788,18 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
             coef, se, nobs, extra = _extract_result(package, last_model)
             record.update(status="success", coefficients=coef,
                           standard_errors=se, nobs=nobs, extra=extra)
-        record["peak_rss_mb"] = _peak_rss_mb()
     except BaseException as exc:  # preserve diagnostics for worker-level failures
         record["status"] = classify_exception(exc)
         record["error"] = f"{type(exc).__name__}: {exc}"
-        record["peak_rss_mb"] = _peak_rss_mb()
         exit_code = 1
     finally:
+        # fixest runs in a child Rscript, so its peak memory is the children's.
+        record["peak_rss_mb"] = _peak_rss_mb(
+            resource.RUSAGE_CHILDREN if package == "fixest" else resource.RUSAGE_SELF)
         record["finished_at"] = utc_now()
         atomic_json(output, record)
-        if scratch is None:
-            shutil.rmtree(scratch_root, ignore_errors=True)
+        # Always clear scratch: it holds the data copy and DuckDB spill files.
+        shutil.rmtree(scratch_root, ignore_errors=True)
     return exit_code
 
 
@@ -755,7 +824,8 @@ def execute_scenario(run_id: str, scenario: dict[str, Any], use_srun: bool = Fal
         scratch = scratch_base / run_id / scenario["scenario_id"] / package
         command = worker_command(run_id, scenario["scenario_id"], package, scratch)
         if use_srun and shutil.which("srun"):
-            command = ["srun", "--exclusive", "--nodes=1", "--ntasks=1",
+            # --mem=0: each step may use the whole job cap, which is the budget under test.
+            command = ["srun", "--exclusive", "--nodes=1", "--ntasks=1", "--mem=0",
                        f"--cpus-per-task={scenario['threads']}", *command]
         proc = subprocess.run(command, cwd=REPO_ROOT)
         if proc.returncode and not path.exists():
@@ -828,7 +898,7 @@ def _comparison(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
 
 
 RESULT_FIELDS = [
-    "run_id", "scenario_id", "package", *IDENTITY_FIELDS, "diagnostic",
+    "run_id", "scenario_id", "package", *IDENTITY_FIELDS, "memory_gb", "diagnostic",
     "phase", "iteration", "status", "validation_status", "validation_reason",
     "wall_seconds", "cpu_seconds", "peak_rss_mb", "data_generation_seconds",
     "nobs", "max_coef_relative_error", "max_se_relative_error", "job_id",
@@ -840,34 +910,63 @@ def collect_results(run_id: str) -> pd.DataFrame:
     records: list[dict[str, Any]] = []
     submissions_path = run_dir(run_id) / "submissions.json"
     submissions = load_json(submissions_path).get("scenarios", {}) if submissions_path.exists() else {}
-    for case in read_manifest(run_id):
-        loaded: dict[str, dict[str, Any]] = {}
+    manifest = read_manifest(run_id)
+    loaded: dict[tuple[str, str], dict[str, Any]] = {}
+    for case in manifest:
         for package in case["packages"]:
             path = result_path(run_id, case["scenario_id"], package)
             try:
                 value = load_json(path)
                 validate_result_record(value, scenario_id=case["scenario_id"], package=package)
-                loaded[package] = value
             except FileNotFoundError:
-                loaded[package] = {"status": "missing", "error": "No result file"}
+                value = {"status": "missing", "error": "No result file"}
             except Exception as exc:
-                loaded[package] = {"status": "parse_error", "error": str(exc)}
+                value = {"status": "parse_error", "error": str(exc)}
+            loaded[case["scenario_id"], package] = value
 
-        validation: dict[str, Any] | None = None
-        if set(case["packages"]) == set(PACKAGES) and all(
-                loaded[p].get("status") == "success" for p in PACKAGES):
-            validation = _comparison(loaded["duckreg"], loaded["pyfixest"])
+    # Budget scenarios: DuckReg at the largest budget is the reference for smaller ones.
+    unconstrained: dict[str, dict[str, Any]] = {}
+    for case in manifest:
+        if case.get("memory_gb") is not None:
+            key = stable_id({field: case[field] for field in IDENTITY_FIELDS})
+            if key not in unconstrained or case["memory_gb"] > unconstrained[key]["memory_gb"]:
+                unconstrained[key] = case
+
+    for case in manifest:
+        scenario_id = case["scenario_id"]
+        duck = loaded.get((scenario_id, "duckreg"), {})
+        checks: dict[str, dict[str, Any]] = {}
+        if duck.get("status") == "success" and case["model"] != "diagnostic":
+            for package in BASELINES:
+                other = loaded.get((scenario_id, package), {})
+                if other.get("status") == "success":
+                    checks[package] = _comparison(duck, other)
+            if case.get("memory_gb") is not None:
+                twin = unconstrained[stable_id({f: case[f] for f in IDENTITY_FIELDS})]
+                reference = loaded.get((twin["scenario_id"], "duckreg"), {})
+                if twin["scenario_id"] != scenario_id and reference.get("status") == "success":
+                    checks["duckreg_unconstrained"] = _comparison(duck, reference)
 
         for package in case["packages"]:
-            value = loaded[package]
+            value = loaded[scenario_id, package]
             status = value.get("status", "parse_error")
-            submission = submissions.get(case["scenario_id"], {})
+            submission = submissions.get(scenario_id, {})
+            mine = checks if package == "duckreg" else {
+                name: check for name, check in checks.items() if name == package}
+            validation = None
             validation_status = "not_applicable"
             validation_reason = None
-            if validation is not None:
-                validation_status = "valid" if validation["valid"] else "numerical_mismatch"
-                validation_reason = validation["reason"]
-                if not validation["valid"] and status == "success":
+            if mine:
+                failed = {name: check for name, check in mine.items() if not check["valid"]}
+                validation_status = "numerical_mismatch" if failed else "valid"
+                validation_reason = "; ".join(
+                    f"{name}:{check['reason']}" for name, check in failed.items()) or None
+                validation = {
+                    field: max((c[field] for c in mine.values() if c[field] is not None),
+                               default=None)
+                    for field in ("max_coef_relative_error", "max_se_relative_error")
+                }
+                if failed and status == "success":
                     status = "numerical_mismatch"
             measurements = value.get("measurements") or [{
                 "phase": None, "iteration": None, "wall_seconds": None, "cpu_seconds": None,
@@ -876,7 +975,8 @@ def collect_results(run_id: str) -> pd.DataFrame:
                 row = {field: case.get(field) for field in IDENTITY_FIELDS}
                 row.update(
                     run_id=run_id,
-                    scenario_id=case["scenario_id"],
+                    scenario_id=scenario_id,
+                    memory_gb=case.get("memory_gb"),
                     package=package,
                     diagnostic=case.get("diagnostic"),
                     phase=measurement.get("phase"),
@@ -938,7 +1038,7 @@ def summary_table(frame: pd.DataFrame) -> pd.DataFrame:
     steady = good[good["phase"] == "steady"]
     if steady.empty:
         steady = good[good["phase"] == "cold"]
-    keys = [*IDENTITY_FIELDS, "diagnostic", "package"]
+    keys = [*IDENTITY_FIELDS, "memory_gb", "diagnostic", "package"]
     summary = steady.groupby(keys, dropna=False, as_index=False).agg(
         median_seconds=("wall_seconds", "median"),
         q25_seconds=("wall_seconds", lambda value: value.quantile(0.25)),
@@ -949,27 +1049,64 @@ def summary_table(frame: pd.DataFrame) -> pd.DataFrame:
     return summary
 
 
+def budget_table(frame: pd.DataFrame) -> pd.DataFrame:
+    """Time per package and memory budget, relative to unconstrained runs.
+
+    ``ooc_penalty`` is a package's time at a budget over its own time at the
+    largest budget; ``vs_best_baseline_unconstrained`` divides by the fastest
+    baseline at the largest budget. Failed or invalid runs have no seconds.
+    """
+    rows = frame[frame["memory_gb"].notna() & (frame["model"] != "diagnostic")]
+    if rows.empty:
+        return pd.DataFrame()
+    keys = list(IDENTITY_FIELDS)
+    per = rows.groupby([*keys, "memory_gb", "package"], dropna=False, as_index=False).agg(
+        status=("status", "first"), seconds=("wall_seconds", "median"),
+        peak_rss_mb=("peak_rss_mb", "max"),
+    )
+    per.loc[per["status"] != "success", "seconds"] = np.nan
+    data_gib = per["N"] * (per["K"] + 5) * 8 / 2**30  # y, D, Z, fe1, fe2 + K covariates
+    per["budget_over_data"] = per["memory_gb"] / data_gib
+    largest = per.groupby([*keys, "package"], dropna=False)["memory_gb"].transform("max")
+    reference = per.loc[per["memory_gb"] == largest, [*keys, "package", "seconds"]]
+    per = per.merge(reference.rename(columns={"seconds": "unconstrained_seconds"}),
+                    on=[*keys, "package"], how="left")
+    per["ooc_penalty"] = per["seconds"] / per["unconstrained_seconds"]
+    baselines = reference[reference["package"] != "duckreg"]
+    if baselines.empty:
+        per["best_baseline_unconstrained_seconds"] = np.nan
+    else:
+        best = (baselines.groupby(keys, dropna=False)["seconds"].min()
+                .rename("best_baseline_unconstrained_seconds").reset_index())
+        per = per.merge(best, on=keys, how="left")
+    per["vs_best_baseline_unconstrained"] = (
+        per["seconds"] / per["best_baseline_unconstrained_seconds"])
+    return per.sort_values([*keys, "package", "memory_gb"], ascending=True).reset_index(drop=True)
+
+
 def build_report(run_id: str) -> Path:
     csv_path = run_dir(run_id) / "results.csv"
     frame = pd.read_csv(csv_path) if csv_path.exists() else collect_results(run_id)
+    frame = frame.reindex(columns=RESULT_FIELDS)  # older runs lack newer columns
     summary = summary_table(frame)
-    identity = [*IDENTITY_FIELDS, "diagnostic"]
+    identity = [*IDENTITY_FIELDS, "memory_gb", "diagnostic"]
     metrics = ["median_seconds", "q25_seconds", "q75_seconds",
                "peak_rss_mb", "repetitions"]
-    duckreg_summary = summary[summary["package"] == "duckreg"][identity + metrics]
-    pyfixest_summary = summary[summary["package"] == "pyfixest"][identity + metrics]
-    compared = duckreg_summary.merge(
-        pyfixest_summary, on=identity, how="outer",
-        suffixes=("_duckreg", "_pyfixest"), validate="one_to_one",
-    )
-    if {"median_seconds_duckreg", "median_seconds_pyfixest"}.issubset(compared.columns):
-        compared["speedup_pyfixest_over_duckreg"] = (
-            compared["median_seconds_pyfixest"] / compared["median_seconds_duckreg"]
+    compared = summary[summary["package"] == "duckreg"][identity + metrics].rename(
+        columns={metric: f"{metric}_duckreg" for metric in metrics})
+    for package in BASELINES:
+        other = summary[summary["package"] == package][identity + metrics]
+        if other.empty:
+            continue
+        compared = compared.merge(
+            other.rename(columns={metric: f"{metric}_{package}" for metric in metrics}),
+            on=identity, how="outer", validate="one_to_one",
         )
-    if {"peak_rss_mb_duckreg", "peak_rss_mb_pyfixest"}.issubset(compared.columns):
-        compared["memory_ratio_pyfixest_over_duckreg"] = (
-            compared["peak_rss_mb_pyfixest"] / compared["peak_rss_mb_duckreg"]
-        )
+        compared[f"speedup_{package}_over_duckreg"] = (
+            compared[f"median_seconds_{package}"] / compared["median_seconds_duckreg"])
+        compared[f"memory_ratio_{package}_over_duckreg"] = (
+            compared[f"peak_rss_mb_{package}"] / compared["peak_rss_mb_duckreg"])
+    budgets = budget_table(frame)
 
     coverage = frame[["scenario_id", "package", "status", "validation_status"]].drop_duplicates()
     coverage = coverage.groupby(
@@ -977,14 +1114,19 @@ def build_report(run_id: str) -> Path:
     ).size().rename("scenarios").reset_index()
     failures = frame[frame["status"] != "success"][
         ["scenario_id", "package", "track", "model", "N", "K", "vcov",
-         "threads", "status", "error"]
+         "threads", "memory_gb", "status", "error"]
     ].drop_duplicates()
-    track_summary = pd.DataFrame()
-    if "speedup_pyfixest_over_duckreg" in compared:
-        track_summary = compared.groupby("track", as_index=False).agg(
-            scenarios=("speedup_pyfixest_over_duckreg", "count"),
-            geometric_mean_speedup=("speedup_pyfixest_over_duckreg", _geometric_mean),
-        )
+    track_parts = []
+    for package in BASELINES:
+        column = f"speedup_{package}_over_duckreg"
+        if column in compared:
+            part = compared.groupby("track", as_index=False).agg(
+                scenarios=(column, "count"),
+                geometric_mean_speedup=(column, _geometric_mean),
+            )
+            part.insert(1, "baseline", package)
+            track_parts.append(part)
+    track_summary = pd.concat(track_parts, ignore_index=True) if track_parts else pd.DataFrame()
 
     assets = run_dir(run_id) / "report_assets"
     assets.mkdir(exist_ok=True)
@@ -998,18 +1140,19 @@ def build_report(run_id: str) -> Path:
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
 
-        plot_data = compared.dropna(subset=["speedup_pyfixest_over_duckreg"]) if (
-            "speedup_pyfixest_over_duckreg" in compared) else pd.DataFrame()
-        if not plot_data.empty:
+        speedups = [package for package in BASELINES
+                    if f"speedup_{package}_over_duckreg" in compared]
+        if speedups and compared[[f"speedup_{p}_over_duckreg" for p in speedups]].notna().any().any():
             fig, ax = plt.subplots(figsize=(9, 5))
-            for model, subset in plot_data.groupby("model"):
-                subset = subset.sort_values("N")
-                ax.plot(subset["N"], subset["speedup_pyfixest_over_duckreg"],
-                        marker="o", linestyle="none", label=model, alpha=0.75)
+            for package in speedups:
+                column = f"speedup_{package}_over_duckreg"
+                for model, subset in compared.dropna(subset=[column]).groupby("model"):
+                    ax.plot(subset["N"], subset[column], marker="o", linestyle="none",
+                            label=f"{package} / {model}", alpha=0.75)
             ax.axhline(1.0, color="black", linewidth=1)
             ax.set_xscale("log")
             ax.set_xlabel("Rows")
-            ax.set_ylabel("Speedup (pyfixest / DuckReg)")
+            ax.set_ylabel("Speedup (baseline time / DuckReg time)")
             ax.legend()
             fig.tight_layout()
             plot_path = assets / "speedup.png"
@@ -1039,6 +1182,31 @@ def build_report(run_id: str) -> Path:
             fig.savefig(timing_path, dpi=150)
             plt.close(fig)
             plot_html += '<img src="report_assets/scaling_iqr.png" alt="Scaling medians and IQR">'
+        if not budgets.empty:
+            panels = list(budgets.groupby(["track", "model", "vcov", "N"], dropna=False))
+            fig, axes = plt.subplots(len(panels), 1, figsize=(8, 3.2 * len(panels)),
+                                     squeeze=False)
+            for ax, ((track, model, vcov, n), panel) in zip(axes[:, 0], panels):
+                top = panel["seconds"].max()
+                top = 1.0 if pd.isna(top) else top * 1.4
+                for package, subset in panel.groupby("package"):
+                    subset = subset.sort_values("budget_over_data")
+                    line, = ax.plot(subset["budget_over_data"], subset["seconds"],
+                                    marker="o", label=package)
+                    failed = subset[subset["seconds"].isna()]
+                    ax.plot(failed["budget_over_data"], [top] * len(failed), marker="x",
+                            linestyle="none", color=line.get_color(), markersize=9)
+                ax.axvline(1.0, color="grey", linewidth=0.8, linestyle=":")
+                ax.set_xscale("log")
+                ax.set_yscale("log")
+                ax.set_title(f"{track} / {model} / {vcov} / N={int(n):,}", fontsize=9)
+                ax.set_xlabel("Memory cap / in-memory data size (x = failed: OOM, timeout or mismatch)")
+                ax.set_ylabel("Seconds")
+                ax.legend(fontsize=8)
+            fig.tight_layout()
+            fig.savefig(assets / "memory_budget.png", dpi=150)
+            plt.close(fig)
+            plot_html += '<img src="report_assets/memory_budget.png" alt="Fit time by memory cap">'
     except ImportError:
         plot_html = "<p>Matplotlib is unavailable; plots were skipped.</p>"
 
@@ -1053,6 +1221,11 @@ img{{max-width:900px}}code{{background:#eee;padding:.1rem .25rem}}</style></head
 <code>{html.escape(str(metadata['git']['commit']))}</code>; dirty: {metadata['git']['dirty']}.</p>
 <h2>Coverage and failures</h2>{coverage.to_html(index=False, escape=True)}
 {failures.to_html(index=False, escape=True) if not failures.empty else '<p>No failures.</p>'}
+<h2>Memory budget</h2>
+<p><code>ooc_penalty</code> is a package's time at a memory cap over its own time at the
+largest cap. <code>vs_best_baseline_unconstrained</code> divides by the fastest baseline
+at the largest cap. Empty seconds mean the run failed (see failures above).</p>
+{budgets.to_html(index=False, escape=True) if not budgets.empty else '<p>No memory-budget scenarios.</p>'}
 <h2>Track summary</h2>{track_summary.to_html(index=False, escape=True)}
 <h2>Scenario comparisons</h2>{compared.to_html(index=False, escape=True)}
 <h2>Speedup</h2>{plot_html}
@@ -1060,6 +1233,8 @@ img{{max-width:900px}}code{{background:#eee;padding:.1rem .25rem}}</style></head
     output = run_dir(run_id) / "report.html"
     output.write_text(report, encoding="utf-8")
     summary.to_csv(run_dir(run_id) / "summary.csv", index=False)
+    if not budgets.empty:
+        budgets.to_csv(run_dir(run_id) / "budget.csv", index=False)
     return output
 
 
@@ -1071,11 +1246,12 @@ def bucket_scenarios(scenarios: list[dict[str, Any]]) -> dict[str, list[dict[str
 
 
 def slurm_array_command(run_id: str, scenarios: list[dict[str, Any]], max_concurrent: int,
-                        partition: str, qos: str | None = None) -> list[str]:
+                        partition: str, qos: str | None = None,
+                        begin: str | None = None) -> list[str]:
     first = scenarios[0]
     resource = first["resources"]
     indices = ",".join(str(read_manifest(run_id).index(case)) for case in scenarios)
-    wrap = (f"{shutil.which('python') or sys.executable} {BENCH_DIR / 'bench.py'} "
+    wrap = (f"{sys.executable} {BENCH_DIR / 'bench.py'} "
             f"slurm-worker --run-id {run_id} --index $SLURM_ARRAY_TASK_ID")
     command = [
         "sbatch", "--parsable", f"--job-name=dr-{run_id[:20]}",
@@ -1088,11 +1264,13 @@ def slurm_array_command(run_id: str, scenarios: list[dict[str, Any]], max_concur
     ]
     if qos:
         command.insert(4, f"--qos={qos}")
+    if begin:  # SLURM holds the array until then; the collector waits on it anyway
+        command.insert(4, f"--begin={begin}")
     return command
 
 
 def submit_run(run_id: str, max_concurrent: int, partition: str, qos: str | None,
-               dry_run: bool = False) -> list[list[str]]:
+               dry_run: bool = False, begin: str | None = None) -> list[list[str]]:
     pending = pending_scenarios(run_id)
     (run_dir(run_id) / "logs").mkdir(exist_ok=True)
     buckets = list(bucket_scenarios(pending).values())
@@ -1103,7 +1281,7 @@ def submit_run(run_id: str, max_concurrent: int, partition: str, qos: str | None
         )
     per_bucket, remainder = divmod(max_concurrent, len(buckets) or 1)
     limits = [per_bucket + (index < remainder) for index in range(len(buckets))]
-    commands = [slurm_array_command(run_id, cases, limit, partition, qos)
+    commands = [slurm_array_command(run_id, cases, limit, partition, qos, begin)
                 for cases, limit in zip(buckets, limits)]
     if dry_run:
         return commands
@@ -1129,7 +1307,7 @@ def submit_run(run_id: str, max_concurrent: int, partition: str, qos: str | None
         })
     if job_ids:
         dependency = ":".join(job_ids)
-        wrap = (f"{shutil.which('python') or sys.executable} {BENCH_DIR / 'bench.py'} "
+        wrap = (f"{sys.executable} {BENCH_DIR / 'bench.py'} "
                 f"collect --run-id {run_id} --report")
         command = [
             "sbatch", "--parsable", f"--job-name=collect-{run_id[:16]}",

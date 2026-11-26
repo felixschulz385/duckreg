@@ -105,10 +105,6 @@ def fit_mediation(
     se_method: str = "HC1",
     fitter: str = "numpy",
 ) -> DuckMediation:
-    import duckdb
-    conn = duckdb.connect(":memory:")
-    conn.register("data", df)
-
     med = DuckMediation(
         db_name=":memory:",
         table_name="data",
@@ -377,7 +373,8 @@ class TestMultipleMediators:
 
 class TestMultipleExposures:
     @pytest.fixture(scope="class")
-    def df_multi_x(self, rng) -> pd.DataFrame:
+    @classmethod
+    def df_multi_x(cls, rng) -> pd.DataFrame:
         n = 2000
         X1 = rng.normal(0, 1, n)
         X2 = rng.normal(0, 1, n)
@@ -473,11 +470,12 @@ class TestCoefficientRecovery:
     TRUE_CP = 0.3      # direct x → y
 
     @pytest.fixture(scope="class")
-    def df_large(self, rng) -> pd.DataFrame:
+    @classmethod
+    def df_large(cls, rng) -> pd.DataFrame:
         n = 10_000
         X  = rng.normal(0, 1, n)
-        M1 = self.TRUE_A * X + rng.normal(0, 0.3, n)
-        Y  = self.TRUE_CP * X + self.TRUE_B * M1 + rng.normal(0, 0.3, n)
+        M1 = cls.TRUE_A * X + rng.normal(0, 0.3, n)
+        Y  = cls.TRUE_CP * X + cls.TRUE_B * M1 + rng.normal(0, 0.3, n)
         return pd.DataFrame({"y": Y, "x": X, "m1": M1})
 
     def test_a_recovered(self, df_large):

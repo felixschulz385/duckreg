@@ -491,7 +491,8 @@ class TestDemeanPath:
     """Tests for Duck2SLS with method='demean' (MAP-based FE absorption)."""
 
     @pytest.fixture(scope="class")
-    def fitted_demean_fe(self, iv_parquet):
+    @classmethod
+    def fitted_demean_fe(cls, iv_parquet):
         """Duck2SLS, demean FE, one FE (firm_id), fitted."""
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    method="demean", fitter="numpy", remove_singletons=False)
@@ -547,7 +548,7 @@ class TestCoefficientSanity:
     def test_endog_coef_vs_pyfixest(self, fitted_numpy, iv_panel_data):
         """Second-stage coefficient must match pyfixest IV oracle (no-FE model) within 5%."""
         pf = pytest.importorskip("pyfixest")
-        fit_pf = pf.feols("y ~ x | endog ~ z", data=iv_panel_data, vcov="HC1")
+        fit_pf = pf.feols("y ~ x + [endog ~ z]", data=iv_panel_data, vcov="HC1")
         pf_coef = float(fit_pf.tidy().loc["endog", "Estimate"])
         idx = fitted_numpy.coef_names_.index("endog")
         dr_coef = float(fitted_numpy.point_estimate.flatten()[idx])
@@ -670,7 +671,8 @@ class TestOutputMethods:
 
 class TestMultipleEndogenousVariables:
     @pytest.fixture(scope="class")
-    def multi_endog_data(self):
+    @classmethod
+    def multi_endog_data(cls):
         rng = np.random.default_rng(7)
         n = 500
         df = pd.DataFrame({
@@ -687,7 +689,8 @@ class TestMultipleEndogenousVariables:
         return df
 
     @pytest.fixture(scope="class")
-    def multi_endog_parquet(self, multi_endog_data):
+    @classmethod
+    def multi_endog_parquet(cls, multi_endog_data):
         path = _make_parquet(multi_endog_data)
         yield path
         if os.path.exists(path):
@@ -780,7 +783,8 @@ class TestOveridentification:
     """Tests for the over-identified 2SLS case: 1 endogenous variable, 2 instruments."""
 
     @pytest.fixture(scope="class")
-    def overid_parquet(self):
+    @classmethod
+    def overid_parquet(cls):
         rng = np.random.default_rng(77)
         n = 500
         x  = rng.standard_normal(n)
@@ -852,7 +856,7 @@ class TestEndToEndSEParity2SLS:
         """Second-stage *endog* coefficient must match pyfixest IV+FE oracle."""
         import pyfixest as pf
         pf_fit = pf.feols(
-            "y ~ x | firm_id | endog ~ z",
+            "y ~ x + [endog ~ z] | firm_id",
             data=iv_panel_data, vcov="HC1",
         )
         pf_coef = float(pf_fit.tidy().loc["endog", "Estimate"])
@@ -892,7 +896,7 @@ class TestEndToEndSEParity2SLS:
         """
         import pyfixest as pf
         pf_fit = pf.feols(
-            "y ~ x | firm_id | endog ~ z",
+            "y ~ x + [endog ~ z] | firm_id",
             data=iv_panel_data, vcov=pf_vcov,
         )
         pf_se = float(pf_fit.tidy().loc["endog", "Std. Error"])
@@ -915,7 +919,7 @@ class TestEndToEndSEParity2SLS:
         """DuckDB fitter SE must agree with pyfixest HC1 oracle within 1 %."""
         import pyfixest as pf
         pf_fit = pf.feols(
-            "y ~ x | firm_id | endog ~ z",
+            "y ~ x + [endog ~ z] | firm_id",
             data=iv_panel_data, vcov="HC1",
         )
         pf_se = float(pf_fit.tidy().loc["endog", "Std. Error"])

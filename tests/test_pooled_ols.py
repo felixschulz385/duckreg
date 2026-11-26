@@ -14,8 +14,7 @@ H.  TestVcovVsPyfixest  — numerical SE parity with pyfixest for all SE types
 
 FE-method-specific tests live in:
   - tests/test_fe_demean.py   (iterative-demean method)
-  - tests/test_fe_mundlak.py  (Mundlak device)
-  - tests/test_duck2sls.py    (2SLS)
+  - tests/test_2sls.py        (2SLS)
 """
 
 import duckdb
@@ -23,7 +22,6 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import pyfixest as pf
 from duckreg import duckreg
 
 from duckreg.core.vcov import (
@@ -200,7 +198,8 @@ def _duckreg(formula, path, vcov, fitter):
 
 
 def check_pooled(df, path, *, fitter, has_iv, vcov):
-    f_pf = ("modis_median ~ exog_control | ntl_harm ~ rainfall"
+    pf = pytest.importorskip("pyfixest")
+    f_pf = ("modis_median ~ exog_control + [ntl_harm ~ rainfall]"
             if has_iv else "modis_median ~ ntl_harm + exog_control")
     fit_pf = pf.feols(f_pf, df, vcov=pyfixest_vcov(vcov))
 
@@ -239,6 +238,7 @@ def test_pooled_iid_sanity(balanced_df, balanced_path):
 
 
 def test_pooled_simple_dgp_matches_pyfixest_and_truth(parquet_path_factory):
+    pf = pytest.importorskip("pyfixest")
     rng = np.random.default_rng(123)
     n = 1200
     df = pd.DataFrame(

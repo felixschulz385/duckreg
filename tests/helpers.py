@@ -100,41 +100,6 @@ def make_iv_panel_data(
     return panel
 
 
-def make_fe_classification_panel(
-    *,
-    n_firms: int = 100,
-    n_years: int = 5,
-    seed: int = 42,
-    drop_frac: float | None = None,
-) -> pd.DataFrame:
-    rng = np.random.default_rng(seed)
-    panel = pd.DataFrame(
-        [
-            {"firm_id": firm, "year": year}
-            for firm in range(n_firms)
-            for year in range(2015, 2015 + n_years)
-        ]
-    )
-
-    if drop_frac is not None:
-        keep_mask = rng.random(len(panel)) >= drop_frac
-        panel = panel.loc[keep_mask].reset_index(drop=True)
-
-    panel["x1"] = rng.standard_normal(len(panel))
-    panel["x2"] = rng.standard_normal(len(panel))
-    firm_fe = rng.standard_normal(n_firms)
-    year_fe = rng.standard_normal(n_years)
-    panel["y"] = (
-        2.0
-        + 1.5 * panel["x1"]
-        + 0.8 * panel["x2"]
-        + firm_fe[panel["firm_id"]]
-        + year_fe[panel["year"] - 2015]
-        + rng.standard_normal(len(panel)) * 0.5
-    )
-    return panel
-
-
 def pyfixest_vcov(vcov: str):
     return {"CRV1": "country"} if vcov == "CRV1" else vcov
 

@@ -21,7 +21,6 @@ import pandas as pd
 import pytest
 from unittest.mock import patch
 
-import pyfixest as pf
 from duckreg import duckreg
 import duckdb
 from duckreg.core.transformers import IterativeDemeanTransformer
@@ -115,8 +114,9 @@ def _duckreg(formula, path, vcov, fitter="numpy", fe_method=_FE_METHOD):
 
 
 def check_fe(df, path, *, fitter, has_iv, fe_depth, vcov, panel_balance):
+    pf = pytest.importorskip("pyfixest")
     fe_part = " + ".join(_fe_cols(fe_depth))
-    f_pf = (f"modis_median ~ exog_control | {fe_part} | ntl_harm ~ rainfall"
+    f_pf = (f"modis_median ~ exog_control + [ntl_harm ~ rainfall] | {fe_part}"
             if has_iv else f"modis_median ~ ntl_harm + exog_control | {fe_part}")
     fit_pf = pf.feols(f_pf, df, vcov=pyfixest_vcov(vcov))
 
@@ -148,6 +148,7 @@ def check_fe(df, path, *, fitter, has_iv, fe_depth, vcov, panel_balance):
 
 
 def check_merged_fe(df, path, *, fitter, dr_fe_part, pf_fe_part, vcov="HC1"):
+    pf = pytest.importorskip("pyfixest")
     f_pf   = f"modis_median ~ ntl_harm + exog_control | {pf_fe_part}"
     fit_pf = pf.feols(f_pf, df, vcov=pyfixest_vcov(vcov))
 
@@ -266,8 +267,8 @@ def test_fe_shallow_smoke(balanced_df, balanced_path, fe_depth):
 @pytest.mark.parametrize(
     "dr_fe_part, pf_fe_part",
     [
-        ("country^year",            "country^year"),
-        ("pixel_id + country^year", "pixel_id + country^year"),
+        ("country^year",            "country:year"),
+        ("pixel_id + country^year", "pixel_id + country:year"),
     ],
     ids=["pure_interaction", "additive_plus_interaction"],
 )
@@ -422,14 +423,11 @@ class TestEndToEndSEParity:
 
     @pytest.fixture(autouse=True)
     def _pyfixest(self):
-        try:
-            import pyfixest  # noqa: F401
-        except ImportError:
-            pytest.skip("pyfixest not available")
+        self._pf = pytest.importorskip("pyfixest")
 
     def test_coefs_match_pyfixest(self, panel_data):
-        pf_fit = pf.feols("y ~ x1 + x2 | unit + year",
-                          data=panel_data, vcov="HC1")
+        pf_fit = self._pf.feols("y ~ x1 + x2 | unit + year",
+                                data=panel_data, vcov="HC1")
         pf_coef = np.asarray(pf_fit.coef())
         dr_fit = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
                          se_method="HC1", fe_method="demean", fitter="duckdb")
@@ -459,8 +457,8 @@ class TestEndToEndSEParity:
         ({"CRV1": "unit"}, {"CRV1": "unit"}),
     ])
     def test_se_parity(self, panel_data, pf_vcov, dr_vcov):
-        pf_fit = pf.feols("y ~ x1 + x2 | unit + year",
-                          data=panel_data, vcov=pf_vcov)
+        pf_fit = self._pf.feols("y ~ x1 + x2 | unit + year",
+                                data=panel_data, vcov=pf_vcov)
         pf_se = np.asarray(pf_fit.se())
 
         dr_fit = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
@@ -1339,7 +1337,8 @@ class TestSingletonRemovalDemean:
     """Verify singleton group removal for DuckFE (demean method)."""
 
     @pytest.fixture(scope="class")
-    def singleton_path(self, tmp_path_factory):
+    @classmethod
+    def singleton_path(cls, tmp_path_factory):
         """Balanced panel (6 units × 5 years) plus one singleton unit (99)."""
         rng = np.random.default_rng(13)
         rows = [

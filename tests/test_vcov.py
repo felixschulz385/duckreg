@@ -47,9 +47,6 @@ from duckreg.core.vcov import (
 )
 from duckreg.core.linalg import safe_solve, safe_inv
 
-# ── pyfixest reference ────────────────────────────────────────────────────────
-from pyfixest.utils import get_ssc as pyfixest_get_ssc
-
 
 # ============================================================================
 # HELPERS
@@ -377,6 +374,8 @@ class TestVcovParsing:
 # ============================================================================
 
 def _pyfixest_ssc(ssc_dict, N, k, kfe, kfenested, nfe, nfefullynested, G, vcov_sign, vcov_type):
+    pf = pytest.importorskip("pyfixest")
+    pf_utils = pytest.importorskip("pyfixest.utils")
     # Translate duckreg-style dict keys to the pyfixest-style keys expected by get_ssc
     pf_dict = {
         'k_adj':   ssc_dict.get('kadj',   ssc_dict.get('k_adj',   True)),
@@ -384,7 +383,19 @@ def _pyfixest_ssc(ssc_dict, N, k, kfe, kfenested, nfe, nfefullynested, G, vcov_s
         'G_adj':   ssc_dict.get('Gadj',   ssc_dict.get('G_adj',   True)),
         'G_df':    ssc_dict.get('Gdf',    ssc_dict.get('G_df',    'conventional')),
     }
-    return pyfixest_get_ssc(
+    counts_cls = getattr(pf_utils, "DegreesOfFreedomCounts", None)
+    if counts_cls is None:
+        from pyfixest.utils import utils as pf_utils_mod
+        counts_cls = getattr(pf_utils_mod, "DegreesOfFreedomCounts", None)
+    if counts_cls is not None:
+        ssc_opts = pf.ssc(**pf_dict)
+        counts = counts_cls(
+            N=N, k=k, k_fe=kfe, n_fe=nfe,
+            k_fe_nested=kfenested, n_fe_fully_nested=nfefullynested, G=G,
+        )
+        res = pf_utils.get_ssc(ssc_opts, counts, vcov_type=vcov_type)
+        return res.adj, res.df_k, res.df_t
+    return pf_utils.get_ssc(
         ssc_dict=pf_dict, N=N, k=k, k_fe=kfe,
         k_fe_nested=kfenested, n_fe=nfe,
         n_fe_fully_nested=nfefullynested,

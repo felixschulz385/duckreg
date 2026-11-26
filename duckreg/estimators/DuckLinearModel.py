@@ -131,6 +131,11 @@ class DuckLinearModel(DuckEstimator):
         if not hasattr(self, 'point_estimate') or self.point_estimate is None:
             return None
         
+        df_t = (
+            self.vcov_meta.get("dft")
+            if isinstance(getattr(self, "vcov_meta", None), dict)
+            else None
+        )
         self._results = RegressionResults(
             coefficients=self.point_estimate,
             coef_names=getattr(self, 'coef_names_', []),
@@ -138,6 +143,7 @@ class DuckLinearModel(DuckEstimator):
             n_obs=getattr(self, 'n_obs', None),
             n_compressed=self.n_compressed_rows,
             se_type=getattr(self, '_se_type', None),
+            df_t=int(df_t) if df_t is not None else None,
         )
         return self._results
 
@@ -284,8 +290,9 @@ class DuckLinearModel(DuckEstimator):
             f"CREATE OR REPLACE TABLE {self._COMPRESSED_VIEW} AS {self.agg_query}"
         )
         
+        q_weight = quote_identifier(self._weight_col)
         result = self.conn.execute(f"""
-            SELECT SUM(count) as n_obs, COUNT(*) as n_compressed 
+            SELECT SUM({q_weight}) as n_obs, COUNT(*) as n_compressed 
             FROM {self._COMPRESSED_VIEW}
         """).fetchone()
         self.n_obs = int(result[0]) if result[0] else 0
@@ -334,7 +341,7 @@ class DuckLinearModel(DuckEstimator):
         self._numpy_weights, self._numpy_cluster_ids = n, cluster_ids
         self._numpy_sum_y_sq = sum_y_sq
         
-        numpy_fitter = NumpyFitter(alpha=1e-8, se_type="stata")
+        numpy_fitter = NumpyFitter(alpha=0.0, se_type="stata")
         self._fitter_result = numpy_fitter.fit(
             X=X, y=y, weights=n,
             coef_names=getattr(self, 'coef_names_', None),
@@ -352,12 +359,12 @@ class DuckLinearModel(DuckEstimator):
         cluster_col = self._get_cluster_col_for_vcov()
         view_cols = self._get_view_columns()
         
-        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=1e-8, se_type="stata")
+        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
         self._fitter_result = duckdb_fitter.fit(
             table_name=self._COMPRESSED_VIEW,
             x_cols=x_cols,
             y_col=y_col,
-            weight_col="count",
+            weight_col=self._weight_col,
             add_intercept=self._needs_intercept_for_duckdb(),
             cluster_col=cluster_col if cluster_col in view_cols else None
         )
@@ -466,7 +473,7 @@ class DuckLinearModel(DuckEstimator):
         vcov_spec = self.vcov_spec if self.vcov_spec is not None else VcovSpec.build('HC1', None)
 
         # Use NumpyFitter for vcov computation
-        fitter = NumpyFitter(alpha=1e-8, se_type="stata")
+        fitter = NumpyFitter(alpha=0.0, se_type="stata")
         
         vcov, vcov_meta, _ = fitter.fit_vcov(
             X=X,
@@ -494,41 +501,23 @@ class DuckLinearModel(DuckEstimator):
 
     def _fit_vcov_duckdb(self):
         """Compute vcov using DuckDB (out-of-core) backend"""
-        # Option B fix: _get_vcov_fe_params() is called BEFORE the early-return
-        # guard so the cached result is only reused when k_fe == 0 (no FE DOF
-        # correction is needed).  When k_fe > 0 (DuckFE / iterative_demean),
-        # any vcov cached inside DuckDBFitter.fit() was built with k_fe=0 and
-        # would underestimate SEs.  Evaluating k_fe first ensures we always fall
-        # through to the full DuckDBFitter.fit_vcov() path for FE models,
-        # without touching DuckDBFitter or any other module.
         k_fe, n_fe, k_fe_nested, n_fe_fully_nested = self._get_vcov_fe_params()
 
         # Resolve vcov_spec: use stored spec or default to HC1
         vcov_spec = self.vcov_spec if self.vcov_spec is not None else VcovSpec.build('HC1', None)
 
-        # Only reuse the fitter's cached vcov when there are no absorbed FE
-        # levels (DuckRegression / no-FE case).  For k_fe > 0 (DuckFE),
-        # always recompute via fit_vcov() so the DOF correction is applied.
-        if k_fe == 0 and self._fitter_result is not None and self._fitter_result.vcov is not None:
-            if self._fitter_result.se_type == vcov_spec.vcov_detail or vcov_spec.vcov_detail in self._fitter_result.se_type:
-                self.vcov = self._fitter_result.vcov
-                self._se_type = self._fitter_result.se_type
-                self._results = None
-                return
-        
         # Compute using DuckDB fitter
         x_cols = self._get_x_cols_for_duckdb()
         y_col = self._get_y_col_for_duckdb()
         cluster_col = self._get_cluster_col_for_vcov()
         view_cols = self._get_view_columns()
-        # k_fe, n_fe, k_fe_nested, n_fe_fully_nested already resolved above
         
-        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=1e-8, se_type="stata")
+        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
         vcov, vcov_meta, _ = duckdb_fitter.fit_vcov(
             table_name=self._COMPRESSED_VIEW,
             x_cols=x_cols,
             y_col=y_col,
-            weight_col="count",
+            weight_col=self._weight_col,
             add_intercept=self._needs_intercept_for_duckdb(),
             coefficients=self.point_estimate,
             cluster_col=cluster_col if cluster_col in view_cols else None,

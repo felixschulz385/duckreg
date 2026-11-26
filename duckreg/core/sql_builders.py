@@ -164,47 +164,21 @@ def build_residual_expr(
 def build_agg_columns(
     outcome_vars: List,
     boolean_cols: Set[str],
-    unit_col: Optional[str]
+    unit_col: Optional[str],
+    weight_col: str = "count",
 ) -> List[str]:
     """
     Build aggregation column expressions for outcomes.
     
     Creates COUNT(*), SUM(y), and SUM(y²) columns for each outcome variable.
     This is used for data compression and sufficient statistics computation.
-    
-    Parameters
-    ----------
-    outcome_vars : List
-        List of Variable objects representing outcomes (must have sql_name attribute)
-    boolean_cols : Set[str]
-        Set of boolean column names (for casting to INT)
-    unit_col : str, optional
-        Unit column for panel data transformations
-        
-    Returns
-    -------
-    List[str]
-        List of SQL aggregation expressions in order:
-        ['COUNT(*) as count', 'SUM(y1) as sum_y1', 'SUM(y1²) as sum_y1_sq', ...]
-        
-    Raises
-    ------
-    ValueError
-        If outcome_vars is empty
-        
-    Examples
-    --------
-    >>> # Assuming Variable objects with sql_name attributes
-    >>> agg_cols = build_agg_columns(outcomes, {"employed"}, "country")
-    >>> agg_cols[0]
-    'COUNT(*) as count'
     """
     if not outcome_vars:
         raise ValueError("outcome_vars cannot be empty")
     
     from ..utils.formula_parser import cast_if_boolean, quote_identifier
     
-    agg_parts = ["COUNT(*) as count"]
+    agg_parts = [f"COUNT(*) as {quote_identifier(weight_col)}"]
     for var in outcome_vars:
         col_expr = var.get_sql_expression(unit_col, 'year')
         col_expr = cast_if_boolean(col_expr, var.name, boolean_cols)

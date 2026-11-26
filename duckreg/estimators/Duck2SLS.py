@@ -46,6 +46,7 @@ import numpy as np
 import pandas as pd
 
 from .base import DuckEstimator
+from ..core.linalg import safe_solve
 from ..core.transformers import IterativeDemeanTransformer
 from ..core.fitters.numpy_fitter import NumpyFitter
 from ..core.fitters.base import FitterResult
@@ -89,6 +90,7 @@ class Duck2SLS(DuckEstimator):
     _COMPRESSED_VIEW = "iv_compressed"
     _CLUSTER_ALIAS   = "__cluster__"
     _DEMEANED_STAGING = "_demeaned_staging"
+    _supports_compression = False
     
     def __init__(
         self,
@@ -287,6 +289,11 @@ class Duck2SLS(DuckEstimator):
             return self._results
         if self.point_estimate is None:
             return None
+        df_t = (
+            self.vcov_meta.get("dft")
+            if isinstance(getattr(self, "vcov_meta", None), dict)
+            else None
+        )
         self._results = RegressionResults(
             coefficients=self.point_estimate,
             coef_names=getattr(self, "coef_names_", []),
@@ -294,6 +301,7 @@ class Duck2SLS(DuckEstimator):
             n_obs=getattr(self, "n_obs", None),
             n_compressed=self.n_compressed_rows,
             se_type=getattr(self, "_se_type", None),
+            df_t=int(df_t) if df_t is not None else None,
         )
         return self._results
 
@@ -376,12 +384,14 @@ class Duck2SLS(DuckEstimator):
         if inst_sql:
             select_parts.append(inst_sql)
 
-        # Pass eff_cluster as fallback so clusters via se_method dict are included.
-        cluster_sql = self.formula.get_cluster_select_sql(
-            boolean_cols, cluster_alias, eff_cluster
-        )
-        if cluster_sql:
-            select_parts.append(cluster_sql)
+        # Only select a cluster alias when clustering is actually requested on a
+        # non-FE column; FE columns (including merged FEs) are already selected above.
+        if eff_cluster and eff_cluster not in (self.fe_cols or []):
+            cluster_sql = self.formula.get_cluster_select_sql(
+                boolean_cols, cluster_alias, eff_cluster
+            )
+            if cluster_sql:
+                select_parts.append(cluster_sql)
 
         # Row index
         select_parts.append("ROW_NUMBER() OVER () AS _row_idx")
@@ -466,6 +476,7 @@ class Duck2SLS(DuckEstimator):
             vcov=vcov,
             n_obs=n,
             se_type=vcov_meta.get("vcov_type_detail", "none"),
+            df_t=int(vcov_meta["dft"]) if vcov_meta.get("dft") is not None else None,
         )
         return FirstStageResults(
             endog_var=endog_var,
@@ -582,10 +593,13 @@ class Duck2SLS(DuckEstimator):
                 self._DEMEANED_STAGING,
                 x_sql + endog_sql + [cluster_col],
             )
-            batch_X = demeaned_df[x_sql].to_numpy() if x_sql else np.empty((len(demeaned_df), 0))
-            batch_Y = demeaned_df[endog_sql].to_numpy()
-            batch_XtX = batch_X.T @ batch_X + 1e-8 * np.eye(batch_X.shape[1])
-            batch_coefs = np.linalg.solve(batch_XtX, batch_X.T @ batch_Y)
+            batch_X = (
+                demeaned_df[x_sql].to_numpy(dtype=np.float64)
+                if x_sql else np.empty((len(demeaned_df), 0), dtype=np.float64)
+            )
+            batch_Y = demeaned_df[endog_sql].to_numpy(dtype=np.float64)
+            batch_XtX = batch_X.T @ batch_X
+            batch_coefs = safe_solve(batch_XtX, batch_X.T @ batch_Y)
             self.metadata["batched_first_stages"] = len(endog_sql)
 
         for endog_var in self.endogenous_vars:
@@ -605,9 +619,9 @@ class Duck2SLS(DuckEstimator):
                     else None
                 )
                 X = batch_X
-                y = df[endog_var_obj.sql_name].values.reshape(-1, 1)
+                y = df[endog_var_obj.sql_name].to_numpy(dtype=np.float64).reshape(-1, 1)
                 w = np.ones(n)
-                np_fitter = NumpyFitter(alpha=1e-8, se_type="stata")
+                np_fitter = NumpyFitter(alpha=0.0, se_type="stata")
                 batch_idx = batch_endog_sql.index(endog_var_obj.sql_name)
                 coefs = batch_coefs[:, batch_idx]
                 fit = FitterResult(
@@ -644,6 +658,7 @@ class Duck2SLS(DuckEstimator):
                 vcov=vcov,
                 n_obs=n,
                 se_type=meta.get("vcov_type_detail", "none"),
+                df_t=int(meta["dft"]) if meta.get("dft") is not None else None,
             )
             self._first_stage_results[endog_var] = FirstStageResults(
                 endog_var=endog_var,
@@ -680,61 +695,71 @@ class Duck2SLS(DuckEstimator):
             self._build_numpy_arrays()
 
     def _create_compressed_view(self):
-        """Create the compressed view for DuckDB-path estimation (no FE)."""
-        cluster_col = self._cluster_staging_col
+        """Create the observation-level working table for DuckDB 2SLS (no FE).
 
-        group_cols = (
+        Rows are kept at observation level so actual endogenous regressors and
+        outcomes preserve exact within-stratum residual variance for iid/HC1 SEs.
+        """
+        cluster_col = self._cluster_staging_col
+        weight_col = self._weight_col
+        q_weight = quote_identifier(weight_col)
+
+        group_cols = self._dedupe_cols(
             self._exog_sql
             + self._fitted_endog_sql
             + self._inst_sql
             + ([cluster_col] if cluster_col else [])
         )
-        quoted_group_cols = [quote_identifier(c) for c in group_cols]
-
-        if self.compression_disabled:
-            select_parts = list(quoted_group_cols) + ["1 AS count"]
-            for sql_name in self._outcome_sql:
-                q = quote_identifier(sql_name)
-                select_parts.append(f"{q} AS {quote_identifier(f'sum_{sql_name}')}")
-                select_parts.append(f"{q} * {q} AS {quote_identifier(f'sum_{sql_name}_sq')}")
-            for sql_name in self._actual_endog_sql:
-                q = quote_identifier(sql_name)
-                select_parts.append(f"{q} AS {quote_identifier(f'sum_{sql_name}')}")
-                select_parts.append(f"{q} * {q} AS {quote_identifier(f'sum_{sql_name}_sq')}")
+        select_parts = [quote_identifier(c) for c in group_cols] + [f"1 AS {q_weight}"]
+        for sql_name in self._outcome_sql:
+            q = quote_identifier(sql_name)
+            select_parts.append(f"{q} AS {quote_identifier(f'sum_{sql_name}')}")
+            select_parts.append(f"{q} * {q} AS {quote_identifier(f'sum_{sql_name}_sq')}")
+        for sql_name in self._actual_endog_sql:
+            q = quote_identifier(sql_name)
+            select_parts.append(f"{q} AS {quote_identifier(f'sum_{sql_name}')}")
+            select_parts.append(f"{q} * {q} AS {quote_identifier(f'sum_{sql_name}_sq')}")
+            if sql_name not in group_cols:
                 select_parts.append(f"{q} AS {q}")
-            self.conn.execute(f"""
-            CREATE OR REPLACE TABLE {self._COMPRESSED_VIEW} AS
-            SELECT {', '.join(select_parts)}
-            FROM {self._ss_result_table}
-            """)
-        else:
-            agg_parts = ["COUNT(*) AS count"]
-            for sql_name in self._outcome_sql:
-                q = quote_identifier(sql_name)
-                agg_parts.append(f"SUM({q}) AS {quote_identifier(f'sum_{sql_name}')}")
-                agg_parts.append(f"SUM({q} * {q}) AS {quote_identifier(f'sum_{sql_name}_sq')}")
-            for sql_name in self._actual_endog_sql:
-                q = quote_identifier(sql_name)
-                agg_parts.append(f"SUM({q}) AS {quote_identifier(f'sum_{sql_name}')}")
-                agg_parts.append(f"SUM({q} * {q}) AS {quote_identifier(f'sum_{sql_name}_sq')}")
-                agg_parts.append(f"SUM({q}) / NULLIF(COUNT(*), 0) AS {q}")
-
-            group_by = ", ".join(quoted_group_cols)
-            self.conn.execute(f"""
-            CREATE OR REPLACE TABLE {self._COMPRESSED_VIEW} AS
-            SELECT {group_by}, {', '.join(agg_parts)}
-            FROM {self._ss_result_table}
-            GROUP BY {group_by}
-            """)
+        self.conn.execute(f"""
+        CREATE OR REPLACE TABLE {self._COMPRESSED_VIEW} AS
+        SELECT {', '.join(select_parts)}
+        FROM {self._ss_result_table}
+        """)
 
         result = self.conn.execute(
-            f"SELECT SUM(count), COUNT(*) FROM {self._COMPRESSED_VIEW}"
+            f"SELECT SUM({q_weight}), COUNT(*) FROM {self._COMPRESSED_VIEW}"
         ).fetchone()
         self.n_obs = int(result[0]) if result[0] else 0
         self.n_compression_base_rows = self.n_obs
         self.n_compressed_rows = int(result[1]) if result[1] else 0
         self._df_compressed = None
         self._data_fetched = False
+
+    def _create_demeaned_fit_view(self):
+        """Create the DuckDB fit view over ``_DEMEANED_STAGING``."""
+        outcome_col = self._outcome_sql[0]
+        q_out = quote_identifier(outcome_col)
+        q_sum = quote_identifier(f"sum_{outcome_col}")
+        q_sum_sq = quote_identifier(f"sum_{outcome_col}_sq")
+        q_out_sq = quote_identifier(f"{outcome_col}_sq")
+        q_weight = quote_identifier(self._weight_col)
+        self.conn.execute(f"""
+        CREATE OR REPLACE VIEW {self._DEMEANED_STAGING}_fit AS
+        SELECT *,
+               1 AS {q_weight},
+               {q_out} AS {q_sum},
+               {q_out} * {q_out} AS {q_sum_sq},
+               {q_out} * {q_out} AS {q_out_sq}
+        FROM {self._DEMEANED_STAGING}
+        """)
+
+    def _prepare_duckdb_fallback(self):
+        """Ensure DuckDB second-stage views exist when estimate() falls back from NumPy."""
+        if self.fe_cols:
+            self._create_demeaned_fit_view()
+        else:
+            self._create_compressed_view()
 
     def _setup_second_stage_demean(self):
         """Rebuild the demeaned staging view (with fitted columns) and populate
@@ -773,20 +798,7 @@ class Duck2SLS(DuckEstimator):
         self._ss_result_table = self._DEMEANED_STAGING
 
         if self.fitter == "duckdb":
-            outcome_col = self._outcome_sql[0]
-            q_out = quote_identifier(outcome_col)
-            q_sum = quote_identifier(f"sum_{outcome_col}")
-            q_sum_sq = quote_identifier(f"sum_{outcome_col}_sq")
-            q_out_sq = quote_identifier(f"{outcome_col}_sq")
-            self.conn.execute(f"""
-            CREATE OR REPLACE VIEW {self._DEMEANED_STAGING}_fit AS
-            SELECT *,
-                   1 AS count,
-                   {q_out} AS {q_sum},
-                   {q_out} * {q_out} AS {q_sum_sq},
-                   {q_out} * {q_out} AS {q_out_sq}
-            FROM {self._DEMEANED_STAGING}
-            """)
+            self._create_demeaned_fit_view()
             logger.debug("Created demeaned fit view for DuckDB second stage.")
         else:
             self._build_numpy_arrays_demean()
@@ -798,12 +810,12 @@ class Duck2SLS(DuckEstimator):
         cluster_col = self._cluster_staging_col
         view        = f"{self._DEMEANED_STAGING}_fit"
 
-        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=1e-8, se_type="stata")
+        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
         self._fitter_result = duckdb_fitter.fit(
             table_name=view,
             x_cols=x_sql,
             y_col=y_col,
-            weight_col="count",
+            weight_col=self._weight_col,
             add_intercept=False,
             cluster_col=cluster_col,
         )
@@ -815,16 +827,6 @@ class Duck2SLS(DuckEstimator):
 
     def _fit_vcov_duckdb_demean(self, vcov_spec: VcovSpec = None):
         """Compute IV vcov via DuckDB for the demean path (no intercept)."""
-        if (
-            self._fitter_result is not None
-            and self._fitter_result.vcov is not None
-        ):
-            self.vcov        = self._fitter_result.vcov
-            self._se_type    = self._fitter_result.se_type
-            self._n_clusters = self._fitter_result.n_clusters
-            self._results    = None
-            return
-
         if vcov_spec is None:
             vcov_spec = VcovSpec.build('HC1', None, is_iv=True)
         x_sql       = self._exog_sql + self._fitted_endog_sql
@@ -835,12 +837,12 @@ class Duck2SLS(DuckEstimator):
         view        = f"{self._DEMEANED_STAGING}_fit"
         k_fe_nested, n_fe_fully_nested = self._compute_fe_nesting()
 
-        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=1e-8, se_type=vcov_spec.vcov_detail)
+        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type=vcov_spec.vcov_detail)
         vcov, vcov_meta, _ = duckdb_fitter.fit_vcov(
             table_name=view,
             x_cols=x_sql,
             y_col=y_col,
-            weight_col="count",
+            weight_col=self._weight_col,
             add_intercept=False,
             coefficients=self.point_estimate,
             cluster_col=cluster_col,
@@ -852,6 +854,7 @@ class Duck2SLS(DuckEstimator):
             n_fe=len(self.fe_cols or []),
             k_fe_nested=k_fe_nested,
             n_fe_fully_nested=n_fe_fully_nested,
+            existing_result=self._fitter_result,
         )
         self.vcov        = vcov
         self.vcov_spec   = vcov_spec
@@ -869,16 +872,18 @@ class Duck2SLS(DuckEstimator):
         cluster_col: Optional[str],
     ) -> Tuple[np.ndarray, np.ndarray, dict, int]:
         """Fit OLS via DuckDBFitter without an intercept (for pre-demeaned data)."""
+        weight_col = self._weight_col
+        q_weight = quote_identifier(weight_col)
         self.conn.execute(
             f"CREATE OR REPLACE VIEW _fs_demean_view AS "
-            f"SELECT *, 1 AS count FROM {table}"
+            f"SELECT *, 1 AS {q_weight} FROM {table}"
         )
-        fitter = DuckDBFitter(conn=self.conn, alpha=1e-8, se_type="stata")
+        fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
         fit    = fitter.fit(
             table_name="_fs_demean_view",
             x_cols=x_sql,
             y_col=y_sql,
-            weight_col="count",
+            weight_col=weight_col,
             add_intercept=False,
             cluster_col=cluster_col,
         )
@@ -888,7 +893,7 @@ class Duck2SLS(DuckEstimator):
             k_fe_nested, n_fe_fully_nested = self._compute_fe_nesting()
             vcov, meta, _ = fitter.fit_vcov(
                 table_name="_fs_demean_view", x_cols=x_sql, y_col=y_sql,
-                weight_col="count", add_intercept=False,
+                weight_col=weight_col, add_intercept=False,
                 cluster_col=cluster_col, coefficients=fit.coefficients,
                 vcov_spec=self.vcov_spec,
                 k_fe=self._df_correction,
@@ -905,12 +910,7 @@ class Duck2SLS(DuckEstimator):
         x_sql: List[str],
         coefs: np.ndarray,
     ):
-        """Write first-stage fitted values into *_demean_result_table* and refresh view.
-
-        Coefficients are ordered as [*x_sql] (no intercept term).
-        The ``_DEMEANED_STAGING`` view is recreated after the column is added
-        so it exposes the new ``fitted_`` column to downstream queries.
-        """
+        """Write first-stage fitted values into *_demean_result_table* and refresh view."""
         fitted_col   = f"fitted_{endog_sql}"
         if x_sql:
             expr_parts = [
@@ -922,10 +922,11 @@ class Duck2SLS(DuckEstimator):
         else:
             fitted_expr = "0.0"
 
-        self.conn.execute(
-            f"ALTER TABLE {self._demean_result_table} "
-            f"ADD COLUMN {quote_identifier(fitted_col)} DOUBLE"
-        )
+        if fitted_col not in self._get_table_columns(self._demean_result_table):
+            self.conn.execute(
+                f"ALTER TABLE {self._demean_result_table} "
+                f"ADD COLUMN {quote_identifier(fitted_col)} DOUBLE"
+            )
         self.conn.execute(
             f"UPDATE {self._demean_result_table} "
             f"SET {quote_identifier(fitted_col)} = {fitted_expr}"
@@ -1016,7 +1017,7 @@ class Duck2SLS(DuckEstimator):
     def _estimate_numpy(self) -> np.ndarray:
         if self._X_fitted is None:
             raise RuntimeError("compress_data() must be called before estimate()")
-        fitter = NumpyFitter(alpha=1e-8, se_type="stata")
+        fitter = NumpyFitter(alpha=0.0, se_type="stata")
         result = fitter.fit(
             X=self._X_fitted,
             y=self._y,
@@ -1031,12 +1032,12 @@ class Duck2SLS(DuckEstimator):
         y_col       = f"sum_{self._outcome_sql[0]}"
         cluster_col = self._cluster_staging_col
 
-        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=1e-8, se_type="stata")
+        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
         self._fitter_result = duckdb_fitter.fit(
             table_name=self._COMPRESSED_VIEW,
             x_cols=x_sql,
             y_col=y_col,
-            weight_col="count",
+            weight_col=self._weight_col,
             add_intercept=True,
             cluster_col=cluster_col,
             residual_x_cols=residual_x,
@@ -1081,7 +1082,7 @@ class Duck2SLS(DuckEstimator):
         if vcov_spec is None:
             vcov_spec = VcovSpec.build('HC1', None, is_iv=True)
         k_fe_nested, n_fe_fully_nested = self._compute_fe_nesting()
-        fitter = NumpyFitter(alpha=1e-8, se_type=vcov_spec.vcov_detail)
+        fitter = NumpyFitter(alpha=0.0, se_type=vcov_spec.vcov_detail)
         vcov, vcov_meta, _ = fitter.fit_vcov(
             X=self._X_fitted,
             y=self._y,
@@ -1106,16 +1107,6 @@ class Duck2SLS(DuckEstimator):
         self._results    = None
 
     def _fit_vcov_duckdb(self, vcov_spec: VcovSpec = None):
-        if (
-            self._fitter_result is not None
-            and self._fitter_result.vcov is not None
-        ):
-            self.vcov        = self._fitter_result.vcov
-            self._se_type    = self._fitter_result.se_type
-            self._n_clusters = self._fitter_result.n_clusters
-            self._results    = None
-            return
-
         if vcov_spec is None:
             vcov_spec = VcovSpec.build('HC1', None, is_iv=True)
         x_sql      = self._exog_sql + self._fitted_endog_sql
@@ -1124,12 +1115,12 @@ class Duck2SLS(DuckEstimator):
         z_cols     = self._exog_sql + self._inst_sql
         cluster_col = self._cluster_staging_col
 
-        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=1e-8, se_type=vcov_spec.vcov_detail)
+        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type=vcov_spec.vcov_detail)
         vcov, vcov_meta, _ = duckdb_fitter.fit_vcov(
             table_name=self._COMPRESSED_VIEW,
             x_cols=x_sql,
             y_col=y_col,
-            weight_col="count",
+            weight_col=self._weight_col,
             add_intercept=True,
             coefficients=self.point_estimate,
             cluster_col=cluster_col,
@@ -1137,6 +1128,7 @@ class Duck2SLS(DuckEstimator):
             residual_x_cols=residual_x,
             z_cols=z_cols,
             is_iv=True,
+            existing_result=self._fitter_result,
         )
         self.vcov        = vcov
         self.vcov_spec   = vcov_spec
@@ -1158,15 +1150,17 @@ class Duck2SLS(DuckEstimator):
         cluster_col: Optional[str],
     ) -> Tuple[np.ndarray, np.ndarray, dict, int]:
         """Fit OLS via DuckDBFitter on *table* using column lists."""
+        weight_col = self._weight_col
+        q_weight = quote_identifier(weight_col)
         self.conn.execute(
-            f"CREATE OR REPLACE VIEW _fs_view AS SELECT *, 1 AS count FROM {table}"
+            f"CREATE OR REPLACE VIEW _fs_view AS SELECT *, 1 AS {q_weight} FROM {table}"
         )
-        fitter = DuckDBFitter(conn=self.conn, alpha=1e-8, se_type="stata")
+        fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
         fit    = fitter.fit(
             table_name="_fs_view",
             x_cols=x_sql,
             y_col=y_sql,
-            weight_col="count",
+            weight_col=weight_col,
             add_intercept=True,
             cluster_col=cluster_col,
         )
@@ -1175,7 +1169,7 @@ class Duck2SLS(DuckEstimator):
         else:
             vcov, meta, _ = fitter.fit_vcov(
                 table_name="_fs_view", x_cols=x_sql, y_col=y_sql,
-                weight_col="count", add_intercept=True,
+                weight_col=weight_col, add_intercept=True,
                 cluster_col=cluster_col, coefficients=fit.coefficients,
                 vcov_spec=self.vcov_spec,
                 existing_result=fit,
@@ -1200,7 +1194,7 @@ class Duck2SLS(DuckEstimator):
             if cluster_col and cluster_col in df.columns
             else None
         )
-        fitter = NumpyFitter(alpha=1e-8, se_type="stata")
+        fitter = NumpyFitter(alpha=0.0, se_type="stata")
         fit    = fitter.fit(X=X, y=y, weights=w, coef_names=["Intercept"] + x_sql)
         if getattr(self, "_no_vcov", False):
             vcov, meta = None, {}
@@ -1232,10 +1226,11 @@ class Duck2SLS(DuckEstimator):
             expr_parts.append(f"({float(coefs[i + 1])} * {quote_identifier(col)})")
         fitted_expr = " + ".join(expr_parts)
 
-        self.conn.execute(
-            f"ALTER TABLE {self._STAGING_TABLE} "
-            f"ADD COLUMN {quote_identifier(fitted_col)} DOUBLE"
-        )
+        if fitted_col not in self._get_table_columns(self._STAGING_TABLE):
+            self.conn.execute(
+                f"ALTER TABLE {self._STAGING_TABLE} "
+                f"ADD COLUMN {quote_identifier(fitted_col)} DOUBLE"
+            )
         self.conn.execute(
             f"UPDATE {self._STAGING_TABLE} "
             f"SET {quote_identifier(fitted_col)} = {fitted_expr}"

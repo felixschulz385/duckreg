@@ -16,7 +16,7 @@ from abc import ABC, abstractmethod
 from typing import List, Tuple, Optional, Dict, Any
 from dataclasses import dataclass, field
 
-from ..linalg import safe_solve, safe_inv
+from ..linalg import DEFAULT_ALPHA, safe_solve, safe_inv
 from ..vcov import (
     VcovContext,
     VcovSpec,
@@ -33,13 +33,6 @@ from .. import (
 from ..suffstats import SuffStats
 
 logger = logging.getLogger(__name__)
-
-# ---------------------------------------------------------------------------
-# Constants
-# ---------------------------------------------------------------------------
-
-DEFAULT_ALPHA = 1e-8
-CONDITION_NUMBER_THRESHOLD = 1e12
 
 
 # ---------------------------------------------------------------------------
@@ -180,7 +173,9 @@ def _compute_weighted_matrices(
     sqrt_w = np.sqrt(weights).reshape(-1, 1)
     Xw = X * sqrt_w
     yw = y * sqrt_w
-    XtX = Xw.T @ Xw + alpha * np.eye(X.shape[1])
+    XtX = Xw.T @ Xw
+    if alpha:
+        XtX = XtX + alpha * np.eye(X.shape[1])
     Xty = Xw.T @ yw
     return XtX, Xty
 
@@ -254,7 +249,9 @@ def compute_vcov_dispatch(
         sqrt_w = np.sqrt(weights).reshape(-1, 1)
         Xw, Zw = X * sqrt_w, Z * sqrt_w
         tXZ = Xw.T @ Zw
-        tZZ = Zw.T @ Zw + alpha * np.eye(Z.shape[1])
+        tZZ = Zw.T @ Zw
+        if alpha:
+            tZZ = tZZ + alpha * np.eye(Z.shape[1])
         tZZinv = safe_inv(tZZ, use_pinv=True)
         tZX = tXZ.T
         aggregates.update({'tXZ': tXZ, 'tZZinv': tZZinv, 'tZX': tZX})
@@ -369,29 +366,6 @@ class BaseFitter(ABC):
         self.alpha = alpha
         self.se_type = se_type
 
-    # ------------------------------------------------------------------
-    # Abstract hooks
-    # ------------------------------------------------------------------
-
-    @abstractmethod
-    def _fetch_suffstats(self, **kwargs) -> SuffStats:
-        """Fetch / compute sufficient statistics for estimation."""
-        ...
-
-    @abstractmethod
-    def _fetch_residual_aggregates(
-        self,
-        theta: np.ndarray,
-        XtX_inv: np.ndarray,
-        vcov_spec: VcovSpec,
-        n_obs: int,
-        n_features: int,
-        existing_result: Optional['FitterResult'],
-        **kwargs,
-    ) -> Dict[str, Any]:
-        """Compute residual aggregates (meat, rss, cluster scores, …)."""
-        ...
-
     @abstractmethod
     def fit(self, **kwargs) -> 'FitterResult':
         """Fit the model and return a FitterResult."""
@@ -400,7 +374,6 @@ class BaseFitter(ABC):
 
 __all__ = [
     'DEFAULT_ALPHA',
-    'CONDITION_NUMBER_THRESHOLD',
     '_resolve_vcov_spec',
     'FitterResult',
     '_validate_and_prepare_data',

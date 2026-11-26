@@ -219,6 +219,11 @@ def duckreg(
     from .utils.formula_parser import FormulaParser
 
     parsed_formula = FormulaParser().parse(formula)
+    if len(parsed_formula.outcomes) > 1:
+        raise NotImplementedError(
+            "Multiple outcome variables (e.g. 'y1 + y2 ~ x') are not supported. "
+            "Fit one outcome per duckreg() call."
+        )
     fe_cols = parsed_formula.get_fe_names()
     has_iv = parsed_formula.has_instruments()
 
@@ -313,6 +318,8 @@ def duckreg(
             subset=subset,
             seed=seed,
             remove_singletons=remove_singletons,
+            max_iterations=max_iterations,
+            tolerance=tolerance,
             duckdb_kwargs=duckdb_kwargs or None,
             formula=parsed_formula,
             retain_compressed=retain_compressed,

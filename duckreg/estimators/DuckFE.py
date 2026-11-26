@@ -232,6 +232,8 @@ class DuckFE(DuckLinearModel):
                 max_iterations=self.max_iterations,
                 tolerance=self.tolerance,
                 singleton_pruning=self.singleton_pruning,
+                fe_order=self.fe_order,
+                drop_constant_variables=self.drop_constant_variables,
                 residual_type=self.residual_type,
             )
         return IterativeDemeanTransformer(
@@ -354,8 +356,21 @@ class DuckFE(DuckLinearModel):
 
         transformed_select = self._transformer.transform_query(all_variables + extra)
         eff_cluster = self._effective_cluster_col
-        cluster_part_select = f", {quote_identifier(eff_cluster)}" if eff_cluster else ""
         rhs_cols = cov_sql + extra
+        weight_col = self._weight_col
+        q_weight = quote_identifier(weight_col)
+        # If the cluster column is also a demeaned regressor/outcome, preserve
+        # the undemeaned cluster IDs under _CLUSTER_ALIAS to avoid duplicate names.
+        cluster_collides = bool(eff_cluster) and eff_cluster in set(all_variables + extra)
+        cluster_out_col = self._CLUSTER_ALIAS if cluster_collides else eff_cluster
+        self._cluster_compressed_col = cluster_out_col
+        if eff_cluster:
+            if cluster_collides:
+                cluster_part_select = f", {quote_identifier(eff_cluster)} AS {quote_identifier(cluster_out_col)}"
+            else:
+                cluster_part_select = f", {quote_identifier(eff_cluster)}"
+        else:
+            cluster_part_select = ""
         self.strata_cols = list(rhs_cols)
         self._rhs_cols = list(rhs_cols)
 
@@ -368,11 +383,11 @@ class DuckFE(DuckLinearModel):
                 outcome_select.append(f"{q_v} AS {q_sum}")
                 outcome_select.append(f"{q_v} * {q_v} AS {q_sum_sq}")
             select_cols = [quote_identifier(c) for c in rhs_cols]
-            if eff_cluster:
-                select_cols.append(quote_identifier(eff_cluster))
+            if cluster_out_col:
+                select_cols.append(quote_identifier(cluster_out_col))
             leading_select = f"{', '.join(select_cols)}, " if select_cols else ""
             self.agg_query = f"""
-            SELECT {leading_select}1 AS count,
+            SELECT {leading_select}1 AS {q_weight},
                    {', '.join(outcome_select)}
             FROM (
                 SELECT {transformed_select}{cluster_part_select}
@@ -386,8 +401,8 @@ class DuckFE(DuckLinearModel):
                 sel, grp = build_round_expr(quote_identifier(col), col, self.round_strata)
                 select_parts.append(sel)
                 group_parts.append(grp)
-            if eff_cluster:
-                q_cluster = quote_identifier(eff_cluster)
+            if cluster_out_col:
+                q_cluster = quote_identifier(cluster_out_col)
                 select_parts.append(q_cluster)
                 group_parts.append(q_cluster)
 
@@ -402,7 +417,7 @@ class DuckFE(DuckLinearModel):
             group_select = ", ".join(select_parts) if select_parts else "1"
             group_by_clause = f"GROUP BY {', '.join(group_parts)}" if group_parts else ""
             self.agg_query = f"""
-            SELECT {group_select}, COUNT(*) AS count,
+            SELECT {group_select}, COUNT(*) AS {q_weight},
                    {', '.join(outcome_aggs)}
             FROM (
                 SELECT {transformed_select}{cluster_part_select}
@@ -481,7 +496,7 @@ class DuckFE(DuckLinearModel):
         outcome_sql = [v.sql_name for v in self.formula.outcomes]
         rhs_cols = self._get_rhs_cov_sql_names() + self._transformer.extra_regressors
         y_cols = [f"sum_{v}" for v in outcome_sql]
-        n = data["count"].values
+        n = data[self._weight_col].values
         y = data[y_cols].values / n.reshape(-1, 1)
         if self._transformer.has_intercept:
             X = np.c_[np.ones(len(data)), data[rhs_cols].values]
@@ -532,6 +547,8 @@ class DuckFE(DuckLinearModel):
         return self._get_rhs_cov_sql_names() + self._transformer.extra_regressors
 
     def _get_cluster_col_for_vcov(self) -> Optional[str]:
+        if getattr(self, "_cluster_compressed_col", None):
+            return self._cluster_compressed_col
         eff = self._effective_cluster_col
         if eff:
             return getattr(self._transformer, "cluster_col", eff)
@@ -585,12 +602,7 @@ class DuckFE(DuckLinearModel):
                     "drop_constant_variables": self.drop_constant_variables,
                     "residual_type": self.residual_type,
                     "max_iterations": self.max_iterations,
-                    "converged": (
-                        self._transformer.n_iterations < self.max_iterations
-                        if getattr(self._transformer, "n_iterations", None)
-                        is not None
-                        else None
-                    ),
+                    "converged": getattr(self._transformer, "converged", None),
                 }
             )
         return result

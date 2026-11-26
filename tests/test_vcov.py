@@ -31,18 +31,13 @@ from duckreg.core.vcov import (
     VcovContext,
     VcovSpec,
     parse_vcov_specification,
-    parse_cluster_vars,
     compute_bread,
     compute_ssc,
     sandwich_from_meat,
-    vcov_iid,
     compute_iid_vcov,
-    vcov_hetero,
     compute_hetero_vcov,
-    vcov_crv1,
     compute_cluster_vcov,
     compute_cluster_scores,
-    compute_twoway_cluster_vcov,
     VcovTypeNotSupportedError,
 )
 from duckreg.core.linalg import safe_solve, safe_inv
@@ -363,18 +358,6 @@ class TestVcovParsing:
         with pytest.raises((ValueError, VcovTypeNotSupportedError)):
             parse_vcov_specification("BOGUS")
 
-    def test_parse_cluster_vars_clustered(self):
-        assert parse_cluster_vars({"CRV1": "state"}) == ["state"]
-
-    def test_parse_cluster_vars_two_way_unsupported(self):
-        assert parse_cluster_vars({"CRV1": "s+f"}) is None
-
-    def test_parse_cluster_vars_non_clustered(self):
-        assert parse_cluster_vars("HC1") is None
-
-    def test_parse_cluster_vars_iid(self):
-        assert parse_cluster_vars("iid") is None
-
 
 # ============================================================================
 # 5. TestComputeSSC
@@ -563,14 +546,6 @@ class TestSandwichMeat:
 
 class TestIIDVcov:
 
-    def test_vcov_iid_legacy(self, simple):
-        X, y, w = simple['X'], simple['y'], simple['w']
-        theta, XtXinv, resid, _ = ols(X, y)
-        vcov = vcov_iid(XtXinv, resid, simple['n'])
-        assert vcov.shape == (4, 4)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-        assert np.all(np.linalg.eigvalsh(vcov) > 0)
-
     def test_compute_iid_vcov_no_fe(self, simple):
         X, y, n, k = simple['X'], simple['y'], simple['n'], simple['k']
         theta, XtXinv, resid, rss = ols(X, y)
@@ -636,12 +611,6 @@ class TestHeteroVcov:
         theta, XtXinv, resid, rss = ols(X, y)
         sc = scores(X, resid, w)
         return X, y, w, theta, XtXinv, resid, sc
-
-    def test_vcov_hetero_legacy_hc1(self, heteroskedastic):
-        X, y, w, theta, XtXinv, resid, sc = self._setup(heteroskedastic)
-        vcov = vcov_hetero(XtXinv, sc, vcov_type_detail='HC1')
-        assert vcov.shape == (4, 4)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
 
     @pytest.mark.parametrize("hc_type", ["hetero", "HC1"])
     def test_compute_hetero_hc1_and_hetero(self, heteroskedastic, hc_type):
@@ -765,13 +734,6 @@ class TestClusterVcov:
         mask = cids == 0
         np.testing.assert_allclose(cs[0], sc[mask].sum(axis=0), atol=1e-10)
 
-    def test_vcov_crv1_legacy(self, clustered):
-        X, y, w, theta, XtXinv, resid, sc = self._setup(clustered)
-        cids = clustered['cluster_ids']
-        vcov = vcov_crv1(XtXinv, sc, cids)
-        assert vcov.shape == (4, 4)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-
     def test_compute_cluster_vcov_conventional(self, clustered):
         X, y, w, theta, XtXinv, resid, sc = self._setup(clustered)
         cids, G, n, k = clustered['cluster_ids'], clustered['G'], clustered['n'], clustered['k']
@@ -825,63 +787,6 @@ class TestClusterVcov:
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'nonnested', 'Gadj': True, 'Gdf': 'conventional'})
         vcov, meta = compute_cluster_vcov(XtXinv, cs, ctx, G_out, cfg)
         assert vcov.shape == (k, k)
-
-
-# ============================================================================
-# 11. TestTwoWayCluster
-# ============================================================================
-
-class TestTwoWayCluster:  # name kept for readability
-
-    def test_two_way_shape_and_symmetry(self, two_way):
-        X, y, w, n, k = two_way['X'], two_way['y'], two_way['w'], two_way['n'], two_way['k']
-        theta, XtXinv, resid, _ = ols(X, y)
-        sc = X * resid.reshape(-1, 1)
-        cdf = two_way['cluster_df']  # (n, 3): state, industry, pair
-        cfg_dict = {'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'}
-        vcov, meta = compute_twoway_cluster_vcov(
-            bread=XtXinv, scores=sc, cluster_df=cdf,
-            ssc_config=SSCConfig.from_dict(cfg_dict), N=n, k=k)
-        assert vcov.shape == (k, k)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-        assert meta['vcov_type'] == 'cluster'
-        assert meta['vcov_type_detail'] == 'CRV1-twoway'
-
-    def test_two_way_cgm_larger_than_one_way(self, two_way):
-        """Two-way SE should generally exceed one-way SE."""
-        X, y, w, n, k = two_way['X'], two_way['y'], two_way['w'], two_way['n'], two_way['k']
-        theta, XtXinv, resid, _ = ols(X, y)
-        sc = X * resid.reshape(-1, 1)
-        cdf = two_way['cluster_df']
-        cfg_dict = {'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'}
-
-        vcov_2w, _ = compute_twoway_cluster_vcov(
-            bread=XtXinv, scores=sc, cluster_df=cdf,
-            ssc_config=SSCConfig.from_dict(cfg_dict), N=n, k=k)
-
-        # one-way on state only
-        cs_s, G_s = compute_cluster_scores(sc, cdf[:, 0])
-        ctx = VcovContext(N=n, k=k)
-        cfg = SSCConfig.from_dict(cfg_dict)
-        vcov_1w, _ = compute_cluster_vcov(XtXinv, cs_s, ctx, G_s, cfg)
-
-        se_2w = np.sqrt(np.diag(vcov_2w))
-        se_1w = np.sqrt(np.diag(vcov_1w))
-        # Not guaranteed for all coefficients but expected on average
-        assert se_2w.mean() >= se_1w.mean() * 0.5    # sanity bound
-
-    def test_two_way_meta_fields(self, two_way):
-        X, y, n, k = two_way['X'], two_way['y'], two_way['n'], two_way['k']
-        theta, XtXinv, resid, _ = ols(X, y)
-        sc = X * resid.reshape(-1, 1)
-        vcov, meta = compute_twoway_cluster_vcov(
-            bread=XtXinv, scores=sc, cluster_df=two_way['cluster_df'],
-            ssc_config=SSCConfig.from_dict(
-                {'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'}
-            ),
-            N=n, k=k)
-        assert isinstance(meta['n_clusters'], list)
-        assert len(meta['n_clusters']) == 3    # state, industry, pair
 
 
 if __name__ == "__main__":

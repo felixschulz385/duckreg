@@ -118,6 +118,6 @@ def test_sufficient_statistics_accept_shared_multi_outcomes():
     coefficients = rng.normal(size=(4, 3))
     Y = X @ coefficients + rng.normal(scale=0.1, size=(400, 3))
     result = NumpyFitter().fit(X, Y, np.ones(400))
-    expected = np.linalg.solve(X.T @ X + 1e-8 * np.eye(4), X.T @ Y)
+    expected = np.linalg.solve(X.T @ X, X.T @ Y)
     np.testing.assert_allclose(result.coefficients, expected)
     assert result.Xty.shape == (4, 3)

@@ -42,7 +42,7 @@ from duckreg.core.suffstats import (
 # Helpers / shared fixtures
 # ---------------------------------------------------------------------------
 
-DEFAULT_ALPHA = 1e-8
+DEFAULT_ALPHA = 0.0
 ATOL = 1e-9   # absolute tolerance for floating-point comparisons
 RTOL = 1e-7   # relative tolerance
 

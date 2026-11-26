@@ -31,29 +31,6 @@ class NumpyFitter(BaseFitter):
         self._last_result: Optional[FitterResult] = None
 
     # ------------------------------------------------------------------
-    # Abstract hook implementations
-    # ------------------------------------------------------------------
-
-    def _fetch_suffstats(self, **kwargs) -> SuffStats:
-        """Compute SuffStats from in-memory arrays."""
-        X = kwargs['X']
-        y = kwargs['y']
-        weights = kwargs['weights']
-        coef_names = kwargs.get('coef_names')
-        X, y, weights, _, _ = _validate_and_prepare_data(X, y, weights)
-        return compute_sufficient_stats_numpy(
-            X=X, y=y, weights=weights,
-            coef_names=coef_names, alpha=self.alpha,
-        )
-
-    def _fetch_residual_aggregates(
-        self, theta, XtX_inv, vcov_spec, n_obs, n_features,
-        existing_result, **kwargs,
-    ) -> Dict[str, Any]:
-        """Delegated to compute_vcov_dispatch inside fit_vcov."""
-        return {}
-
-    # ------------------------------------------------------------------
     # fit
     # ------------------------------------------------------------------
 

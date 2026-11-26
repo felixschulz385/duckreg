@@ -14,7 +14,6 @@ full backward compatibility.
 
 from .base import (
     DEFAULT_ALPHA,
-    CONDITION_NUMBER_THRESHOLD,
     FitterResult,
     BaseFitter,
     _resolve_vcov_spec,
@@ -35,7 +34,6 @@ from .duckdb_fitter import (
 __all__ = [
     # Base
     'DEFAULT_ALPHA',
-    'CONDITION_NUMBER_THRESHOLD',
     'FitterResult',
     'BaseFitter',
     'compute_vcov_dispatch',

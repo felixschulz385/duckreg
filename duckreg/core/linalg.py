@@ -9,9 +9,8 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ALPHA = 1e-8
-
-_regularization_warned = False
+DEFAULT_ALPHA = 0.0
+_FALLBACK_ALPHA = 1e-8
 
 
 def safe_solve(
@@ -22,32 +21,13 @@ def safe_solve(
 ) -> np.ndarray:
     """
     Safely solve linear system Ax = b with fallback regularization.
-    
-    Parameters
-    ----------
-    A : np.ndarray
-        Coefficient matrix (n, n)
-    b : np.ndarray
-        Right-hand side vector (n,) or (n, m)
-    alpha : float
-        Base regularization parameter
-    multiplier : int
-        Multiplier for regularization when needed
-        
-    Returns
-    -------
-    np.ndarray
-        Solution vector(s)
     """
-    global _regularization_warned
-    
     try:
         return np.linalg.solve(A, b)
     except np.linalg.LinAlgError:
-        if not _regularization_warned:
-            logger.info("Using regularization for numerical stability in solve")
-            _regularization_warned = True
-        regularized_A = A + max(alpha, DEFAULT_ALPHA) * multiplier * np.eye(A.shape[0])
+        reg = max(alpha, _FALLBACK_ALPHA) * multiplier
+        logger.warning("Singular matrix in solve; falling back to ridge regularization (%.2e)", reg)
+        regularized_A = A + reg * np.eye(A.shape[0])
         return np.linalg.solve(regularized_A, b)
 
 

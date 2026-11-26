@@ -390,7 +390,7 @@ class TestDuckFEVcovParams:
         assert nfefullynested == 0
 
     def test_twoway_fe_params_nested(self):
-        """Sub-unit nested within unit: subunit is fully nested."""
+        """Sub-unit nested within unit: coarser unit FE is redundant."""
         rng = np.random.default_rng(7)
         n_units = 10
         subs_per_unit = 4
@@ -410,8 +410,9 @@ class TestDuckFEVcovParams:
         kfe, nfe, kfenested, nfefullynested = model.get_vcov_fe_params()
 
         assert nfe == 2
-        assert kfenested == n_units * subs_per_unit   # 40 nested sub-unit levels
-        assert nfefullynested == 1                     # subunit fully nested in unit
+        assert kfenested == n_units                    # 10 redundant coarser unit levels
+        assert nfefullynested == 1                     # unit fully spanned by subunit
+        assert model.vcov_meta["dfk"] == 1 + n_units * subs_per_unit
 
 
 # ============================================================================

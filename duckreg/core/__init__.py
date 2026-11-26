@@ -40,17 +40,12 @@ from .vcov import (
     VcovContext,
     VcovTypeNotSupportedError,
     parse_vcov_specification,
-    parse_cluster_vars,
     compute_ssc,
     compute_bread,
     sandwich_from_meat,
-    vcov_iid,
     compute_iid_vcov,
-    vcov_hetero,
     compute_hetero_vcov,
-    vcov_crv1,
     compute_cluster_vcov,
-    compute_twoway_cluster_vcov,
     compute_cluster_scores,
 )
 
@@ -86,18 +81,13 @@ __all__ = [
     'VcovTypeNotSupportedError',
     # VCOV - Parsing
     'parse_vcov_specification',
-    'parse_cluster_vars',
     # VCOV - Core functions
     'compute_ssc',
     'compute_bread',
     'sandwich_from_meat',
-    'vcov_iid',
     'compute_iid_vcov',
-    'vcov_hetero',
     'compute_hetero_vcov',
-    'vcov_crv1',
     'compute_cluster_vcov',
-    'compute_twoway_cluster_vcov',
     # VCOV - Helpers
     'compute_cluster_scores',
 ]

@@ -1,11 +1,14 @@
 """Exact in-memory alternating-projection fixed-effect transformer."""
 
+import logging
 from typing import List, Optional
 
 import numpy as np
 import pandas as pd
 
 from .base import FETransformer
+
+logger = logging.getLogger(__name__)
 
 
 def _q(name: str) -> str:
@@ -25,17 +28,40 @@ class NumpyDemeanTransformer(FETransformer):
         max_iterations: int = 1000,
         tolerance: float = 1e-8,
         singleton_pruning: str = "iterative",
+        fe_order: str = "input",
+        drop_constant_variables: bool = False,
         residual_type: str = "DOUBLE",
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
+        if singleton_pruning not in {"iterative", "one_pass"}:
+            raise ValueError(
+                f"singleton_pruning must be 'iterative' or 'one_pass'; got {singleton_pruning!r}"
+            )
+        if fe_order not in {"input", "ascending_groups", "descending_groups"}:
+            raise ValueError(
+                "fe_order must be 'input', 'ascending_groups', or 'descending_groups'; "
+                f"got {fe_order!r}"
+            )
+        if residual_type not in {"DOUBLE", "FLOAT"}:
+            raise ValueError(
+                f"residual_type must be 'DOUBLE' or 'FLOAT'; got {residual_type!r}"
+            )
+        if residual_type == "FLOAT" and tolerance < 1e-7:
+            raise ValueError(
+                "residual_type='FLOAT' requires tolerance >= 1e-7; "
+                f"got {tolerance:.2e}"
+            )
         self.fe_nesting = list(fe_nesting or [])
         self.carry_cols = list(carry_cols or [])
         self.max_iterations = max_iterations
         self.tolerance = tolerance
         self.singleton_pruning = singleton_pruning
+        self.fe_order = fe_order
+        self.drop_constant_variables = drop_constant_variables
         self.residual_type = residual_type
         self.n_iterations = 0
+        self.converged: Optional[bool] = None
         self._resid_name_map = {}
         self._fe_total_levels = 0
         self._frame = None
@@ -99,18 +125,39 @@ class NumpyDemeanTransformer(FETransformer):
 
         dtype = np.float32 if self.residual_type == "FLOAT" else np.float64
         values = frame[variables].to_numpy(dtype=dtype, copy=True)
-        if len(frame) and codes:
-            if len(codes) == 1:
-                code, count = codes[0], counts[0]
-                for j in range(values.shape[1]):
+        active_indices = list(range(values.shape[1]))
+        if self.drop_constant_variables and len(frame) and codes:
+            kept = []
+            for j in active_indices:
+                col = values[:, j]
+                if np.all(col == col[0]):
+                    values[:, j] = 0.0
+                else:
+                    kept.append(j)
+            active_indices = kept
+
+        if len(frame) and codes and active_indices:
+            order = list(range(len(codes)))
+            if self.fe_order == "ascending_groups":
+                order.sort(key=lambda idx: (len(counts[idx]), idx))
+            elif self.fe_order == "descending_groups":
+                order.sort(key=lambda idx: (-len(counts[idx]), idx))
+            ordered_pairs = [(codes[i], counts[i]) for i in order]
+
+            if len(ordered_pairs) == 1:
+                code, count = ordered_pairs[0]
+                for j in active_indices:
                     sums = np.bincount(code, weights=values[:, j], minlength=len(count))
                     values[:, j] -= (sums / count)[code]
                 self.n_iterations = 1
+                self.converged = True
             else:
+                self.converged = False
+                last_max_mean = float("inf")
                 for iteration in range(self.max_iterations):
                     max_sweep_mean = 0.0
-                    for code, count in zip(codes, counts):
-                        for j in range(values.shape[1]):
+                    for code, count in ordered_pairs:
+                        for j in active_indices:
                             sums = np.bincount(code, weights=values[:, j], minlength=len(count))
                             means = sums / count
                             step_max = float(np.max(np.abs(means)))
@@ -118,15 +165,29 @@ class NumpyDemeanTransformer(FETransformer):
                                 max_sweep_mean = step_max
                             values[:, j] -= means[code]
                     self.n_iterations = iteration + 1
+                    last_max_mean = max_sweep_mean
                     if max_sweep_mean <= self.tolerance:
                         # Exact verification pass across all dimensions before stopping.
                         max_mean = 0.0
-                        for code, count in zip(codes, counts):
-                            for j in range(values.shape[1]):
+                        for code, count in ordered_pairs:
+                            for j in active_indices:
                                 sums = np.bincount(code, weights=values[:, j], minlength=len(count))
                                 max_mean = max(max_mean, float(np.max(np.abs(sums / count))))
+                        last_max_mean = max_mean
                         if max_mean <= self.tolerance:
+                            self.converged = True
                             break
+                if not self.converged:
+                    logger.warning(
+                        "NumPy MAP did not converge after %d iterations "
+                        "(max_group_mean=%.2e, tolerance=%.2e)",
+                        self.max_iterations,
+                        last_max_mean,
+                        self.tolerance,
+                    )
+        else:
+            self.n_iterations = 0
+            self.converged = True
 
         for j, variable in enumerate(variables):
             frame[self._resid_name_map[variable]] = values[:, j]

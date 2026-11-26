@@ -34,6 +34,7 @@ class RegressionResults:
     n_obs: Optional[int] = None
     n_compressed: Optional[int] = None
     se_type: Optional[str] = None
+    df_t: Optional[int] = None
     # Version and timestamp for reproducibility
     duckreg_version: str = field(default_factory=lambda: __version__)
     computed_at: str = field(default_factory=_get_timestamp)
@@ -42,7 +43,7 @@ class RegressionResults:
     def std_errors(self) -> Optional[np.ndarray]:
         if self.vcov is None:
             return None
-        return np.sqrt(np.diag(self.vcov))
+        return np.sqrt(np.maximum(np.diag(self.vcov), 0.0))
     
     @property
     def t_stats(self) -> Optional[np.ndarray]:
@@ -50,6 +51,13 @@ class RegressionResults:
         if se is None:
             return None
         return self.coefficients.flatten() / se
+
+    @property
+    def _crit_95(self) -> float:
+        from scipy import stats
+        if self.df_t is not None and self.df_t > 0:
+            return float(stats.t.ppf(0.975, self.df_t))
+        return float(stats.norm.ppf(0.975))
     
     @property
     def p_values(self) -> Optional[np.ndarray]:
@@ -57,17 +65,20 @@ class RegressionResults:
         if t is None:
             return None
         from scipy import stats
-        return 2 * (1 - stats.norm.cdf(np.abs(t)))
+        if self.df_t is not None and self.df_t > 0:
+            return 2 * stats.t.sf(np.abs(t), self.df_t)
+        return 2 * stats.norm.sf(np.abs(t))
     
     def to_dataframe(self) -> pd.DataFrame:
         """Convert to pandas DataFrame"""
         data = {'coefficient': self.coefficients.flatten()}
         if self.std_errors is not None:
+            crit = self._crit_95
             data['std_error'] = self.std_errors
             data['t_stat'] = self.t_stats
             data['p_value'] = self.p_values
-            data['ci_lower'] = self.coefficients.flatten() - 1.96 * self.std_errors
-            data['ci_upper'] = self.coefficients.flatten() + 1.96 * self.std_errors
+            data['ci_lower'] = self.coefficients.flatten() - crit * self.std_errors
+            data['ci_upper'] = self.coefficients.flatten() + crit * self.std_errors
         return pd.DataFrame(data, index=self.coef_names)
     
     def to_tidy_df(self) -> pd.DataFrame:
@@ -84,11 +95,12 @@ class RegressionResults:
             'estimate': self.coefficients.flatten(),
         }
         if self.std_errors is not None:
+            crit = self._crit_95
             data['std_error'] = self.std_errors
             data['t_stat'] = self.t_stats
             data['p_value'] = self.p_values
-            data['ci_lower'] = self.coefficients.flatten() - 1.96 * self.std_errors
-            data['ci_upper'] = self.coefficients.flatten() + 1.96 * self.std_errors
+            data['ci_lower'] = self.coefficients.flatten() - crit * self.std_errors
+            data['ci_upper'] = self.coefficients.flatten() + crit * self.std_errors
         return pd.DataFrame(data)
 
     def tidy(self) -> pd.DataFrame:
@@ -121,10 +133,11 @@ class RegressionResults:
         """Return 95% confidence intervals indexed by variable name."""
         if self.std_errors is None:
             return pd.DataFrame(columns=["ci_lower", "ci_upper"], index=self.coef_names)
+        crit = self._crit_95
         values = np.column_stack(
             [
-                self.coefficients.flatten() - 1.96 * self.std_errors,
-                self.coefficients.flatten() + 1.96 * self.std_errors,
+                self.coefficients.flatten() - crit * self.std_errors,
+                self.coefficients.flatten() + crit * self.std_errors,
             ]
         )
         return pd.DataFrame(values, index=self.coef_names, columns=["ci_lower", "ci_upper"])
@@ -230,15 +243,17 @@ class RegressionResults:
             'n_compressed': self.n_compressed,
         }
         if self.vcov is not None:
+            crit = self._crit_95
             result.update({
                 'vcov': self.vcov.tolist(),
                 'std_errors': self.std_errors.tolist(),
                 't_statistics': self.t_stats.tolist(),
                 'p_values': self.p_values.tolist(),
                 'se_type': self.se_type,
+                'df_t': self.df_t,
                 # Confidence intervals
-                'ci_lower': (self.coefficients.flatten() - 1.96 * self.std_errors).tolist(),
-                'ci_upper': (self.coefficients.flatten() + 1.96 * self.std_errors).tolist(),
+                'ci_lower': (self.coefficients.flatten() - crit * self.std_errors).tolist(),
+                'ci_upper': (self.coefficients.flatten() + crit * self.std_errors).tolist(),
             })
         return result
 
@@ -306,7 +321,11 @@ class FirstStageResults:
             # P-value
             from scipy import stats
             df1 = n_inst
-            df2 = (self.n_obs or 1000) - len(coefs)
+            df2 = (
+                self.results.df_t
+                if self.results.df_t is not None and self.results.df_t > 0
+                else max(1, (self.n_obs or 1000) - len(coefs))
+            )
             f_pvalue = 1 - stats.f.cdf(f_stat, df1, df2)
             
             self._f_stat = float(f_stat)

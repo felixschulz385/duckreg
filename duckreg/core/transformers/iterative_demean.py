@@ -168,6 +168,7 @@ class IterativeDemeanTransformer(FETransformer):
         self.duckdb_memory_limit = duckdb_memory_limit
         self.duckdb_threads = duckdb_threads
         self.n_iterations: Optional[int] = None
+        self.converged: Optional[bool] = None
         self._fe_total_levels: int = 0
         self._fe_level_counts: Dict[str, int] = {}
         self._resid_name_map: Dict[str, str] = {}
@@ -294,6 +295,7 @@ class IterativeDemeanTransformer(FETransformer):
         }
         self._build_fe_code_map()
         self.n_iterations = None
+        self.converged = None
 
         logger.debug(
             "Starting iterative demeaning for table=%s with %d variable(s), %d FE(s), "
@@ -313,6 +315,7 @@ class IterativeDemeanTransformer(FETransformer):
 
         if self.n_obs == 0:
             self.n_iterations = 0
+            self.converged = True
             logger.debug(
                 "No observations remain after filtering; skipping MAP and finalizing empty output"
             )
@@ -334,6 +337,7 @@ class IterativeDemeanTransformer(FETransformer):
 
         if not self.fe_cols:
             self.n_iterations = 0
+            self.converged = True
             logger.debug(
                 "No FE dimensions provided; skipping MAP iterations and finalizing pass-through output"
             )
@@ -353,6 +357,7 @@ class IterativeDemeanTransformer(FETransformer):
 
         if not map_resid_cols:
             self.n_iterations = 0
+            self.converged = True
             logger.debug("All residual columns are constant; skipping MAP iterations")
             self._finalize_result_from_source(self._RESULT_TABLE)
             self._compute_fe_levels()
@@ -809,6 +814,7 @@ class IterativeDemeanTransformer(FETransformer):
 
         self._replace_result_with_select(select_parts)
         self.n_iterations = 1
+        self.converged = True
         logger.debug("Applied exact one-way FE shortcut")
 
     def _run_balanced_cartesian_exact(self, resid_cols: List[str]) -> None:
@@ -836,6 +842,7 @@ class IterativeDemeanTransformer(FETransformer):
 
         self._replace_result_with_select(select_parts)
         self.n_iterations = 1
+        self.converged = True
         logger.debug("Applied exact balanced Cartesian FE shortcut")
 
     def _build_convergence_sql(self, resid_cols: List[str], source_relation: str) -> str:
@@ -1144,6 +1151,7 @@ class IterativeDemeanTransformer(FETransformer):
                 )
                 if max_group_mean < self.tolerance:
                     self.n_iterations = iteration + 1
+                    self.converged = True
                     logger.debug(
                         "MAP converged after %d iteration(s) with exact max_group_mean=%.2e",
                         self.n_iterations,
@@ -1152,6 +1160,7 @@ class IterativeDemeanTransformer(FETransformer):
                     break
             else:
                 self.n_iterations = self.max_iterations
+                self.converged = False
                 logger.warning(
                     "MAP did not converge after %d iterations "
                     "(max_group_mean=%.2e, tolerance=%.2e)",
@@ -1316,6 +1325,7 @@ class IterativeDemeanTransformer(FETransformer):
         ).fetchall()
 
         total_iterations = 0
+        all_converged = True
         self.conn.execute(f"DROP TABLE IF EXISTS {accumulator_sql}")
         temp_tables: List[str] = [accumulator_name]
 
@@ -1370,6 +1380,8 @@ class IterativeDemeanTransformer(FETransformer):
                     where_clause="",
                 )
                 total_iterations += int(local_transformer.n_iterations or 0)
+                if local_transformer.converged is False:
+                    all_converged = False
 
                 if idx == 0:
                     self.conn.execute(
@@ -1396,6 +1408,7 @@ class IterativeDemeanTransformer(FETransformer):
                 f"ALTER TABLE {accumulator_sql} RENAME TO {self.qident(self._RESULT_TABLE)}"
             )
             self.n_iterations = total_iterations
+            self.converged = all_converged
         finally:
             self._drop_tables_if_exist(temp_tables)
         logger.debug(

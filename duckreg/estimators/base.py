@@ -54,7 +54,6 @@ class DuckEstimator(ABC):
         db_name: str,
         table_name: str,
         seed: int,
-        n_bootstraps: int = 0,
         fitter: str = "auto",
         keep_connection_open: bool = False,
         compression: Any = "auto",
@@ -68,7 +67,6 @@ class DuckEstimator(ABC):
         
         self.db_name = db_name
         self.table_name = table_name
-        self.n_bootstraps = n_bootstraps
         self.seed = seed
         self.fitter = fitter
         self.keep_connection_open = keep_connection_open
@@ -102,7 +100,6 @@ class DuckEstimator(ABC):
         
         # State
         self.conn: Optional[duckdb.DuckDBPyConnection] = None
-        self.rng: Optional[np.random.Generator] = None
         self.point_estimate: Optional[np.ndarray] = None
         self.vcov: Optional[np.ndarray] = None
         self._se_type: Optional[str] = None
@@ -113,6 +110,22 @@ class DuckEstimator(ABC):
         self.n_rows_dropped_singletons: int = 0
         
         self._init_connection()
+
+    @property
+    def _weight_col(self) -> str:
+        """Use 'count' unless a model column is named 'count'."""
+        reserved = set(getattr(self, "strata_cols", []) or [])
+        formula = getattr(self, "formula", None) or getattr(self, "_formula", None)
+        if formula is not None:
+            reserved.update(formula.get_covariate_sql_names())
+            reserved.update(formula.get_outcome_sql_names())
+            reserved.update(formula.get_fe_sql_names())
+            reserved.update(v.sql_name for v in formula.endogenous)
+            reserved.update(v.sql_name for v in formula.instruments)
+        eff_cluster = getattr(self, "_effective_cluster_col", None)
+        if eff_cluster:
+            reserved.add(eff_cluster)
+        return "__duckreg_count__" if "count" in reserved else "count"
 
     @property
     def compression_disabled(self) -> bool:
@@ -163,10 +176,9 @@ class DuckEstimator(ABC):
                     pass
 
     def _init_connection(self):
-        """Initialize DuckDB connection and RNG"""
+        """Initialize DuckDB connection."""
         self.conn = duckdb.connect(self.db_name)
         self._apply_duckdb_config(self.duckdb_kwargs)
-        self.rng = np.random.default_rng(self.seed)
 
     def _apply_duckdb_config(self, config: Optional[Dict[str, Any]]):
         """Apply DuckDB configuration settings"""
@@ -218,12 +230,17 @@ class DuckEstimator(ABC):
             try:
                 self.compress_data()
             except MemoryError:
-                if not getattr(self, "_fitter_was_auto", False) or self.resolved_fitter != "numpy":
+                if self.demean_backend == "auto" and self.resolved_demean_backend == "numpy":
+                    self.demean_backend = self.resolved_demean_backend = "duckdb"
+                    self.metadata["numpy_demean_memory_fallback"] = True
+                    self.compress_data()
+                elif getattr(self, "_fitter_was_auto", False) and self.resolved_fitter == "numpy":
+                    self._release_numpy_state()
+                    self.fitter = self.resolved_fitter = "duckdb"
+                    self.metadata["numpy_memory_fallback"] = True
+                    self.compress_data()
+                else:
                     raise
-                self._release_numpy_state()
-                self.fitter = self.resolved_fitter = "duckdb"
-                self.metadata["numpy_memory_fallback"] = True
-                self.compress_data()
             self._raise_if_no_observations()
             self._resolve_fitter_if_needed()
             try:
@@ -234,6 +251,7 @@ class DuckEstimator(ABC):
                 self._release_numpy_state()
                 self.fitter = self.resolved_fitter = "duckdb"
                 self.metadata["numpy_memory_fallback"] = True
+                self._prepare_duckdb_fallback()
                 self.point_estimate = self.estimate()
             self._compute_standard_errors(se_method)
             transformer = getattr(self, "_transformer", None) or getattr(self, "_demean_transformer", None)
@@ -333,15 +351,37 @@ class DuckEstimator(ABC):
         if self.compression != "auto":
             self.resolved_compression = self.compression
             return
+        if not getattr(self, "_supports_compression", True):
+            self.compression = self.resolved_compression = -1
+            self.round_strata = None
+            return
         formula = getattr(self, "formula", None) or getattr(self, "_formula", None)
-        keys = []
-        if formula is not None:
-            keys.extend(
-                v.sql_name for v in formula.covariates if not v.is_intercept()
-            )
+        result_table = getattr(self, "_result_table", None)
+        transformer = getattr(self, "_transformer", None)
         cluster = getattr(self, "_effective_cluster_col", None)
-        if cluster:
-            keys.append(cluster)
+
+        if result_table is not None and transformer is not None and formula is not None:
+            # Sample the post-demeaning table so discrete raw covariates that
+            # become continuous after FE absorption do not trigger a futile GROUP BY.
+            rhs_sql = [
+                v.sql_name for v in formula.covariates if not v.is_intercept()
+            ] + [i.sql_name for i in formula.interactions]
+            keys = [transformer.residual_column_name(c) for c in rhs_sql]
+            if cluster:
+                keys.append(getattr(transformer, "cluster_col", cluster))
+            sample_source = result_table
+            where = ""
+        else:
+            keys = []
+            if formula is not None:
+                keys.extend(
+                    v.sql_name for v in formula.covariates if not v.is_intercept()
+                )
+            if cluster:
+                keys.append(cluster)
+            sample_source = self.table_name
+            where = self._build_where_clause(getattr(self, "subset", None))
+
         # Intercept-only specifications have a single exact stratum.
         if not keys:
             resolved = None
@@ -353,10 +393,9 @@ class DuckEstimator(ABC):
                 f"{quote_identifier(key)} AS {alias}" for key, alias in zip(keys, aliases)
             )
             distinct = ", ".join(aliases)
-            where = self._build_where_clause(getattr(self, "subset", None))
             query = f"""
                 WITH sampled AS (
-                    SELECT {projection} FROM {self.table_name}
+                    SELECT {projection} FROM {sample_source}
                     {where}
                     USING SAMPLE reservoir(100000 ROWS) REPEATABLE ({int(self.seed)})
                 )
@@ -395,6 +434,10 @@ class DuckEstimator(ABC):
     def _release_numpy_state(self):
         for name in ("_numpy_X", "_numpy_y", "_numpy_weights", "_numpy_cluster_ids", "_numpy_sum_y_sq"):
             setattr(self, name, None)
+
+    def _prepare_duckdb_fallback(self):
+        """Hook called if estimate() falls back from NumPy to DuckDB on MemoryError."""
+        pass
 
     # -------------------------------------------------------------------------
     # Abstract methods - must be implemented by subclasses
@@ -491,7 +534,14 @@ class DuckEstimator(ABC):
             where = f"WHERE ({user_subset})" if user_subset else ""
 
         eff_cluster = getattr(self, "_effective_cluster_col", None)
-        if eff_cluster:
+        merged_names = (
+            {mfe.sql_name for mfe in formula.merged_fes}
+            | {mfe.name for mfe in formula.merged_fes}
+            if formula is not None
+            else set()
+        )
+        # Merged FE components are already null-checked via get_source_columns_for_null_check().
+        if eff_cluster and eff_cluster not in merged_names:
             cluster_check = f"{quote_identifier(eff_cluster)} IS NOT NULL"
             where = f"{where} AND {cluster_check}" if where else f"WHERE {cluster_check}"
         return where
@@ -502,7 +552,7 @@ class DuckEstimator(ABC):
         fe_cols: List[str],
         cluster_col: Optional[str] = None,
     ) -> tuple:
-        """Detect FE dimensions fully nested in another FE or in the cluster column."""
+        """Detect redundant FE dimensions (coarser parent spanned by a finer FE, or FE nested in cluster)."""
         from ..utils.formula_parser import quote_identifier
 
         if not fe_cols or self.conn is None:
@@ -512,30 +562,34 @@ class DuckEstimator(ABC):
         n_fe_fully_nested = 0
         already_nested = set()
 
-        # (A) FE-to-FE nesting: B nested in A when every B-level maps to one A-level.
+        # (A) FE-to-FE nesting: if every fe_b maps to one fe_a, the coarser
+        # parent fe_a (index j) is spanned by fe_b and is the redundant FE.
         if len(fe_cols) >= 2:
             for i, fe_b in enumerate(fe_cols):
+                if i in already_nested:
+                    continue
                 fe_b_sql = quote_identifier(fe_b)
                 for j, fe_a in enumerate(fe_cols):
-                    if i == j:
+                    if i == j or j in already_nested:
                         continue
                     fe_a_sql = quote_identifier(fe_a)
                     row = self.conn.execute(f"""
                         SELECT MAX(cnt) AS max_a_per_b,
-                               COUNT(DISTINCT {fe_b_sql}) AS n_levels_b
+                               COUNT(DISTINCT a_val) AS n_levels_a
                         FROM (
-                            SELECT {fe_b_sql}, COUNT(DISTINCT {fe_a_sql}) AS cnt
+                            SELECT {fe_b_sql},
+                                   COUNT(DISTINCT {fe_a_sql}) AS cnt,
+                                   MIN({fe_a_sql}) AS a_val
                             FROM {table_name}
                             GROUP BY {fe_b_sql}
                         ) t
                     """).fetchone()
                     if row is not None and row[0] == 1:
-                        already_nested.add(i)
+                        already_nested.add(j)
                         n_fe_fully_nested += 1
                         k_fe_nested += int(row[1]) if row[1] is not None else 0
-                        break
 
-        # (B) FE-to-cluster nesting: B nested in the CRV cluster column.
+        # (B) FE-to-cluster nesting: fe_b nested in the CRV cluster column.
         if cluster_col:
             cluster_sql = quote_identifier(cluster_col)
             for i, fe_b in enumerate(fe_cols):
@@ -552,6 +606,7 @@ class DuckEstimator(ABC):
                     ) t
                 """).fetchone()
                 if row is not None and row[0] == 1:
+                    already_nested.add(i)
                     n_fe_fully_nested += 1
                     k_fe_nested += int(row[1]) if row[1] is not None else 0
 

@@ -330,41 +330,6 @@ def parse_vcov_specification(
     return vcov_type, vcov_type_detail, is_clustered, clustervar
 
 
-def parse_cluster_vars(
-    vcov: str | Dict[str, str]
-) -> Optional[List[str]]:
-    """
-    Extract cluster variable names from vcov specification.
-    
-    Convenience function to get cluster variables without full parsing.
-    Returns None if vcov type is not clustering-based.
-    
-    Parameters
-    ----------
-    vcov : Union[str, Dict[str, str]]
-        The vcov argument
-    
-    Returns
-    -------
-    Optional[List[str]]
-        List of cluster variable names if clustering is used, else None
-    
-    Examples
-    --------
-    >>> parse_cluster_vars({"CRV1": "state"})
-    ['state']
-    >>> parse_cluster_vars({"CRV1": "state+firm"})
-    ['state', 'firm']
-    >>> parse_cluster_vars("HC1")
-    None
-    """
-    try:
-        _, _, is_clustered, clustervar = parse_vcov_specification(vcov)
-        return clustervar if is_clustered else None
-    except (ValueError, TypeError, VcovTypeNotSupportedError):
-        return None
-
-
 # ============================================================================
 # Bread Matrix Computation (pyfixest-style)
 # ============================================================================
@@ -533,37 +498,6 @@ def sandwich_from_meat(
 # IID (Homoskedastic) Variance
 # ============================================================================
 
-def vcov_iid(
-    bread: np.ndarray,
-    u_hat: np.ndarray,
-    N: int
-) -> np.ndarray:
-    """
-    Compute IID variance-covariance matrix (before SSC scaling).
-    
-    Matches pyfixest's _vcov_iid method.
-    
-    vcov = bread * sigma^2
-    where sigma^2 = sum(u_hat^2) / (N - 1)
-    
-    Parameters
-    ----------
-    bread : np.ndarray
-        (X'X)^{-1}, shape (k, k)
-    u_hat : np.ndarray
-        Residuals (n,) - should be unweighted residuals
-    N : int
-        Number of observations (sum of frequency weights if using fweights)
-        
-    Returns
-    -------
-    np.ndarray
-        Unscaled vcov matrix (k, k) - multiply by SSC for final result
-    """
-    sigma2 = np.sum(u_hat.flatten() ** 2) / max(1, N - 1)
-    return bread * sigma2
-
-
 def compute_iid_vcov(
     bread: np.ndarray,
     rss: float,
@@ -633,78 +567,6 @@ def compute_iid_vcov(
 # ============================================================================
 # Heteroskedastic-Robust Variance
 # ============================================================================
-
-def vcov_hetero(
-    bread: np.ndarray,
-    scores: np.ndarray,
-    vcov_type_detail: str = "HC1",
-    hessian: Optional[np.ndarray] = None,
-    weights: Optional[np.ndarray] = None,
-    weights_type: Optional[WeightType] = None,
-    is_iv: bool = False,
-    tXZ: Optional[np.ndarray] = None,
-    tZZinv: Optional[np.ndarray] = None,
-    tZX: Optional[np.ndarray] = None
-) -> np.ndarray:
-    """
-    Compute heteroskedasticity-robust variance (before SSC scaling).
-    
-    Matches pyfixest's _vcov_hetero method exactly.
-    
-    Parameters
-    ----------
-    bread : np.ndarray
-        (X'X)^{-1}, shape (k, k)
-    scores : np.ndarray
-        Score matrix X * u_hat, shape (n, k)
-        For weighted regression, these should already be the weighted scores
-    vcov_type_detail : str
-        "hetero", "HC1", "HC2", or "HC3"
-    hessian : np.ndarray, optional
-        X'X matrix, required for HC2/HC3 leverage computation
-    weights : np.ndarray, optional
-        Weights array (n,), required for fweights adjustment in HC2/HC3
-    weights_type : str, optional
-        "aweights" or "fweights"
-    is_iv : bool
-        Whether this is an IV regression
-    tXZ, tZZinv, tZX : np.ndarray, optional
-        IV matrices for sandwich computation
-        
-    Returns
-    -------
-    np.ndarray
-        Unscaled vcov matrix (k, k) - multiply by SSC for final result
-    """
-    if vcov_type_detail in ["hetero", "HC1"]:
-        transformed_scores = scores
-    elif vcov_type_detail in ["HC2", "HC3"]:
-        if hessian is None:
-            raise ValueError("hessian (X'X) required for HC2/HC3 leverage computation")
-        
-        logger.warning(
-            f"{vcov_type_detail} requires leverage values. "
-            f"Use compute_hetero_vcov with leverages parameter."
-        )
-        transformed_scores = scores
-    else:
-        transformed_scores = scores
-    
-    # For fweights, need to divide by sqrt(weights)
-    if weights_type == "fweights" and weights is not None:
-        transformed_scores = transformed_scores / np.sqrt(weights.reshape(-1, 1))
-    
-    Omega = transformed_scores.T @ transformed_scores
-    
-    if is_iv:
-        meat = tXZ @ tZZinv @ Omega @ tZZinv @ tZX
-    else:
-        meat = Omega
-    
-    vcov = bread @ meat @ bread
-    
-    return vcov
-
 
 def compute_hetero_vcov(
     bread: np.ndarray,
@@ -874,52 +736,6 @@ def compute_hetero_vcov(
 # Cluster-Robust Variance
 # ============================================================================
 
-def vcov_crv1(
-    bread: np.ndarray,
-    scores: np.ndarray,
-    cluster_col: np.ndarray,
-    clustid: Optional[np.ndarray] = None,
-    is_iv: bool = False,
-    tXZ: Optional[np.ndarray] = None,
-    tZZinv: Optional[np.ndarray] = None,
-    tZX: Optional[np.ndarray] = None
-) -> np.ndarray:
-    """
-    Compute CRV1 cluster-robust variance (before SSC scaling).
-    
-    Matches pyfixest's _vcov_crv1 method.
-    
-    Parameters
-    ----------
-    bread : np.ndarray
-        (X'X)^{-1}, shape (k, k)
-    scores : np.ndarray
-        Score matrix X * u_hat, shape (n, k)
-    cluster_col : np.ndarray
-        Cluster assignments (n,) - integer coded
-    clustid : np.ndarray, optional
-        Unique cluster IDs. If None, computed from cluster_col
-    is_iv : bool
-        Whether this is an IV regression
-    tXZ, tZZinv, tZX : np.ndarray, optional
-        IV matrices for sandwich computation
-        
-    Returns
-    -------
-    np.ndarray
-        Unscaled vcov matrix (k, k) - multiply by SSC for final result
-    """
-    cluster_scores, _ = compute_cluster_scores(scores, cluster_col)
-    meat = cluster_scores.T @ cluster_scores
-    
-    if is_iv:
-        meat = tXZ @ tZZinv @ meat @ tZZinv @ tZX
-    
-    vcov = bread @ meat @ bread
-    
-    return vcov
-
-
 def compute_cluster_vcov(
     bread: np.ndarray,
     cluster_scores: np.ndarray,
@@ -990,104 +806,6 @@ def compute_cluster_vcov(
     return vcov, vcov_meta
 
 
-def compute_twoway_cluster_vcov(
-    bread: np.ndarray,
-    scores: np.ndarray,
-    cluster_df: np.ndarray,
-    ssc_config: SSCConfig = None,
-    N: int = 0,
-    k: Optional[int] = None,
-    k_fe: int = 0,
-    n_fe: int = 0,
-    k_fe_nested: int = 0,
-    n_fe_fully_nested: int = 0,
-) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """
-    Compute two-way cluster-robust variance.
-    
-    Matches pyfixest's vcov() method for two-way clustering.
-    Uses Cameron-Gelbach-Miller formula: V = V_1 + V_2 - V_12
-    
-    Parameters
-    ----------
-    bread : np.ndarray
-        (X'X)^{-1}, shape (k, k)
-    scores : np.ndarray
-        Score matrix X * u_hat, shape (n, k)
-    cluster_df : np.ndarray
-        Cluster assignments, shape (n, 3) for two-way
-        Columns: [cluster1, cluster2, cluster1_x_cluster2]
-    ssc_config : SSCConfig
-        SSC configuration (required; use SSCConfig.default() for defaults)
-    N : int
-        Number of observations
-    k : int, optional
-        Number of parameters
-    k_fe, n_fe, k_fe_nested, n_fe_fully_nested : int
-        Fixed effects parameters
-        
-    Returns
-    -------
-    Tuple[np.ndarray, Dict[str, Any]]
-        (vcov matrix, metadata dict)
-    """
-    if k is None:
-        k = bread.shape[0]
-
-    if ssc_config is None:
-        ssc_config = SSCConfig.default()
-
-    vcov_sign_list = [1, 1, -1]
-    dft_full = np.zeros(cluster_df.shape[1])
-    G_list = []
-    
-    vcov = np.zeros((k, k))
-    ssc_list = []
-    
-    for x in range(cluster_df.shape[1]):
-        cluster_col = cluster_df[:, x]
-        clustid = np.unique(cluster_col)
-        G = len(clustid)
-        G_list.append(G)
-        
-        context = VcovContext(
-            N=N,
-            k=k,
-            k_fe=k_fe,
-            n_fe=n_fe,
-            k_fe_nested=k_fe_nested,
-            n_fe_fully_nested=n_fe_fully_nested,
-        )
-        ssc, dfk, dft = compute_ssc(
-            ssc_config=ssc_config,
-            context=context,
-            G=G,
-            vcov_type="CRV",
-            vcov_sign=vcov_sign_list[x]
-        )
-        
-        ssc_list.append(ssc)
-        dft_full[x] = dft
-        
-        # Compute CRV1 for this clustering dimension
-        vcov_x = vcov_crv1(bread, scores, cluster_col, clustid)
-        vcov += ssc * vcov_x
-    
-    # Symmetrize
-    vcov = 0.5 * (vcov + vcov.T)
-    
-    vcov_meta = {
-        'ssc': ssc_list,
-        'dfk': dfk,
-        'dft': np.min(dft_full),
-        'vcov_type': 'cluster',
-        'vcov_type_detail': 'CRV1-twoway',
-        'n_clusters': G_list
-    }
-    
-    return vcov, vcov_meta
-
-
 # ============================================================================
 # Helper: Aggregate scores by cluster
 # ============================================================================
@@ -1142,7 +860,6 @@ __all__ = [
     
     # Parsing functions
     'parse_vcov_specification',
-    'parse_cluster_vars',
     
     # Core computation functions
     'compute_ssc',
@@ -1150,14 +867,8 @@ __all__ = [
     'compute_iid_vcov',
     'compute_hetero_vcov',
     'compute_cluster_vcov',
-    'compute_twoway_cluster_vcov',
     
     # Helper functions
     'sandwich_from_meat',
     'compute_cluster_scores',
-    
-    # Legacy functions (pyfixest-style, less commonly used)
-    'vcov_iid',
-    'vcov_hetero',
-    'vcov_crv1',
 ]

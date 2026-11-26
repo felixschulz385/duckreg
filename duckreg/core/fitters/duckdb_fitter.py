@@ -40,31 +40,6 @@ class DuckDBFitter(BaseFitter):
         self._last_result: Optional[FitterResult] = None
 
     # ------------------------------------------------------------------
-    # Abstract hook implementations
-    # ------------------------------------------------------------------
-
-    def _fetch_suffstats(self, **kwargs) -> SuffStats:
-        """Compute SuffStats via DuckDB SQL."""
-        table_name = kwargs['table_name']
-        x_cols = kwargs['x_cols']
-        y_col = kwargs['y_col']
-        weight_col = kwargs.get('weight_col', 'count')
-        add_intercept = kwargs.get('add_intercept', True)
-        sum_y_sq_col = f"{y_col}_sq"
-        return compute_sufficient_stats_sql(
-            conn=self.conn, table_name=table_name, x_cols=x_cols,
-            y_col=y_col, weight_col=weight_col, add_intercept=add_intercept,
-            alpha=self.alpha, sum_y_sq_col=sum_y_sq_col,
-        )
-
-    def _fetch_residual_aggregates(
-        self, theta, XtX_inv, vcov_spec, n_obs, n_features,
-        existing_result, **kwargs,
-    ) -> Dict[str, Any]:
-        """Delegated to fit_vcov internals."""
-        return {}
-
-    # ------------------------------------------------------------------
     # fit
     # ------------------------------------------------------------------
 
@@ -174,7 +149,9 @@ class DuckDBFitter(BaseFitter):
                 weight_col=weight_col, add_intercept=add_intercept,
             )
             tXZ = iv_stats['tXZ']
-            tZZ = iv_stats['tZZ'] + self.alpha * np.eye(iv_stats['tZZ'].shape[0])
+            tZZ = iv_stats['tZZ']
+            if self.alpha:
+                tZZ = tZZ + self.alpha * np.eye(tZZ.shape[0])
             tZZinv = safe_inv(tZZ, use_pinv=True)
             tZX = tXZ.T
             aggregates.update({'tXZ': tXZ, 'tZZinv': tZZinv, 'tZX': tZX})

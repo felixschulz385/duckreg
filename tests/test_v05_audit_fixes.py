@@ -485,3 +485,297 @@ def test_direct_duckdb_estimator_closes_connection_and_respects_autofetch_cap(tm
         assert not reg_model._data_fetched
     finally:
         reg_model.close()
+
+
+# ============================================================================
+# Pass-3 audit regression tests (findings 1-18)
+# ============================================================================
+
+
+def test_nested_fe_dof_subtracts_coarser_parent_and_handles_one_to_one():
+    """Finding 1: nested FE DOF equals finer FE levels, not coarser parent."""
+    rng = np.random.default_rng(101)
+    n_states, firms_per_state, obs_per_firm = 5, 10, 4
+    n = n_states * firms_per_state * obs_per_firm
+    state = np.repeat(np.arange(n_states), firms_per_state * obs_per_firm)
+    firm = np.repeat(np.arange(n_states * firms_per_state), obs_per_firm)
+    x = rng.standard_normal(n)
+    y = 2.0 * x + rng.standard_normal(n_states * firms_per_state)[firm] + rng.normal(0.0, 0.5, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "state": state, "firm": firm, "firm_copy": firm})
+
+    m_nested = duckreg("y ~ x | state + firm", data=df, se_method="HC1")
+    m_fine_only = duckreg("y ~ x | firm", data=df, se_method="HC1")
+    assert m_nested.vcov_meta["dfk"] == 1 + n_states * firms_per_state
+    np.testing.assert_allclose(m_nested.se().to_numpy(), m_fine_only.se().to_numpy(), rtol=1e-7)
+
+    # 1-to-1 duplicate FE must subtract only one copy, not both
+    m_dup = duckreg("y ~ x | firm + firm_copy", data=df, se_method="HC1")
+    assert m_dup.vcov_meta["dfk"] == 1 + n_states * firms_per_state
+    np.testing.assert_allclose(m_dup.se().to_numpy(), m_fine_only.se().to_numpy(), rtol=1e-7)
+
+
+def test_duckdb_2sls_discrete_instrument_se_matches_numpy():
+    """Finding 2: DuckDB 2SLS without FE must preserve within-stratum residual variance."""
+    rng = np.random.default_rng(103)
+    n = 2000
+    z = rng.integers(0, 2, size=n).astype(float)
+    u = rng.normal(0.0, 1.0, size=n)
+    d = (0.4 * z + 0.5 * u + rng.normal(0.0, 0.5, size=n) > 0.2).astype(float)
+    y = 1.0 + 2.5 * d + u
+    df = pd.DataFrame({"y": y, "d": d, "z": z})
+
+    for se in ("iid", "HC1"):
+        m_np = duckreg("y ~ 1 | 0 | (d ~ z)", data=df, se_method=se, fitter="numpy")
+        m_db = duckreg("y ~ 1 | 0 | (d ~ z)", data=df, se_method=se, fitter="duckdb")
+        assert np.all(m_db.se().to_numpy() > 0.05)
+        np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-6)
+        np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-6)
+
+
+def test_numeric_merged_fe_rejects_negative_second_component_and_quotes_reserved():
+    """Finding 3: negative b cannot collide via a*1e9+b, and reserved names work."""
+    conn = duckdb.connect(":memory:")
+    try:
+        df_neg = pd.DataFrame({"a": [1, 0, 1, 0], "b": [-1, 999_999_999, -1, 999_999_999]})
+        conn.register("neg_t", df_neg)
+        f_neg = FormulaParser().parse("y ~ x | a^b")
+        resolved_neg = FormulaParser.resolve_numeric_merge(f_neg, conn, "neg_t")
+        assert not resolved_neg.merged_fes[0].use_numeric_merge
+
+        df_kw = pd.DataFrame({"group": [1, 1, 2, 2], "year": [2020, 2021, 2020, 2021]})
+        conn.register("kw_t", df_kw)
+        f_kw = FormulaParser().parse("y ~ x | group^year")
+        resolved_kw = FormulaParser.resolve_numeric_merge(f_kw, conn, "kw_t")
+        assert resolved_kw.merged_fes[0].use_numeric_merge
+    finally:
+        conn.close()
+
+
+def test_auto_compression_samples_post_demeaning_for_fe():
+    """Finding 4: discrete raw treatment becomes continuous after unbalanced TWFE demeaning."""
+    rng = np.random.default_rng(107)
+    n_u, n_t = 80, 30
+    n = n_u * n_t
+    unit = np.repeat(np.arange(n_u), n_t)
+    year = np.tile(np.arange(n_t), n_u)
+    keep = rng.random(n) > 0.25  # unbalanced panel -> distinct demeaned values
+    unit, year = unit[keep], year[keep]
+    n_kept = len(unit)
+    treated = rng.integers(0, 2, size=n_kept).astype(float)
+    y = 1.5 * treated + rng.standard_normal(n_u)[unit] + rng.standard_normal(n_t)[year] + rng.normal(0, 0.3, n_kept)
+    df = pd.DataFrame({"y": y, "treated": treated, "unit": unit, "year": year})
+
+    m = duckreg("y ~ treated | unit + year", data=df, se_method="HC1", compression="auto")
+    assert m.resolved_compression == -1
+    assert m.metadata["compression_sample_ratio"] > 0.75
+
+
+def test_2sls_memory_error_fallback_recovers_on_duckdb(monkeypatch):
+    """Finding 5: MemoryError in Duck2SLS.estimate() and compress_data() falls back cleanly."""
+    from duckreg.estimators.Duck2SLS import Duck2SLS
+
+    rng = np.random.default_rng(109)
+    n = 300
+    unit = np.repeat(np.arange(30), 10)
+    x = rng.standard_normal(n)
+    z = rng.standard_normal(n)
+    endog = 0.8 * z + 0.2 * x + rng.normal(0, 0.3, n)
+    y = 1.0 + 2.0 * endog + 0.5 * x + rng.standard_normal(30)[unit] + rng.normal(0, 0.3, n)
+    df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog, "unit": unit})
+
+    for formula in ("y ~ x | 0 | (endog ~ z)", "y ~ x | unit | (endog ~ z)"):
+        expected = duckreg(formula, data=df, se_method="HC1", fitter="duckdb")
+
+        def boom_estimate(self):
+            raise MemoryError
+
+        monkeypatch.setattr(Duck2SLS, "_estimate_numpy", boom_estimate)
+        actual = duckreg(formula, data=df, se_method="HC1", fitter="auto")
+        assert actual.resolved_fitter == "duckdb"
+        assert actual.metadata.get("numpy_memory_fallback") is True
+        np.testing.assert_allclose(actual.coef().to_numpy(), expected.coef().to_numpy(), rtol=1e-6)
+        np.testing.assert_allclose(actual.se().to_numpy(), expected.se().to_numpy(), rtol=1e-5)
+
+
+def test_formula_parser_rejects_unknown_funcs_3way_interactions_and_lags():
+    """Findings 6 & 15: reject unknown functions, 3-way interactions, lags; allow I(x*2) and log/log."""
+    parser = FormulaParser()
+    with pytest.raises(ValueError, match="Unsupported transform function"):
+        parser.parse("y ~ abs(x)")
+    with pytest.raises(ValueError, match="Unsupported transform function"):
+        parser.parse("y ~ log10(x)")
+    with pytest.raises(ValueError, match="2-way interactions"):
+        parser.parse("y ~ x1 * x2 * x3")
+    with pytest.raises(NotImplementedError, match="Lag/lead"):
+        parser.parse("y ~ L.x")
+
+    rng = np.random.default_rng(113)
+    n = 200
+    x1 = rng.uniform(1.0, 5.0, n)
+    x2 = rng.uniform(1.0, 5.0, n)
+    y = 1.0 + 2.0 * (x1 * 2.0) + 3.0 * (np.log(x1) / np.log(x2 + 1.0)) + rng.normal(0, 0.05, n)
+    df = pd.DataFrame({"y": y, "x1": x1, "x2": x2})
+    m = duckreg("y ~ I(x1 * 2) + (log(x1) / log(x2 + 1))", data=df, se_method="HC1")
+    assert abs(m.coef().iloc[1] - 2.0) < 0.05
+    assert abs(m.coef().iloc[2] - 3.0) < 0.05
+
+
+def test_multi_outcome_raises_not_implemented():
+    """Finding 7: multi-outcome formulas raise explicitly instead of corrupting output."""
+    df = pd.DataFrame({"y1": [1.0, 2.0, 3.0, 4.0], "y2": [2.0, 3.0, 4.0, 5.0], "x": [1.0, 2.0, 1.5, 2.5]})
+    with pytest.raises(NotImplementedError, match="Multiple outcome"):
+        duckreg("y1 + y2 ~ x", data=df, se_method="HC1")
+
+
+def test_count_column_and_cluster_on_regressor():
+    """Finding 8: regressor named 'count' and clustering on a covariate work cleanly."""
+    rng = np.random.default_rng(127)
+    n = 300
+    fe = np.repeat(np.arange(15), 20)
+    cnt = rng.integers(1, 10, size=n).astype(float)
+    x1 = rng.standard_normal(n)
+    y = 1.0 + 2.0 * cnt + 0.5 * x1 + rng.standard_normal(15)[fe] + rng.normal(0, 0.3, n)
+    df = pd.DataFrame({"y": y, "count": cnt, "x1": x1, "fe": fe})
+    df_renamed = df.rename(columns={"count": "cnt_renamed"})
+
+    for formula_c, formula_r in [("y ~ count + x1", "y ~ cnt_renamed + x1"),
+                                 ("y ~ count + x1 | fe", "y ~ cnt_renamed + x1 | fe")]:
+        for fitter in ("numpy", "duckdb"):
+            mc = duckreg(formula_c, data=df, se_method="HC1", fitter=fitter)
+            mr = duckreg(formula_r, data=df_renamed, se_method="HC1", fitter=fitter)
+            assert mc.n_obs == n
+            np.testing.assert_allclose(mc.coef().to_numpy(), mr.coef().to_numpy(), rtol=1e-6)
+            np.testing.assert_allclose(mc.se().to_numpy(), mr.se().to_numpy(), rtol=1e-6)
+
+    # Clustering on a covariate (both pooled and FE)
+    for formula in ("y ~ x1 + count", "y ~ x1 + count | fe"):
+        m_np = duckreg(formula, data=df, se_method={"CRV1": "count"}, fitter="numpy")
+        m_db = duckreg(formula, data=df, se_method={"CRV1": "count"}, fitter="duckdb")
+        np.testing.assert_allclose(m_np.coef().to_numpy(), m_db.coef().to_numpy(), rtol=1e-6)
+        np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-5)
+
+
+def test_mediation_cluster_on_covariate_forwards_fe_args_and_unified_api():
+    """Findings 9, 14 & 18: mediation clusters on covariate, forwards max_iterations/tolerance, unified API."""
+    rng = np.random.default_rng(131)
+    n = 300
+    fe = np.repeat(np.arange(15), 20)
+    c = np.repeat(np.arange(10), 30).astype(float)
+    x = rng.standard_normal(n)
+    m1 = 0.7 * x + 0.2 * c + rng.normal(0, 0.3, n)
+    m2 = -0.4 * x + 0.1 * c + rng.normal(0, 0.3, n)
+    y = 1.0 + 0.5 * x + 1.2 * m1 - 0.8 * m2 + 0.3 * c + rng.normal(0, 0.3, n)
+    df = pd.DataFrame({"y": y, "x": x, "c": c, "m1": m1, "m2": m2, "fe": fe})
+
+    for formula in ("y ~ x + c + via(m1, m2)", "y ~ x + c + via(m1, m2) | fe"):
+        med = duckreg(
+            formula, data=df, se_method={"CRV1": "c"},
+            max_iterations=250, tolerance=1e-7,
+        )
+        assert med.max_iterations == 250
+        assert med.tolerance == 1e-7
+        assert isinstance(med.summary(), str)
+        d = med.as_dict()
+        assert "equations" in d and "effects" in d
+        assert isinstance(med.tidy(), pd.DataFrame)
+        assert med._eq_raw["m1"][1].XtX_inv is med._eq_raw["m2"][1].XtX_inv
+
+
+def test_student_t_pvalues_and_confint_use_dft():
+    """Finding 10: p-values and 95% CIs use t(df_t), not hardcoded Normal 1.96."""
+    from scipy import stats
+
+    rng = np.random.default_rng(137)
+    G = 8
+    n = G * 20
+    cl = np.repeat(np.arange(G), 20)
+    x = rng.standard_normal(n)
+    y = 1.0 + 0.3 * x + rng.standard_normal(G)[cl] * 0.5 + rng.normal(0, 0.5, n)
+    df = pd.DataFrame({"y": y, "x": x, "cl": cl})
+
+    m = duckreg("y ~ x", data=df, se_method={"CRV1": "cl"})
+    assert m.results.df_t == G - 1
+    expected_p = 2 * stats.t.sf(np.abs(m.tstat().to_numpy()), G - 1)
+    expected_crit = stats.t.ppf(0.975, G - 1)
+    np.testing.assert_allclose(m.pvalue().to_numpy(), expected_p, rtol=1e-12)
+    ci = m.confint()
+    np.testing.assert_allclose(
+        ci["ci_upper"].to_numpy() - m.coef().to_numpy(),
+        expected_crit * m.se().to_numpy(),
+        rtol=1e-12,
+    )
+
+
+def test_small_scale_regressor_not_shrunk_by_default_alpha():
+    """Finding 11: small-scale regressors (1e-6) must not be biased by 1e-8 ridge penalty."""
+    rng = np.random.default_rng(139)
+    n = 1000
+    x = rng.normal(0.0, 1e-6, size=n)
+    y = 2.0 + 3.0e6 * x + rng.normal(0.0, 1e-4, size=n)
+    df = pd.DataFrame({"y": y, "x": x})
+
+    for fitter in ("numpy", "duckdb"):
+        m = duckreg("y ~ x", data=df, se_method="HC1", fitter=fitter)
+        np.testing.assert_allclose(m.coef()["x"], 3.0e6, rtol=1e-2)
+
+
+def test_2sls_no_none_column_and_merged_fe_cluster_and_xtx_reuse():
+    """Findings 12 & 17: no stray 'None' column, merged-FE clustering works, XtX reused."""
+    from unittest.mock import patch
+
+    rng = np.random.default_rng(149)
+    n_a, n_b, rep = 6, 4, 10
+    n = n_a * n_b * rep
+    a = np.repeat(np.arange(n_a), n_b * rep)
+    b = np.tile(np.repeat(np.arange(n_b), rep), n_a)
+    x = rng.standard_normal(n)
+    z = rng.standard_normal(n)
+    endog = 0.8 * z + 0.2 * x + rng.normal(0, 0.3, n)
+    y = 1.5 * endog + 0.5 * x + rng.normal(0, 0.3, n)
+    df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog, "a": a, "b": b})
+
+    # Merged FE clustering in 2SLS must not fail in raw-table WHERE clause
+    m_crv = duckreg("y ~ x | a^b | (endog ~ z)", data=df, se_method={"CRV1": "a^b"}, fitter="duckdb")
+    assert m_crv.vcov is not None
+
+    # No stray 'None' column when unclustered, and fit_vcov reuses cached XtX
+    from duckreg.estimators import Duck2SLS
+    m = Duck2SLS(
+        db_name=":memory:", table_name="_t",
+        formula=FormulaParser().parse("y ~ x | a | (endog ~ z)"),
+        fitter="duckdb", keep_connection_open=True,
+    )
+    m.conn.register("_t", df)
+    try:
+        m.prepare_data()
+        cols = m._get_table_columns(m._STAGING_TABLE)
+        assert "None" not in cols and "none" not in {c.lower() for c in cols}
+        m.compress_data()
+        m.point_estimate = m.estimate()
+        with patch("duckreg.core.fitters.duckdb_fitter.compute_sufficient_stats_sql") as spy:
+            m.fit_vcov("HC1")
+        spy.assert_not_called()
+    finally:
+        m.close()
+
+
+def test_numpy_demean_float_validation_and_converged_flag():
+    """Finding 13: NumpyDemeanTransformer validates FLOAT tolerance and reports converged accurately."""
+    rng = np.random.default_rng(151)
+    n = 100
+    df = pd.DataFrame({
+        "y": rng.standard_normal(n),
+        "x": rng.standard_normal(n),
+        "const_x": np.full(n, 5.0),
+        "fe": np.repeat(np.arange(10), 10),
+    })
+
+    with pytest.raises(ValueError, match="tolerance >= 1e-7"):
+        duckreg("y ~ x | fe", data=df, demean_backend="numpy", residual_type="FLOAT", tolerance=1e-8)
+
+    m = duckreg(
+        "y ~ x | fe", data=df, demean_backend="numpy",
+        max_iterations=1, se_method="HC1",
+    )
+    assert m.as_dict()["estimation_info"]["converged"] is True
+

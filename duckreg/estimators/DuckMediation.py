@@ -31,6 +31,7 @@ import numpy as np
 import pandas as pd
 
 from .base import DuckEstimator, SEMethod
+from ..core.linalg import safe_inv, safe_solve
 from ..core.fitters.numpy_fitter import NumpyFitter
 from ..core.fitters.base import FitterResult
 from ..core.transformers import IterativeDemeanTransformer
@@ -172,6 +173,7 @@ class DuckMediation(DuckEstimator):
     _STAGING_TABLE = "_mediation_staging"
     _DEMEAN_VIEW   = "_mediation_demeaned"
     _CLUSTER_ALIAS = "__cluster__"
+    _supports_compression = False
 
     # ------------------------------------------------------------------
     # Expression-variable helpers
@@ -231,7 +233,6 @@ class DuckMediation(DuckEstimator):
             db_name=db_name,
             table_name=table_name,
             seed=seed,
-            n_bootstraps=0,
             fitter=fitter,
             remove_singletons=remove_singletons,
             duckdb_kwargs=duckdb_kwargs,
@@ -425,6 +426,7 @@ class DuckMediation(DuckEstimator):
         # Add FE columns.  When a parsed Formula is available, use its
         # get_fe_select_sql() so that merged FE terms like country^year are
         # properly expanded.
+        from ..utils.formula_parser import quote_identifier
         if self.fe_cols:
             if self._formula is not None:
                 fe_sql = self._formula.get_fe_select_sql(bool_cols)
@@ -435,11 +437,14 @@ class DuckMediation(DuckEstimator):
                     select_parts.append(dependency_sql)
             else:
                 for fe_col in self.fe_cols:
-                    select_parts.append(fe_col)
+                    select_parts.append(quote_identifier(fe_col))
 
-        # Pull in cluster column if it is not already in the column list
-        from ..utils.formula_parser import quote_identifier
-        if eff_cluster and eff_cluster not in all_cols:
+        # Always alias non-FE cluster columns to _CLUSTER_ALIAS so _cluster_staging_col
+        # stays consistent even when clustering on an exposure, mediator, or control.
+        fe_names_set = set(self.fe_cols)
+        if self._formula is not None:
+            fe_names_set.update(self._formula.get_fe_sql_names())
+        if eff_cluster and eff_cluster not in fe_names_set:
             select_parts.append(f"{quote_identifier(eff_cluster)} AS {self._CLUSTER_ALIAS}")
 
         select_parts.append("ROW_NUMBER() OVER () AS _row_idx")
@@ -487,24 +492,28 @@ class DuckMediation(DuckEstimator):
         mediator_names = [name for name in self._eq_data if name != "__outcome__"]
         if mediator_names:
             first = self._eq_data[mediator_names[0]]
-            X = first["X"]
-            Y = np.column_stack([self._eq_data[name]["y"].reshape(-1) for name in mediator_names])
-            XtX = X.T @ X + 1e-8 * np.eye(X.shape[1])
-            coefficients = np.linalg.solve(XtX, X.T @ Y)
+            X = np.asarray(first["X"], dtype=np.float64)
+            Y = np.column_stack([
+                np.asarray(self._eq_data[name]["y"], dtype=np.float64).reshape(-1)
+                for name in mediator_names
+            ])
+            XtX = X.T @ X
+            XtX_inv = safe_inv(XtX, use_pinv=True)
+            coefficients = safe_solve(XtX, X.T @ Y)
             for j, name in enumerate(mediator_names):
                 eq = self._eq_data[name]
-                fitter = NumpyFitter(alpha=1e-8, se_type="stata")
+                fitter = NumpyFitter(alpha=0.0, se_type="stata")
                 raw = FitterResult(
                     coefficients=coefficients[:, j],
                     coef_names=eq["eq_spec"].coef_names,
-                    n_obs=len(eq["y"]), XtX=XtX, Xty=X.T @ eq["y"],
+                    n_obs=len(eq["y"]), XtX=XtX, XtX_inv=XtX_inv, Xty=X.T @ eq["y"],
                 )
                 self._eq_raw[name] = (fitter, raw, eq)
             self.metadata["batched_mediator_equations"] = len(mediator_names)
 
         if "__outcome__" in self._eq_data:
             eq = self._eq_data["__outcome__"]
-            fitter = NumpyFitter(alpha=1e-8, se_type="stata")
+            fitter = NumpyFitter(alpha=0.0, se_type="stata")
             raw = fitter.fit(X=eq["X"], y=eq["y"], weights=np.ones(len(eq["y"])))
             self._eq_raw["__outcome__"] = (fitter, raw, eq)
 
@@ -586,6 +595,7 @@ class DuckMediation(DuckEstimator):
                 vcov=vcov,
                 n_obs=self.n_obs,
                 se_type=vcov_meta.get("vcov_type_detail", se_method),
+                df_t=int(vcov_meta["dft"]) if vcov_meta.get("dft") is not None else None,
             )
 
         self._se_type = vcov_spec.vcov_detail
@@ -1013,8 +1023,8 @@ class DuckMediation(DuckEstimator):
             return self.mediation_results.outcome_result
         return None
 
-    def summary(self) -> Dict[str, Any]:
-        """Return a structured summary dictionary."""
+    def as_dict(self) -> Dict[str, Any]:
+        """Return a structured summary dictionary matching DuckEstimator.as_dict()."""
         from .._version import __version__
         from ..core.results import _get_timestamp
 
@@ -1040,7 +1050,6 @@ class DuckMediation(DuckEstimator):
         }
 
         if self.mediation_results is not None:
-            # Equation-level coefficients
             eq_section = {}
             for med, res in self.mediation_results.mediator_results.items():
                 eq_section[f"mediator:{med}"] = res.to_dict()
@@ -1048,7 +1057,6 @@ class DuckMediation(DuckEstimator):
                 eq_section["outcome"] = self.mediation_results.outcome_result.to_dict()
             out["equations"] = eq_section
 
-            # Effect decomposition
             if self.mediation_results.effects is not None:
                 out["effects"] = self.mediation_results.effects.to_tidy_df().to_dict(
                     orient="records"
@@ -1056,53 +1064,47 @@ class DuckMediation(DuckEstimator):
 
         return out
 
-    def summary_df(self) -> pd.DataFrame:
-        """Equation-level results as a tidy DataFrame."""
-        if self.mediation_results is None:
-            return pd.DataFrame()
-        return self.mediation_results.equations_df()
-
-    def to_tidy_df(self) -> pd.DataFrame:
+    def tidy(self) -> pd.DataFrame:
         """Combined tidy DataFrame: equation results + effect decomposition."""
         if self.mediation_results is None:
-            return pd.DataFrame()
+            raise ValueError("No results available. Call fit() first.")
         return self.mediation_results.to_tidy_df()
 
-    def print_summary(self, precision: int = 4):
-        """Print formatted mediation results to the console."""
+    def summary(self, precision: int = 4, include_diagnostics: bool = True) -> str:
+        """Return formatted mediation results as a human-readable string."""
         if self.mediation_results is None:
-            print("DuckMediation: model not yet fitted.")
-            return
+            raise ValueError("No results available. Call fit() first.")
 
         width = 80
-        print("=" * width)
-        print("MEDIATION ANALYSIS RESULTS")
-        print("=" * width)
-        spec = self.summary()["model_spec"]
-        print(f"Outcome  : {spec['outcome']}")
-        print(f"Exposures: {', '.join(spec['exposures'])}")
-        print(f"Mediators: {', '.join(spec['mediators']) or '(none)'}")
+        lines: List[str] = [
+            "=" * width,
+            "MEDIATION ANALYSIS RESULTS",
+            "=" * width,
+        ]
+        spec = self.as_dict()["model_spec"]
+        lines.append(f"Outcome  : {spec['outcome']}")
+        lines.append(f"Exposures: {', '.join(spec['exposures'])}")
+        lines.append(f"Mediators: {', '.join(spec['mediators']) or '(none)'}")
         if spec['controls']:
-            print(f"Controls : {', '.join(spec['controls'])}")
+            lines.append(f"Controls : {', '.join(spec['controls'])}")
         if spec['fe_cols']:
-            print(f"FE       : {', '.join(spec['fe_cols'])} ({spec['fe_method']})")
+            lines.append(f"FE       : {', '.join(spec['fe_cols'])} ({spec['fe_method']})")
         if spec['cluster_col']:
-            print(f"Cluster  : {spec['cluster_col']}")
-        print(f"SE type  : {self.mediation_results.se_type or '?'}")
+            lines.append(f"Cluster  : {spec['cluster_col']}")
+        lines.append(f"SE type  : {self.mediation_results.se_type or '?'}")
         n = self.n_obs or 0
         n_drop = self.n_rows_dropped_singletons or 0
-        print(f"N        : {n:,}" + (f"  ({n_drop:,} singletons removed)" if n_drop else ""))
-        print()
+        lines.append(f"N        : {n:,}" + (f"  ({n_drop:,} singletons removed)" if n_drop else ""))
+        lines.append("")
 
-        # ── equation results ─────────────────────────────────────────
         fmt = f"{{:<32}} {{:>{precision+8}}} {{:>{precision+8}}} {{:>10}} {{:>10}} {{:>3}}"
         hdr = fmt.format("Variable", "Estimate", "Std. Error", "t-stat", "p-val", "")
 
-        def _print_eq(title: str, res: RegressionResults):
-            print(f"  {title}")
-            print("  " + "-" * (width - 2))
-            print("  " + hdr)
-            print("  " + "-" * (width - 2))
+        def _append_eq(title: str, res: RegressionResults):
+            lines.append(f"  {title}")
+            lines.append("  " + "-" * (width - 2))
+            lines.append("  " + hdr)
+            lines.append("  " + "-" * (width - 2))
             coefs = res.coefficients.flatten()
             ses   = res.std_errors
             for i, name in enumerate(res.coef_names):
@@ -1115,25 +1117,24 @@ class DuckMediation(DuckEstimator):
                     row = fmt.format(name[:31], f"{c:.{precision}f}", f"{s:.{precision}f}", f"{t:.{precision}f}", f"{p:.{precision}f}", sig)
                 else:
                     row = fmt.format(name[:31], f"{c:.{precision}f}", "N/A", "N/A", "N/A", "")
-                print("  " + row)
-            print()
+                lines.append("  " + row)
+            lines.append("")
 
-        print("EQUATION RESULTS")
-        print("-" * width)
+        lines.append("EQUATION RESULTS")
+        lines.append("-" * width)
         for med, res in self.mediation_results.mediator_results.items():
-            _print_eq(f"Mediator equation: {med}", res)
+            _append_eq(f"Mediator equation: {med}", res)
         if self.mediation_results.outcome_result is not None:
-            _print_eq("Outcome equation", self.mediation_results.outcome_result)
+            _append_eq("Outcome equation", self.mediation_results.outcome_result)
 
-        # ── effect decomposition ─────────────────────────────────────
         if self.mediation_results.effects is not None:
-            print("MEDIATION EFFECTS")
-            print("-" * width)
+            lines.append("MEDIATION EFFECTS")
+            lines.append("-" * width)
             eff = self.mediation_results.effects
             efmt = f"{{:<36}} {{:>{precision+8}}} {{:>{precision+8}}} {{:>10}} {{:>10}} {{:>3}}"
             ehdr = efmt.format("Effect", "Estimate", "Std. Error", "z-stat", "p-val", "")
-            print("  " + ehdr)
-            print("  " + "-" * (width - 2))
+            lines.append("  " + ehdr)
+            lines.append("  " + "-" * (width - 2))
             tidy = eff.to_tidy_df()
             for _, row in tidy.iterrows():
                 label = f"[{row['effect_type']}] {row['exposure']}"
@@ -1143,7 +1144,7 @@ class DuckMediation(DuckEstimator):
                 z_v  = row["z_stat"]
                 p_v  = row["p_value"]
                 sig  = "" if not np.isfinite(p_v) else ("***" if p_v < 0.001 else ("**" if p_v < 0.01 else ("*" if p_v < 0.05 else ("." if p_v < 0.10 else ""))))
-                print("  " + efmt.format(
+                lines.append("  " + efmt.format(
                     label[:35],
                     f"{row['estimate']:.{precision}f}",
                     f"{se_v:.{precision}f}" if np.isfinite(se_v) else "N/A",
@@ -1151,5 +1152,6 @@ class DuckMediation(DuckEstimator):
                     f"{p_v:.{precision}f}"  if np.isfinite(p_v) else "N/A",
                     sig,
                 ))
-            print()
-        print("=" * width)
+            lines.append("")
+        lines.append("=" * width)
+        return "\n".join(lines)

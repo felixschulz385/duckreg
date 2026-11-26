@@ -122,20 +122,6 @@ def quote_identifier(name: str) -> str:
     return name
 
 
-def quote_identifier_always(name: str) -> str:
-    """
-    Always quote an identifier (for cases where we want consistent quoting).
-    
-    Args:
-        name: The identifier name to quote
-        
-    Returns:
-        The name quoted with double quotes
-    """
-    escaped = name.replace('"', '""')
-    return f'"{escaped}"'
-
-
 def cast_if_boolean(expr: str, col_name: str, boolean_cols: Set[str]) -> str:
     """
     Cast expression to SMALLINT if the column is boolean.
@@ -442,14 +428,6 @@ class Variable:
         
         return expr
     
-    def get_quoted_name(self) -> str:
-        """Get the SQL-safe name (no quoting needed)"""
-        return self.sql_name
-    
-    def get_quoted_display_name(self) -> str:
-        """Get the SQL-safe name for use in SQL (no quoting needed)"""
-        return self.sql_name
-    
     def get_select_sql(self, unit_col: Optional[str] = None,
                        time_col: str = 'year',
                        boolean_cols: Set[str] = None) -> str:
@@ -476,10 +454,6 @@ class Interaction:
     name: str
     sql_name: str  # Clean SQL-safe identifier
     include_main_effects: bool = True
-    
-    def get_quoted_name(self) -> str:
-        """Get the SQL-safe name (no quoting needed)"""
-        return self.sql_name
 
     def get_sql_expression(self, unit_col: Optional[str] = None,
                            time_col: str = 'year',
@@ -523,10 +497,6 @@ class MergedFixedEffect:
         
         comp_exprs = [f"CAST({c.get_sql_expression()} AS VARCHAR)" for c in self.components]
         return "(" + " || '_' || ".join(comp_exprs) + ")"
-    
-    def get_quoted_name(self) -> str:
-        """Get the SQL-safe name (no quoting needed)"""
-        return self.sql_name
     
     def get_select_sql(self, boolean_cols: Set[str] = None) -> str:
         """Generate SELECT clause fragment: expression AS sql_name"""
@@ -609,10 +579,6 @@ class Formula:
         """Get only simple covariate SQL-safe names (no interactions)"""
         return [var.sql_name for var in self.covariates]
     
-    def get_non_intercept_simple_covariate_names(self) -> List[str]:
-        """Get simple covariate names (raw) excluding intercept"""
-        return [var.name for var in self.covariates if not var.is_intercept()]
-    
     def get_fe_names(self) -> List[str]:
         """Get all FE names (raw) including merged FEs"""
         return [var.name for var in self.fixed_effects] + [mfe.name for mfe in self.merged_fes]
@@ -624,28 +590,10 @@ class Formula:
     def get_fe_sql_names(self) -> List[str]:
         """Get all FE SQL-safe names including merged FEs"""
         return [var.sql_name for var in self.fixed_effects] + [mfe.sql_name for mfe in self.merged_fes]
-    
-    def get_simple_fe_names(self) -> List[str]:
-        """Get only simple FE names (raw, no merged FEs)"""
-        return [var.name for var in self.fixed_effects]
-    
-    def get_simple_fe_display_names(self) -> List[str]:
-        """Get only simple FE display names (no merged FEs)"""
-        return [var.display_name for var in self.fixed_effects]
 
     def get_fe_nesting(self) -> List[NestedFixedEffect]:
         """Return declared FE nesting metadata."""
         return list(self.nested_fes)
-
-    def get_nesting_parent_sql_names(self) -> List[str]:
-        """Return SQL-safe parent columns referenced only by nesting metadata."""
-        names: List[str] = []
-        seen = set()
-        for nesting in self.nested_fes:
-            if nesting.parent_sql_name not in seen:
-                names.append(nesting.parent_sql_name)
-                seen.add(nesting.parent_sql_name)
-        return names
 
     def get_nesting_source_columns(self) -> List[str]:
         """Return raw source columns referenced by FE nesting metadata."""
@@ -776,38 +724,6 @@ class Formula:
     def get_fe_by_name(self, name: str) -> Optional[Variable]:
         return self._find_in_tuple(self.fixed_effects, name)
     
-    def get_sql_name_for_display(self, display_name: str) -> Optional[str]:
-        """Map display name to SQL name.
-        
-        Searches across all variable types (covariates, outcomes, fixed effects,
-        endogenous, instruments, interactions) to find the matching display_name
-        and returns the corresponding sql_name.
-        
-        Args:
-            display_name: The display name to look up
-            
-        Returns:
-            The SQL-safe name, or None if not found
-        """
-        # Search in all variable tuples
-        for var_list in (self.covariates, self.outcomes, self.fixed_effects, 
-                         self.endogenous, self.instruments):
-            for var in var_list:
-                if var.display_name == display_name:
-                    return var.sql_name
-        
-        # Check interactions
-        for interaction in self.interactions:
-            if interaction.name == display_name:
-                return interaction.sql_name
-        
-        # Check merged FEs
-        for mfe in self.merged_fes:
-            if mfe.name == display_name:
-                return mfe.sql_name
-        
-        return None
-    
     # -------------------------------------------------------------------------
     # Source column methods (for NULL checks in WHERE clause)
     # -------------------------------------------------------------------------
@@ -919,18 +835,8 @@ class Formula:
                                fallback_fe: Optional[str] = None) -> str:
         """Generate SELECT clause for cluster variable."""
         boolean_cols = boolean_cols or set()
-        
-        # Determine which column to use
-        if self.cluster:
-            col = self.cluster.name
-        elif fallback_fe:
-            col = fallback_fe
-        elif self.get_fe_names():
-            col = self.get_fe_names()[0]
-        else:
-            col = None
-        
-        if col is None:
+        col = self.cluster.name if self.cluster else fallback_fe
+        if col is None or not alias:
             return ""
         
         expr = cast_if_boolean(quote_identifier(col), col, boolean_cols)
@@ -951,18 +857,8 @@ class Formula:
         return f"WHERE {null_check}"
     
     # -------------------------------------------------------------------------
-    # Aggregation SQL methods
+    # Expression lookup methods
     # -------------------------------------------------------------------------
-    
-    def get_outcome_agg_sql(self, include_sum_sq: bool = True) -> str:
-        """Generate aggregation expressions for outcomes (SUM, SUM of squares)"""
-        parts = []
-        for var in self.outcomes:
-            expr = var.get_sql_expression()
-            parts.append(f"SUM({expr}) AS sum_{var.name}")
-            if include_sum_sq:
-                parts.append(f"SUM(POW({expr}, 2)) AS sum_{var.name}_sq")
-        return self._join_select_parts(parts)
     
     def get_covariate_expression(self, cov_name: str,
                                  unit_col: Optional[str] = None,
@@ -1145,22 +1041,25 @@ class FormulaParser:
 
             if interaction_sep:
                 sep, include_main = interaction_sep
-                parts = [p.strip() for p in term.split(sep)]
-                if len(parts) == 2:
-                    var1 = self._parse_single_variable(parts[0], VariableRole.COVARIATE)
-                    var2 = self._parse_single_variable(parts[1], VariableRole.COVARIATE)
+                parts = self._split_top_level(term, sep)
+                if len(parts) != 2 or not parts[0] or not parts[1]:
+                    raise ValueError(
+                        f"Only 2-way interactions are supported; got {term!r}"
+                    )
+                var1 = self._parse_single_variable(parts[0], VariableRole.COVARIATE)
+                var2 = self._parse_single_variable(parts[1], VariableRole.COVARIATE)
 
-                    if include_main:
-                        for var in (var1, var2):
-                            if var.name not in seen_names:
-                                covariates.append(var)
-                                seen_names.add(var.name)
+                if include_main:
+                    for var in (var1, var2):
+                        if var.name not in seen_names:
+                            covariates.append(var)
+                            seen_names.add(var.name)
 
-                    interaction_name = f"{var1.name}_x_{var2.name}"
-                    interaction_sql_name = f"{var1.sql_name}_x_{var2.sql_name}"
-                    interactions.append(Interaction(
-                        var1, var2, interaction_name, interaction_sql_name, include_main
-                    ))
+                interaction_name = f"{var1.name}_x_{var2.name}"
+                interaction_sql_name = f"{var1.sql_name}_x_{var2.sql_name}"
+                interactions.append(Interaction(
+                    var1, var2, interaction_name, interaction_sql_name, include_main
+                ))
             else:
                 var = self._parse_single_variable(term, VariableRole.COVARIATE)
                 if var.name not in seen_names:
@@ -1170,39 +1069,54 @@ class FormulaParser:
         return covariates, interactions, mediators
     
     @staticmethod
-    def _split_comma_aware(s: str) -> List[str]:
-        """Split *s* on commas that are not inside any parentheses."""
+    def _split_top_level(s: str, sep: str) -> List[str]:
+        """Split *s* on single-char *sep* outside parentheses (ignoring '::')."""
         parts, current, depth = [], [], 0
-        for char in s:
+        n = len(s)
+        i = 0
+        while i < n:
+            char = s[i]
             if char == '(':
                 depth += 1
             elif char == ')':
                 depth -= 1
-            if char == ',' and depth == 0:
-                token = ''.join(current).strip()
-                if token:
-                    parts.append(token)
+            if (
+                depth == 0
+                and char == sep
+                and not (sep == ':' and ((i + 1 < n and s[i + 1] == ':') or (i > 0 and s[i - 1] == ':')))
+            ):
+                parts.append(''.join(current).strip())
                 current = []
             else:
                 current.append(char)
-        token = ''.join(current).strip()
-        if token:
-            parts.append(token)
+            i += 1
+        parts.append(''.join(current).strip())
         return parts
 
+    @staticmethod
+    def _split_comma_aware(s: str) -> List[str]:
+        """Split *s* on commas that are not inside any parentheses."""
+        return [p for p in FormulaParser._split_top_level(s, ',') if p]
+
     def _find_interaction_separator(self, term: str) -> Optional[Tuple[str, bool]]:
-        """Find interaction separator (* or :) and return (separator, include_main_effects)."""
-        if '*' in term:
-            # Check it's not inside a cast (::)
-            if '::' not in term or term.index('*') < term.index('::'):
-                return ('*', True)
-        
-        # Check for single colon (not double colon for cast)
+        """Find top-level interaction separator (* or :) outside parentheses."""
+        depth = 0
+        colon_found = False
+        n = len(term)
         for i, char in enumerate(term):
-            if char == ':' and (i + 1 >= len(term) or term[i + 1] != ':'):
-                return (':', False)
-        
-        return None
+            if char == '(':
+                depth += 1
+            elif char == ')':
+                depth -= 1
+            elif depth == 0:
+                if char == '*':
+                    return ('*', True)
+                if char == ':' and not (
+                    (i + 1 < n and term[i + 1] == ':')
+                    or (i > 0 and term[i - 1] == ':')
+                ):
+                    colon_found = True
+        return (':', False) if colon_found else None
     
     def _parse_fixed_effects(
         self,
@@ -1266,16 +1180,27 @@ class FormulaParser:
         term_no_lag, lag_val = self._parse_lag_lead(term)
         
         match = self._TRANSFORM_PATTERN.match(term_no_lag)
-        if match:
-            func_name = match.group(1).upper()
+        if match and _find_matching_paren(term_no_lag, len(match.group(1))) == len(term_no_lag) - 1:
+            raw_func = match.group(1)
+            func_name = raw_func.upper()
             inner_expr = match.group(2).strip()
             if func_name == "I":
                 return self._make_expression_variable(inner_expr, role, lag_val)
 
+            if func_name not in TransformType.__members__ or func_name == "NONE":
+                raise ValueError(
+                    f"Unsupported transform function {raw_func!r} in formula term {term!r}. "
+                    "Supported functions: log, log1p, exp, sqrt, I."
+                )
             var_name, shift = self._parse_inner_expression(inner_expr)
             var_name = _normalize_variable_name(var_name)
-            transform = TransformType[func_name] if func_name in TransformType.__members__ else TransformType.NONE
-            return Variable(name=var_name, role=role, transform=transform, transform_shift=shift, lag=lag_val)
+            return Variable(
+                name=var_name,
+                role=role,
+                transform=TransformType[func_name],
+                transform_shift=shift,
+                lag=lag_val,
+            )
         
         # Normalize variable name (e.g., '1' -> '_intercept')
         normalized_name = _normalize_variable_name(term_no_lag)
@@ -1308,13 +1233,14 @@ class FormulaParser:
         return self._SIMPLE_IDENTIFIER_PATTERN.match(term) is None
     
     def _parse_lag_lead(self, term: str) -> Tuple[str, Optional[int]]:
-        """Parse lag/lead prefix"""
+        """Reject unsupported lag/lead prefix syntax clearly."""
         match = self._LAG_LEAD_PATTERN.match(term)
-        if not match:
-            return term, None
-        
-        lag_num = int(match.group(2)) if match.group(2) else 1
-        return match.group(3), -lag_num if match.group(1) == 'L' else lag_num
+        if match:
+            raise NotImplementedError(
+                f"Lag/lead syntax ({term!r}) is not supported. "
+                "Pre-compute lagged or lead columns in your dataset before calling duckreg."
+            )
+        return term, None
     
     def _parse_inner_expression(self, expr: str) -> Tuple[str, float]:
         """Parse inner expression of transformation"""
@@ -1434,32 +1360,38 @@ class FormulaParser:
                 new_mfes.append(mfe)
                 continue
 
-            # Check for overflow risk on a row sample (~50 k rows).
-            use_numeric = True
-            for comp in mfe.components:
-                try:
-                    row = conn.execute(
-                        f"SELECT MAX(ABS(CAST({comp.name} AS BIGINT))) "
-                        f"FROM (SELECT {comp.name} FROM {table_name} "
-                        f"USING SAMPLE 50000 ROWS) _s"
-                    ).fetchone()
-                    max_abs = row[0] if row and row[0] is not None else 0
-                    if max_abs >= _OVERFLOW_THRESHOLD:
+            # Check exact full-table bounds so a * 1e9 + b cannot collide or overflow BIGINT.
+            # Requiring 0 <= b < 1e9 and |a| <= _MAX_FIRST guarantees a bijection in signed INT64.
+            _MAX_FIRST = (2**63 - 1 - _OVERFLOW_THRESHOLD) // _OVERFLOW_THRESHOLD
+            q_a = quote_identifier(mfe.components[0].name)
+            q_b = quote_identifier(mfe.components[1].name)
+            use_numeric = False
+            try:
+                rows = conn.execute(
+                    f"SELECT MIN(CAST({q_a} AS BIGINT)), MAX(CAST({q_a} AS BIGINT)), "
+                    f"MIN(CAST({q_b} AS BIGINT)), MAX(CAST({q_b} AS BIGINT)) "
+                    f"FROM {table_name}"
+                ).fetchall()
+                bounds = rows[0] if rows else None
+                if bounds is not None and all(v is not None for v in bounds):
+                    min_a, max_a, min_b, max_b = bounds
+                    if (
+                        max(abs(min_a), abs(max_a)) <= _MAX_FIRST
+                        and min_b >= 0
+                        and max_b < _OVERFLOW_THRESHOLD
+                    ):
+                        use_numeric = True
+                    else:
                         logger.warning(
-                            f"Merged FE component '{comp.name}' has estimated "
-                            f"MAX(ABS)={max_abs:,} \u2265 {_OVERFLOW_THRESHOLD:,}. "
-                            f"Numeric merge expression may overflow BIGINT for merged FE "
-                            f"'{mfe.name}'. Falling back to VARCHAR merge."
+                            "Merged FE '%s' bounds exceed safe numeric packing "
+                            "(a in [%s, %s], b in [%s, %s]); falling back to VARCHAR merge.",
+                            mfe.name, min_a, max_a, min_b, max_b,
                         )
-                        use_numeric = False
-                        break
-                except Exception as exc:
-                    logger.debug(
-                        f"resolve_numeric_merge: overflow check failed for "
-                        f"'{comp.name}': {exc} — using VARCHAR merge."
-                    )
-                    use_numeric = False
-                    break
+            except Exception as exc:
+                logger.debug(
+                    "resolve_numeric_merge: bounds check failed for '%s': %s — using VARCHAR merge.",
+                    mfe.name, exc,
+                )
 
             new_mfes.append(_dc_replace(mfe, use_numeric_merge=use_numeric))
 

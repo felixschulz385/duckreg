@@ -145,7 +145,9 @@ def compute_sufficient_stats_numpy(
     Xw = X * sqrt_w
     yw = y * sqrt_w
 
-    XtX = Xw.T @ Xw + alpha * np.eye(k)
+    XtX = Xw.T @ Xw
+    if alpha:
+        XtX = XtX + alpha * np.eye(k)
     Xty_matrix = Xw.T @ yw
     Xty = Xty_matrix.flatten() if Xty_matrix.shape[1] == 1 else Xty_matrix
 
@@ -171,7 +173,7 @@ def compute_sufficient_stats_numpy(
         sum_y=sum_y,
         sum_y_sq=sum_y_sq_out,
         coef_names=coef_names,
-        sum_y_sq_exact=True,  # Exact for observation-level data
+        sum_y_sq_exact=bool(sum_y_sq is not None or np.all(weights == 1)),
     )
 
 # ============================================================================
@@ -316,7 +318,8 @@ def compute_sufficient_stats_sql(
             XtX[i, j] = 0.0 if value is None else value
             XtX[j, i] = XtX[i, j]
             idx += 1
-    XtX += alpha * np.eye(k)
+    if alpha:
+        XtX += alpha * np.eye(k)
 
     xty_values = row[idx:idx + k]
     n_obs_raw = row[idx + k]

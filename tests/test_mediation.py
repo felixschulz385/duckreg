@@ -515,15 +515,15 @@ class TestCoefficientRecovery:
 # ============================================================================
 
 class TestOutputFormats:
-    def test_to_tidy_df_returns_dataframe(self, df_no_fe):
+    def test_tidy_returns_dataframe(self, df_no_fe):
         med = fit_mediation(df_no_fe, mediators=["m1"], fe_cols=[], fe_method=None)
-        df = med.to_tidy_df()
+        df = med.tidy()
         assert isinstance(df, pd.DataFrame)
         assert len(df) > 0
 
     def test_tidy_df_has_required_columns(self, df_no_fe):
         med = fit_mediation(df_no_fe, mediators=["m1"], fe_cols=[], fe_method=None)
-        df = med.to_tidy_df()
+        df = med.tidy()
         for col in ("estimate", "std_error"):
             assert col in df.columns
 
@@ -536,24 +536,24 @@ class TestOutputFormats:
         assert "total_indirect" in effect_types
         assert "total" in effect_types
 
-    def test_summary_df_has_equation_column(self, df_no_fe):
+    def test_equations_df_has_equation_column(self, df_no_fe):
         med = fit_mediation(df_no_fe, mediators=["m1"], fe_cols=[], fe_method=None)
-        df = med.summary_df()
+        df = med.mediation_results.equations_df()
         assert "equation" in df.columns
         equations = set(df["equation"].tolist())
         assert "mediator:m1" in equations
         assert "outcome" in equations
 
-    def test_summary_dict_keys(self, df_no_fe):
+    def test_as_dict_keys(self, df_no_fe):
         med = fit_mediation(df_no_fe, mediators=["m1"], fe_cols=[], fe_method=None)
-        s = med.summary()
+        s = med.as_dict()
         for key in ("model_spec", "sample_info", "equations", "effects"):
             assert key in s
 
-    def test_print_summary_runs(self, df_no_fe, capsys):
+    def test_summary_returns_formatted_string(self, df_no_fe):
         med = fit_mediation(df_no_fe, mediators=["m1"], fe_cols=[], fe_method=None)
-        med.print_summary()
-        out = capsys.readouterr().out
+        out = med.summary()
+        assert isinstance(out, str)
         assert "MEDIATION" in out
 
 

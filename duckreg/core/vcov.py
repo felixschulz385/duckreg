@@ -269,7 +269,7 @@ def parse_vcov_specification(
             raise VcovTypeNotSupportedError(
                 f"Cluster variable(s) provided: {deparse_vcov}, "
                 f"but vcov type is '{vcov_type_detail}' (non-clustering). "
-                f"Use 'CRV1' or 'CRV3' for cluster-robust standard errors."
+                f"Use 'CRV1' for cluster-robust standard errors."
             )
     
     elif vcov_type_detail in ["hetero", "HC1", "HC2", "HC3"]:
@@ -281,7 +281,7 @@ def parse_vcov_specification(
             raise VcovTypeNotSupportedError(
                 f"Cluster variable(s) provided: {deparse_vcov}, "
                 f"but vcov type is '{vcov_type_detail}' (non-clustering). "
-                f"Use 'CRV1' or 'CRV3' for cluster-robust standard errors."
+                f"Use 'CRV1' for cluster-robust standard errors."
             )
         
         # Validate HC2/HC3 restrictions
@@ -296,39 +296,26 @@ def parse_vcov_specification(
                     f"{vcov_type_detail} standard errors are not supported for IV regressions."
                 )
     
-    elif vcov_type_detail in ["NW", "DK"]:
-        vcov_type = "HAC"
-        is_clustered = False
-        clustervar = None
-        # Validate: no cluster variables for HAC
-        if deparse_vcov:
-            raise VcovTypeNotSupportedError(
-                f"Cluster variable(s) provided: {deparse_vcov}, "
-                f"but vcov type is '{vcov_type_detail}' (HAC, not clustering). "
-                f"Use 'CRV1' or 'CRV3' for cluster-robust standard errors."
-            )
-    
-    elif vcov_type_detail in ["CRV1", "CRV3"]:
+    elif vcov_type_detail == "CRV1":
         vcov_type = "CRV"
         is_clustered = True
         clustervar = deparse_vcov if deparse_vcov else None
-    
-    elif vcov_type_detail == "nid":
-        vcov_type = "nid"
-        is_clustered = False
-        clustervar = None
-        # Validate: no cluster variables for non-cluster SE type
-        if deparse_vcov:
+        if clustervar and len(clustervar) > 1:
             raise VcovTypeNotSupportedError(
-                f"Cluster variable(s) provided: {deparse_vcov}, "
-                f"but vcov type is '{vcov_type_detail}' (non-clustering). "
-                f"Use 'CRV1' or 'CRV3' for cluster-robust standard errors."
+                f"Two-way (multi-way) clustering is not supported: {clustervar}. "
+                f"Provide a single cluster variable, e.g. {{'CRV1': '{clustervar[0]}'}}."
             )
+
+    elif vcov_type_detail in ["CRV3", "NW", "DK", "nid"]:
+        raise VcovTypeNotSupportedError(
+            f"vcov type '{vcov_type_detail}' is not supported. "
+            f"Supported types: iid, hetero, HC1, HC2, HC3, CRV1."
+        )
     
     else:
         raise ValueError(
             f"Unknown vcov type '{vcov_type_detail}'. "
-            f"Supported types: iid, hetero, HC1, HC2, HC3, CRV1, CRV3, NW, DK, nid"
+            f"Supported types: iid, hetero, HC1, HC2, HC3, CRV1"
         )
 
     # Handle caret replacement in cluster variable names
@@ -573,7 +560,7 @@ def vcov_iid(
     np.ndarray
         Unscaled vcov matrix (k, k) - multiply by SSC for final result
     """
-    sigma2 = np.sum(u_hat.flatten() ** 2) / (N - 1)
+    sigma2 = np.sum(u_hat.flatten() ** 2) / max(1, N - 1)
     return bread * sigma2
 
 
@@ -622,7 +609,7 @@ def compute_iid_vcov(
 
     ssc, dfk, dft = compute_ssc(ssc_config, context, G=1, vcov_type="iid", vcov_sign=1)
     
-    sigma2 = rss / (context.N - 1)
+    sigma2 = rss / max(1, context.N - 1)
     
     # For iid variance, simply scale bread by sigma^2 (same for OLS and IV)
     # The bread matrix already contains IV structure (X'P_Z X)^{-1} if is_iv=True
@@ -695,14 +682,6 @@ def vcov_hetero(
         if hessian is None:
             raise ValueError("hessian (X'X) required for HC2/HC3 leverage computation")
         
-        # Compute leverage: h_ii = x_i' (X'X)^{-1} x_i
-        # Note: X here should be the score matrix's corresponding X (not weighted for leverage)
-        # In pyfixest: leverage = np.sum(self._X * (self._X @ np.linalg.inv(self._tZX)), axis=1)
-        # tZX is Z'X for IV, or X'X for OLS
-        X = scores / scores[:, :1]  # This won't work - need actual X
-        
-        # Actually, we need X separately to compute leverage
-        # For now, fall back to requiring leverage from caller
         logger.warning(
             f"{vcov_type_detail} requires leverage values. "
             f"Use compute_hetero_vcov with leverages parameter."

@@ -223,9 +223,6 @@ class DuckMediation(DuckEstimator):
         remove_singletons: bool = True,
         max_iterations: int = 1000,
         tolerance: float = 1e-8,
-        fe_types: Optional[Dict[str, str]] = None,
-        cardinality_threshold: int = 50,
-        max_fixed_fe_levels: int = 100,
         duckdb_kwargs: Optional[Dict] = None,
         formula=None,
         **kwargs,
@@ -295,9 +292,6 @@ class DuckMediation(DuckEstimator):
         # ── FE transformer settings ──────────────────────────────────────
         self.max_iterations        = max_iterations
         self.tolerance             = tolerance
-        self.fe_types              = fe_types or {}
-        self.cardinality_threshold = cardinality_threshold
-        self.max_fixed_fe_levels   = max_fixed_fe_levels
 
         # ── internal state ───────────────────────────────────────────────
         #  per-equation data: name -> {X, y, cluster_ids, eq_spec}
@@ -307,9 +301,6 @@ class DuckMediation(DuckEstimator):
         #  demean transformer (set after compress_data on demean path)
         self._demean_transformer: Optional[IterativeDemeanTransformer] = None
         self._df_correction: int = 0
-
-        #  Mundlak extra regressors list
-        self._extra_regressors: List[str] = []
 
         self.mediation_results: Optional[MediationResults] = None
         self.n_rows_dropped_singletons: int = 0
@@ -447,15 +438,15 @@ class DuckMediation(DuckEstimator):
                     select_parts.append(fe_col)
 
         # Pull in cluster column if it is not already in the column list
+        from ..utils.formula_parser import quote_identifier
         if eff_cluster and eff_cluster not in all_cols:
-            select_parts.append(f"{eff_cluster} AS {self._CLUSTER_ALIAS}")
+            select_parts.append(f"{quote_identifier(eff_cluster)} AS {self._CLUSTER_ALIAS}")
 
         select_parts.append("ROW_NUMBER() OVER () AS _row_idx")
 
         if self._formula is not None:
-            where_clause = self._formula.get_where_clause_sql(self.subset)
+            where_clause = self._build_where_clause(self.subset)
         else:
-            from ..utils.formula_parser import quote_identifier
             null_cols = [
                 c for c in all_raw + self.fe_cols + ([eff_cluster] if eff_cluster else [])
                 if c and not c.startswith("(")
@@ -620,14 +611,6 @@ class DuckMediation(DuckEstimator):
         # Reset cached single-equation result to prevent stale access
         self._results = None
         logger.debug("DuckMediation.fit_vcov: mediation effects computed.")
-
-    def bootstrap(self) -> np.ndarray:
-        """Bootstrap stub — analytical SEs are used instead."""
-        logger.warning(
-            "DuckMediation: bootstrap not yet implemented; using analytical SEs."
-        )
-        self.fit_vcov()
-        return self.vcov if self.vcov is not None else np.array([])
 
     # ------------------------------------------------------------------
     # Staging helpers

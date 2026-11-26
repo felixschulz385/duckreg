@@ -322,28 +322,6 @@ class DuckLinearModel(DuckEstimator):
         if self.fitter == "duckdb":
             return self._estimate_duckdb()
         return self._estimate_numpy()
-
-    def _raise_if_no_observations(self) -> None:
-        """Raise an informative error when the analytic sample is empty."""
-        if self.n_obs is not None and self.n_obs > 0:
-            return
-
-        reasons = ["all observations were removed before estimation"]
-        if self.n_rows_dropped_singletons:
-            reasons.append(
-                f"singleton pruning dropped all {self.n_rows_dropped_singletons} remaining row(s)"
-            )
-        elif self.fe_cols:
-            reasons.append(
-                "the combination of fixed effects, null filtering, and subset conditions left no usable rows"
-            )
-
-        detail = "; ".join(reasons)
-        raise ValueError(
-            "No observations remain for estimation after filtering/compression: "
-            f"{detail}. Adjust the sample restrictions or disable singleton pruning "
-            "if that matches the intended specification."
-        )
     
     def _estimate_numpy(self) -> np.ndarray:
         """Estimate using in-memory numpy WLS"""
@@ -389,17 +367,15 @@ class DuckLinearModel(DuckEstimator):
         return self._fitter_result.coefficients
     
     def _get_y_col_for_duckdb(self) -> str:
-        """Get the y column name for DuckDB fitter"""
+        """Get the unquoted y column name for DuckDB fitter."""
         outcome_sql_name = self.formula.get_outcome_sql_names()[0]
-        col_name = f"sum_{outcome_sql_name}"
-        return quote_identifier(col_name) if needs_quoting(col_name) else col_name
+        return f"sum_{outcome_sql_name}"
 
     def _get_x_cols_for_duckdb(self) -> List[str]:
-        """Get x column names for DuckDB fitter"""
-        non_intercept_sql_names = [
+        """Get unquoted x column names for DuckDB fitter."""
+        return [
             var.sql_name for var in self.formula.covariates if not var.is_intercept()
         ] + [i.sql_name for i in self.formula.interactions]
-        return [quote_identifier(col) if needs_quoting(col) else col for col in non_intercept_sql_names]
     
     def _needs_intercept_for_duckdb(self) -> bool:
         """Determine if DuckDBFitter should add an intercept."""
@@ -570,52 +546,3 @@ class DuckLinearModel(DuckEstimator):
         self.vcov_meta = vcov_meta
         self._se_type = vcov_meta.get('vcov_type_detail', vcov_spec.vcov_detail)
         self._results = None
-
-    # -------------------------------------------------------------------------
-    # Summary
-    # -------------------------------------------------------------------------
-
-    def _require_results(self) -> RegressionResults:
-        """Return fitted results or raise a consistent fit-first error."""
-        if self.results is None:
-            raise ValueError("No results available. Call fit() first.")
-        return self.results
-
-    def as_dict(self) -> Dict[str, Any]:
-        """Return exhaustive machine-readable model output."""
-        from ..core.results import ModelSummary
-        return ModelSummary.from_estimator(self).to_dict()
-
-    def summary(
-        self,
-        precision: int = 4,
-        include_diagnostics: bool = True,
-    ) -> str:
-        """Return a human-readable summary string."""
-        self._require_results()
-        from ..utils.summary import format_model_summary
-        return format_model_summary(
-            self.as_dict(),
-            precision=precision,
-            include_diagnostics=include_diagnostics,
-        )
-    
-    def tidy(self) -> pd.DataFrame:
-        """Get results as a tidy DataFrame."""
-        return self._require_results().tidy()
-
-    def coef(self) -> pd.Series:
-        """Return coefficient estimates."""
-        return self._require_results().coef()
-
-    def tstat(self) -> pd.Series:
-        """Return t-statistics."""
-        return self._require_results().tstat()
-
-    def pvalue(self) -> pd.Series:
-        """Return p-values."""
-        return self._require_results().pvalue()
-
-    def confint(self) -> pd.DataFrame:
-        """Return confidence intervals."""
-        return self._require_results().confint()

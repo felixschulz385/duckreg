@@ -180,7 +180,20 @@ class DuckDBFitter(BaseFitter):
             aggregates.update({'tXZ': tXZ, 'tZZinv': tZZinv, 'tZX': tZX})
 
         # Dispatch
-        if cluster_col:
+        def _resolve_sum_y_sq_col() -> Optional[str]:
+            from ...utils.formula_parser import quote_identifier
+            y_bare = y_col.strip('"').strip("'")
+            sq_col = f"{y_bare}_sq"
+            try:
+                col_exists = self.conn.execute(
+                    f"SELECT column_name FROM (DESCRIBE SELECT * FROM {quote_identifier(table_name)}) "
+                    f"WHERE column_name = '{sq_col}'"
+                ).fetchone()
+                return sq_col if col_exists else None
+            except Exception:
+                return None
+
+        if vcov_spec.vcov_type == "CRV":
             agg = compute_residual_aggregates_sql(
                 theta=theta, conn=self.conn, table_name=table_name,
                 x_cols=x_cols, y_col=y_col, weight_col=weight_col,
@@ -219,6 +232,8 @@ class DuckDBFitter(BaseFitter):
                        x_cols=x_cols, y_col=y_col, weight_col=weight_col,
                        add_intercept=add_intercept,
                        residual_x_cols=residual_x_cols, compute_rss=True,
+                       is_iv=is_iv,
+                       sum_y_sq_col=None if is_iv else _resolve_sum_y_sq_col(),
                    )['rss'])
             context = VcovContext(
                 N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
@@ -238,16 +253,7 @@ class DuckDBFitter(BaseFitter):
                     f"{vcov_spec.vcov_detail} with compressed data: leverages at "
                     f"stratum level. Approximation when strata have multiple observations."
                 )
-            _y_bare = y_col.strip('"').strip("'")
-            _exact_meat_col = f"{_y_bare}_sq"
-            try:
-                _col_exists = self.conn.execute(
-                    f"SELECT column_name FROM (DESCRIBE SELECT * FROM {table_name}) "
-                    f"WHERE column_name = '{_exact_meat_col}'"
-                ).fetchone()
-                sum_y_sq_col_for_meat = _exact_meat_col if _col_exists else None
-            except Exception:
-                sum_y_sq_col_for_meat = None
+            sum_y_sq_col_for_meat = _resolve_sum_y_sq_col()
 
             agg = compute_residual_aggregates_sql(
                 theta=theta, conn=self.conn, table_name=table_name,

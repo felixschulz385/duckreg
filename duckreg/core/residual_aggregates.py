@@ -259,13 +259,35 @@ def compute_residual_aggregates_sql(
         score_cols_list = all_x_cols
         k_scores = k
     
+    from ..utils.formula_parser import quote_identifier
+
+    q_table = quote_identifier(table_name)
+    q_weight = quote_identifier(weight_col)
+
     # RSS
     if compute_rss:
-        rss_query = f"""
-        SELECT SUM(POW({residual_expr}, 2) * {weight_col}) AS rss
-        FROM {table_name}
-        {where_clause}
-        """
+        if sum_y_sq_col is not None and not is_iv:
+            q_y = quote_identifier(y_col)
+            q_y_sq = quote_identifier(sum_y_sq_col)
+            fitted_terms = " + ".join(
+                f"({theta[i]:.17e}) * ({col if col == '1' else quote_identifier(col)})"
+                for i, col in enumerate(residual_x_for_expr)
+            )
+            fitted_expr = f"({fitted_terms})"
+            rss_query = f"""
+            SELECT GREATEST(
+                SUM({q_y_sq} - 2.0 * {fitted_expr} * {q_y} + {q_weight} * POW({fitted_expr}, 2)),
+                0.0
+            ) AS rss
+            FROM {q_table}
+            {where_clause}
+            """
+        else:
+            rss_query = f"""
+            SELECT SUM(POW({residual_expr}, 2) * {q_weight}) AS rss
+            FROM {q_table}
+            {where_clause}
+            """
         result['rss'] = float(conn.execute(rss_query).fetchone()[0])
     
     # Cluster scores (takes priority over meat/scores)
@@ -332,13 +354,13 @@ def compute_residual_aggregates_sql(
     # Scores (individual rows, less efficient)
     elif compute_scores:
         score_cols = [
-            f"({col}) * {residual_expr} * {weight_col} AS score_{i}"
+            f"({col if col == '1' else quote_identifier(col)}) * {residual_expr} * {q_weight} AS score_{i}"
             for i, col in enumerate(score_cols_list)
         ]
         
         query = f"""
         SELECT {', '.join(score_cols)}
-        FROM {table_name}
+        FROM {q_table}
         {where_clause}
         """
         

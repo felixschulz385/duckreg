@@ -9,7 +9,7 @@ This package contains low-level helpers for:
 - Variance-covariance computation
 """
 
-from .linalg import safe_solve, safe_inv, check_condition_number
+from .linalg import safe_solve, safe_inv
 from .sql_builders import (
     # Expression builders
     build_round_expr,
@@ -18,8 +18,6 @@ from .sql_builders import (
     # Query builders
     build_agg_columns,
     build_strata_select_sql,
-    build_xtx_query,
-    build_xty_query,
     build_cross_xtz_query,
     build_meat_query,
     build_cluster_scores_query,
@@ -29,12 +27,9 @@ from .suffstats import (
     SuffStats,
     compute_sufficient_stats_numpy,
     compute_sufficient_stats_sql,
-    # Execution helpers (live here, shims remain in sql_builders for back-compat)
+    # Execution helpers
     execute_to_matrix,
     compute_cross_sufficient_stats_sql,
-    # FE utilities
-    profile_fe_column,
-    get_fe_unique_levels,
 )
 from .residual_aggregates import (
     compute_residual_aggregates_numpy,
@@ -63,7 +58,6 @@ __all__ = [
     # Linear algebra
     'safe_solve',
     'safe_inv',
-    'check_condition_number',
     # SQL builders - expressions
     'build_round_expr',
     'build_residual_expr',
@@ -71,8 +65,6 @@ __all__ = [
     # SQL builders - queries
     'build_agg_columns',
     'build_strata_select_sql',
-    'build_xtx_query',
-    'build_xty_query',
     'build_cross_xtz_query',
     'build_meat_query',
     'build_cluster_scores_query',
@@ -84,9 +76,6 @@ __all__ = [
     'SuffStats',
     'compute_sufficient_stats_numpy',
     'compute_sufficient_stats_sql',
-    # FE utilities
-    'profile_fe_column',
-    'get_fe_unique_levels',
     # Residual aggregates
     'compute_residual_aggregates_numpy',
     'compute_residual_aggregates_sql',

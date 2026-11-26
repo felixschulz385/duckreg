@@ -6,12 +6,10 @@ Extracted from LinAlgHelper for reuse across modules.
 
 import numpy as np
 import logging
-from typing import Tuple
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_ALPHA = 1e-8
-CONDITION_NUMBER_THRESHOLD = 1e12
 
 _regularization_warned = False
 
@@ -81,30 +79,3 @@ def safe_inv(A: np.ndarray, use_pinv: bool = False) -> np.ndarray:
             logger.debug("Using pseudo-inverse due to singular matrix")
             return np.linalg.pinv(A)
         raise
-
-
-def check_condition_number(
-    A: np.ndarray,
-    threshold: float = CONDITION_NUMBER_THRESHOLD
-) -> Tuple[bool, float]:
-    """
-    Check if matrix is well-conditioned.
-    
-    Parameters
-    ----------
-    A : np.ndarray
-        Matrix to check (n, n), assumed symmetric
-    threshold : float
-        Condition number threshold for "well-conditioned"
-        
-    Returns
-    -------
-    Tuple[bool, float]
-        (is_well_conditioned, condition_number)
-    """
-    try:
-        eigvals = np.linalg.eigvalsh(A)
-        cond = eigvals.max() / max(eigvals.min(), 1e-10)
-        return cond < threshold, cond
-    except np.linalg.LinAlgError:
-        return False, float('inf')

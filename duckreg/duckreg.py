@@ -18,9 +18,6 @@ from .utils.api import (
 
 logger = logging.getLogger(__name__)
 
-# DuckDB settings that can be passed as top-level kwargs
-_DUCKDB_RESOURCE_KWARGS = frozenset({"threads", "memory_limit", "max_temp_directory_size"})
-
 
 # ============================================================================
 # High-level API
@@ -59,9 +56,6 @@ def duckreg(
     fe_order: str = "input",
     drop_constant_variables: bool = False,
     residual_type: str = "DOUBLE",
-    # ── FE classification settings ────────────────────────────────────────────
-    fe_types: Optional[Dict] = None,
-    max_fixed_fe_levels: Optional[int] = None,
     **kwargs,
 ) -> object:
     """High-level API for DuckReg regression with lfe/fixest-style formula.
@@ -86,10 +80,10 @@ def duckreg(
             files, an in-memory pandas/Polars/PyArrow DataFrame, or a DuckDB
             relation object.
         se_method: Standard error method.  Either a string (``'iid'``, ``'HC1'``,
-            ``'none'``) or a dict specifying cluster-robust SEs::
+            ``'HC2'``, ``'HC3'``, ``'none'``) or a dict specifying one-way
+            cluster-robust SEs::
 
-                se_method = {"CRV1": "state"}          # single cluster
-                se_method = {"CRV1": "state + firm"}   # two-way clustering
+                se_method = {"CRV1": "state"}          # one-way clustering
 
         fe_method: Method for handling fixed effects (``'demean'`` or
             ``'mundlak'``).  ``'demean'`` (iterative alternating projections) is
@@ -335,7 +329,7 @@ def duckreg(
     if has_iv:
         estimator = Duck2SLS(
             **_common,
-            method=resolved_fe_method or "mundlak",
+            method=resolved_fe_method or "demean",
             max_iterations=max_iterations,
             tolerance=tolerance,
         )
@@ -354,22 +348,19 @@ def duckreg(
                 f"With fixed effects, fe_method must be '{FEMethod.DEMEAN}', "
                 f"got '{resolved_fe_method}'"
             )
-        _duckfe_extra = {}
-        if fe_types is not None:
-            _duckfe_extra["fe_types"] = fe_types
-        if max_fixed_fe_levels is not None:
-            _duckfe_extra["max_fixed_fe_levels"] = max_fixed_fe_levels
-        _duckfe_extra["max_iterations"] = max_iterations
-        _duckfe_extra["tolerance"] = tolerance
-        _duckfe_extra["check_interval"] = check_interval
-        _duckfe_extra["convergence_sample"] = convergence_sample
-        _duckfe_extra["min_iterations_before_check"] = min_iterations_before_check
-        _duckfe_extra["check_interval_growth"] = check_interval_growth
-        _duckfe_extra["max_check_interval"] = max_check_interval
-        _duckfe_extra["singleton_pruning"] = singleton_pruning
-        _duckfe_extra["fe_order"] = fe_order
-        _duckfe_extra["drop_constant_variables"] = drop_constant_variables
-        _duckfe_extra["residual_type"] = residual_type
+        _duckfe_extra = {
+            "max_iterations": max_iterations,
+            "tolerance": tolerance,
+            "check_interval": check_interval,
+            "convergence_sample": convergence_sample,
+            "min_iterations_before_check": min_iterations_before_check,
+            "check_interval_growth": check_interval_growth,
+            "max_check_interval": max_check_interval,
+            "singleton_pruning": singleton_pruning,
+            "fe_order": fe_order,
+            "drop_constant_variables": drop_constant_variables,
+            "residual_type": residual_type,
+        }
         estimator = DuckFE(**_common, method=fe_method_str, **_duckfe_extra)
     else:
         estimator = DuckRegression(**_common)

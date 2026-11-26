@@ -61,7 +61,7 @@ class DuckEstimator(ABC):
         round_strata: int = None,
         duckdb_kwargs: dict = None,
         remove_singletons: bool = True,
-        retain_compressed: Optional[bool] = None,
+        retain_compressed: bool = False,
         demean_backend: str = "auto",
     ):
         logger.debug(f"DuckEstimator.__init__: db={db_name}, table={table_name}")
@@ -89,7 +89,6 @@ class DuckEstimator(ABC):
         self.round_strata = None if resolved_compression in (-1, "auto") else resolved_compression
         self.duckdb_kwargs = duckdb_kwargs
         self.remove_singletons = remove_singletons
-        self._legacy_lazy_compressed = retain_compressed is None
         self.retain_compressed = bool(retain_compressed)
         self.demean_backend = demean_backend
         self.resolved_fitter = None if fitter == "auto" else fitter
@@ -193,15 +192,11 @@ class DuckEstimator(ABC):
             from ..core.vcov import VcovSpec
             has_fixef = bool(getattr(self, 'fe_cols', None))
             is_iv = bool(getattr(self, 'endogenous_vars', None))
-            try:
-                self.vcov_spec = VcovSpec.build(
-                    se_method=se_method,
-                    has_fixef=has_fixef,
-                    is_iv=is_iv,
-                )
-            except Exception:
-                if isinstance(se_method, dict):
-                    raise
+            self.vcov_spec = VcovSpec.build(
+                se_method=se_method,
+                has_fixef=has_fixef,
+                is_iv=is_iv,
+            )
 
         try:
             try:
@@ -212,6 +207,8 @@ class DuckEstimator(ABC):
                 self.demean_backend = self.resolved_demean_backend = "duckdb"
                 self.metadata["numpy_demean_memory_fallback"] = True
                 self.prepare_data()
+            if self.n_obs is not None:
+                self._raise_if_no_observations()
             self._resolve_compression_if_needed()
             # IV and mediation staging know their analytic row count before
             # building equation data, so resolve early enough to choose the
@@ -227,6 +224,7 @@ class DuckEstimator(ABC):
                 self.fitter = self.resolved_fitter = "duckdb"
                 self.metadata["numpy_memory_fallback"] = True
                 self.compress_data()
+            self._raise_if_no_observations()
             self._resolve_fitter_if_needed()
             try:
                 self.point_estimate = self.estimate()
@@ -269,7 +267,7 @@ class DuckEstimator(ABC):
                         _ = self.df_compressed
                 except Exception as exc:
                     logger.debug("No materialized compressed relation to retain: %s", exc)
-            elif not self._legacy_lazy_compressed and hasattr(self, "_df_compressed"):
+            elif hasattr(self, "_df_compressed"):
                 self._df_compressed = None
                 self._data_fetched = False
             # IV and mediation keep observation-sized working arrays only until
@@ -278,8 +276,7 @@ class DuckEstimator(ABC):
                 if hasattr(self, name):
                     setattr(self, name, None)
         finally:
-            keep_legacy_lazy = self._legacy_lazy_compressed and self.fitter == "duckdb"
-            if not self.keep_connection_open and not keep_legacy_lazy:
+            if not self.keep_connection_open:
                 self.close()
         
         logger.debug(f"fit() END")
@@ -302,21 +299,22 @@ class DuckEstimator(ABC):
             from ..core.vcov import VcovSpec
             has_fixef = bool(getattr(self, 'fe_cols', None))
             is_iv     = bool(getattr(self, 'endogenous_vars', None))
-            try:
-                self.vcov_spec = VcovSpec.build(
-                    effective, None, has_fixef=has_fixef, is_iv=is_iv
-                )
-            except Exception:
-                pass
+            self.vcov_spec = VcovSpec.build(
+                effective, None, has_fixef=has_fixef, is_iv=is_iv
+            )
 
         if effective == SEMethod.NONE:
             logger.debug("Skipping standard error computation")
         elif effective in (SEMethod.IID, SEMethod.HC1, SEMethod.CRV1,
-                           'HC2', 'HC3', 'CRV3', 'hetero', 'iid'):
+                           'HC2', 'HC3', 'hetero', 'iid'):
             logger.debug(f"Computing {effective} standard errors")
             self.fit_vcov(effective)
         else:
-            logger.warning(f"Unknown se_method '{effective}'")
+            from ..core.vcov import VcovTypeNotSupportedError
+            raise VcovTypeNotSupportedError(
+                f"Unsupported se_method '{effective}'. "
+                "Supported types: iid, hetero, HC1, HC2, HC3, CRV1, none."
+            )
 
     def _resolve_fitter_if_needed(self):
         if self.fitter != "auto":
@@ -349,9 +347,10 @@ class DuckEstimator(ABC):
             resolved = None
             ratio = 0.0
         else:
+            from ..utils.formula_parser import quote_identifier
             aliases = [f"__k{i}" for i in range(len(keys))]
             projection = ", ".join(
-                f"{key} AS {alias}" for key, alias in zip(keys, aliases)
+                f"{quote_identifier(key)} AS {alias}" for key, alias in zip(keys, aliases)
             )
             distinct = ", ".join(aliases)
             where = self._build_where_clause(getattr(self, "subset", None))
@@ -459,30 +458,43 @@ class DuckEstimator(ABC):
             .fetchdf()['column_name'].tolist()
         )
 
-    def _build_where_clause(self, user_subset: Optional[str] = None) -> str:
-        """Build WHERE clause with NULL checks and optional user subset"""
-        if hasattr(self, 'formula'):
-            return self.formula.get_where_clause_sql(user_subset)
-        return f"WHERE ({user_subset})" if user_subset else ""
+    def _raise_if_no_observations(self) -> None:
+        """Raise an informative error when the analytic sample is empty."""
+        if self.n_obs is not None and self.n_obs > 0:
+            return
 
-    def _build_qualify_singleton_filter(self, fe_col_sql_names: List[str]) -> str:
-        """Build QUALIFY clause to exclude singleton groups from multiple FE columns.
-        
-        Uses window functions for efficiency - single pass filter vs multiple DELETE statements.
-        A singleton group is one with exactly one observation.
-        
-        Args:
-            fe_col_sql_names: List of SQL names of fixed effects columns
-            
-        Returns:
-            QUALIFY clause excluding singletons (empty string if remove_singletons=False)
-        """
-        if not self.remove_singletons or not fe_col_sql_names:
-            return ""
-        
-        # Build window function for all FE columns
-        partition_clause = ', '.join(fe_col_sql_names)
-        return f"QUALIFY count(*) OVER (PARTITION BY {partition_clause}) > 1"
+        reasons = ["all observations were removed before estimation"]
+        if getattr(self, "n_rows_dropped_singletons", 0):
+            reasons.append(
+                f"singleton pruning dropped all {self.n_rows_dropped_singletons} remaining row(s)"
+            )
+        elif getattr(self, "fe_cols", None):
+            reasons.append(
+                "the combination of fixed effects, null filtering, and subset conditions left no usable rows"
+            )
+
+        detail = "; ".join(reasons)
+        raise ValueError(
+            "No observations remain for estimation after filtering/compression: "
+            f"{detail}. Adjust the sample restrictions or disable singleton pruning "
+            "if that matches the intended specification."
+        )
+
+    def _build_where_clause(self, user_subset: Optional[str] = None) -> str:
+        """Build WHERE clause with NULL checks (including external cluster) and optional subset."""
+        from ..utils.formula_parser import quote_identifier
+
+        formula = getattr(self, "formula", None) or getattr(self, "_formula", None)
+        if formula is not None:
+            where = formula.get_where_clause_sql(user_subset)
+        else:
+            where = f"WHERE ({user_subset})" if user_subset else ""
+
+        eff_cluster = getattr(self, "_effective_cluster_col", None)
+        if eff_cluster:
+            cluster_check = f"{quote_identifier(eff_cluster)} IS NOT NULL"
+            where = f"{where} AND {cluster_check}" if where else f"WHERE {cluster_check}"
+        return where
 
     def _compute_fe_nesting_for_table(
         self,
@@ -583,11 +595,48 @@ class DuckEstimator(ABC):
             f"({self.n_rows_dropped_singletons} rows removed)"
         )
 
-    def summary(self) -> Dict[str, Any]:
-        """Provide results summary. Subclasses should override for richer output."""
-        return {
-            "point_estimate": self.point_estimate,
-            "coef_names": self.coef_names_,
-            "n_obs": self.n_obs,
-            "se_type": self._se_type,
-        }
+    def _require_results(self):
+        """Return fitted results or raise a consistent fit-first error."""
+        results = getattr(self, "results", None)
+        if results is None:
+            raise ValueError("No results available. Call fit() first.")
+        return results
+
+    def as_dict(self) -> Dict[str, Any]:
+        """Return exhaustive machine-readable model output."""
+        from ..core.results import ModelSummary
+        return ModelSummary.from_estimator(self).to_dict()
+
+    def summary(
+        self,
+        precision: int = 4,
+        include_diagnostics: bool = True,
+    ) -> str:
+        """Return a human-readable summary string."""
+        self._require_results()
+        from ..utils.summary import format_model_summary
+        return format_model_summary(
+            self.as_dict(),
+            precision=precision,
+            include_diagnostics=include_diagnostics,
+        )
+
+    def tidy(self):
+        """Get results as a tidy DataFrame."""
+        return self._require_results().tidy()
+
+    def coef(self):
+        """Return coefficient estimates."""
+        return self._require_results().coef()
+
+    def tstat(self):
+        """Return t-statistics."""
+        return self._require_results().tstat()
+
+    def pvalue(self):
+        """Return p-values."""
+        return self._require_results().pvalue()
+
+    def confint(self):
+        """Return confidence intervals."""
+        return self._require_results().confint()

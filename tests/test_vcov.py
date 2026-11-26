@@ -284,10 +284,10 @@ class TestVcovSpecBuild:
         assert spec.vcov_type == 'iid'
         assert spec.ssc.kfixef == 'nonnested'
 
-    def test_build_crv3_clustered(self):
-        spec = VcovSpec.build({'CRV3': 'grp'})
-        assert spec.vcov_detail == 'CRV3'
-        assert spec.ssc.Gdf == 'min'
+    @pytest.mark.parametrize("bad_spec", [{"CRV3": "grp"}, "CRV3", "NW", "DK", "nid"])
+    def test_build_unsupported_types_raise(self, bad_spec):
+        with pytest.raises(VcovTypeNotSupportedError):
+            VcovSpec.build(bad_spec)
 
 
 # ============================================================================
@@ -326,8 +326,6 @@ class TestVcovParsing:
         ("HC2",              "hetero","HC2",   False, None),
         ("HC3",              "hetero","HC3",   False, None),
         ({"CRV1": "state"},  "CRV",   "CRV1",  True,  ["state"]),
-        ({"CRV3": "state"},  "CRV",   "CRV3",  True,  ["state"]),
-        ({"CRV1": "s+f"},    "CRV",   "CRV1",  True,  ["s", "f"]),
     ])
     def test_valid_specs(self, spec, exp_type, exp_detail, exp_clust, exp_vars):
         vt, vd, ic, cv = parse_vcov_specification(spec)
@@ -335,6 +333,15 @@ class TestVcovParsing:
         assert vd == exp_detail
         assert ic == exp_clust
         assert cv == exp_vars
+
+    def test_two_way_clustering_raises(self):
+        with pytest.raises(VcovTypeNotSupportedError, match="Two-way"):
+            parse_vcov_specification({"CRV1": "s+f"})
+
+    @pytest.mark.parametrize("spec", [{"CRV3": "state"}, "CRV3", "NW", "DK", "nid"])
+    def test_unsupported_se_types_raise(self, spec):
+        with pytest.raises(VcovTypeNotSupportedError):
+            parse_vcov_specification(spec)
 
     def test_hc2_with_fixef_raises(self):
         with pytest.raises(VcovTypeNotSupportedError):
@@ -359,8 +366,8 @@ class TestVcovParsing:
     def test_parse_cluster_vars_clustered(self):
         assert parse_cluster_vars({"CRV1": "state"}) == ["state"]
 
-    def test_parse_cluster_vars_two_way(self):
-        assert parse_cluster_vars({"CRV1": "s+f"}) == ["s", "f"]
+    def test_parse_cluster_vars_two_way_unsupported(self):
+        assert parse_cluster_vars({"CRV1": "s+f"}) is None
 
     def test_parse_cluster_vars_non_clustered(self):
         assert parse_cluster_vars("HC1") is None

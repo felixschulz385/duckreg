@@ -36,7 +36,7 @@ import pandas as pd
 
 from .DuckLinearModel import DuckLinearModel
 from ..core.transformers import IterativeDemeanTransformer
-from ..utils.formula_parser import TransformType
+from ..utils.formula_parser import TransformType, quote_identifier
 from ..utils.api import MUNDLAK_DISABLED_MESSAGE
 
 logger = logging.getLogger(__name__)
@@ -120,11 +120,6 @@ class DuckFE(DuckLinearModel):
         fe_order: str = "input",
         drop_constant_variables: bool = False,
         residual_type: str = "DOUBLE",
-        fe_types: Optional[Dict[str, str]] = None,
-        cardinality_threshold: int = 50,
-        singleton_threshold: float = 0.1,
-        max_fixed_fe_levels: int = 100,
-        auto_fe_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -156,28 +151,9 @@ class DuckFE(DuckLinearModel):
         self.fe_order = fe_order
         self.drop_constant_variables = drop_constant_variables
         self.residual_type = residual_type
-        self.fe_types = fe_types or {}
-        self.cardinality_threshold = cardinality_threshold
-        self.singleton_threshold = singleton_threshold
-        self.max_fixed_fe_levels = max_fixed_fe_levels
-        self.auto_fe_kwargs: Dict[str, Any] = auto_fe_kwargs or {}
 
         self._transformer: Optional[object] = None
         self._result_table: Optional[str] = None
-
-    @property
-    def fe_metadata(self) -> dict:
-        """FE classification metadata from the transformer (mundlak only)."""
-        if self._transformer is not None:
-            return getattr(self._transformer, 'fe_metadata', {})
-        return {}
-
-    @property
-    def _dummy_mean_cols(self) -> list:
-        """Dummy-mean columns added by the Mundlak transformer (mundlak only)."""
-        if self._transformer is not None:
-            return getattr(self._transformer, '_dummy_mean_cols', [])
-        return []
 
     # -------------------------------------------------------------------------
     # Transformer factory helpers
@@ -378,7 +354,7 @@ class DuckFE(DuckLinearModel):
 
         transformed_select = self._transformer.transform_query(all_variables + extra)
         eff_cluster = self._effective_cluster_col
-        cluster_part_select = f", {eff_cluster}" if eff_cluster else ""
+        cluster_part_select = f", {quote_identifier(eff_cluster)}" if eff_cluster else ""
         rhs_cols = cov_sql + extra
         self.strata_cols = list(rhs_cols)
         self._rhs_cols = list(rhs_cols)
@@ -386,13 +362,14 @@ class DuckFE(DuckLinearModel):
         if self.compression_disabled:
             outcome_select = []
             for v in self.formula.outcomes:
-                outcome_select.append(f"{v.sql_name} AS sum_{v.sql_name}")
-                outcome_select.append(
-                    f"{v.sql_name} * {v.sql_name} AS sum_{v.sql_name}_sq"
-                )
-            select_cols = list(rhs_cols)
+                q_v = quote_identifier(v.sql_name)
+                q_sum = quote_identifier(f"sum_{v.sql_name}")
+                q_sum_sq = quote_identifier(f"sum_{v.sql_name}_sq")
+                outcome_select.append(f"{q_v} AS {q_sum}")
+                outcome_select.append(f"{q_v} * {q_v} AS {q_sum_sq}")
+            select_cols = [quote_identifier(c) for c in rhs_cols]
             if eff_cluster:
-                select_cols.append(eff_cluster)
+                select_cols.append(quote_identifier(eff_cluster))
             leading_select = f"{', '.join(select_cols)}, " if select_cols else ""
             self.agg_query = f"""
             SELECT {leading_select}1 AS count,
@@ -406,17 +383,21 @@ class DuckFE(DuckLinearModel):
             from ..core.sql_builders import build_round_expr
             select_parts, group_parts = [], []
             for col in rhs_cols:
-                sel, grp = build_round_expr(col, col, self.round_strata)
+                sel, grp = build_round_expr(quote_identifier(col), col, self.round_strata)
                 select_parts.append(sel)
                 group_parts.append(grp)
             if eff_cluster:
-                select_parts.append(eff_cluster)
-                group_parts.append(eff_cluster)
+                q_cluster = quote_identifier(eff_cluster)
+                select_parts.append(q_cluster)
+                group_parts.append(q_cluster)
 
             outcome_aggs = []
             for v in self.formula.outcomes:
-                outcome_aggs.append(f"SUM({v.sql_name}) AS sum_{v.sql_name}")
-                outcome_aggs.append(f"SUM({v.sql_name} * {v.sql_name}) AS sum_{v.sql_name}_sq")
+                q_v = quote_identifier(v.sql_name)
+                q_sum = quote_identifier(f"sum_{v.sql_name}")
+                q_sum_sq = quote_identifier(f"sum_{v.sql_name}_sq")
+                outcome_aggs.append(f"SUM({q_v}) AS {q_sum}")
+                outcome_aggs.append(f"SUM({q_v} * {q_v}) AS {q_sum_sq}")
 
             group_select = ", ".join(select_parts) if select_parts else "1"
             group_by_clause = f"GROUP BY {', '.join(group_parts)}" if group_parts else ""
@@ -432,8 +413,6 @@ class DuckFE(DuckLinearModel):
 
         self._create_compressed_view()
         self._maybe_warn_low_compression()
-        # Invalidate any cached sum_sq values from a previous run.
-        self._sum_sq_cache: Dict[str, float] = {}
         logger.debug(
             f"Compressed view: {self.n_compressed_rows} strata, "
             f"{self.n_obs} observations"
@@ -452,8 +431,6 @@ class DuckFE(DuckLinearModel):
         if self.round_strata is not None:
             return
         if self.n_obs is None or self.n_obs == 0 or self.n_compressed_rows is None:
-            return
-        if self._is_pure_mundlak():
             return
         if not self._has_likely_continuous_rhs():
             return
@@ -497,53 +474,6 @@ class DuckFE(DuckLinearModel):
                 return True
         return False
 
-    def _compute_sum_sq(self, outcome_sql_name: str) -> float:
-        """Return ``SUM(y * y)`` for *outcome_sql_name*, computed on demand.
-
-        The result is computed from the compressed view and cached on
-        ``self._sum_sq_cache`` so repeated calls within the same fit are free.
-
-        The compressed view now always includes an exact ``sum_{v}_sq`` column
-        (added during :meth:`compress_data`) so this method reads it directly::
-
-            SELECT SUM(sum_{v}_sq) FROM _compressed_view
-
-        A fallback to the approximation ``SUM(sum_v * sum_v / count)`` is
-        kept for robustness (e.g. old pickled models without the column).
-
-        Parameters
-        ----------
-        outcome_sql_name : str
-            The SQL-safe name of the outcome column (e.g. ``"log_gdp"``).
-
-        Returns
-        -------
-        float
-            ``SUM(y²)`` — exact when the ``sum_{v}_sq`` column is present.
-        """
-        cache = getattr(self, "_sum_sq_cache", None)
-        if cache is None:
-            self._sum_sq_cache: Dict[str, float] = {}
-            cache = self._sum_sq_cache
-        if outcome_sql_name in cache:
-            return cache[outcome_sql_name]
-        # Prefer the exact pre-computed sum_sq column added during compression.
-        sum_sq_col = f"sum_{outcome_sql_name}_sq"
-        sum_col = f"sum_{outcome_sql_name}"
-        try:
-            val = self.conn.execute(
-                f"SELECT SUM({sum_sq_col}) FROM {self._COMPRESSED_VIEW}"
-            ).fetchone()[0]
-        except Exception:
-            # Fallback: approximate formula (exact only for singleton strata).
-            val = self.conn.execute(
-                f"SELECT SUM({sum_col} * {sum_col} / count) "
-                f"FROM {self._COMPRESSED_VIEW}"
-            ).fetchone()[0]
-        result = float(val) if val is not None else 0.0
-        cache[outcome_sql_name] = result
-        return result
-
     def collect_data(
         self, data: pd.DataFrame
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -564,9 +494,6 @@ class DuckFE(DuckLinearModel):
     # -------------------------------------------------------------------------
     # DuckLinearModel hook overrides
     # -------------------------------------------------------------------------
-
-    def _is_pure_mundlak(self) -> bool:
-        return False
 
     def _needs_intercept_for_duckdb(self) -> bool:
         return self._transformer.has_intercept

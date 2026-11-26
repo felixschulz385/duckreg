@@ -46,14 +46,13 @@ import numpy as np
 import pandas as pd
 
 from .base import DuckEstimator
-from ..core.transformers import MundlakTransformer, IterativeDemeanTransformer
+from ..core.transformers import IterativeDemeanTransformer
 from ..core.fitters.numpy_fitter import NumpyFitter
 from ..core.fitters.base import FitterResult
 from ..core.fitters.duckdb_fitter import DuckDBFitter
 from ..core.vcov import VcovSpec
 from ..core.results import RegressionResults, FirstStageResults
 from ..utils.formula_parser import cast_if_boolean, quote_identifier
-from ..utils.name_utils import build_coef_name_lists, build_first_stage_coef_names
 from ..utils.api import MUNDLAK_DISABLED_MESSAGE
 
 logger = logging.getLogger(__name__)
@@ -101,19 +100,11 @@ class Duck2SLS(DuckEstimator):
         duckdb_kwargs: dict = None,
         subset: str = None,
         fitter: str = "numpy",
-        method: str = "mundlak",
+        method: str = "demean",
         vcov_spec: Optional[VcovSpec] = None,
-        # Transformer tuning (forwarded to MundlakTransformer)
-        fe_types: Optional[Dict[str, str]] = None,
-        cardinality_threshold: int = 50,
-        singleton_threshold: float = 0.1,
-        max_fixed_fe_levels: int = 100,
         remove_singletons: bool = True,
-        # IterativeDemeanTransformer tuning (used when method='demean')
         max_iterations: int = 1000,
         tolerance: float = 1e-8,
-        # AutoFETransformer tuning (used when method='auto_fe')
-        auto_fe_kwargs: Optional[Dict[str, Any]] = None,
         **kwargs,
     ):
         super().__init__(
@@ -136,22 +127,6 @@ class Duck2SLS(DuckEstimator):
         self._df_compressed: Optional[pd.DataFrame] = None
         self._data_fetched: bool = False
 
-        if self.method not in ("mundlak", "demean"):
-            raise ValueError(
-                f"Duck2SLS: unsupported method '{self.method}'.  "
-                "Valid options are 'mundlak' and 'demean'."
-            )
-
-        self.max_iterations = max_iterations
-        self.tolerance      = tolerance
-        self.auto_fe_kwargs: Dict[str, Any] = auto_fe_kwargs or {}
-
-        # Transformer tuning
-        self.fe_types              = fe_types or {}
-        self.cardinality_threshold = cardinality_threshold
-        self.singleton_threshold   = singleton_threshold
-        self.max_fixed_fe_levels   = max_fixed_fe_levels
-
         # Formula extractions
         self.outcome_vars    = formula.get_outcome_names()
         self.fe_cols         = formula.get_fe_names()
@@ -162,10 +137,20 @@ class Duck2SLS(DuckEstimator):
             v.display_name for v in formula.covariates
             if not v.is_intercept() and v.display_name not in
             formula.get_endogenous_display_names()
-        ]
+        ] + [inter.name for inter in formula.interactions]
 
-        if self.fe_cols and self.method == "mundlak":
+        if self.method == "mundlak":
+            if self.fe_cols:
+                raise NotImplementedError(MUNDLAK_DISABLED_MESSAGE)
             self.method = "demean"
+        elif self.method != "demean":
+            raise ValueError(
+                f"Duck2SLS: unsupported method '{self.method}'. "
+                "Valid option is 'demean'."
+            )
+
+        self.max_iterations = max_iterations
+        self.tolerance      = tolerance
 
         # Internal state
         self._first_stage_results: Dict[str, FirstStageResults] = {}
@@ -174,8 +159,7 @@ class Duck2SLS(DuckEstimator):
         self.n_compression_base_rows: Optional[int] = None
         self.n_rows_dropped_singletons: int = 0
 
-        # Second-stage transformer and cached SQL name lists
-        self._ss_transformer:   Optional[MundlakTransformer] = None
+        # Cached SQL name lists
         self._ss_result_table:  Optional[str]                = None
         self._exog_sql:         Optional[List[str]]          = None
         self._fitted_endog_sql: Optional[List[str]]          = None
@@ -237,7 +221,7 @@ class Duck2SLS(DuckEstimator):
             return
         source_table = (
             f"{self._DEMEANED_STAGING}_fit"
-            if self.method == "demean" and self.fitter == "duckdb"
+            if self.fe_cols and self.fitter == "duckdb"
             else self._COMPRESSED_VIEW
         )
         self._df_compressed = self.conn.execute(
@@ -345,57 +329,12 @@ class Duck2SLS(DuckEstimator):
         """Columns needed for FE nesting validation/decomposition."""
         return self.formula.get_fe_dependency_sql_names()
 
-    def _make_transformer(
-        self,
-        covariate_cols: List[str],
-        source_table: str,
-        cluster_col: Optional[str],
-    ):
-        """Instantiate the appropriate FE transformer for *source_table*.
-
-        Returns :class:`MundlakTransformer` for ``method='mundlak'`` and
-        :class:`IterativeDemeanTransformer` for ``method='demean'``.
-        The *covariate_cols* argument is used only for the Mundlak variant;
-        the demean variant receives only FE / cluster / convergence settings.
-        """
-        fe_sql = self._resolve_fe_sql_names() if self.fe_cols else []
-        if self.method == "demean":
-            return IterativeDemeanTransformer(
-                conn=self.conn,
-                table_name=source_table,
-                fe_cols=fe_sql,
-                cluster_col=cluster_col,
-                remove_singletons=False,   # singletons already handled in prepare_data
-                fe_nesting=self.formula.get_fe_nesting(),
-                carry_cols=self._get_transformer_carry_cols(),
-                merged_fe_component_map=self.formula.get_merged_fe_component_map(),
-                max_iterations=self.max_iterations,
-                tolerance=self.tolerance,
-            )
-        return MundlakTransformer(
-            conn=self.conn,
-            table_name=source_table,
-            fe_cols=fe_sql,
-            cluster_col=cluster_col,
-            covariate_cols=covariate_cols,
-            remove_singletons=False,   # singletons already handled in prepare_data
-            fe_types=self.fe_types,
-            cardinality_threshold=self.cardinality_threshold,
-            singleton_threshold=self.singleton_threshold,
-            max_fixed_fe_levels=self.max_fixed_fe_levels,
-        )
-
     # =========================================================================
     # Estimation pipeline  (DuckEstimator interface)
     # =========================================================================
 
     def prepare_data(self):
-        """Build the staging table using formula helpers (mirrors DuckFE.prepare_data).
-
-        Adds a ``_row_idx`` column (ROW_NUMBER) so that the transformer's
-        ``design_matrix`` can be joined back to the staging table after first-stage
-        fitted values have been computed.
-        """
+        """Build the staging table using formula helpers."""
         from ..utils.formula_parser import FormulaParser
 
         self.formula = FormulaParser.resolve_numeric_merge(
@@ -419,13 +358,15 @@ class Duck2SLS(DuckEstimator):
         if outcomes_sql:
             select_parts.append(outcomes_sql)
 
-        # Exogenous covariates (exclude intercept and endogenous)
+        # Exogenous covariates (exclude intercept and endogenous) and exogenous interactions
         for var in self.formula.covariates:
             if var.is_intercept() or var.display_name in self.endogenous_vars:
                 continue
             expr = var.get_sql_expression(unit_col, "year")
             expr = cast_if_boolean(expr, var.name, boolean_cols)
-            select_parts.append(f"{expr} AS {var.sql_name}")
+            select_parts.append(f"{expr} AS {quote_identifier(var.sql_name)}")
+        for inter in self.formula.interactions:
+            select_parts.append(inter.get_select_sql(unit_col, "year", boolean_cols))
 
         endog_sql = self.formula.get_endogenous_select_sql(unit_col, "year", boolean_cols)
         if endog_sql:
@@ -442,7 +383,7 @@ class Duck2SLS(DuckEstimator):
         if cluster_sql:
             select_parts.append(cluster_sql)
 
-        # Row index for reliable joins between design_matrix and staging table
+        # Row index
         select_parts.append("ROW_NUMBER() OVER () AS _row_idx")
 
         self.conn.execute(f"""
@@ -462,7 +403,7 @@ class Duck2SLS(DuckEstimator):
 
     def compress_data(self):
         """Run first stages then prepare the second-stage working table."""
-        if self.method == "demean":
+        if self.fe_cols:
             self._demean_all_variables()
             self._run_first_stages_demean()
             self._setup_second_stage_demean()
@@ -473,13 +414,13 @@ class Duck2SLS(DuckEstimator):
     def estimate(self) -> np.ndarray:
         """Estimate second-stage coefficients."""
         if self.fitter == "duckdb":
-            if self.method == "demean":
+            if self.fe_cols:
                 return self._estimate_duckdb_demean()
             return self._estimate_duckdb()
         return self._estimate_numpy()
 
     # =========================================================================
-    # First stage
+    # First stage (no FE)
     # =========================================================================
 
     def _run_first_stages(self):
@@ -491,7 +432,7 @@ class Duck2SLS(DuckEstimator):
             logger.debug(f"  F-stat={fs_result.f_statistic}")
 
     def _run_single_first_stage(self, endog_var: str) -> FirstStageResults:
-        """Run one first-stage OLS via MundlakTransformer."""
+        """Run one first-stage OLS directly on the staging table (no FE)."""
         endog_var_obj = next(
             v for v in self.formula.endogenous if v.display_name == endog_var
         )
@@ -499,52 +440,25 @@ class Duck2SLS(DuckEstimator):
         inst_sql    = self._get_inst_sql()
         cluster_col = self._cluster_staging_col
 
-        # Transformer: adds Mundlak means of exog + instruments
-        transformer = self._make_transformer(
-            covariate_cols=exog_sql + inst_sql,
-            source_table=self._STAGING_TABLE,
-            cluster_col=cluster_col,
-        )
-        # Include _row_idx so we can join results back to the staging table
-        variables    = [endog_var_obj.sql_name, "_row_idx"] + exog_sql + inst_sql
-        result_table = transformer.fit_transform(variables, where_clause="")
-
-        x_sql = exog_sql + inst_sql + transformer.extra_regressors
+        x_sql = exog_sql + inst_sql
         y_sql = endog_var_obj.sql_name
 
-        # MAP/hybrid paths keep transformed columns under internal residual
-        # names. Materialise a normalized table with original-name columns so
-        # downstream OLS helpers can always refer to y_sql/x_sql directly.
-        _FS_NORM = "_fs_first_stage_norm"
-        all_vars_to_rename = variables + transformer.extra_regressors
-        rename_expr = transformer.transform_query(all_vars_to_rename)
-        cluster_part = f", {cluster_col}" if cluster_col else ""
-        self.conn.execute(f"""
-            CREATE OR REPLACE TEMP TABLE {_FS_NORM} AS
-            SELECT {rename_expr}{cluster_part}
-            FROM {result_table}
-        """)
-        result_table = _FS_NORM
-
-        # Fit OLS on design_matrix
         if self.fitter == "duckdb":
             coefs, vcov, vcov_meta, n = self._ols_duckdb(
-                result_table, x_sql, y_sql, cluster_col
+                self._STAGING_TABLE, x_sql, y_sql, cluster_col
             )
         else:
             coefs, vcov, vcov_meta, n = self._ols_numpy(
-                result_table, x_sql, y_sql, cluster_col
+                self._STAGING_TABLE, x_sql, y_sql, cluster_col
             )
 
-        # Copy fitted values back to staging table via _row_idx join
         self._add_fitted_column(
-            design_table=result_table,
             endog_sql=endog_var_obj.sql_name,
             x_sql=x_sql,
             coefs=coefs,
         )
 
-        coef_names = self._build_fs_display_names(exog_sql, inst_sql, transformer)
+        coef_names = self._build_fs_display_names(exog_sql, inst_sql)
 
         reg_results = RegressionResults(
             coefficients=coefs.reshape(-1, 1),
@@ -723,9 +637,10 @@ class Duck2SLS(DuckEstimator):
                 coefs=coefs,
             )
 
+            sql_to_display = self._sql_to_display_map()
             reg_results = RegressionResults(
                 coefficients=coefs.reshape(-1, 1),
-                coef_names=x_sql,
+                coef_names=[sql_to_display.get(s, s) for s in x_sql],
                 vcov=vcov,
                 n_obs=n,
                 se_type=meta.get("vcov_type_detail", "none"),
@@ -745,45 +660,19 @@ class Duck2SLS(DuckEstimator):
     # =========================================================================
 
     def _setup_second_stage(self):
-        """Run second-stage MundlakTransformer and prepare for estimation."""
+        """Prepare second-stage estimation directly from the staging table (no FE)."""
         exog_sql         = self._get_exog_sql()
         fitted_endog_sql = [f"fitted_{v.sql_name}" for v in self.formula.endogenous]
         actual_endog_sql = [v.sql_name for v in self.formula.endogenous]
         outcome_sql      = [v.sql_name for v in self.formula.outcomes]
         inst_sql         = self._get_inst_sql()
-        cluster_col      = self._cluster_staging_col
 
-        # Cache for downstream helpers
         self._exog_sql         = exog_sql
         self._fitted_endog_sql = fitted_endog_sql
         self._actual_endog_sql = actual_endog_sql
         self._outcome_sql      = outcome_sql
         self._inst_sql         = inst_sql
-
-        # covariate_cols covers exog + fitted_endog + inst so extra_regressors
-        # contain Mundlak means for all three sets of columns
-        self._ss_transformer = self._make_transformer(
-            covariate_cols=exog_sql + fitted_endog_sql + inst_sql,
-            source_table=self._STAGING_TABLE,
-            cluster_col=cluster_col,
-        )
-
-        # Include _row_idx, actual endogenous (for residuals), instruments (for Z)
-        variables = (
-            outcome_sql
-            + exog_sql
-            + fitted_endog_sql
-            + actual_endog_sql
-            + inst_sql
-            + ["_row_idx"]
-        )
-        self._ss_result_table = self._ss_transformer.fit_transform(
-            variables, where_clause=""
-        )
-        logger.debug(
-            f"Second-stage design_matrix: n_obs={self._ss_transformer.n_obs}, "
-            f"extra_regressors={self._ss_transformer.extra_regressors}"
-        )
+        self._ss_result_table  = self._STAGING_TABLE
 
         if self.fitter == "duckdb":
             self._create_compressed_view()
@@ -791,28 +680,28 @@ class Duck2SLS(DuckEstimator):
             self._build_numpy_arrays()
 
     def _create_compressed_view(self):
-        """Create the compressed view for DuckDB-path estimation."""
-        extra       = self._ss_transformer.extra_regressors
+        """Create the compressed view for DuckDB-path estimation (no FE)."""
         cluster_col = self._cluster_staging_col
 
-        # Group-by columns: X cols + instruments (for Z) + extra Mundlak cols
         group_cols = (
             self._exog_sql
             + self._fitted_endog_sql
             + self._inst_sql
-            + extra
             + ([cluster_col] if cluster_col else [])
         )
+        quoted_group_cols = [quote_identifier(c) for c in group_cols]
 
         if self.compression_disabled:
-            select_parts = list(group_cols) + ["1 AS count"]
+            select_parts = list(quoted_group_cols) + ["1 AS count"]
             for sql_name in self._outcome_sql:
-                select_parts.append(f"{sql_name} AS sum_{sql_name}")
-                select_parts.append(f"{sql_name} * {sql_name} AS sum_{sql_name}_sq")
+                q = quote_identifier(sql_name)
+                select_parts.append(f"{q} AS {quote_identifier(f'sum_{sql_name}')}")
+                select_parts.append(f"{q} * {q} AS {quote_identifier(f'sum_{sql_name}_sq')}")
             for sql_name in self._actual_endog_sql:
-                select_parts.append(f"{sql_name} AS sum_{sql_name}")
-                select_parts.append(f"{sql_name} * {sql_name} AS sum_{sql_name}_sq")
-                select_parts.append(f"{sql_name} AS {sql_name}")
+                q = quote_identifier(sql_name)
+                select_parts.append(f"{q} AS {quote_identifier(f'sum_{sql_name}')}")
+                select_parts.append(f"{q} * {q} AS {quote_identifier(f'sum_{sql_name}_sq')}")
+                select_parts.append(f"{q} AS {q}")
             self.conn.execute(f"""
             CREATE OR REPLACE TABLE {self._COMPRESSED_VIEW} AS
             SELECT {', '.join(select_parts)}
@@ -821,16 +710,16 @@ class Duck2SLS(DuckEstimator):
         else:
             agg_parts = ["COUNT(*) AS count"]
             for sql_name in self._outcome_sql:
-                agg_parts.append(f"SUM({sql_name}) AS sum_{sql_name}")
-                agg_parts.append(f"SUM({sql_name} * {sql_name}) AS sum_{sql_name}_sq")
-            # Aggregate actual endogenous for residual computation;
-            # expose cell mean as the original column name for residual_x_cols.
+                q = quote_identifier(sql_name)
+                agg_parts.append(f"SUM({q}) AS {quote_identifier(f'sum_{sql_name}')}")
+                agg_parts.append(f"SUM({q} * {q}) AS {quote_identifier(f'sum_{sql_name}_sq')}")
             for sql_name in self._actual_endog_sql:
-                agg_parts.append(f"SUM({sql_name}) AS sum_{sql_name}")
-                agg_parts.append(f"SUM({sql_name} * {sql_name}) AS sum_{sql_name}_sq")
-                agg_parts.append(f"SUM({sql_name}) / NULLIF(COUNT(*), 0) AS {sql_name}")
+                q = quote_identifier(sql_name)
+                agg_parts.append(f"SUM({q}) AS {quote_identifier(f'sum_{sql_name}')}")
+                agg_parts.append(f"SUM({q} * {q}) AS {quote_identifier(f'sum_{sql_name}_sq')}")
+                agg_parts.append(f"SUM({q}) / NULLIF(COUNT(*), 0) AS {q}")
 
-            group_by = ", ".join(group_cols)
+            group_by = ", ".join(quoted_group_cols)
             self.conn.execute(f"""
             CREATE OR REPLACE TABLE {self._COMPRESSED_VIEW} AS
             SELECT {group_by}, {', '.join(agg_parts)}
@@ -857,15 +746,12 @@ class Duck2SLS(DuckEstimator):
         inst_sql         = self._get_inst_sql()
         cluster_col      = self._cluster_staging_col
 
-        # Cache for downstream helpers
         self._exog_sql         = exog_sql
         self._fitted_endog_sql = fitted_endog_sql
         self._actual_endog_sql = actual_endog_sql
         self._outcome_sql      = outcome_sql
         self._inst_sql         = inst_sql
 
-        # Rebuild _demeaned_staging to include the fitted endogenous columns
-        # that were added to demeaned_data by _run_first_stages_demean.
         demean_vars     = outcome_sql + exog_sql + actual_endog_sql + inst_sql
         rename_fragment = self._demean_transformer.transform_query(demean_vars)
         fe_sql_names    = self._resolve_fe_sql_names()
@@ -875,9 +761,8 @@ class Duck2SLS(DuckEstimator):
         if cluster_col and cluster_col not in fe_sql_names:
             select_parts.append(quote_identifier(cluster_col))
         select_parts.append(rename_fragment)
-        # Expose fitted columns directly.
         for fc in fitted_endog_sql:
-            select_parts.append(fc)
+            select_parts.append(quote_identifier(fc))
 
         self.conn.execute(f"""
         CREATE OR REPLACE VIEW {self._DEMEANED_STAGING} AS
@@ -886,23 +771,20 @@ class Duck2SLS(DuckEstimator):
         """)
 
         self._ss_result_table = self._DEMEANED_STAGING
-        # No transformer needed for second stage; set to None so mundlak helpers
-        # that check extra_regressors are not called accidentally.
-        self._ss_transformer  = None
 
         if self.fitter == "duckdb":
-            # Create a lightweight helper view that adds a constant weight column
-            # and squared-outcome column so DuckDBFitter can operate OOC.
             outcome_col = self._outcome_sql[0]
-            sum_outcome_col = f"sum_{outcome_col}"
-            sum_outcome_sq_col = f"sum_{outcome_col}_sq"
+            q_out = quote_identifier(outcome_col)
+            q_sum = quote_identifier(f"sum_{outcome_col}")
+            q_sum_sq = quote_identifier(f"sum_{outcome_col}_sq")
+            q_out_sq = quote_identifier(f"{outcome_col}_sq")
             self.conn.execute(f"""
             CREATE OR REPLACE VIEW {self._DEMEANED_STAGING}_fit AS
             SELECT *,
                    1 AS count,
-                   {outcome_col} AS {sum_outcome_col},
-                   {outcome_col} * {outcome_col} AS {sum_outcome_sq_col},
-                   {outcome_col} * {outcome_col} AS {outcome_col}_sq
+                   {q_out} AS {q_sum},
+                   {q_out} * {q_out} AS {q_sum_sq},
+                   {q_out} * {q_out} AS {q_out_sq}
             FROM {self._DEMEANED_STAGING}
             """)
             logger.debug("Created demeaned fit view for DuckDB second stage.")
@@ -926,17 +808,7 @@ class Duck2SLS(DuckEstimator):
             cluster_col=cluster_col,
         )
 
-        sql_to_display = {v.sql_name: v.display_name for v in self.formula.covariates}
-        sql_to_display.update(
-            {v.sql_name: v.display_name for v in self.formula.endogenous}
-        )
-        names = []
-        for sql in self._exog_sql:
-            names.append(sql_to_display.get(sql, sql))
-        for sql in self._fitted_endog_sql:
-            base = sql[len("fitted_"):] if sql.startswith("fitted_") else sql
-            names.append(sql_to_display.get(base, base))
-        self.coef_names_     = names
+        self.coef_names_     = self._build_second_stage_coef_names(include_intercept=False)
         self._coef_sql_names = x_sql
         self.n_obs           = self._fitter_result.n_obs
         return self._fitter_result.coefficients
@@ -1094,17 +966,7 @@ class Duck2SLS(DuckEstimator):
         self.n_obs    = n
 
         # Coefficient names (no 'Intercept')
-        sql_to_display = {v.sql_name: v.display_name for v in self.formula.covariates}
-        sql_to_display.update(
-            {v.sql_name: v.display_name for v in self.formula.endogenous}
-        )
-        names = []
-        for sql in self._exog_sql:
-            names.append(sql_to_display.get(sql, sql))
-        for sql in self._fitted_endog_sql:
-            base = sql[len("fitted_"):] if sql.startswith("fitted_") else sql
-            names.append(sql_to_display.get(base, base))
-        self.coef_names_     = names
+        self.coef_names_     = self._build_second_stage_coef_names(include_intercept=False)
         self._coef_sql_names = x_fitted_cols
 
         self._cluster_ids = (
@@ -1120,37 +982,25 @@ class Duck2SLS(DuckEstimator):
         )
 
     def _build_numpy_arrays(self):
-        """Fetch design_matrix and build numpy arrays for estimation."""
-        extra       = self._ss_transformer.extra_regressors
-        x_extra     = self._x_extra(extra)
-        z_extra     = self._z_extra(extra)
+        """Fetch staging table and build numpy arrays for estimation (no FE)."""
         cluster_col = self._cluster_staging_col
-        x_fitted_cols = self._exog_sql + self._fitted_endog_sql + x_extra
-        x_actual_cols = self._exog_sql + self._actual_endog_sql + x_extra
-        z_cols        = self._exog_sql + self._inst_sql + z_extra
+        x_fitted_cols = self._exog_sql + self._fitted_endog_sql
+        x_actual_cols = self._exog_sql + self._actual_endog_sql
+        z_cols        = self._exog_sql + self._inst_sql
         df = self._fetch_projected_df(
             self._ss_result_table,
             [self._outcome_sql[0]] + x_fitted_cols + x_actual_cols + z_cols + [cluster_col],
         )
         n = len(df)
 
-        # Outcome
         self._y = df[self._outcome_sql[0]].values.reshape(-1, 1)
-
-        # X_fitted: intercept + exog + fitted_endog + x_extra
         self._X_fitted   = np.c_[np.ones(n), df[x_fitted_cols].values]
-
-        # X_actual: same layout but with actual endogenous (for residuals)
         self._X_actual   = np.c_[np.ones(n), df[x_actual_cols].values]
-
-        # Z: intercept + exog + instruments + z_extra
         self._Z  = np.c_[np.ones(n), df[z_cols].values]
-
         self._weights = np.ones(n)
         self.n_obs    = n
 
-        # Coefficient names
-        self.coef_names_     = self._build_second_stage_coef_names(x_extra)
+        self.coef_names_     = self._build_second_stage_coef_names(include_intercept=True)
         self._coef_sql_names = ["Intercept"] + x_fitted_cols
 
         self._cluster_ids = (
@@ -1176,10 +1026,8 @@ class Duck2SLS(DuckEstimator):
         return result.coefficients
 
     def _estimate_duckdb(self) -> np.ndarray:
-        extra       = self._ss_transformer.extra_regressors
-        x_extra     = self._x_extra(extra)
-        x_sql       = self._exog_sql + self._fitted_endog_sql + x_extra
-        residual_x  = self._exog_sql + self._actual_endog_sql + x_extra
+        x_sql       = self._exog_sql + self._fitted_endog_sql
+        residual_x  = self._exog_sql + self._actual_endog_sql
         y_col       = f"sum_{self._outcome_sql[0]}"
         cluster_col = self._cluster_staging_col
 
@@ -1194,7 +1042,7 @@ class Duck2SLS(DuckEstimator):
             residual_x_cols=residual_x,
         )
 
-        self.coef_names_     = self._build_second_stage_coef_names(x_extra)
+        self.coef_names_     = self._build_second_stage_coef_names(include_intercept=True)
         self._coef_sql_names = ["Intercept"] + x_sql
         return self._fitter_result.coefficients
 
@@ -1206,7 +1054,7 @@ class Duck2SLS(DuckEstimator):
         """Compute vcov with correct 2SLS formula using actual residuals."""
         vcov_spec = self.vcov_spec or VcovSpec.build(se_method, None, is_iv=True)
         if self.fitter == "duckdb":
-            if self.method == "demean":
+            if self.fe_cols:
                 self._fit_vcov_duckdb_demean(vcov_spec)
             else:
                 self._fit_vcov_duckdb(vcov_spec)
@@ -1270,13 +1118,10 @@ class Duck2SLS(DuckEstimator):
 
         if vcov_spec is None:
             vcov_spec = VcovSpec.build('HC1', None, is_iv=True)
-        extra      = self._ss_transformer.extra_regressors
-        x_extra    = self._x_extra(extra)
-        z_extra    = self._z_extra(extra)
-        x_sql      = self._exog_sql + self._fitted_endog_sql + x_extra
-        residual_x = self._exog_sql + self._actual_endog_sql + x_extra
+        x_sql      = self._exog_sql + self._fitted_endog_sql
+        residual_x = self._exog_sql + self._actual_endog_sql
         y_col      = f"sum_{self._outcome_sql[0]}"
-        z_cols     = self._exog_sql + self._inst_sql + z_extra
+        z_cols     = self._exog_sql + self._inst_sql
         cluster_col = self._cluster_staging_col
 
         duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=1e-8, se_type=vcov_spec.vcov_detail)
@@ -1372,40 +1217,29 @@ class Duck2SLS(DuckEstimator):
 
     def _add_fitted_column(
         self,
-        design_table: str,
         endog_sql: str,
         x_sql: List[str],
         coefs: np.ndarray,
     ):
-        """Compute fitted values in *design_table* and copy back to staging.
+        """Compute first-stage fitted values directly on the staging table.
 
-        Both tables carry a ``_row_idx`` column that acts as the join key.
         Coefficients are ordered as [intercept, *x_sql].
         """
         fitted_col = f"fitted_{endog_sql}"
 
-        # intercept term + Σ coef_i * col_i
         expr_parts = [str(float(coefs[0]))]
         for i, col in enumerate(x_sql):
             expr_parts.append(f"({float(coefs[i + 1])} * {quote_identifier(col)})")
         fitted_expr = " + ".join(expr_parts)
 
         self.conn.execute(
-            f"ALTER TABLE {design_table} "
+            f"ALTER TABLE {self._STAGING_TABLE} "
             f"ADD COLUMN {quote_identifier(fitted_col)} DOUBLE"
         )
         self.conn.execute(
-            f"UPDATE {design_table} "
+            f"UPDATE {self._STAGING_TABLE} "
             f"SET {quote_identifier(fitted_col)} = {fitted_expr}"
         )
-
-        # Recreate staging table with the new fitted column appended
-        self.conn.execute(f"""
-        CREATE OR REPLACE TABLE {self._STAGING_TABLE} AS
-        SELECT s.*, d.{quote_identifier(fitted_col)}
-        FROM {self._STAGING_TABLE} s
-        JOIN {design_table} d ON s._row_idx = d._row_idx
-        """)
         logger.debug(f"Added fitted column '{fitted_col}' to staging table.")
 
     # =========================================================================
@@ -1424,127 +1258,45 @@ class Duck2SLS(DuckEstimator):
     # =========================================================================
 
     def _get_exog_sql(self) -> List[str]:
-        """SQL names of exogenous (non-intercept, non-endogenous) covariates."""
+        """SQL names of exogenous (non-intercept, non-endogenous) covariates and interactions."""
         return [
             v.sql_name for v in self.formula.covariates
             if not v.is_intercept() and v.display_name not in self.endogenous_vars
-        ]
+        ] + [inter.sql_name for inter in self.formula.interactions]
 
     def _get_inst_sql(self) -> List[str]:
         """SQL names of instruments."""
         return [v.sql_name for v in self.formula.instruments]
 
-    def _x_extra(self, extra: List[str]) -> List[str]:
-        """Subset of *extra_regressors* for the second-stage X matrix.
-
-        Keeps Mundlak means of exog and fitted endogenous; excludes means of
-        instruments (those belong in Z only).  Fixed-FE dummies and dummy-means
-        are kept in both X and Z.
-        """
-        inst_prefixes = {f"avg_{s}_fe" for s in (self._inst_sql or [])}
-        return [
-            col for col in extra
-            if not any(col.startswith(p) for p in inst_prefixes)
-        ]
-
-    def _z_extra(self, extra: List[str]) -> List[str]:
-        """Subset of *extra_regressors* for the instrument matrix Z.
-
-        Keeps Mundlak means of exog and instruments; excludes means of fitted
-        endogenous (those belong in X only).  Fixed-FE dummies and dummy-means
-        are kept.
-        """
-        fitted_prefixes = {f"avg_{s}_fe" for s in (self._fitted_endog_sql or [])}
-        return [
-            col for col in extra
-            if not any(col.startswith(p) for p in fitted_prefixes)
-        ]
+    def _sql_to_display_map(self) -> Dict[str, str]:
+        """Map SQL column names back to user-facing display names."""
+        mapping = {v.sql_name: v.display_name for v in self.formula.covariates}
+        mapping.update({i.sql_name: i.name for i in self.formula.interactions})
+        mapping.update({v.sql_name: v.display_name for v in self.formula.endogenous})
+        mapping.update({v.sql_name: v.display_name for v in self.formula.instruments})
+        return mapping
 
     def _build_fs_display_names(
         self,
         exog_sql: List[str],
         inst_sql: List[str],
-        transformer: MundlakTransformer,
     ) -> List[str]:
         """Human-readable coefficient names for first-stage output."""
-        sql_to_display = {v.sql_name: v.display_name for v in self.formula.covariates}
-        sql_to_display.update(
-            {v.sql_name: v.display_name for v in self.formula.instruments}
-        )
+        sql_to_display = self._sql_to_display_map()
         names = ["Intercept"]
         for sql in exog_sql:
             names.append(sql_to_display.get(sql, sql))
         for sql in inst_sql:
             names.append(sql_to_display.get(sql, sql))
-        names.extend(transformer.extra_regressors)
         return names
 
-    def _build_second_stage_coef_names(self, x_extra: List[str]) -> List[str]:
+    def _build_second_stage_coef_names(self, include_intercept: bool = True) -> List[str]:
         """Human-readable coefficient names for second-stage output."""
-        sql_to_display = {v.sql_name: v.display_name for v in self.formula.covariates}
-        sql_to_display.update(
-            {v.sql_name: v.display_name for v in self.formula.endogenous}
-        )
-        names = ["Intercept"]
+        sql_to_display = self._sql_to_display_map()
+        names = ["Intercept"] if include_intercept else []
         for sql in (self._exog_sql or []):
             names.append(sql_to_display.get(sql, sql))
         for sql in (self._fitted_endog_sql or []):
             base = sql[len("fitted_"):] if sql.startswith("fitted_") else sql
             names.append(sql_to_display.get(base, base))
-        names.extend(x_extra)
         return names
-
-    # =========================================================================
-    # WHERE clause
-    # =========================================================================
-
-    def _build_where_clause(self, user_subset: Optional[str] = None) -> str:
-        return self.formula.get_where_clause_sql(user_subset)
-
-    # =========================================================================
-    # Summary / output
-    # =========================================================================
-
-    def as_dict(self) -> Dict[str, Any]:
-        from ..core.results import ModelSummary
-        return ModelSummary.from_estimator(self).to_dict()
-
-    def summary(self, precision: int = 4, include_diagnostics: bool = True) -> str:
-        if self.results is None:
-            raise ValueError("No results available. Call fit() first.")
-        from ..utils.summary import format_model_summary
-        return format_model_summary(
-            self.as_dict(),
-            precision=precision,
-            include_diagnostics=include_diagnostics,
-        )
-
-    def tidy(self) -> pd.DataFrame:
-        """Get results as a tidy DataFrame."""
-        if self.results is None:
-            raise ValueError("No results available. Call fit() first.")
-        return self.results.tidy()
-
-    def coef(self) -> pd.Series:
-        """Return coefficient estimates."""
-        if self.results is None:
-            raise ValueError("No results available. Call fit() first.")
-        return self.results.coef()
-
-    def tstat(self) -> pd.Series:
-        """Return t-statistics."""
-        if self.results is None:
-            raise ValueError("No results available. Call fit() first.")
-        return self.results.tstat()
-
-    def pvalue(self) -> pd.Series:
-        """Return p-values."""
-        if self.results is None:
-            raise ValueError("No results available. Call fit() first.")
-        return self.results.pvalue()
-
-    def confint(self) -> pd.DataFrame:
-        """Return confidence intervals."""
-        if self.results is None:
-            raise ValueError("No results available. Call fit() first.")
-        return self.results.confint()

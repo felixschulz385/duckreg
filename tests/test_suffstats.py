@@ -10,8 +10,6 @@ Covers:
                                        branch, where_clause, validation)
     - execute_to_matrix               (full matrix, upper-triangle, validation)
     - compute_cross_sufficient_stats_sql (tXZ / tZZ shapes, symmetry, validation)
-    - profile_fe_column               (cardinality, singleton share)
-    - get_fe_unique_levels            (happy path, max_levels guard)
 
 All SQL tests use an in-process DuckDB connection — no external fixtures needed.
 
@@ -38,8 +36,6 @@ from duckreg.core.suffstats import (
     compute_sufficient_stats_numpy,
     compute_sufficient_stats_sql,
     execute_to_matrix,
-    get_fe_unique_levels,
-    profile_fe_column,
 )
 
 # ---------------------------------------------------------------------------
@@ -504,9 +500,18 @@ class TestComputeSufficientStatsSql:
         with pytest.raises(ValueError, match="table_name cannot be empty"):
             compute_sufficient_stats_sql(conn, "", ["x1"], "sum_y", "count")
 
-    def test_empty_x_cols_raises(self, conn, simple_table):
+    def test_empty_x_cols_raises_without_intercept(self, conn, simple_table):
         with pytest.raises(ValueError, match="x_cols cannot be empty"):
-            compute_sufficient_stats_sql(conn, simple_table, [], "sum_y", "count")
+            compute_sufficient_stats_sql(
+                conn, simple_table, [], "sum_y", "count", add_intercept=False
+            )
+
+    def test_empty_x_cols_with_intercept_succeeds(self, conn, simple_table):
+        stats = compute_sufficient_stats_sql(
+            conn, simple_table, [], "sum_y", "count", add_intercept=True
+        )
+        assert stats.coef_names == ["Intercept"]
+        assert stats.XtX.shape == (1, 1)
 
     def test_empty_y_col_raises(self, conn, simple_table):
         with pytest.raises(ValueError, match="y_col cannot be empty"):
@@ -766,154 +771,7 @@ class TestComputeCrossSufficientStatsSql:
 
 
 # ---------------------------------------------------------------------------
-# ── 6. profile_fe_column ───────────────────────────────────────────────────
-# ---------------------------------------------------------------------------
-
-
-class TestProfileFeColumn:
-    """Tests for the FE column profiling helper."""
-
-    @pytest.fixture
-    def conn(self):
-        c = _make_conn()
-        yield c
-        c.close()
-
-    @pytest.fixture
-    def fe_table(self, conn):
-        """Table: country (A×10, B×5, C×1 → C is a singleton), outcome."""
-        rows = (
-            [("A", i) for i in range(10)]
-            + [("B", i) for i in range(5)]
-            + [("C", 0)]
-        )
-        conn.execute("DROP TABLE IF EXISTS fe_data")
-        conn.execute("""
-            CREATE TABLE fe_data AS
-            SELECT unnest(['A','A','A','A','A','A','A','A','A','A',
-                           'B','B','B','B','B',
-                           'C']) AS country,
-                   unnest([1,2,3,4,5,6,7,8,9,10,
-                           1,2,3,4,5,
-                           1]) AS outcome
-        """)
-        return "fe_data"
-
-    def test_cardinality(self, conn, fe_table):
-        p = profile_fe_column(conn, fe_table, "country")
-        assert p["cardinality"] == 3
-
-    def test_total_obs(self, conn, fe_table):
-        p = profile_fe_column(conn, fe_table, "country")
-        assert p["total_obs"] == 16
-
-    def test_singleton_share(self, conn, fe_table):
-        # Only C has 1 obs → 1 out of 3 groups
-        p = profile_fe_column(conn, fe_table, "country")
-        assert p["singleton_share"] == pytest.approx(1 / 3, rel=1e-5)
-
-    def test_avg_obs_per_level(self, conn, fe_table):
-        # (10 + 5 + 1) / 3 ≈ 5.333
-        p = profile_fe_column(conn, fe_table, "country")
-        assert p["avg_obs_per_level"] == pytest.approx(16 / 3, rel=1e-5)
-
-    def test_result_keys(self, conn, fe_table):
-        p = profile_fe_column(conn, fe_table, "country")
-        expected_keys = {
-            "cardinality", "singleton_share",
-            "avg_obs_per_level", "median_obs_per_level", "total_obs",
-        }
-        assert expected_keys <= set(p.keys())
-
-    def test_no_singletons(self, conn):
-        """All groups have the same size → singleton_share == 0."""
-        conn.execute("DROP TABLE IF EXISTS uniform_fe")
-        conn.execute("""
-            CREATE TABLE uniform_fe AS
-            SELECT unnest(['A','A','B','B','C','C']) AS grp,
-                   unnest([1,2,1,2,1,2]) AS val
-        """)
-        p = profile_fe_column(conn, "uniform_fe", "grp")
-        assert p["singleton_share"] == pytest.approx(0.0)
-
-
-# ---------------------------------------------------------------------------
-# ── 7. get_fe_unique_levels ────────────────────────────────────────────────
-# ---------------------------------------------------------------------------
-
-
-class TestGetFeUniqueLevels:
-    """Tests for FE level retrieval with max_levels guard."""
-
-    @pytest.fixture
-    def conn(self):
-        c = _make_conn()
-        yield c
-        c.close()
-
-    @pytest.fixture
-    def level_table(self, conn):
-        conn.execute("DROP TABLE IF EXISTS levels_t")
-        conn.execute("""
-            CREATE TABLE levels_t AS
-            SELECT unnest(['B','A','C','A','B']) AS fe_col
-        """)
-        return "levels_t"
-
-    def test_returns_sorted_unique(self, conn, level_table):
-        levels = get_fe_unique_levels(conn, level_table, "fe_col")
-        assert levels == ["A", "B", "C"]
-
-    def test_correct_count(self, conn, level_table):
-        levels = get_fe_unique_levels(conn, level_table, "fe_col")
-        assert len(levels) == 3
-
-    def test_returns_list(self, conn, level_table):
-        levels = get_fe_unique_levels(conn, level_table, "fe_col")
-        assert isinstance(levels, list)
-
-    def test_max_levels_exceeded_raises(self, conn):
-        """If the table has more unique values than max_levels, raise ValueError."""
-        conn.execute("DROP TABLE IF EXISTS big_fe")
-        # Create 10 unique levels
-        conn.execute("""
-            CREATE TABLE big_fe AS
-            SELECT range AS fe_col FROM range(10)
-        """)
-        with pytest.raises(ValueError, match="more than"):
-            get_fe_unique_levels(conn, "big_fe", "fe_col", max_levels=5)
-
-    def test_max_levels_not_exceeded(self, conn):
-        conn.execute("DROP TABLE IF EXISTS small_fe")
-        conn.execute("""
-            CREATE TABLE small_fe AS
-            SELECT range AS fe_col FROM range(3)
-        """)
-        levels = get_fe_unique_levels(conn, "small_fe", "fe_col", max_levels=5)
-        assert len(levels) == 3
-
-    def test_exact_max_levels_does_not_raise(self, conn):
-        """Exactly max_levels unique values should NOT raise."""
-        conn.execute("DROP TABLE IF EXISTS exact_fe")
-        conn.execute("""
-            CREATE TABLE exact_fe AS
-            SELECT range AS fe_col FROM range(5)
-        """)
-        levels = get_fe_unique_levels(conn, "exact_fe", "fe_col", max_levels=5)
-        assert len(levels) == 5
-
-    def test_numeric_levels_sorted(self, conn):
-        conn.execute("DROP TABLE IF EXISTS num_fe")
-        conn.execute("""
-            CREATE TABLE num_fe AS
-            SELECT unnest([3, 1, 4, 1, 5, 9]) AS fe_col
-        """)
-        levels = get_fe_unique_levels(conn, "num_fe", "fe_col")
-        assert levels == sorted(set([3, 1, 4, 5, 9]))
-
-
-# ---------------------------------------------------------------------------
-# ── 8. Cross-backend consistency (numpy vs sql) ────────────────────────────
+# ── 6. Cross-backend consistency (numpy vs sql) ────────────────────────────
 # ---------------------------------------------------------------------------
 
 

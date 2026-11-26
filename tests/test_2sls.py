@@ -116,24 +116,23 @@ def fitted_duckdb(iv_parquet):
 class TestConstruction:
     def test_defaults(self, iv_parquet):
         m = _build(iv_parquet, "y ~ x | | (endog ~ z)")
-        assert m.method == "mundlak"
+        assert m.method == "demean"
         assert m.fitter == "numpy"
         assert m.endogenous_vars == ["endog"]
         assert m.instrument_vars == ["z"]
 
     def test_method_demean_accepted(self, iv_parquet):
-        """method='demean' is now a supported FE absorption strategy."""
+        """method='demean' is the supported FE absorption strategy."""
         m = _build(iv_parquet, "y ~ x | | (endog ~ z)", method="demean")
         assert m.method == "demean"
 
     def test_invalid_method_raises(self, iv_parquet):
         """Unsupported method names must raise ValueError."""
-        with pytest.raises(ValueError, match="mundlak"):
+        with pytest.raises(ValueError, match="demean"):
             _build(iv_parquet, "y ~ x | | (endog ~ z)", method="invalid")
 
     def test_internal_state_initialized_to_none(self, iv_parquet):
         m = _build(iv_parquet, "y ~ x | | (endog ~ z)")
-        assert m._ss_transformer is None
         assert m._exog_sql is None
         assert m._fitted_endog_sql is None
         assert m._X_fitted is None
@@ -180,55 +179,6 @@ class TestColumnNameHelpers:
         m.prepare_data()
         inst = m._get_inst_sql()
         assert any("z" in s for s in inst)
-
-    def test_x_extra_excludes_instrument_mundlak_means(self):
-        """_x_extra must drop avg_{inst}_fe* columns from extra_regressors."""
-        # Simulate the state after _setup_second_stage
-        class _Stub:
-            _inst_sql         = ["rainfall"]
-            _fitted_endog_sql = ["fitted_endog"]
-        stub = _Stub()
-        extra = [
-            "avg_x_fe0",            # exog mean → keep in X
-            "avg_rainfall_fe0",     # instrument mean → exclude from X
-            "avg_fitted_endog_fe0", # fitted-endog mean → keep in X
-            "dummy_firm_id_5",      # fixed-FE dummy → keep in both
-        ]
-        result = Duck2SLS._x_extra(stub, extra)
-        assert "avg_x_fe0" in result
-        assert "avg_rainfall_fe0" not in result
-        assert "avg_fitted_endog_fe0" in result
-        assert "dummy_firm_id_5" in result
-
-    def test_z_extra_excludes_fitted_endog_mundlak_means(self):
-        """_z_extra must drop avg_{fitted_endog}_fe* columns."""
-        class _Stub:
-            _inst_sql         = ["rainfall"]
-            _fitted_endog_sql = ["fitted_endog"]
-        stub = _Stub()
-        extra = [
-            "avg_x_fe0",
-            "avg_rainfall_fe0",
-            "avg_fitted_endog_fe0",
-            "dummy_firm_id_5",
-        ]
-        result = Duck2SLS._z_extra(stub, extra)
-        assert "avg_x_fe0" in result
-        assert "avg_rainfall_fe0" in result
-        assert "avg_fitted_endog_fe0" not in result
-        assert "dummy_firm_id_5" in result
-
-    def test_x_extra_z_extra_overlap_is_common_cols(self):
-        """Columns that belong to neither set (FE dummies, exog means) appear in both."""
-        class _Stub:
-            _inst_sql         = ["z"]
-            _fitted_endog_sql = ["fitted_endog"]
-        stub = _Stub()
-        extra = ["avg_x_fe0", "avg_z_fe0", "avg_fitted_endog_fe0"]
-        x = set(Duck2SLS._x_extra(stub, extra))
-        z = set(Duck2SLS._z_extra(stub, extra))
-        # exog mean should appear in both
-        assert "avg_x_fe0" in x and "avg_x_fe0" in z
 
 
 # ===========================================================================
@@ -1068,7 +1018,7 @@ class TestCompressionCorrectness2SLS:
     def test_df_compressed_structure(self, iv_parquet):
         """After fitting, df_compressed must contain the standard aggregation columns."""
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
-                   fitter="duckdb", remove_singletons=False)
+                   fitter="duckdb", remove_singletons=False, retain_compressed=True)
         m.fit(se_method="iid")
         for col in ("count", "sum_y", "sum_y_sq"):
             assert col in m.df_compressed.columns, (
@@ -1078,16 +1028,20 @@ class TestCompressionCorrectness2SLS:
 
     def test_duckdb_df_compressed_fetches_lazily(self, iv_parquet):
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
-                   fitter="duckdb", remove_singletons=False)
-        m.fit(se_method="iid")
-        assert m._df_compressed is None
-        assert not m._data_fetched
-        assert m.df_compressed is not None
-        assert m._data_fetched
+                   fitter="duckdb", remove_singletons=False, keep_connection_open=True)
+        try:
+            m.fit(se_method="iid")
+            assert m._df_compressed is None
+            assert not m._data_fetched
+            assert m.df_compressed is not None
+            assert m._data_fetched
+        finally:
+            m.close()
 
     def test_compression_minus_one_disables_grouping(self, iv_parquet, iv_panel_data):
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
-                   fitter="duckdb", remove_singletons=False, compression=-1)
+                   fitter="duckdb", remove_singletons=False, compression=-1,
+                   retain_compressed=True)
         m.fit(se_method="iid")
         assert m.n_compressed_rows == len(iv_panel_data)
         assert np.all(m.df_compressed["count"].values == 1)

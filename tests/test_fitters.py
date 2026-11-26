@@ -181,9 +181,10 @@ class TestResolveVcovSpec:
         spec = _resolve_vcov_spec(None, "CRV1", None, has_clusters=True)
         assert spec.vcov_detail == "CRV1"
 
-    def test_explicit_crv3_with_clusters_unchanged(self):
-        spec = _resolve_vcov_spec(None, "CRV3", None, has_clusters=True)
-        assert spec.vcov_detail == "CRV3"
+    def test_explicit_crv3_with_clusters_raises(self):
+        from duckreg.core.vcov import VcovTypeNotSupportedError
+        with pytest.raises(VcovTypeNotSupportedError):
+            _resolve_vcov_spec(None, "CRV3", None, has_clusters=True)
 
     def test_none_vcov_type_with_clusters_defaults_crv1(self):
         spec = _resolve_vcov_spec(None, None, None, has_clusters=True)

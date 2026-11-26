@@ -27,8 +27,11 @@ class DuckRegression(DuckLinearModel):
         self.rowid_col = rowid_col
         self.n_rows_dropped_singletons = 0
         
-        # Pooled OLS - only use covariates for stratification
-        self.strata_cols = self.covariates
+        # Pooled OLS - exclude explicit intercept term ('1') since intercept is always added
+        self.covariates = [
+            v.name for v in self.formula.covariates if not v.is_intercept()
+        ] + [i.name for i in self.formula.interactions]
+        self.strata_cols = list(self.covariates)
         
         # Warn if FE columns are specified (should use different estimator)
         if self.fe_cols:
@@ -70,10 +73,6 @@ class DuckRegression(DuckLinearModel):
         self._coef_sql_names = sql_names
         return display_names
 
-    def _get_cluster_data_for_bootstrap(self) -> Tuple[pd.DataFrame, Optional[str]]:
-        self._ensure_data_fetched()
-        return self.df_compressed, self._effective_cluster_col
-
     def _build_agg_columns(self, outcome_vars, boolean_cols, unit_col):
         """Build aggregation column expressions."""
         from ..core.sql_builders import build_agg_columns
@@ -87,12 +86,16 @@ class DuckRegression(DuckLinearModel):
         boolean_cols = self._get_boolean_columns()
         unit_col = self._get_unit_col()
         
-        select_parts, group_by_parts = self._build_strata_select_sql(boolean_cols, unit_col)
+        if self.strata_cols:
+            select_parts, group_by_parts = self._build_strata_select_sql(boolean_cols, unit_col)
+        else:
+            select_parts, group_by_parts = [], []
         
         eff_cluster = self._effective_cluster_col
         if eff_cluster:
-            cluster_expr = f"CAST({eff_cluster} AS SMALLINT)" if eff_cluster in boolean_cols else eff_cluster
-            select_parts.append(f"{cluster_expr} AS {eff_cluster}")
+            q_cluster = quote_identifier(eff_cluster)
+            cluster_expr = f"CAST({q_cluster} AS SMALLINT)" if eff_cluster in boolean_cols else q_cluster
+            select_parts.append(f"{cluster_expr} AS {q_cluster}")
             group_by_parts.append(cluster_expr)
         
         agg_parts = self._build_agg_columns(self.formula.outcomes, boolean_cols, unit_col)
@@ -102,8 +105,8 @@ class DuckRegression(DuckLinearModel):
             for var in self.formula.outcomes:
                 col_expr = var.get_sql_expression(unit_col, 'year')
                 col_expr = cast_if_boolean(col_expr, var.name, boolean_cols)
-                outcome_parts.append(f"{col_expr} AS sum_{var.sql_name}")
-                outcome_parts.append(f"({col_expr}) * ({col_expr}) AS sum_{var.sql_name}_sq")
+                outcome_parts.append(f"{col_expr} AS {quote_identifier(f'sum_{var.sql_name}')}")
+                outcome_parts.append(f"({col_expr}) * ({col_expr}) AS {quote_identifier(f'sum_{var.sql_name}_sq')}")
             leading_select = f"{', '.join(select_parts)}, " if select_parts else ""
             self.agg_query = f"""
             SELECT {leading_select}1 AS count, {', '.join(outcome_parts)}
@@ -111,12 +114,14 @@ class DuckRegression(DuckLinearModel):
             {self._build_where_clause(self.subset)}
             """
         else:
+            leading_select = f"{', '.join(select_parts)}, " if select_parts else ""
+            group_by_clause = f"GROUP BY {', '.join(group_by_parts)}" if group_by_parts else ""
             self.agg_query = f"""
-            SELECT {', '.join(select_parts)}, {', '.join(agg_parts)}
+            SELECT {leading_select}{', '.join(agg_parts)}
             FROM {self.table_name}
             {self._build_where_clause(self.subset)}
-            GROUP BY {', '.join(group_by_parts)}
-            HAVING count IS NOT NULL
+            {group_by_clause}
+            HAVING count > 0
             """
         
         self._create_compressed_view()
@@ -153,6 +158,8 @@ class DuckRegression(DuckLinearModel):
         """Override to handle column renaming after fetch"""
         if self._data_fetched:
             return
+        if not force and self._should_skip_auto_fetch():
+            return
         
         self.df_compressed = self.conn.execute(
             f"SELECT * FROM {self._COMPRESSED_VIEW}"
@@ -187,17 +194,23 @@ class DuckRegression(DuckLinearModel):
         # Convert sum to mean for WLS (WLS will multiply by sqrt(n) internally)
         y = y / n.reshape(-1, 1)
         
-        # Use sql_names for covariates
-        covariate_sql_names = self.formula.get_covariate_sql_names()
-        X = data[covariate_sql_names].values
+        # Use sql_names for non-intercept covariates + interactions
+        covariate_sql_names = [
+            v.sql_name for v in self.formula.covariates if not v.is_intercept()
+        ] + [i.sql_name for i in self.formula.interactions]
+        if covariate_sql_names:
+            X = data[covariate_sql_names].values
+            X = X.reshape(-1, 1) if X.ndim == 1 else X
+            X = np.c_[np.ones(len(data)), X]
+        else:
+            X = np.ones((len(data), 1))
 
         y = y.reshape(-1, 1) if y.ndim == 1 else y
-        X = X.reshape(-1, 1) if X.ndim == 1 else X
 
-        # Pooled OLS: Add intercept column
-        X = np.c_[np.ones(X.shape[0]), X]
-        
-        # Set coefficient names (intercept + covariates)
-        self.coef_names_ = ['Intercept'] + self.formula.get_covariate_display_names()
+        # Set coefficient names (intercept + non-intercept covariates + interactions)
+        covariate_display_names = [
+            v.display_name for v in self.formula.covariates if not v.is_intercept()
+        ] + [i.name for i in self.formula.interactions]
+        self.coef_names_ = ['Intercept'] + covariate_display_names
 
         return y, X, n

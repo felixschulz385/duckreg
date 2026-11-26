@@ -60,8 +60,7 @@ Runtime dependencies are kept light:
 - `duckdb`
 - `numpy`
 - `pandas`
-- `numba`
-- `tqdm`
+- `scipy`
 
 Documentation generation uses `pdoc`.
 
@@ -267,17 +266,17 @@ model = duckreg(
 
 The top-level structure is:
 
-- [`duckreg`](/Users/felixschulz/Library/CloudStorage/OneDrive-Personal/Dokumente/Job/UNI/Basel/Research/duckreg/duckreg): package source.
-- [`tests`](/Users/felixschulz/Library/CloudStorage/OneDrive-Personal/Dokumente/Job/UNI/Basel/Research/duckreg/tests): unit and integration tests.
-- [`notebooks`](/Users/felixschulz/Library/CloudStorage/OneDrive-Personal/Dokumente/Job/UNI/Basel/Research/duckreg/notebooks): exploratory and usage notebooks.
-- [`benchmarks`](/Users/felixschulz/Library/CloudStorage/OneDrive-Personal/Dokumente/Job/UNI/Basel/Research/duckreg/benchmarks): benchmarking notebook and orchestration scripts.
-- [`docs`](/Users/felixschulz/Library/CloudStorage/OneDrive-Personal/Dokumente/Job/UNI/Basel/Research/duckreg/docs): generated HTML documentation.
+- [`duckreg`](duckreg): package source.
+- [`tests`](tests): unit and integration tests.
+- [`notebooks`](notebooks): exploratory and usage notebooks.
+- [`benchmarks`](benchmarks): benchmarking notebook and orchestration scripts.
+- [`docs`](docs): generated HTML documentation.
 
 Within the package:
 
 - `duckreg/duckreg.py` contains the main high-level API.
 - `duckreg/utils/formula_parser.py` implements formula parsing and SQL-safe expression handling.
-- `duckreg/estimators/` contains estimator implementations such as pooled OLS, FE, 2SLS, ridge, and mediation.
+- `duckreg/estimators/` contains estimator implementations such as pooled OLS, FE, 2SLS, and mediation.
 - `duckreg/core/` contains result containers, sufficient-statistics logic, variance estimation, linear algebra helpers, and SQL builders.
 
 ## Development
@@ -308,7 +307,7 @@ The repository includes:
 - a regularization notebook,
 - a benchmark notebook and SLURM-oriented benchmark scripts.
 
-See [`benchmarks/README.md`](/Users/felixschulz/Library/CloudStorage/OneDrive-Personal/Dokumente/Job/UNI/Basel/Research/duckreg/benchmarks/README.md) for the benchmark workflow.
+See [`benchmarks/README.md`](benchmarks/README.md) for the benchmark workflow.
 
 ## Limitations and practical notes
 
@@ -327,4 +326,4 @@ The methodological motivation is tied to sufficient-statistics compression for l
 
 ## License
 
-This repository is distributed under the MIT License. See [`LICENSE`](/Users/felixschulz/Library/CloudStorage/OneDrive-Personal/Dokumente/Job/UNI/Basel/Research/duckreg/LICENSE).
+This repository is distributed under the MIT License. See [`LICENSE`](LICENSE).

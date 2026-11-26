@@ -16,8 +16,6 @@ Public API
 - ``compute_sufficient_stats_sql``   — DuckDB SQL backend.
 - ``execute_to_matrix``              — Execute a SQL query → numpy matrix.
 - ``compute_cross_sufficient_stats_sql`` — IV cross-product stats (X'Z, Z'Z).
-- ``profile_fe_column``              — Profile a FE column for classification.
-- ``get_fe_unique_levels``           — Retrieve sorted unique FE levels.
 """
 
 import numpy as np
@@ -237,8 +235,8 @@ def compute_sufficient_stats_sql(
         raise ValueError("conn cannot be None")
     if not table_name:
         raise ValueError("table_name cannot be empty")
-    if not x_cols:
-        raise ValueError("x_cols cannot be empty")
+    if not x_cols and not add_intercept:
+        raise ValueError("x_cols cannot be empty if add_intercept is False")
     if not y_col:
         raise ValueError("y_col cannot be empty")
     if not weight_col:
@@ -260,23 +258,26 @@ def compute_sufficient_stats_sql(
 
     using_exact_sum_y_sq = False
     if sum_y_sq_col is not None:
+        sum_y_sq_bare = sum_y_sq_col.strip('"').strip("'")
         try:
             col_check = conn.execute(f"""
                 SELECT column_name
-                FROM (DESCRIBE SELECT * FROM {table_name})
-                WHERE column_name = '{sum_y_sq_col}'
+                FROM (DESCRIBE SELECT * FROM {quoted_table})
+                WHERE column_name = '{sum_y_sq_bare}'
             """).fetchone()
             using_exact_sum_y_sq = col_check is not None
         except Exception:
             using_exact_sum_y_sq = False
 
+    quoted_sum_y_sq = quote_identifier(sum_y_sq_col) if sum_y_sq_col else None
     sum_y_sq_expr = (
-        f"SUM({sum_y_sq_col})"
+        f"SUM({quoted_sum_y_sq})"
         if using_exact_sum_y_sq
-        else f"SUM(POW({y_col} / {weight_col}, 2) * {weight_col})"
+        else f"SUM(POW({quoted_y} / {quoted_weight}, 2) * {quoted_weight})"
     )
 
-    all_x_cols = ["1"] + x_cols if add_intercept else x_cols
+    quoted_x_cols = [c if c == "1" else quote_identifier(c) for c in x_cols]
+    all_x_cols = ["1"] + quoted_x_cols if add_intercept else quoted_x_cols
     xtx_parts = []
     for i in range(k):
         for j in range(i, k):
@@ -559,171 +560,3 @@ def compute_cross_sufficient_stats_sql(
         'x_order': all_x_cols,
         'z_order': all_z_cols,
     }
-
-
-def profile_fe_column(
-    conn: duckdb.DuckDBPyConnection,
-    table_name: str,
-    fe_col_sql_name: str
-) -> Dict[str, Any]:
-    """Profile a fixed effect column to determine if it's fixed or asymptotic.
-
-    Computes metadata used by the classification heuristic:
-
-    * ``cardinality``          — number of unique levels.
-    * ``singleton_share``      — proportion of levels with only 1 observation.
-    * ``avg_obs_per_level``    — mean observations per level.
-    * ``median_obs_per_level`` — median observations per level.
-    * ``total_obs``            — total row count.
-
-    Parameters
-    ----------
-    conn : duckdb.DuckDBPyConnection
-        Active database connection.
-    table_name : str
-        Name of the table (will be quoted if needed).
-    fe_col_sql_name : str
-        SQL-safe name of the FE column (will be quoted if needed).
-
-    Returns
-    -------
-    Dict[str, Any]
-        Profiling metadata.
-    """
-    from ..utils.formula_parser import quote_identifier
-
-    quoted_table = quote_identifier(table_name)
-    quoted_fe_col = quote_identifier(fe_col_sql_name)
-
-    query = f"""
-    WITH fe_counts AS (
-        SELECT {quoted_fe_col}, COUNT(*) as n_obs
-        FROM {quoted_table}
-        GROUP BY {quoted_fe_col}
-    )
-    SELECT
-        COUNT(DISTINCT {quoted_fe_col}) as cardinality,
-        SUM(CASE WHEN n_obs = 1 THEN 1 ELSE 0 END)::FLOAT / COUNT(*) as singleton_share,
-        AVG(n_obs) as avg_obs_per_level,
-        MEDIAN(n_obs) as median_obs_per_level,
-        SUM(n_obs) as total_obs
-    FROM fe_counts
-    """
-
-    result = conn.execute(query).fetchone()
-    return {
-        'cardinality': int(result[0]),
-        'singleton_share': float(result[1]),
-        'avg_obs_per_level': float(result[2]),
-        'median_obs_per_level': float(result[3]),
-        'total_obs': int(result[4]),
-    }
-
-
-def get_fe_unique_levels(
-    conn: duckdb.DuckDBPyConnection,
-    table_name: str,
-    fe_col_sql_name: str,
-    max_levels: int = 1000
-) -> List[Any]:
-    """Retrieve the sorted unique levels of a fixed effect column.
-
-    Parameters
-    ----------
-    conn : duckdb.DuckDBPyConnection
-        Active database connection.
-    table_name : str
-        Name of the table.
-    fe_col_sql_name : str
-        SQL-safe name of the FE column.
-    max_levels : int, default 1000
-        Safety guard: raises ``ValueError`` if the column exceeds this many
-        unique values.
-
-    Returns
-    -------
-    List[Any]
-        Sorted list of unique FE levels.
-
-    Raises
-    ------
-    ValueError
-        If the number of levels exceeds ``max_levels``.
-    """
-    from ..utils.formula_parser import quote_identifier
-
-    quoted_table = quote_identifier(table_name)
-    quoted_fe_col = quote_identifier(fe_col_sql_name)
-
-    query = f"""
-    SELECT DISTINCT {quoted_fe_col}
-    FROM {quoted_table}
-    ORDER BY {quoted_fe_col}
-    LIMIT {max_levels + 1}
-    """
-
-    result = conn.execute(query).fetchdf()
-    levels = result.iloc[:, 0].tolist()
-
-    if len(levels) > max_levels:
-        raise ValueError(
-            f"FE column {fe_col_sql_name} has more than {max_levels} levels. "
-            "This may cause column explosion. Consider reclassifying as "
-            "asymptotic or increasing max_levels."
-        )
-
-    return levels
-
-
-def get_boolean_columns(
-    conn: duckdb.DuckDBPyConnection,
-    table_name: str,
-    column_names: List[str],
-) -> "Set[str]":
-    """Get the subset of ``column_names`` that have BOOLEAN type in ``table_name``.
-
-    Parameters
-    ----------
-    conn : duckdb.DuckDBPyConnection
-        Active database connection.
-    table_name : str
-        Table name to query.
-    column_names : List[str]
-        Column names to check.
-
-    Returns
-    -------
-    Set[str]
-        Names of columns that are BOOLEAN type.
-    """
-    from typing import Set  # local import to avoid top-level overhead
-    cols_sql = ', '.join(f"'{c}'" for c in column_names)
-    query = f"""
-    SELECT column_name FROM (DESCRIBE SELECT * FROM {table_name})
-    WHERE column_name IN ({cols_sql}) AND column_type = 'BOOLEAN'
-    """
-    return set(conn.execute(query).fetchdf()['column_name'].tolist())
-
-
-def get_table_columns(
-    conn: duckdb.DuckDBPyConnection,
-    table_name: str,
-) -> "Set[str]":
-    """Get all column names from ``table_name``.
-
-    Parameters
-    ----------
-    conn : duckdb.DuckDBPyConnection
-        Active database connection.
-    table_name : str
-        Table name to query.
-
-    Returns
-    -------
-    Set[str]
-        Set of column names.
-    """
-    return set(
-        conn.execute(f"SELECT column_name FROM (DESCRIBE {table_name})")
-        .fetchdf()['column_name'].tolist()
-    )

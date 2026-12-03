@@ -1,0 +1,263 @@
+"""Regression tests for the v0.6 econometrics/SQL audit (numerics, collinearity, NaN)."""
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from duckreg import duckreg
+
+
+def _se(df, formula="y ~ x", **kw):
+    return duckreg(formula, data=df, **kw).se().to_numpy()
+
+
+# ---------------------------------------------------------------- finding 1
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("se_method", ["iid", "HC1"])
+def test_large_mean_outcome_ses_match_raw_ols(fitter, se_method):
+    rng = np.random.default_rng(201)
+    n = 3000
+    x = rng.integers(0, 3, size=n).astype(float)
+    y = 1e8 + 2.0 * x + rng.normal(0.0, 0.2, size=n)
+    X = np.column_stack([np.ones(n), x])
+    yc = y - 1e8  # exact oracle: centred y, plain lstsq (not duckreg)
+    b = np.linalg.lstsq(X, yc, rcond=None)[0]
+    e = yc - X @ b
+    inv = np.linalg.inv(X.T @ X)
+    if se_method == "iid":
+        truth = np.sqrt(np.diag(inv * (e @ e) / (n - 2)))
+    else:
+        meat = (X * e[:, None]).T @ (X * e[:, None])
+        truth = np.sqrt(np.diag(inv @ meat @ inv * n / (n - 2)))
+    se = _se(pd.DataFrame({"y": y, "x": x}), se_method=se_method, fitter=fitter)
+    np.testing.assert_allclose(se, truth, rtol=1e-4)
+
+
+# ---------------------------------------------------------------- finding 2
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+def test_dummy_trap_raises(fitter):
+    rng = np.random.default_rng(2)
+    n = 5000
+    a = rng.integers(0, 2, size=n).astype(float)
+    df = pd.DataFrame({"a": a, "b": 1.0 - a, "x": rng.normal(size=n)})
+    df["y"] = 1.0 + 2.0 * df["a"] + df["x"] + rng.normal(size=n)
+    with pytest.raises(ValueError, match="collinear"):
+        duckreg("y ~ a + b + x", data=df, se_method="HC1", fitter=fitter)
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+def test_time_invariant_regressor_with_unit_fe_raises(fitter):
+    rng = np.random.default_rng(3)
+    ids = np.repeat(np.arange(200), 10)
+    female = (rng.random(200) < 0.5).astype(float)[ids]
+    df = pd.DataFrame({
+        "y": rng.normal(size=ids.size), "x": rng.normal(size=ids.size),
+        "female": female, "id": ids,
+    })
+    with pytest.raises(ValueError, match="collinear"):
+        duckreg("y ~ x + female | id", data=df, se_method="HC1", fitter=fitter)
+
+
+# ---------------------------------------------------------------- finding 5
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("se_method", ["HC2", "HC3"])
+def test_hc23_compressed_equals_raw_without_warning(fitter, se_method, caplog):
+    rng = np.random.default_rng(5)
+    n = 2000
+    x = rng.integers(0, 4, size=n).astype(float)
+    y = 1.0 + 0.5 * x + rng.normal(0, 1 + x, size=n)
+    df = pd.DataFrame({"y": y, "x": x})
+    a = _se(df, se_method=se_method, fitter=fitter, compression=None)
+    b = _se(df, se_method=se_method, fitter=fitter, compression=-1)
+    np.testing.assert_allclose(a, b, rtol=1e-8)
+    assert "Approximation" not in caplog.text
+
+
+# --------------------------------------------------------------- finding 10
+def test_float_nan_rows_dropped_identically_by_both_fitters(tmp_path):
+    rng = np.random.default_rng(10)
+    n = 2000
+    x = rng.integers(0, 4, size=n).astype(float)
+    y = 1.0 + 0.5 * x + rng.normal(size=n)
+    y[np.flatnonzero(x == 2)[:5]] = np.nan  # real float NaN, not NULL
+    path = tmp_path / "nan.parquet"
+    # pyarrow keeps float NaN as NaN (pandas would write it as NULL)
+    pq.write_table(pa.table({"y": pa.array(y, from_pandas=False), "x": x}), path)
+    keep = ~np.isnan(y)
+    ref = np.polyfit(x[keep], y[keep], 1)[::-1]  # [intercept, slope]
+    for fitter in ("numpy", "duckdb"):
+        m = duckreg("y ~ x", data=str(path), se_method="iid", fitter=fitter)
+        np.testing.assert_allclose(m.coef().to_numpy(), ref, rtol=1e-8)
+        assert m.n_obs == keep.sum()
+
+
+# ----------------------------------------------------------------- finding 9
+@pytest.mark.parametrize("order", ["firm + industry", "industry + firm"])
+def test_fe_nesting_detected_in_either_fe_order(order):
+    rng = np.random.default_rng(9)
+    firm = np.repeat(np.arange(100), 8)
+    industry = (firm % 10)[:]  # each firm maps to one industry; industry is coarser
+    year = np.tile(np.arange(8), 100)
+    x = rng.normal(size=firm.size)
+    y = x + rng.normal(size=firm.size)
+    df = pd.DataFrame({"y": y, "x": x, "firm": firm, "industry": industry, "year": year})
+    m = duckreg(f"y ~ x | {order} + year", data=df, se_method="HC1", demean_backend="duckdb")
+    k_nested, n_nested = m._fe_nesting_cache
+    assert (k_nested, n_nested) == (10, 1)  # industry (10 levels) is spanned by firm
+    # the pruning in _compute_fe_nesting_for_table keys on these counts, so they must exist
+    tr = m._transformer
+    assert set(tr._fe_level_counts) == set(tr.fe_cols)
+
+
+# ----------------------------------------------------------------- finding 4
+def test_hc3_meat_sql_grows_quadratically_in_k():
+    from duckreg.core.sql_builders import build_exact_meat_query, build_leverage_expr
+
+    def size(k):
+        cols = [f"x{i}" for i in range(k)]
+        h = build_leverage_expr(cols, np.eye(k + 1), add_intercept=True)
+        scale = f"(1.0 / POW(GREATEST(1.0 - ({h}), 1e-10), 2))"
+        return len(build_exact_meat_query(
+            "t", cols, np.ones(k + 1), "sum_y", "sum_y_sq",
+            add_intercept=True, row_scale_expr=scale))
+
+    # 4x the regressors: O(k^2) grows ~16x; the old O(k^4) form grew ~256x
+    assert size(40) / size(10) < 40
+
+
+# ----------------------------------------------------------------- finding 8
+def test_duckdb_fitter_refuses_strata_without_within_ss_column():
+    import duckdb
+    from duckreg.core.fitters import DuckDBFitter
+
+    conn = duckdb.connect()
+    conn.execute("CREATE TABLE s AS SELECT * FROM (VALUES (1.0, 5, 12.0), (2.0, 5, 20.0)) t(x, count, sum_y)")
+    with pytest.raises(ValueError, match="within-stratum"):
+        DuckDBFitter(conn).fit("s", ["x"], "sum_y")
+
+
+# ----------------------------------------------------------------- finding 3
+def _corr_mediator_df(n=3000, seed=31):
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=n)
+    shared = rng.normal(size=n)  # common shock => mediator errors correlated
+    m1 = 0.8 * x + shared + rng.normal(0, 0.5, n)
+    m2 = -0.5 * x - 0.9 * shared + rng.normal(0, 0.5, n)
+    y = 0.3 * x + 1.2 * m1 + 0.6 * m2 + rng.normal(0, 0.5, n)
+    return pd.DataFrame({"y": y, "x": x, "m1": m1, "m2": m2, "g": rng.integers(0, 40, n)})
+
+
+def _oracle_tie_se(df, se_method):
+    """Stacked delta method on raw data: Var(TIE) = B'Cov(a)B + A'Var(b)A."""
+    n = len(df)
+    X = np.column_stack([np.ones(n), df["x"]])
+    bread = np.linalg.inv(X.T @ X)
+    Em, A = [], []
+    for m in ("m1", "m2"):
+        th = bread @ X.T @ df[m].to_numpy()
+        A.append(th[1])
+        Em.append(df[m].to_numpy() - X @ th)
+    E = np.column_stack(Em)
+    Xo = np.column_stack([np.ones(n), df["x"], df["m1"], df["m2"]])
+    bo = np.linalg.inv(Xo.T @ Xo)
+    tho = bo @ Xo.T @ df["y"].to_numpy()
+    eo = df["y"].to_numpy() - Xo @ tho
+    B = tho[2:]
+    k, ko = X.shape[1], Xo.shape[1]
+    u = X @ bread[:, 1]
+    if se_method == "iid":
+        covA = bread[1, 1] * (E.T @ E) / (n - 1) * (n - 1) / (n - k)
+        covb = bo * (eo @ eo) / (n - 1) * (n - 1) / (n - ko)
+    else:  # HC1
+        Psi = E * u[:, None]
+        covA = Psi.T @ Psi * n / (n - k)
+        Po = Xo * eo[:, None]
+        covb = bo @ (Po.T @ Po) @ bo * n / (n - ko)
+    A = np.array(A)
+    return float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A))
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("se_method", ["iid", "HC1"])
+def test_total_indirect_se_includes_cross_mediator_covariance(fitter, se_method):
+    from duckreg import DuckMediation
+
+    df = _corr_mediator_df()
+    med = DuckMediation(
+        db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
+        mediators=["m1", "m2"], controls=[], fe_cols=[], fe_method=None,
+        cluster_col=None, fitter=fitter, seed=1,
+    )
+    med.conn.register("data", df)
+    med.fit(se_method=se_method)
+    got = float(np.ravel(med.mediation_results.effects.total_indirect_se)[0])
+    np.testing.assert_allclose(got, _oracle_tie_se(df, se_method), rtol=1e-6)
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("se_method", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
+def test_cross_mediator_cov_diagonal_matches_equation_vcov(fitter, se_method, monkeypatch):
+    """Own-equation entries of the cross covariance must equal each equation's vcov."""
+    from duckreg import DuckMediation
+
+    seen = {}
+    orig = DuckMediation._mediator_cross_cov
+
+    def spy(self, vcov_spec, med_results, eq_ssc):
+        seen["cov"] = orig(self, vcov_spec, med_results, eq_ssc)  # X is freed after fit()
+        seen["res"] = med_results
+        return seen["cov"]
+
+    monkeypatch.setattr(DuckMediation, "_mediator_cross_cov", spy)
+    df = _corr_mediator_df(n=1500)
+    med = DuckMediation(
+        db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
+        mediators=["m1", "m2"], controls=[], fe_cols=[], fe_method=None,
+        cluster_col="g" if isinstance(se_method, dict) else None, fitter=fitter, seed=1,
+    )
+    med.conn.register("data", df)
+    med.fit(se_method=se_method)
+    for j, m in enumerate(("m1", "m2")):
+        np.testing.assert_allclose(
+            seen["cov"][0, j, j], seen["res"][m].vcov[1, 1], rtol=1e-8)
+
+
+@pytest.mark.parametrize("demean_backend", ["numpy", "duckdb"])
+def test_time_invariant_regressor_with_two_way_fe_on_unbalanced_panel_raises(demean_backend):
+    rng = np.random.default_rng(7)
+    rows = [(i, t) for i in range(300)
+            for t in rng.choice(12, size=rng.integers(4, 12), replace=False)]
+    df = pd.DataFrame(rows, columns=["id", "year"])
+    df["female"] = (rng.random(300) < 0.5).astype(float)[df["id"]]
+    df["x"] = rng.normal(size=len(df))
+    df["y"] = df["x"] + rng.normal(size=len(df))
+    with pytest.raises(ValueError, match="collinear.*female"):
+        duckreg("y ~ x + female | id + year", data=df, se_method="HC1",
+                demean_backend=demean_backend)
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+def test_redundant_instrument_raises_in_2sls(fitter):
+    rng = np.random.default_rng(1)
+    n = 2000
+    z = rng.normal(size=n)
+    x = z + rng.normal(size=n)
+    df = pd.DataFrame({"y": x + rng.normal(size=n), "x": x, "z": z, "z2": 2 * z,
+                       "w": rng.normal(size=n), "g": rng.integers(0, 10, n)})
+    with pytest.raises(ValueError, match="collinear.*z2"):
+        duckreg("y ~ w | g | (x ~ z + z2)", data=df, fitter=fitter)
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+def test_large_mean_outcome_r_squared_matches_raw_ols(fitter):
+    rng = np.random.default_rng(201)
+    n = 3000
+    x = rng.integers(0, 3, size=n).astype(float)
+    y = 1e8 + 2.0 * x + rng.normal(0.0, 0.2, size=n)
+    yc = y - 1e8
+    X = np.column_stack([np.ones(n), x])
+    e = yc - X @ np.linalg.lstsq(X, yc, rcond=None)[0]
+    r2 = 1.0 - (e @ e) / np.sum((yc - yc.mean()) ** 2)
+    m = duckreg("y ~ x", data=pd.DataFrame({"y": y, "x": x}), se_method="iid", fitter=fitter)
+    np.testing.assert_allclose(m._fitter_result.r_squared, r2, rtol=1e-6)

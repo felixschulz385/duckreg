@@ -6,7 +6,7 @@ import numpy as np
 import logging
 from typing import List, Tuple, Optional, Dict, Any
 
-from ..linalg import safe_solve, safe_inv
+from ..linalg import safe_solve, safe_inv, raise_if_collinear
 from ..vcov import VcovSpec
 from .. import compute_sufficient_stats_numpy, compute_residual_aggregates_numpy
 from ..suffstats import SuffStats
@@ -60,6 +60,8 @@ class NumpyFitter(BaseFitter):
         if coef_names is None:
             coef_names = coef_names_ss
 
+        if coefficients is None and not self.alpha:
+            raise_if_collinear(XtX, coef_names)
         theta = (np.asarray(coefficients) if coefficients is not None
                  else safe_solve(XtX, Xty, self.alpha))
         theta = np.asarray(theta, dtype=np.float64)

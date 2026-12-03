@@ -280,6 +280,7 @@ class DuckLinearModel(DuckEstimator):
         self._numpy_weights, self._numpy_cluster_ids = n, cluster_ids
         self._numpy_sum_y_sq, self._numpy_within_ss = sum_y_sq, within_ss
         
+        self._update_coef_names()  # so a collinearity error names the real columns
         numpy_fitter = NumpyFitter(alpha=0.0, se_type="stata")
         self._fitter_result = numpy_fitter.fit(
             X=X, y=y, weights=n,

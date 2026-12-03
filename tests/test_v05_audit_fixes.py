@@ -866,7 +866,7 @@ def test_formula_parser_literals_scinotation_compound_collisions_and_merged_fe()
     f_col = FormulaParser().parse("y ~ I(x + 1) + I(x - 1) + I(x * 2) + I(x / 2)")
     sql_names = f_col.get_covariate_sql_names()
     assert len(sql_names) == len(set(sql_names)) == 4
-    m_col = duckreg("y ~ I(x + 1) + I(x - 1)", data=df)
+    m_col = duckreg("y ~ I(x + 1) + I(x * x)", data=df)
     assert len(m_col.coef()) == 3
 
     # Finding 8: ("new_york", "tech") and ("new", "york_tech") must remain 2 distinct FE groups

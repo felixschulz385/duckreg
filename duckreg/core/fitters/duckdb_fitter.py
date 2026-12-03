@@ -8,7 +8,7 @@ from typing import List, Tuple, Optional, Dict, Any
 
 import duckdb
 
-from ..linalg import safe_solve, safe_inv
+from ..linalg import safe_solve, safe_inv, raise_if_collinear
 from ..vcov import VcovContext, VcovSpec, compute_iid_vcov, compute_hetero_vcov, compute_cluster_vcov
 from .. import (
     compute_sufficient_stats_sql,
@@ -98,6 +98,8 @@ class DuckDBFitter(BaseFitter):
             alpha=self.alpha, sum_y_sq_col=f"{y_col}_sq",
         )
 
+        if coefficients is None and not self.alpha:
+            raise_if_collinear(XtX, coef_names)
         theta = (coefficients.flatten() if coefficients is not None
                  else safe_solve(XtX, Xty, self.alpha))
 

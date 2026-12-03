@@ -31,6 +31,45 @@ def safe_solve(
         return np.linalg.solve(regularized_A, b)
 
 
+def collinear_columns(XtX: np.ndarray, tol: float = 1e-12) -> list:
+    """Indices of columns of ``XtX`` that are linear combinations of earlier columns.
+
+    Columns are scanned in order (later ones are reported, as fixest drops them).
+    A column is flagged when it has (numerically) no variation, e.g. a regressor
+    that a fixed effect absorbs, or when the share of its sum of squares not
+    explained by the earlier kept columns is below ``tol``.
+    """
+    XtX = np.asarray(XtX, dtype=np.float64)
+    d = np.diag(XtX)
+    if d.size == 0:
+        return []
+    floor = 1e-24 * max(d.max(), 0.0)
+    kept, flagged = [], []
+    for j in range(d.size):
+        if d[j] <= floor:
+            flagged.append(j)
+            continue
+        if kept:
+            b = XtX[kept, j]
+            coef = np.linalg.lstsq(XtX[np.ix_(kept, kept)], b, rcond=None)[0]
+            if d[j] - float(b @ coef) <= tol * d[j]:
+                flagged.append(j)
+                continue
+        kept.append(j)
+    return flagged
+
+
+def raise_if_collinear(XtX: np.ndarray, coef_names=None) -> None:
+    """Raise ValueError naming collinear columns of ``XtX`` (no silent ridge/pinv)."""
+    bad = collinear_columns(XtX)
+    if bad:
+        names = [coef_names[i] if coef_names else f"column {i}" for i in bad]
+        raise ValueError(
+            f"Perfectly collinear regressors: {names}. Drop them, e.g. the redundant "
+            "dummy, or a variable that is constant within the fixed effects."
+        )
+
+
 def safe_inv(A: np.ndarray, use_pinv: bool = False) -> np.ndarray:
     """
     Safely invert matrix with fallback to pseudo-inverse.

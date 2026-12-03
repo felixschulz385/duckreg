@@ -82,6 +82,7 @@ class DuckDBFitter(BaseFitter):
             Xty=Xty,
             n_clusters=None,
             vcov_meta={},
+            extra={"sum_y_sq": sum_y_sq},
         )
         self._last_result = result
         return result
@@ -175,7 +176,8 @@ class DuckDBFitter(BaseFitter):
                 theta=theta, conn=self.conn, table_name=table_name,
                 x_cols=x_cols, y_col=y_col, weight_col=weight_col,
                 cluster_col=cluster_col, add_intercept=add_intercept,
-                residual_x_cols=residual_x_cols, compute_cluster_scores=True,
+                residual_x_cols=residual_x_cols,
+                compute_rss=False, compute_cluster_meat=True,
                 z_cols=z_cols, is_iv=is_iv,
             )
             context = VcovContext(
@@ -183,19 +185,27 @@ class DuckDBFitter(BaseFitter):
                 k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
             )
             vcov, vcov_meta = compute_cluster_vcov(
-                bread=XtX_inv, cluster_scores=agg['cluster_scores'],
+                bread=XtX_inv, cluster_scores=None,
                 context=context, G=agg['n_clusters'], ssc_config=vcov_spec.ssc,
                 is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                meat=agg['meat'],
             )
             aggregates.update({
-                'cluster_scores': agg['cluster_scores'],
+                'meat': agg['meat'],
                 'n_clusters': agg['n_clusters'],
             })
 
         elif vcov_spec.vcov_type == 'iid':
+            saved_sum_y_sq = (
+                result.extra.get("sum_y_sq") if result is not None and result.extra else None
+            )
             can_reuse_rss = (
-                result is not None
+                self.alpha == 0
+                and result is not None
                 and result.rss is not None
+                and result.rss > 0
+                and saved_sum_y_sq is not None
+                and result.rss > 1e-10 * abs(saved_sum_y_sq)
                 and residual_x_cols is None
                 and not is_iv
                 and (
@@ -237,6 +247,7 @@ class DuckDBFitter(BaseFitter):
                 x_cols=x_cols, y_col=y_col, weight_col=weight_col,
                 add_intercept=add_intercept, residual_x_cols=residual_x_cols,
                 XtX_inv=XtX_inv if compute_lev else None,
+                compute_rss=False,
                 compute_meat=True, compute_leverages=False,
                 z_cols=z_cols, is_iv=is_iv,
                 sum_y_sq_col=sum_y_sq_col_for_meat,

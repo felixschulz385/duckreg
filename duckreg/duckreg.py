@@ -240,6 +240,7 @@ def duckreg(
     resolved_db, table_name, obj_to_register = _resolve_data_source(
         data, cache_dir, db_name
     )
+    _cleanup_db = bool(db_name is None and cache_dir is not None and resolved_db != ":memory:")
 
     # ------------------------------------------------------------------
     # 5. Resolve FE method
@@ -278,10 +279,28 @@ def duckreg(
         vcov_spec=vcov_spec,
         retain_compressed=retain_compressed,
         demean_backend=demean_backend,
+        cleanup_db=_cleanup_db,
     )
+    _demean_extra = {
+        "max_iterations": max_iterations,
+        "tolerance": tolerance,
+        "check_interval": check_interval,
+        "convergence_sample": convergence_sample,
+        "min_iterations_before_check": min_iterations_before_check,
+        "check_interval_growth": check_interval_growth,
+        "max_check_interval": max_check_interval,
+        "singleton_pruning": singleton_pruning,
+        "fe_order": fe_order,
+        "drop_constant_variables": drop_constant_variables,
+        "residual_type": residual_type,
+    }
 
     # ── Mediation model (via(...) syntax) ────────────────────────────
     if parsed_formula.has_mediators():
+        if has_iv:
+            raise NotImplementedError(
+                "Combining mediation via(...) with instrumental variables is not supported."
+            )
         from .estimators import DuckMediation
 
         # All non-intercept, non-mediator covariates (and interactions) are treated as exposures.
@@ -301,8 +320,6 @@ def duckreg(
         _med_fe_method = resolved_fe_method or "demean"
         if _med_fe_method not in ("demean", "mundlak"):
             _med_fe_method = "demean"
-        if fe_cols and _med_fe_method == FEMethod.MUNDLAK:
-            raise NotImplementedError(MUNDLAK_DISABLED_MESSAGE)
 
         estimator = DuckMediation(
             db_name=resolved_db,
@@ -318,12 +335,12 @@ def duckreg(
             subset=subset,
             seed=seed,
             remove_singletons=remove_singletons,
-            max_iterations=max_iterations,
-            tolerance=tolerance,
             duckdb_kwargs=duckdb_kwargs or None,
             formula=parsed_formula,
             retain_compressed=retain_compressed,
             demean_backend=demean_backend,
+            cleanup_db=_cleanup_db,
+            **_demean_extra,
         )
 
         if obj_to_register is not None:
@@ -337,13 +354,10 @@ def duckreg(
         estimator = Duck2SLS(
             **_common,
             method=resolved_fe_method or "demean",
-            max_iterations=max_iterations,
-            tolerance=tolerance,
+            **_demean_extra,
         )
     elif fe_cols:
-        if resolved_fe_method == FEMethod.MUNDLAK:
-            raise NotImplementedError(MUNDLAK_DISABLED_MESSAGE)
-        elif resolved_fe_method == FEMethod.DEMEAN:
+        if resolved_fe_method == FEMethod.DEMEAN:
             fe_method_str = "iterative_demean"
         elif resolved_fe_method == FEMethod.AUTO_FE:
             raise NotImplementedError(
@@ -355,20 +369,7 @@ def duckreg(
                 f"With fixed effects, fe_method must be '{FEMethod.DEMEAN}', "
                 f"got '{resolved_fe_method}'"
             )
-        _duckfe_extra = {
-            "max_iterations": max_iterations,
-            "tolerance": tolerance,
-            "check_interval": check_interval,
-            "convergence_sample": convergence_sample,
-            "min_iterations_before_check": min_iterations_before_check,
-            "check_interval_growth": check_interval_growth,
-            "max_check_interval": max_check_interval,
-            "singleton_pruning": singleton_pruning,
-            "fe_order": fe_order,
-            "drop_constant_variables": drop_constant_variables,
-            "residual_type": residual_type,
-        }
-        estimator = DuckFE(**_common, method=fe_method_str, **_duckfe_extra)
+        estimator = DuckFE(**_common, method=fe_method_str, **_demean_extra)
     else:
         estimator = DuckRegression(**_common)
 

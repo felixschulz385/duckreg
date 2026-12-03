@@ -164,7 +164,6 @@ def build_residual_expr(
 def build_agg_columns(
     outcome_vars: List,
     boolean_cols: Set[str],
-    unit_col: Optional[str],
     weight_col: str = "count",
 ) -> List[str]:
     """
@@ -180,10 +179,13 @@ def build_agg_columns(
     
     agg_parts = [f"COUNT(*) as {quote_identifier(weight_col)}"]
     for var in outcome_vars:
-        col_expr = var.get_sql_expression(unit_col, 'year')
+        col_expr = var.get_sql_expression()
         col_expr = cast_if_boolean(col_expr, var.name, boolean_cols)
         agg_parts.append(f"SUM({col_expr}) as {quote_identifier(f'sum_{var.sql_name}')}")
-        agg_parts.append(f"SUM(({col_expr}) * ({col_expr})) as {quote_identifier(f'sum_{var.sql_name}_sq')}")
+        agg_parts.append(
+            f"SUM(CAST(({col_expr}) AS DOUBLE) * CAST(({col_expr}) AS DOUBLE)) "
+            f"as {quote_identifier(f'sum_{var.sql_name}_sq')}"
+        )
     return agg_parts
 
 
@@ -191,7 +193,6 @@ def build_strata_select_sql(
     formula,
     strata_cols: List[str],
     boolean_cols: Set[str],
-    unit_col: Optional[str],
     round_strata: Optional[int] = None
 ) -> Tuple[List[str], List[str]]:
     """
@@ -200,41 +201,6 @@ def build_strata_select_sql(
     Handles interactions, merged FEs, and optional rounding for compression.
     This function looks up Variable objects from the formula to get proper
     SQL expressions and aliases.
-    
-    Parameters
-    ----------
-    formula : FormulaParser
-        Parsed formula object with variable lookup methods
-    strata_cols : List[str]
-        Raw column names for strata (covariates + FEs)
-    boolean_cols : Set[str]
-        Boolean columns requiring casting to INT
-    unit_col : str, optional
-        Unit column for panel transformations
-    round_strata : int, optional
-        Decimals for rounding (compression)
-        
-    Returns
-    -------
-    Tuple[List[str], List[str]]
-        (select_expressions, group_by_expressions)
-        
-        Column ordering matches strata_cols input order.
-        
-    Raises
-    ------
-    ValueError
-        If strata_cols is empty or formula is None
-        
-    Examples
-    --------
-    >>> select_parts, group_parts = build_strata_select_sql(
-    ...     formula, ["age", "region"], boolean_cols, None, 2
-    ... )
-    >>> select_parts[0]
-    'ROUND(age, 2) AS age'
-    >>> group_parts[0]
-    'ROUND(age, 2)'
     """
     if formula is None:
         raise ValueError("formula cannot be None")
@@ -254,18 +220,18 @@ def build_strata_select_sql(
             if var.is_expr() and var.expression_is_boolean:
                 # Parenthesised boolean / arithmetic expression: cast to SMALLINT
                 # and never apply ROUND (booleans are discrete; ROUND fails on them).
-                col_expr = f"CAST({var.get_sql_expression(unit_col, 'year')} AS SMALLINT)"
-                select_expr = f"{col_expr} AS {var.sql_name}"
+                col_expr = f"CAST({var.get_sql_expression()} AS SMALLINT)"
+                select_expr = f"{col_expr} AS {quote_identifier(var.sql_name)}"
                 group_expr = col_expr
             else:
-                col_expr = var.get_sql_expression(unit_col, 'year')
+                col_expr = var.get_sql_expression()
                 col_expr = cast_if_boolean(col_expr, var.name, boolean_cols)
                 select_expr, group_expr = build_round_expr(col_expr, var.sql_name, round_strata)
         else:
             # Handle interactions or merged FEs
             interaction = formula.get_interaction_by_name(col_name)
             if interaction:
-                col_expr = interaction.get_sql_expression(unit_col, 'year', boolean_cols)
+                col_expr = interaction.get_sql_expression(boolean_cols)
                 select_expr, group_expr = build_round_expr(col_expr, interaction.sql_name, round_strata)
             else:
                 mfe = formula.get_merged_fe_by_name(col_name)
@@ -274,7 +240,7 @@ def build_strata_select_sql(
                     select_expr, group_expr = build_round_expr(col_expr, mfe.sql_name, round_strata)
                 else:
                     # Fallback: raw column
-                    col_expr = formula.get_covariate_expression(col_name, unit_col, 'year', boolean_cols)
+                    col_expr = formula.get_covariate_expression(col_name, boolean_cols)
                     if col_expr == quote_identifier(col_name) or col_expr == col_name:
                         col_expr = formula.get_fe_expression(col_name, boolean_cols)
                     safe_name = _make_sql_safe_name(col_name)
@@ -323,13 +289,13 @@ def build_cross_xtz_query(
     for i, x_col in enumerate(all_x_cols):
         for j, z_col in enumerate(all_z_cols):
             parts.append(
-                f"SUM(({x_col}) * ({z_col}) * {quoted_weight}) AS txz_{i}_{j}"
+                f"SUM(CAST(({x_col}) AS DOUBLE) * CAST(({z_col}) AS DOUBLE) * CAST({quoted_weight} AS DOUBLE)) AS txz_{i}_{j}"
             )
     
     for i in range(k_z):
         for j in range(i, k_z):
             parts.append(
-                f"SUM(({all_z_cols[i]}) * ({all_z_cols[j]}) * {quoted_weight}) AS tzz_{i}_{j}"
+                f"SUM(CAST(({all_z_cols[i]}) AS DOUBLE) * CAST(({all_z_cols[j]}) AS DOUBLE) * CAST({quoted_weight} AS DOUBLE)) AS tzz_{i}_{j}"
             )
     
     parts.append(f"SUM({quoted_weight}) AS n_obs")
@@ -385,6 +351,36 @@ def build_meat_query(
     """
 
 
+def build_exact_stratum_ss_expr(
+    theta: np.ndarray,
+    x_cols: List[str],
+    sum_y_col: str,
+    sum_y_sq_col: str,
+    weight_col: str = "count",
+    add_intercept: bool = False,
+) -> str:
+    """Build exact per-stratum residual sum-of-squares expression without cancellation."""
+    all_x_cols = ["1"] + [_quote_col(c) for c in x_cols] if add_intercept else [_quote_col(c) for c in x_cols]
+    if len(theta) != len(all_x_cols):
+        raise ValueError(
+            f"theta length ({len(theta)}) must match number of columns ({len(all_x_cols)})"
+        )
+    fitted_terms = " + ".join(
+        f"({theta[i]:.17e}) * ({col})" for i, col in enumerate(all_x_cols)
+    )
+    fitted_expr = f"({fitted_terms})"
+    q_y = _quote_col(sum_y_col)
+    q_y_sq = _quote_col(sum_y_sq_col)
+    q_w = _quote_col(weight_col)
+    return (
+        f"CASE WHEN {q_w} = 1 "
+        f"THEN POW(CAST({q_y} AS DOUBLE) - {fitted_expr}, 2) "
+        f"ELSE GREATEST(CAST({q_y_sq} AS DOUBLE) - POW(CAST({q_y} AS DOUBLE), 2) / CAST({q_w} AS DOUBLE), 0.0) "
+        f"+ CAST({q_w} AS DOUBLE) * POW((CAST({q_y} AS DOUBLE) / CAST({q_w} AS DOUBLE)) - {fitted_expr}, 2) "
+        f"END"
+    )
+
+
 def build_exact_meat_query(
     table_name: str,
     x_cols: List[str],
@@ -409,25 +405,16 @@ def build_exact_meat_query(
         raise ValueError("sum_y_col and sum_y_sq_col cannot be empty")
 
     quoted_table = quote_identifier(table_name)
-    quoted_weight = quote_identifier(weight_col)
-    quoted_sum_y = quote_identifier(sum_y_col)
-    quoted_sum_y_sq = quote_identifier(sum_y_sq_col)
     all_x_cols = ["1"] + [_quote_col(c) for c in x_cols] if add_intercept else [_quote_col(c) for c in x_cols]
     k = len(all_x_cols)
 
-    if len(theta) != k:
-        raise ValueError(
-            f"theta length ({len(theta)}) must match number of columns ({k})"
-        )
-
-    fitted_terms = " + ".join(
-        [f"({theta[i]:.17e}) * ({col})" for i, col in enumerate(all_x_cols)]
-    )
-    fitted_expr = f"({fitted_terms})"
-
-    exact_ss = (
-        f"({quoted_sum_y_sq} - 2.0 * {fitted_expr} * {quoted_sum_y} "
-        f"+ {quoted_weight} * POW({fitted_expr}, 2))"
+    exact_ss = build_exact_stratum_ss_expr(
+        theta=theta,
+        x_cols=x_cols,
+        sum_y_col=sum_y_col,
+        sum_y_sq_col=sum_y_sq_col,
+        weight_col=weight_col,
+        add_intercept=add_intercept,
     )
 
     scale_suffix = f" * ({row_scale_expr})" if row_scale_expr else ""
@@ -435,7 +422,7 @@ def build_exact_meat_query(
     for i in range(k):
         for j in range(i, k):
             meat_parts.append(
-                f"SUM(({all_x_cols[i]}) * ({all_x_cols[j]}) * {exact_ss}{scale_suffix}) AS meat_{i}_{j}"
+                f"SUM(CAST(({all_x_cols[i]}) AS DOUBLE) * CAST(({all_x_cols[j]}) AS DOUBLE) * ({exact_ss}){scale_suffix}) AS meat_{i}_{j}"
             )
 
     return f"""

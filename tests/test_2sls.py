@@ -230,24 +230,6 @@ class TestPrepareData:
         ).fetchone()[0]
         assert count > 0
 
-    def test_staging_table_has_row_idx(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        cols = set(
-            m.conn.execute(
-                f"SELECT column_name FROM (DESCRIBE {Duck2SLS._STAGING_TABLE})"
-            ).fetchdf()["column_name"].tolist()
-        )
-        assert "_row_idx" in cols
-
-    def test_staging_table_row_idx_unique(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        total, unique = m.conn.execute(
-            f"SELECT COUNT(*), COUNT(DISTINCT _row_idx) FROM {Duck2SLS._STAGING_TABLE}"
-        ).fetchone()
-        assert total == unique, "_row_idx values must be unique"
-
     def test_staging_table_has_outcome_and_endog(self, iv_parquet):
         m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
         m.prepare_data()
@@ -298,7 +280,7 @@ class TestAddFittedColumn:
         ).fetchone()[0]
         assert null_count == 0
 
-    def test_row_idx_preserved_after_first_stage(self, iv_parquet):
+    def test_row_count_preserved_after_first_stage(self, iv_parquet):
         m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
         m.prepare_data()
         n_before = m.conn.execute(
@@ -308,7 +290,7 @@ class TestAddFittedColumn:
         n_after = m.conn.execute(
             f"SELECT COUNT(*) FROM {Duck2SLS._STAGING_TABLE}"
         ).fetchone()[0]
-        assert n_before == n_after, "Row count must not change during first-stage join-back"
+        assert n_before == n_after, "Row count must not change during first-stage update"
 
 
 # ===========================================================================

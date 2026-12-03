@@ -354,7 +354,6 @@ class Variable:
     role: VariableRole
     transform: TransformType = TransformType.NONE
     transform_shift: float = 0.0
-    lag: Optional[int] = None
     display_name: Optional[str] = None
     sql_name: Optional[str] = None  # Clean SQL-safe identifier
     is_expression: bool = False
@@ -375,10 +374,6 @@ class Variable:
                         display = f"{self.transform.value}({self.name}{sign}{self.transform_shift})"
                     else:
                         display = f"{self.transform.value}({self.name})"
-                if self.lag is not None:
-                    prefix = 'L' if self.lag < 0 else 'F'
-                    offset = abs(self.lag)
-                    display = f"{prefix}{offset}.{display}" if offset > 1 else f"{prefix}.{display}"
                 object.__setattr__(self, 'display_name', display)
         
         # Generate SQL-safe name if not provided
@@ -393,8 +388,7 @@ class Variable:
         """True when this variable is a parenthesised SQL expression, e.g. ``(col == 190)``."""
         return self.is_expression or self.name.startswith('(')
 
-    def get_sql_expression(self, unit_col: Optional[str] = None,
-                           time_col: str = 'year') -> str:
+    def get_sql_expression(self) -> str:
         """Generate SQL expression for this variable"""
         # Special case for intercept
         if self.is_intercept():
@@ -410,40 +404,27 @@ class Variable:
         
         # Apply transformation if needed
         if self.transform == TransformType.NONE:
-            expr = base_expr
-        else:
-            # For transforms, work with the quoted name
-            inner = base_expr
-            if self.transform_shift != 0:
-                inner = f"({base_expr} + {self.transform_shift})"
-            expr = self.transform.to_sql(inner)
-        
-        # Apply lag/lead if needed
-        if self.lag is not None:
-            partition = f"PARTITION BY {quote_identifier(unit_col)} " if unit_col else ""
-            over_clause = f"OVER ({partition}ORDER BY {quote_identifier(time_col)})"
-            func = "LAG" if self.lag < 0 else "LEAD"
-            offset = abs(self.lag)
-            expr = f"{func}({expr}, {offset}) {over_clause}"
-        
-        return expr
+            return base_expr
+
+        inner = base_expr
+        if self.transform_shift != 0:
+            inner = f"({base_expr} + {self.transform_shift})"
+        return self.transform.to_sql(inner)
     
-    def get_select_sql(self, unit_col: Optional[str] = None,
-                       time_col: str = 'year',
-                       boolean_cols: Set[str] = None) -> str:
+    def get_select_sql(self, boolean_cols: Set[str] = None) -> str:
         """Generate SELECT clause fragment: expression AS sql_name"""
-        expr = self.get_sql_expression(unit_col, time_col)
+        expr = self.get_sql_expression()
         if self.is_expr() and self.expression_is_boolean:
             # Boolean expression result: always cast to SMALLINT so it can
             # be used directly as a numeric covariate in regressions.
             expr = f"CAST({expr} AS SMALLINT)"
         else:
             expr = cast_if_boolean(expr, self.name, boolean_cols or set())
-        return f"{expr} AS {self.sql_name}"
+        return f"{expr} AS {quote_identifier(self.sql_name)}"
 
     def needs_select_alias(self) -> bool:
         """Whether this variable must be materialised before alias-based use."""
-        return self.is_expression or self.transform != TransformType.NONE or self.lag is not None
+        return self.is_expression or self.transform != TransformType.NONE
 
 
 @dataclass(frozen=True)
@@ -455,14 +436,12 @@ class Interaction:
     sql_name: str  # Clean SQL-safe identifier
     include_main_effects: bool = True
 
-    def get_sql_expression(self, unit_col: Optional[str] = None,
-                           time_col: str = 'year',
-                           boolean_cols: Set[str] = None) -> str:
+    def get_sql_expression(self, boolean_cols: Set[str] = None) -> str:
         """Generate SQL expression for interaction term."""
         boolean_cols = boolean_cols or set()
 
         def _component_expr(var: Variable) -> str:
-            expr = var.get_sql_expression(unit_col, time_col)
+            expr = var.get_sql_expression()
             if var.is_expr() and var.expression_is_boolean:
                 return f"CAST({expr} AS SMALLINT)"
             return cast_if_boolean(expr, var.name, boolean_cols)
@@ -471,12 +450,10 @@ class Interaction:
         expr2 = _component_expr(self.var2)
         return f"(({expr1}) * ({expr2}))"
     
-    def get_select_sql(self, unit_col: Optional[str] = None,
-                       time_col: str = 'year',
-                       boolean_cols: Set[str] = None) -> str:
+    def get_select_sql(self, boolean_cols: Set[str] = None) -> str:
         """Generate SELECT clause fragment: expression AS sql_name"""
-        expr = self.get_sql_expression(unit_col, time_col, boolean_cols)
-        return f"{expr} AS {self.sql_name}"
+        expr = self.get_sql_expression(boolean_cols)
+        return f"{expr} AS {quote_identifier(self.sql_name)}"
 
 
 @dataclass(frozen=True)
@@ -496,11 +473,11 @@ class MergedFixedEffect:
             return f"({comp_exprs[0]} * {self._NUMERIC_MULTIPLIER} + {comp_exprs[1]})"
         
         comp_exprs = [f"CAST({c.get_sql_expression()} AS VARCHAR)" for c in self.components]
-        return "(" + " || '_' || ".join(comp_exprs) + ")"
+        return f"to_json([{', '.join(comp_exprs)}])"
     
     def get_select_sql(self, boolean_cols: Set[str] = None) -> str:
         """Generate SELECT clause fragment: expression AS sql_name"""
-        return f"{self.get_sql_expression(boolean_cols)} AS {self.sql_name}"
+        return f"{self.get_sql_expression(boolean_cols)} AS {quote_identifier(self.sql_name)}"
 
     def get_source_column_names(self) -> List[str]:
         """Get the actual source column names (for NULL checks)"""
@@ -655,7 +632,7 @@ class Formula:
                 if comp.sql_name in seen:
                     continue
                 expr = cast_if_boolean(comp.get_sql_expression(), comp.name, boolean_cols)
-                parts.append(f"{expr} AS {comp.sql_name}")
+                parts.append(f"{expr} AS {quote_identifier(comp.sql_name)}")
                 seen.add(comp.sql_name)
 
         for nesting in self.nested_fes:
@@ -666,7 +643,7 @@ class Formula:
                 nesting.parent_name,
                 boolean_cols,
             )
-            parts.append(f"{expr} AS {nesting.parent_sql_name}")
+            parts.append(f"{expr} AS {quote_identifier(nesting.parent_sql_name)}")
             seen.add(nesting.parent_sql_name)
 
         return self._join_select_parts(parts)
@@ -728,54 +705,42 @@ class Formula:
     # Source column methods (for NULL checks in WHERE clause)
     # -------------------------------------------------------------------------
     
+    def _collect_source_columns(self, var: Variable, cols: Set[str]) -> None:
+        """Extract underlying source column names from a Variable into *cols*."""
+        if var.is_intercept():
+            return
+        if var.is_expr():
+            # Strip single-quoted SQL string literals so values like 'CA' aren't treated as columns.
+            stripped = re.sub(r"'(?:''|[^'])*'", " ", var.name)
+            for ident in _EXPR_COLUMN_RE.findall(stripped):
+                if (
+                    ident.upper() not in _SQL_RESERVED_WORDS
+                    and ident.lower() not in _FORMULA_FUNCTION_NAMES
+                ):
+                    cols.add(ident)
+        else:
+            cols.add(var.name)
+
     def get_source_columns_for_null_check(self) -> List[str]:
         """Get all source column names needed for NULL checking."""
-        cols = set()
+        cols: Set[str] = set()
 
-        # Add names from simple variables (excluding intercept)
         for var_list in (self.outcomes, self.covariates, self.fixed_effects,
                          self.endogenous, self.instruments, self.mediators):
             for var in var_list:
-                if var.is_intercept():
-                    continue
-                if var.is_expr():
-                    # Extract plain column names from the expression, e.g.
-                    # "(lccs_class == 190)" → {"lccs_class"}
-                    # Skip SQL reserved words to avoid spurious COLUMNS() entries.
-                    for ident in _EXPR_COLUMN_RE.findall(var.name):
-                        if (
-                            ident.upper() not in _SQL_RESERVED_WORDS
-                            and ident.lower() not in _FORMULA_FUNCTION_NAMES
-                        ):
-                            cols.add(ident)
-                else:
-                    cols.add(var.name)
-        
-        # Interaction components
+                self._collect_source_columns(var, cols)
+
         for interaction in self.interactions:
             for comp in (interaction.var1, interaction.var2):
-                if comp.is_intercept():
-                    continue
-                if comp.is_expr():
-                    for ident in _EXPR_COLUMN_RE.findall(comp.name):
-                        if (
-                            ident.upper() not in _SQL_RESERVED_WORDS
-                            and ident.lower() not in _FORMULA_FUNCTION_NAMES
-                        ):
-                            cols.add(ident)
-                else:
-                    cols.add(comp.name)
-        
-        # Merged FE components
+                self._collect_source_columns(comp, cols)
+
         for mfe in self.merged_fes:
-            cols.update(comp.name for comp in mfe.components if not comp.is_intercept())
+            for comp in mfe.components:
+                self._collect_source_columns(comp, cols)
 
         for parent_name in self.get_nesting_source_columns():
             cols.add(parent_name)
 
-        if self.cluster:
-            cols.add(self.cluster.name)
-        
         return list(cols)
 
     def get_expression_null_checks(self) -> List[str]:
@@ -795,25 +760,21 @@ class Formula:
         """Join non-empty SELECT parts with comma"""
         return ", ".join(p for p in parts if p)
     
-    def get_outcomes_select_sql(self, unit_col: Optional[str] = None,
-                                time_col: str = 'year',
-                                boolean_cols: Set[str] = None) -> str:
+    def get_outcomes_select_sql(self, boolean_cols: Set[str] = None) -> str:
         """Generate SELECT clause for outcome variables"""
         return self._join_select_parts([
-            var.get_select_sql(unit_col, time_col, boolean_cols) 
+            var.get_select_sql(boolean_cols)
             for var in self.outcomes
         ])
     
-    def get_covariates_select_sql(self, unit_col: Optional[str] = None,
-                                  time_col: str = 'year',
-                                  boolean_cols: Set[str] = None,
+    def get_covariates_select_sql(self, boolean_cols: Set[str] = None,
                                   include_interactions: bool = True) -> str:
         """Generate SELECT clause for covariates (optionally including interactions)"""
         boolean_cols = boolean_cols or set()
-        parts = [var.get_select_sql(unit_col, time_col, boolean_cols) for var in self.covariates]
+        parts = [var.get_select_sql(boolean_cols) for var in self.covariates]
         
         if include_interactions:
-            parts.extend(i.get_select_sql(unit_col, time_col, boolean_cols) for i in self.interactions)
+            parts.extend(i.get_select_sql(boolean_cols) for i in self.interactions)
         
         return self._join_select_parts(parts)
     
@@ -824,7 +785,7 @@ class Formula:
         
         for var in self.fixed_effects:
             expr = cast_if_boolean(var.get_sql_expression(), var.name, boolean_cols)
-            alias = var.sql_name if var.needs_select_alias() else quote_identifier(var.name)
+            alias = quote_identifier(var.sql_name) if var.needs_select_alias() else quote_identifier(var.name)
             parts.append(f"{expr} AS {alias}")
         
         parts.extend(mfe.get_select_sql(boolean_cols) for mfe in self.merged_fes)
@@ -835,12 +796,12 @@ class Formula:
                                fallback_fe: Optional[str] = None) -> str:
         """Generate SELECT clause for cluster variable."""
         boolean_cols = boolean_cols or set()
-        col = self.cluster.name if self.cluster else fallback_fe
+        col = fallback_fe
         if col is None or not alias:
             return ""
         
         expr = cast_if_boolean(quote_identifier(col), col, boolean_cols)
-        return f"{expr} AS {alias}"
+        return f"{expr} AS {quote_identifier(alias)}"
     
     def get_where_clause_sql(self, user_subset: Optional[str] = None) -> str:
         """Generate complete WHERE clause with NULL check and optional user subset"""
@@ -861,19 +822,17 @@ class Formula:
     # -------------------------------------------------------------------------
     
     def get_covariate_expression(self, cov_name: str,
-                                 unit_col: Optional[str] = None,
-                                 time_col: str = 'year',
                                  boolean_cols: Set[str] = None) -> str:
         """Get SQL expression for a covariate by name (handles interactions)"""
         boolean_cols = boolean_cols or set()
         
         interaction = self.get_interaction_by_name(cov_name)
         if interaction:
-            return interaction.get_sql_expression(unit_col, time_col, boolean_cols)
+            return interaction.get_sql_expression(boolean_cols)
         
         cov_var = self.get_covariate_by_name(cov_name)
         if cov_var:
-            expr = cov_var.get_sql_expression(unit_col, time_col)
+            expr = cov_var.get_sql_expression()
             return cast_if_boolean(expr, cov_var.name, boolean_cols)
         
         # Fallback: return quoted name
@@ -895,21 +854,17 @@ class Formula:
         # Fallback: return quoted name
         return quote_identifier(fe_name)
     
-    def get_instruments_select_sql(self, unit_col: Optional[str] = None,
-                                   time_col: str = 'year',
-                                   boolean_cols: Set[str] = None) -> str:
+    def get_instruments_select_sql(self, boolean_cols: Set[str] = None) -> str:
         """Generate SELECT clause for instrumental variables"""
         return self._join_select_parts([
-            var.get_select_sql(unit_col, time_col, boolean_cols)
+            var.get_select_sql(boolean_cols)
             for var in self.instruments
         ])
     
-    def get_endogenous_select_sql(self, unit_col: Optional[str] = None,
-                                  time_col: str = 'year',
-                                  boolean_cols: Set[str] = None) -> str:
+    def get_endogenous_select_sql(self, boolean_cols: Set[str] = None) -> str:
         """Generate SELECT clause for endogenous variables"""
         return self._join_select_parts([
-            var.get_select_sql(unit_col, time_col, boolean_cols)
+            var.get_select_sql(boolean_cols)
             for var in self.endogenous
         ])
 
@@ -919,7 +874,7 @@ class FormulaParser:
     
     _TRANSFORM_PATTERN = re.compile(r'^(\w+)\((.*)\)$')
     _LAG_LEAD_PATTERN = re.compile(r'^(L|F)(\d*)\.(.+)$')
-    _SHIFT_PATTERN = re.compile(r'^(.+?)\s*([+\-])\s*([0-9.]+)$')
+    _SHIFT_PATTERN = re.compile(r'^(.+?)\s*([+\-])\s*(\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?|\.\d+(?:[eE][+\-]?\d+)?)$')
     _SIMPLE_IDENTIFIER_PATTERN = re.compile(r'^[A-Za-z_][A-Za-z0-9_\.]*$')
     
     def parse(self, formula: str) -> Formula:
@@ -960,7 +915,7 @@ class FormulaParser:
                 "Use se_method={'CRV1': 'cluster_var'} instead."
             )
         
-        return Formula(
+        formula_obj = Formula(
             outcomes=tuple(outcomes),
             covariates=tuple(covariates),
             interactions=tuple(interactions),
@@ -972,6 +927,82 @@ class FormulaParser:
             instruments=tuple(instruments),
             mediators=tuple(mediators),
             nested_fes=tuple(nested_fes),
+        )
+        return self._deduplicate_sql_names(formula_obj)
+
+    @staticmethod
+    def _deduplicate_sql_names(formula: Formula) -> Formula:
+        """Ensure distinct formula terms never collide on sql_name."""
+        from dataclasses import replace
+
+        assigned_sql: Dict[Tuple, str] = {}
+        used_sql_names: Set[str] = set()
+
+        def _alloc(key: Tuple, base_sql_name: str) -> str:
+            if key in assigned_sql:
+                return assigned_sql[key]
+            candidate = base_sql_name
+            suffix = 2
+            while candidate in used_sql_names:
+                candidate = f"{base_sql_name}_{suffix}"
+                suffix += 1
+            assigned_sql[key] = candidate
+            used_sql_names.add(candidate)
+            return candidate
+
+        def _dedup_var(var: Variable) -> Variable:
+            key = ("var", var.name, var.transform, var.transform_shift, var.is_expr())
+            new_sql = _alloc(key, var.sql_name)
+            return var if new_sql == var.sql_name else replace(var, sql_name=new_sql)
+
+        def _dedup_interaction(inter: Interaction) -> Interaction:
+            var1 = _dedup_var(inter.var1)
+            var2 = _dedup_var(inter.var2)
+            base_sql = f"{var1.sql_name}_x_{var2.sql_name}"
+            new_sql = _alloc(("inter", inter.name), base_sql)
+            return replace(inter, var1=var1, var2=var2, sql_name=new_sql)
+
+        def _dedup_mfe(mfe: MergedFixedEffect) -> MergedFixedEffect:
+            comps = tuple(_dedup_var(c) for c in mfe.components)
+            base_sql = "_".join(c.sql_name for c in comps)
+            new_sql = _alloc(("mfe", mfe.name), base_sql)
+            return replace(mfe, components=comps, sql_name=new_sql)
+
+        outcomes = tuple(_dedup_var(v) for v in formula.outcomes)
+        covariates = tuple(_dedup_var(v) for v in formula.covariates)
+        interactions = tuple(_dedup_interaction(i) for i in formula.interactions)
+        fixed_effects = tuple(_dedup_var(v) for v in formula.fixed_effects)
+        merged_fes = tuple(_dedup_mfe(m) for m in formula.merged_fes)
+        endogenous = tuple(_dedup_var(v) for v in formula.endogenous)
+        instruments = tuple(_dedup_var(v) for v in formula.instruments)
+        mediators = tuple(_dedup_var(v) for v in formula.mediators)
+
+        nested_fes = tuple(
+            replace(
+                n,
+                child_sql_name=_alloc(
+                    ("var", n.child_name, TransformType.NONE, 0.0, n.child_name.startswith("(")),
+                    n.child_sql_name,
+                ),
+                parent_sql_name=_alloc(
+                    ("var", n.parent_name, TransformType.NONE, 0.0, n.parent_name.startswith("(")),
+                    n.parent_sql_name,
+                ),
+            )
+            for n in formula.nested_fes
+        )
+
+        return replace(
+            formula,
+            outcomes=outcomes,
+            covariates=covariates,
+            interactions=interactions,
+            fixed_effects=fixed_effects,
+            merged_fes=merged_fes,
+            endogenous=endogenous,
+            instruments=instruments,
+            mediators=mediators,
+            nested_fes=nested_fes,
         )
     
     def _split_terms(self, expr: str) -> List[str]:
@@ -1177,7 +1208,7 @@ class FormulaParser:
     
     def _parse_single_variable(self, term: str, role: VariableRole) -> Variable:
         """Parse a single variable term"""
-        term_no_lag, lag_val = self._parse_lag_lead(term)
+        term_no_lag = self._parse_lag_lead(term)
         
         match = self._TRANSFORM_PATTERN.match(term_no_lag)
         if match and _find_matching_paren(term_no_lag, len(match.group(1))) == len(term_no_lag) - 1:
@@ -1185,7 +1216,7 @@ class FormulaParser:
             func_name = raw_func.upper()
             inner_expr = match.group(2).strip()
             if func_name == "I":
-                return self._make_expression_variable(inner_expr, role, lag_val)
+                return self._make_expression_variable(inner_expr, role)
 
             if func_name not in TransformType.__members__ or func_name == "NONE":
                 raise ValueError(
@@ -1194,32 +1225,31 @@ class FormulaParser:
                 )
             var_name, shift = self._parse_inner_expression(inner_expr)
             var_name = _normalize_variable_name(var_name)
+            if self._is_sql_expression(var_name):
+                return self._make_expression_variable(term_no_lag, role)
             return Variable(
                 name=var_name,
                 role=role,
                 transform=TransformType[func_name],
                 transform_shift=shift,
-                lag=lag_val,
             )
         
         # Normalize variable name (e.g., '1' -> '_intercept')
         normalized_name = _normalize_variable_name(term_no_lag)
         if self._is_sql_expression(normalized_name):
-            return self._make_expression_variable(normalized_name, role, lag_val)
-        return Variable(name=normalized_name, role=role, lag=lag_val)
+            return self._make_expression_variable(normalized_name, role)
+        return Variable(name=normalized_name, role=role)
 
     def _make_expression_variable(
         self,
         expr: str,
         role: VariableRole,
-        lag_val: Optional[int],
     ) -> Variable:
         """Build a parsed numeric or boolean expression variable."""
         normalized_expr = expr.strip()
         return Variable(
             name=normalized_expr,
             role=role,
-            lag=lag_val,
             display_name=normalized_expr,
             sql_name=_make_sql_safe_name(normalized_expr),
             is_expression=True,
@@ -1232,7 +1262,7 @@ class FormulaParser:
             return False
         return self._SIMPLE_IDENTIFIER_PATTERN.match(term) is None
     
-    def _parse_lag_lead(self, term: str) -> Tuple[str, Optional[int]]:
+    def _parse_lag_lead(self, term: str) -> str:
         """Reject unsupported lag/lead prefix syntax clearly."""
         match = self._LAG_LEAD_PATTERN.match(term)
         if match:
@@ -1240,7 +1270,7 @@ class FormulaParser:
                 f"Lag/lead syntax ({term!r}) is not supported. "
                 "Pre-compute lagged or lead columns in your dataset before calling duckreg."
             )
-        return term, None
+        return term
     
     def _parse_inner_expression(self, expr: str) -> Tuple[str, float]:
         """Parse inner expression of transformation"""

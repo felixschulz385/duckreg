@@ -19,11 +19,11 @@ from typing import Tuple, Optional, List, Dict, Any
 from .base import DuckEstimator, SEMethod
 from ..core.fitters.base import FitterResult
 from ..core.fitters.numpy_fitter import NumpyFitter
-from ..core.fitters.duckdb_fitter import DuckDBFitter, wls
-from ..utils.formula_parser import cast_if_boolean, needs_quoting, quote_identifier, _make_sql_safe_name
+from ..core.fitters.duckdb_fitter import DuckDBFitter
+from ..utils.formula_parser import quote_identifier
 
 # Import from refactored modules - Single Responsibility Principle
-from ..core.results import RegressionResults, FirstStageResults
+from ..core.results import RegressionResults
 from ..core.vcov import VcovSpec
 from ..utils.name_utils import build_coef_name_lists
 
@@ -109,7 +109,7 @@ class DuckLinearModel(DuckEstimator):
         self.outcome_vars = formula.get_outcome_names()
         self.covariates = formula.get_covariate_names()
         self.fe_cols = formula.get_fe_names()
-        self.cluster_col = formula.cluster.name if formula.cluster else None
+        self.cluster_col = None
         
         if not self.outcome_vars:
             raise ValueError("No outcome variables provided")
@@ -119,33 +119,8 @@ class DuckLinearModel(DuckEstimator):
                     f"fitter={fitter}")
 
     # -------------------------------------------------------------------------
-    # Results property
+    # Shared utilities
     # -------------------------------------------------------------------------
-    
-    @property
-    def results(self) -> Optional[RegressionResults]:
-        """Get regression results as a RegressionResults object"""
-        if self._results is not None:
-            return self._results
-        
-        if not hasattr(self, 'point_estimate') or self.point_estimate is None:
-            return None
-        
-        df_t = (
-            self.vcov_meta.get("dft")
-            if isinstance(getattr(self, "vcov_meta", None), dict)
-            else None
-        )
-        self._results = RegressionResults(
-            coefficients=self.point_estimate,
-            coef_names=getattr(self, 'coef_names_', []),
-            vcov=getattr(self, 'vcov', None),
-            n_obs=getattr(self, 'n_obs', None),
-            n_compressed=self.n_compressed_rows,
-            se_type=getattr(self, '_se_type', None),
-            df_t=int(df_t) if df_t is not None else None,
-        )
-        return self._results
 
     @property
     def df_compressed(self) -> Optional[pd.DataFrame]:
@@ -164,46 +139,9 @@ class DuckLinearModel(DuckEstimator):
         self._df_compressed = value
         self._data_fetched = value is not None
 
-    # -------------------------------------------------------------------------
-    # Shared utilities
-    # -------------------------------------------------------------------------
-
-
-
-    @property
-    def _effective_cluster_col(self) -> Optional[str]:
-        """Cluster column resolved from the formula *or* from ``vcov_spec``.
-
-        When the cluster is encoded in the formula (legacy syntax), returns
-        ``self.cluster_col``.  When it is supplied only via
-        ``se_method={'CRV1': 'var'}`` (preferred), falls back to the first
-        element of ``vcov_spec.cluster_vars``.
-        """
-        if self.cluster_col:
-            return self.cluster_col
-        if (
-            self.vcov_spec is not None
-            and self.vcov_spec.is_clustered
-            and self.vcov_spec.cluster_vars
-        ):
-            return self.vcov_spec.cluster_vars[0]
-        return None
-
     def _get_cluster_col_for_vcov(self) -> Optional[str]:
-        """Get cluster column name for vcov computation.
-
-        Returns the cluster column parsed from the formula (e.g. ``y ~ x | fe ^
-        cluster``) if available.  When the cluster is specified only through
-        *se_method* (e.g. ``se_method={'CRV1': 'unit'}``), the formula parser
-        leaves ``self.cluster_col`` as *None* and the cluster variable lives in
-        ``vcov_spec.cluster_vars``.  Fall back to that list so the duckdb and
-        numpy fitters receive a non-None value and take the CRV code path.
-        """
+        """Get cluster column name for vcov computation."""
         return self._effective_cluster_col
-
-    def _get_unit_col(self) -> Optional[str]:
-        """Get unit column (first FE) for panel operations"""
-        return self.fe_cols[0] if self.fe_cols else None
 
     def _get_vcov_fe_params(self) -> Tuple[int, int, int, int]:
         """Return (k_fe, n_fe, k_fe_nested, n_fe_fully_nested) for VcovContext.
@@ -406,24 +344,16 @@ class DuckLinearModel(DuckEstimator):
         return values[:, 0] if values.shape[1] == 1 else values
 
     def _update_coef_names(self):
-        """Update coefficient names from fitter result or formula.
-        
-        For DuckDB fitter, builds names from formula to avoid loading data.
-        """
-        # If we already have coef_names_, use them
-        if hasattr(self, 'coef_names_') and self.coef_names_:
-            pass
-        # Try to get from fitter result
-        elif self._fitter_result is not None and self._fitter_result.coef_names is not None:
-            self.coef_names_ = self._fitter_result.coef_names
-        # Build from formula for DuckDB fitter (avoids loading data)
-        elif self.fitter == "duckdb":
+        """Update coefficient names from formula when not already populated."""
+        if not getattr(self, 'coef_names_', None):
             self.coef_names_ = self._build_coef_names_from_formula()
-        
-        if len(self.outcome_vars) > 1 and hasattr(self, 'coef_names_') and self.coef_names_:
-            self.coef_names_ = [f"{name}:{outcome}" 
-                               for outcome in self.outcome_vars 
-                               for name in self.coef_names_]
+
+        if len(self.outcome_vars) > 1 and getattr(self, 'coef_names_', None):
+            self.coef_names_ = [
+                f"{name}:{outcome}"
+                for outcome in self.outcome_vars
+                for name in self.coef_names_
+            ]
     
     def _build_coef_names_from_formula(self) -> List[str]:
         """Build coefficient names from formula without loading data.

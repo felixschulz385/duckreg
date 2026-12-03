@@ -62,6 +62,18 @@ class DuckEstimator(ABC):
         remove_singletons: bool = True,
         retain_compressed: bool = False,
         demean_backend: str = "auto",
+        max_iterations: int = 1000,
+        tolerance: float = 1e-8,
+        check_interval: int = 2,
+        convergence_sample: float = 1.0,
+        min_iterations_before_check: int = 5,
+        check_interval_growth: bool = True,
+        max_check_interval: int = 25,
+        singleton_pruning: str = "iterative",
+        fe_order: str = "input",
+        drop_constant_variables: bool = False,
+        residual_type: str = "DOUBLE",
+        cleanup_db: bool = False,
     ):
         logger.debug(f"DuckEstimator.__init__: db={db_name}, table={table_name}")
         
@@ -96,6 +108,18 @@ class DuckEstimator(ABC):
         self.compression_ratio = None
         self.map_iterations = None
         self.metadata: Dict[str, Any] = {}
+        self.max_iterations = max_iterations
+        self.tolerance = tolerance
+        self.check_interval = check_interval
+        self.convergence_sample = convergence_sample
+        self.min_iterations_before_check = min_iterations_before_check
+        self.check_interval_growth = check_interval_growth
+        self.max_check_interval = max_check_interval
+        self.singleton_pruning = singleton_pruning
+        self.fe_order = fe_order
+        self.drop_constant_variables = drop_constant_variables
+        self.residual_type = residual_type
+        self._cleanup_db = bool(cleanup_db)
         self._closed = False
         
         # State
@@ -112,6 +136,41 @@ class DuckEstimator(ABC):
         self._init_connection()
 
     @property
+    def _effective_cluster_col(self) -> Optional[str]:
+        """Cluster column resolved from explicit cluster_col or vcov_spec.cluster_vars."""
+        if getattr(self, "cluster_col", None):
+            return self.cluster_col
+        vcov_spec = getattr(self, "vcov_spec", None)
+        if (
+            vcov_spec is not None
+            and vcov_spec.is_clustered
+            and vcov_spec.cluster_vars
+        ):
+            return vcov_spec.cluster_vars[0]
+        return None
+
+    @property
+    def results(self):
+        """Return fitted regression results as a RegressionResults object."""
+        if getattr(self, "_results", None) is not None:
+            return self._results
+        if getattr(self, "point_estimate", None) is None:
+            return None
+        from ..core.results import RegressionResults
+        vcov_meta = getattr(self, "vcov_meta", None)
+        df_t = vcov_meta.get("dft") if isinstance(vcov_meta, dict) else None
+        self._results = RegressionResults(
+            coefficients=self.point_estimate,
+            coef_names=getattr(self, "coef_names_", []),
+            vcov=getattr(self, "vcov", None),
+            n_obs=getattr(self, "n_obs", None),
+            n_compressed=getattr(self, "n_compressed_rows", None),
+            se_type=getattr(self, "_se_type", None),
+            df_t=int(df_t) if df_t is not None else None,
+        )
+        return self._results
+
+    @property
     def _weight_col(self) -> str:
         """Use 'count' unless a model column is named 'count'."""
         reserved = set(getattr(self, "strata_cols", []) or [])
@@ -122,6 +181,9 @@ class DuckEstimator(ABC):
             reserved.update(formula.get_fe_sql_names())
             reserved.update(v.sql_name for v in formula.endogenous)
             reserved.update(v.sql_name for v in formula.instruments)
+            reserved.update(v.sql_name for v in formula.mediators)
+        reserved.update(getattr(self, "outcome_vars", []) or [])
+        reserved.update(getattr(self, "covariates", []) or [])
         eff_cluster = getattr(self, "_effective_cluster_col", None)
         if eff_cluster:
             reserved.add(eff_cluster)
@@ -153,6 +215,18 @@ class DuckEstimator(ABC):
                 finally:
                     self.conn = None
                     self._closed = True
+        if (
+            self._cleanup_db
+            and not self.keep_connection_open
+            and self.db_name
+            and self.db_name != ":memory:"
+        ):
+            from pathlib import Path
+            for suffix in ("", ".wal"):
+                try:
+                    Path(f"{self.db_name}{suffix}").unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def _cleanup_internal_objects(self):
         """Drop scratch objects created by an estimator before closing."""
@@ -162,9 +236,12 @@ class DuckEstimator(ABC):
             getattr(self, "_COMPRESSED_VIEW", None),
             getattr(self, "_STAGING_TABLE", None),
             getattr(self, "_DEMEANED_STAGING", None),
+            getattr(self, "_DEMEAN_VIEW", None),
+            getattr(self, "_FIT_VIEW", None),
             "_fs_view", "_fs_demean_view", "_fs_first_stage_norm",
             "demeaned_data", "design_matrix", "_numpy_demeaned_data",
             "_iv_staging", "_duckfe_staging", "_demeaned_staging",
+            "_demeaned_staging_fit", "_mediation_demeaned", "_mediation_fit",
             "iv_compressed", "_resid_store", "_singleton_work",
             "_singleton_next", "_numpy_iv_demeaned",
         }
@@ -288,6 +365,17 @@ class DuckEstimator(ABC):
             elif hasattr(self, "_df_compressed"):
                 self._df_compressed = None
                 self._data_fetched = False
+            if transformer is not None and hasattr(transformer, "_frame"):
+                transformer._frame = None
+            eq_data = getattr(self, "_eq_data", None)
+            if isinstance(eq_data, dict):
+                for eq in eq_data.values():
+                    if isinstance(eq, dict):
+                        eq["X"] = None
+                        eq["y"] = None
+                        eq["cluster_ids"] = None
+            if not self.retain_compressed:
+                self._release_numpy_state()
             # IV and mediation keep observation-sized working arrays only until
             # all requested covariance calculations have finished.
             for name in ("_y", "_X_fitted", "_X_actual", "_Z", "_weights", "_cluster_ids"):
@@ -430,6 +518,110 @@ class DuckEstimator(ABC):
         except Exception:
             pass
         return 2 * 1024**3
+
+    def _resolve_demean_backend(
+        self,
+        source_table: str,
+        fe_sql_names: List[str],
+        n_var_cols: int,
+        where_clause: str = "",
+        n_rows: Optional[int] = None,
+    ) -> str:
+        """Choose 'numpy' or 'duckdb' demean backend based on projected memory."""
+        backend = self.demean_backend
+        if backend != "auto":
+            self.resolved_demean_backend = backend
+            return backend
+
+        if n_rows is None:
+            try:
+                n_rows = int(
+                    self.conn.execute(
+                        f"SELECT COUNT(*) FROM {source_table} {where_clause}"
+                    ).fetchone()[0]
+                )
+            except Exception:
+                self.resolved_demean_backend = "duckdb"
+                return "duckdb"
+
+        # Budget string/JSON FE columns at ~64 B/row instead of 8 B/row.
+        fe_bytes = 8 * len(fe_sql_names)
+        if fe_sql_names:
+            try:
+                col_types = {
+                    row[0]: str(row[1]).upper()
+                    for row in self.conn.execute(
+                        f"SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {source_table})"
+                    ).fetchall()
+                }
+                fe_bytes = sum(
+                    64
+                    if any(
+                        t in col_types.get(fe, "")
+                        for t in ("VARCHAR", "CHAR", "TEXT", "STRING", "JSON", "BLOB")
+                    )
+                    else 8
+                    for fe in fe_sql_names
+                )
+            except Exception:
+                fe_bytes = 64 * len(fe_sql_names)
+
+        row_bytes = max(8, 8 * n_var_cols + fe_bytes)
+        projected = 3 * int(n_rows) * row_bytes
+        backend = "numpy" if projected < min(2 * 1024**3, self._duckdb_memory_budget()) else "duckdb"
+        self.estimated_memory = projected
+        self.resolved_demean_backend = backend
+        return backend
+
+    def _build_demean_transformer(
+        self,
+        source_table: str,
+        fe_sql_names: List[str],
+        n_var_cols: int,
+        cluster_col: Optional[str] = None,
+        remove_singletons: bool = True,
+        fe_nesting: Optional[List] = None,
+        carry_cols: Optional[List[str]] = None,
+        merged_fe_component_map: Optional[Dict] = None,
+        where_clause: str = "",
+        n_rows: Optional[int] = None,
+    ):
+        """Resolve demean backend and instantiate the matching FE transformer."""
+        backend = self._resolve_demean_backend(
+            source_table=source_table,
+            fe_sql_names=fe_sql_names,
+            n_var_cols=n_var_cols,
+            where_clause=where_clause,
+            n_rows=n_rows,
+        )
+        common = dict(
+            conn=self.conn,
+            table_name=source_table,
+            fe_cols=fe_sql_names,
+            cluster_col=cluster_col,
+            remove_singletons=remove_singletons,
+            fe_nesting=fe_nesting,
+            carry_cols=carry_cols,
+            merged_fe_component_map=merged_fe_component_map or {},
+            max_iterations=self.max_iterations,
+            tolerance=self.tolerance,
+            singleton_pruning=self.singleton_pruning,
+            fe_order=self.fe_order,
+            drop_constant_variables=self.drop_constant_variables,
+            residual_type=self.residual_type,
+        )
+        if backend == "numpy":
+            from ..core.transformers.numpy_demean import NumpyDemeanTransformer
+            return NumpyDemeanTransformer(**common)
+        from ..core.transformers import IterativeDemeanTransformer
+        return IterativeDemeanTransformer(
+            **common,
+            check_interval=self.check_interval,
+            convergence_sample=self.convergence_sample,
+            min_iterations_before_check=self.min_iterations_before_check,
+            check_interval_growth=self.check_interval_growth,
+            max_check_interval=self.max_check_interval,
+        )
 
     def _release_numpy_state(self):
         for name in ("_numpy_X", "_numpy_y", "_numpy_weights", "_numpy_cluster_ids", "_numpy_sum_y_sq"):
@@ -639,7 +831,11 @@ class DuckEstimator(ABC):
                 USING ({q_fe})
                 """)
             curr_rows = self.conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
-            if curr_rows == prev_rows or len(fe_col_sql_names) == 1:
+            if (
+                curr_rows == prev_rows
+                or len(fe_col_sql_names) == 1
+                or getattr(self, "singleton_pruning", "iterative") == "one_pass"
+            ):
                 prev_rows = curr_rows
                 break
             prev_rows = curr_rows

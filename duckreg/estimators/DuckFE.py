@@ -122,7 +122,21 @@ class DuckFE(DuckLinearModel):
         residual_type: str = "DOUBLE",
         **kwargs,
     ):
-        super().__init__(*args, **kwargs)
+        super().__init__(
+            *args,
+            max_iterations=max_iterations,
+            tolerance=tolerance,
+            check_interval=check_interval,
+            convergence_sample=convergence_sample,
+            min_iterations_before_check=min_iterations_before_check,
+            check_interval_growth=check_interval_growth,
+            max_check_interval=max_check_interval,
+            singleton_pruning=singleton_pruning,
+            fe_order=fe_order,
+            drop_constant_variables=drop_constant_variables,
+            residual_type=residual_type,
+            **kwargs,
+        )
 
         if method == "auto_fe":
             raise NotImplementedError(
@@ -203,52 +217,19 @@ class DuckFE(DuckLinearModel):
         cov_sql_names: List[str],
         cluster_col: Optional[str],
         source_table: str,
+        where_clause: str = "",
     ):
         """Instantiate the appropriate :class:`FETransformer`."""
-        common = dict(
-            conn=self.conn,
-            table_name=source_table,
-            fe_cols=fe_sql_names,
+        return self._build_demean_transformer(
+            source_table=source_table,
+            fe_sql_names=fe_sql_names,
+            n_var_cols=len(cov_sql_names) + len(self.outcome_vars),
             cluster_col=cluster_col,
             remove_singletons=self.remove_singletons,
             fe_nesting=self.formula.get_fe_nesting(),
             carry_cols=self._get_transformer_carry_cols(),
             merged_fe_component_map=self.formula.get_merged_fe_component_map(),
-        )
-        backend = self.demean_backend
-        if backend == "auto":
-            try:
-                n_rows = int(self.conn.execute(f"SELECT COUNT(*) FROM {source_table}").fetchone()[0])
-            except Exception:
-                n_rows = 0
-            projected = 3 * n_rows * 8 * max(1, len(fe_sql_names) + len(cov_sql_names) + len(self.outcome_vars))
-            backend = "numpy" if projected < min(2 * 1024**3, self._duckdb_memory_budget()) else "duckdb"
-            self.estimated_memory = projected
-        self.resolved_demean_backend = backend
-        if backend == "numpy":
-            from ..core.transformers.numpy_demean import NumpyDemeanTransformer
-            return NumpyDemeanTransformer(
-                **common,
-                max_iterations=self.max_iterations,
-                tolerance=self.tolerance,
-                singleton_pruning=self.singleton_pruning,
-                fe_order=self.fe_order,
-                drop_constant_variables=self.drop_constant_variables,
-                residual_type=self.residual_type,
-            )
-        return IterativeDemeanTransformer(
-            **common,
-            max_iterations=self.max_iterations,
-            tolerance=self.tolerance,
-            check_interval=self.check_interval,
-            convergence_sample=self.convergence_sample,
-            min_iterations_before_check=self.min_iterations_before_check,
-            check_interval_growth=self.check_interval_growth,
-            max_check_interval=self.max_check_interval,
-            singleton_pruning=self.singleton_pruning,
-            fe_order=self.fe_order,
-            drop_constant_variables=self.drop_constant_variables,
-            residual_type=self.residual_type,
+            where_clause=where_clause,
         )
 
     # -------------------------------------------------------------------------
@@ -273,7 +254,6 @@ class DuckFE(DuckLinearModel):
         )
 
         boolean_cols = self._get_boolean_columns()
-        unit_col = self._get_unit_col()
         fe_sql_names = self._resolve_fe_sql_names()
 
         outcome_sql = [v.sql_name for v in self.formula.outcomes]
@@ -293,16 +273,16 @@ class DuckFE(DuckLinearModel):
         for var in self.formula.outcomes:
             if var.transform != TransformType.NONE or var.is_expr():
                 extra_select_exprs.append(
-                    var.get_select_sql(unit_col, "year", boolean_cols)
+                    var.get_select_sql(boolean_cols)
                 )
         for var in self.formula.covariates:
             if not var.is_intercept() and (var.transform != TransformType.NONE or var.is_expr()):
                 extra_select_exprs.append(
-                    var.get_select_sql(unit_col, "year", boolean_cols)
+                    var.get_select_sql(boolean_cols)
                 )
         for inter in self.formula.interactions:
             extra_select_exprs.append(
-                inter.get_select_sql(unit_col, "year", boolean_cols)
+                inter.get_select_sql(boolean_cols)
             )
 
         if extra_select_exprs:
@@ -316,16 +296,18 @@ class DuckFE(DuckLinearModel):
         else:
             source_table = self.table_name
 
+        where_clause = self._build_where_clause(self.subset)
         self._transformer = self._make_transformer(
             fe_sql_names=fe_sql_names,
             cov_sql_names=cov_sql,
             cluster_col=self._effective_cluster_col,
             source_table=source_table,
+            where_clause=where_clause,
         )
         variables = outcome_sql + cov_sql
         self._result_table = self._transformer.fit_transform(
             variables,
-            where_clause=self._build_where_clause(self.subset),
+            where_clause=where_clause,
         )
         self._drop_staging_if_exists()
 
@@ -553,28 +535,6 @@ class DuckFE(DuckLinearModel):
         if eff:
             return getattr(self._transformer, "cluster_col", eff)
         return None
-
-    def _build_coef_names_from_formula(self) -> List[str]:
-        from ..utils.name_utils import build_coef_name_lists
-
-        display_names, sql_names = build_coef_name_lists(
-            formula=self.formula,
-            fe_method="demean",
-            include_intercept=False,
-            fe_cols=None,
-            is_iv=False,
-        )
-        self._coef_sql_names = sql_names
-        return display_names
-
-    def _update_coef_names(self):
-        self.coef_names_ = self._build_coef_names_from_formula()
-        if len(self.outcome_vars) > 1:
-            self.coef_names_ = [
-                f"{name}:{outcome}"
-                for outcome in self.outcome_vars
-                for name in self.coef_names_
-            ]
 
     # -------------------------------------------------------------------------
     # Summary

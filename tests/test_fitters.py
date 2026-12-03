@@ -670,7 +670,7 @@ class TestDuckDBFitterFitVcov:
         assert vcov is not None
 
     def test_crv1_vcov(self, conn, large_table):
-        """CRV1: cluster_scores and n_clusters must be in aggregates."""
+        """CRV1: out-of-core meat and n_clusters must be in aggregates without cluster_scores."""
         conn.execute("""
             ALTER TABLE big ADD COLUMN IF NOT EXISTS cluster_id INT
         """)
@@ -687,8 +687,10 @@ class TestDuckDBFitterFitVcov:
             coefficients=result.coefficients,
             existing_result=result,
         )
-        assert "cluster_scores" in agg
+        assert "meat" in agg
+        assert "cluster_scores" not in agg
         assert agg["n_clusters"] == 5
+        assert vcov.shape == (3, 3)
 
     def test_vcov_agrees_with_numpy_fitter(self, conn, large_table):
         """DuckDB and NumPy HC1 vcov must agree on the same (uncompressed) data."""

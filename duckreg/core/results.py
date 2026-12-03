@@ -166,48 +166,20 @@ class RegressionResults:
         lines.append("-" * 80)
         
         # Build results table
+        from ..utils.summary import format_coef_table
+
+        lines.extend(
+            format_coef_table(
+                coef_names=self.coef_names,
+                coefs=self.coefficients.flatten(),
+                ses=self.std_errors,
+                t_stats=self.t_stats,
+                p_vals=self.p_values,
+                precision=precision,
+            )
+        )
         if self.std_errors is not None:
-            fmt_str = f"{{:<30}} {{:>12}} {{:>12}} {{:>10}} {{:>10}} {{:>3}}"
-            header = fmt_str.format("Variable", "Coefficient", "Std. Error", "t-stat", "p-value", "")
-            lines.append(header)
-            lines.append("-" * 80)
-            
-            for i, name in enumerate(self.coef_names):
-                coef = self.coefficients.flatten()[i]
-                se = self.std_errors[i]
-                t_stat = self.t_stats[i]
-                p_val = self.p_values[i]
-                
-                sig = ""
-                if p_val < 0.001:
-                    sig = "***"
-                elif p_val < 0.01:
-                    sig = "**"
-                elif p_val < 0.05:
-                    sig = "*"
-                elif p_val < 0.10:
-                    sig = "."
-                
-                line = fmt_str.format(
-                    name[:29],
-                    f"{coef:.{precision}f}",
-                    f"{se:.{precision}f}",
-                    f"{t_stat:.{precision}f}",
-                    f"{p_val:.{precision}f}",
-                    sig
-                )
-                lines.append(line)
-            
-            lines.append("-" * 80)
             lines.append("Significance codes: *** p<0.001, ** p<0.01, * p<0.05, . p<0.10")
-        else:
-            # No standard errors available
-            lines.append(f"{'Variable':<30} {'Coefficient':>15}")
-            lines.append("-" * 80)
-            for i, name in enumerate(self.coef_names):
-                coef = self.coefficients.flatten()[i]
-                lines.append(f"{name:<30} {coef:>15.{precision}f}")
-            lines.append("-" * 80)
         
         lines.append("=" * 80)
         return "\n".join(lines)
@@ -412,7 +384,7 @@ class FirstStageResults:
             lines.append(f"Instrument strength: {status}")
         
         lines.append("-" * 80)
-        lines.append(self.results.to_string(precision=precision).split("=" * 80)[1])  # Extract middle part
+        lines.append(self.results.to_string(precision=precision).split("=" * 80)[2].strip("\n"))
         lines.append("=" * 80)
         
         return "\n".join(lines)

@@ -3,7 +3,7 @@ import pandas as pd
 import logging
 from typing import Tuple, Optional, List
 
-from ..utils.formula_parser import quote_identifier, cast_if_boolean, _make_sql_safe_name
+from ..utils.formula_parser import quote_identifier, cast_if_boolean
 from .DuckLinearModel import DuckLinearModel
 
 logger = logging.getLogger(__name__)
@@ -72,10 +72,10 @@ class DuckRegression(DuckLinearModel):
         self._coef_sql_names = sql_names
         return display_names
 
-    def _build_agg_columns(self, outcome_vars, boolean_cols, unit_col):
+    def _build_agg_columns(self, outcome_vars, boolean_cols):
         """Build aggregation column expressions."""
         from ..core.sql_builders import build_agg_columns
-        return build_agg_columns(outcome_vars, boolean_cols, unit_col, weight_col=self._weight_col)
+        return build_agg_columns(outcome_vars, boolean_cols, weight_col=self._weight_col)
 
     def prepare_data(self):
         pass
@@ -83,12 +83,11 @@ class DuckRegression(DuckLinearModel):
     def compress_data(self):
         """Compress data by grouping on strata columns - creates view, doesn't fetch"""
         boolean_cols = self._get_boolean_columns()
-        unit_col = self._get_unit_col()
         weight_col = self._weight_col
         q_weight = quote_identifier(weight_col)
         
         if self.strata_cols:
-            select_parts, group_by_parts = self._build_strata_select_sql(boolean_cols, unit_col)
+            select_parts, group_by_parts = self._build_strata_select_sql(boolean_cols)
         else:
             select_parts, group_by_parts = [], []
 
@@ -117,15 +116,18 @@ class DuckRegression(DuckLinearModel):
             select_parts.append(f"{cluster_expr} AS {q_cluster}")
             group_by_parts.append(cluster_expr)
         
-        agg_parts = self._build_agg_columns(self.formula.outcomes, boolean_cols, unit_col)
+        agg_parts = self._build_agg_columns(self.formula.outcomes, boolean_cols)
 
         if self.compression_disabled:
             outcome_parts = []
             for var in self.formula.outcomes:
-                col_expr = var.get_sql_expression(unit_col, 'year')
+                col_expr = var.get_sql_expression()
                 col_expr = cast_if_boolean(col_expr, var.name, boolean_cols)
                 outcome_parts.append(f"{col_expr} AS {quote_identifier(f'sum_{var.sql_name}')}")
-                outcome_parts.append(f"({col_expr}) * ({col_expr}) AS {quote_identifier(f'sum_{var.sql_name}_sq')}")
+                outcome_parts.append(
+                    f"CAST(({col_expr}) AS DOUBLE) * CAST(({col_expr}) AS DOUBLE) "
+                    f"AS {quote_identifier(f'sum_{var.sql_name}_sq')}"
+                )
             leading_select = f"{', '.join(select_parts)}, " if select_parts else ""
             self.agg_query = f"""
             SELECT {leading_select}1 AS {q_weight}, {', '.join(outcome_parts)}
@@ -169,7 +171,7 @@ class DuckRegression(DuckLinearModel):
         
         self._data_fetched = True
 
-    def _build_strata_select_sql(self, boolean_cols: set, unit_col: Optional[str]) -> Tuple[List[str], List[str]]:
+    def _build_strata_select_sql(self, boolean_cols: set) -> Tuple[List[str], List[str]]:
         """Build SELECT and GROUP BY parts for strata columns.
         
         Delegates to centralized sql_builders.build_strata_select_sql.
@@ -179,8 +181,7 @@ class DuckRegression(DuckLinearModel):
             self.formula,
             self.strata_cols,
             boolean_cols,
-            unit_col,
-            self.round_strata
+            self.round_strata,
         )
 
     def collect_data(self, data: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:

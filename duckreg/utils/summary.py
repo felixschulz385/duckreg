@@ -1,6 +1,79 @@
 """Summary formatting for regression and 2SLS results."""
 
-from typing import Union, Optional, Dict, Any
+from typing import Union, Optional, Dict, Any, List, Sequence
+import math
+
+
+def significance_stars(p_val: Optional[float]) -> str:
+    """Return significance stars for *p_val*."""
+    if p_val is None or not math.isfinite(p_val):
+        return ""
+    if p_val < 0.001:
+        return "***"
+    if p_val < 0.01:
+        return "**"
+    if p_val < 0.05:
+        return "*"
+    if p_val < 0.10:
+        return "."
+    return ""
+
+
+def format_coef_table(
+    coef_names: Sequence[str],
+    coefs: Sequence[float],
+    ses: Optional[Sequence[float]] = None,
+    t_stats: Optional[Sequence[float]] = None,
+    p_vals: Optional[Sequence[float]] = None,
+    precision: int = 4,
+    indent: str = "",
+    name_width: int = 30,
+    col_width: int = 12,
+    coef_label: str = "Coefficient",
+    p_label: str = "p-value",
+    show_na_when_no_se: bool = False,
+    rule_width: int = 80,
+    footer_rule: bool = True,
+) -> List[str]:
+    """Format a coefficient table with optional SE/t/p columns and stars."""
+    has_se = ses is not None and t_stats is not None and p_vals is not None
+    lines: List[str] = []
+    if has_se or show_na_when_no_se:
+        fmt_str = (
+            f"{{:<{name_width}}} {{:>{col_width}}} {{:>{col_width}}} "
+            f"{{:>10}} {{:>10}} {{:>3}}"
+        )
+        header = fmt_str.format("Variable", coef_label, "Std. Error", "t-stat", p_label, "")
+    else:
+        fmt_str = f"{{:<{name_width}}} {{:>{col_width}}}"
+        header = fmt_str.format("Variable", coef_label)
+
+    rule = indent + "-" * (rule_width - len(indent))
+    lines.append(indent + header)
+    lines.append(rule)
+
+    for i, name in enumerate(coef_names):
+        coef = coefs[i]
+        label = str(name)[: name_width - 1]
+        if has_se:
+            p = p_vals[i]
+            row = fmt_str.format(
+                label,
+                f"{coef:.{precision}f}",
+                f"{ses[i]:.{precision}f}",
+                f"{t_stats[i]:.{precision}f}",
+                f"{p:.{precision}f}",
+                significance_stars(p),
+            )
+        elif show_na_when_no_se:
+            row = fmt_str.format(label, f"{coef:.{precision}f}", "N/A", "N/A", "N/A", "")
+        else:
+            row = fmt_str.format(label, f"{coef:.{precision}f}")
+        lines.append(indent + row)
+
+    if footer_rule:
+        lines.append(rule)
+    return lines
 
 def format_model_summary(
     model_summary: Dict[str, Any],
@@ -128,52 +201,18 @@ def format_model_summary(
             lines.append("")
         
         if coef_names and coefs:
-            # Table header
-            if ses and t_stats and p_vals:
-                fmt_str = f"{{:<30}} {{:>12}} {{:>12}} {{:>10}} {{:>10}} {{:>3}}"
-                header = fmt_str.format("Variable", "Coefficient", "Std. Error", "t-stat", "p-value", "")
-            else:
-                fmt_str = f"{{:<30}} {{:>12}}"
-                header = fmt_str.format("Variable", "Coefficient")
-            
-            lines.append(header)
-            lines.append("-" * 80)
-            
-            # Coefficient rows
-            for i, name in enumerate(coef_names):
-                coef = coefs[i]
-                sig = ""
-                
-                if ses and t_stats and p_vals:
-                    se = ses[i]
-                    t = t_stats[i]
-                    p = p_vals[i]
-                    
-                    # Significance stars
-                    if p < 0.001:
-                        sig = "***"
-                    elif p < 0.01:
-                        sig = "**"
-                    elif p < 0.05:
-                        sig = "*"
-                    elif p < 0.10:
-                        sig = "."
-                    
-                    line = fmt_str.format(
-                        name[:29],
-                        f"{coef:.{precision}f}",
-                        f"{se:.{precision}f}",
-                        f"{t:.{precision}f}",
-                        f"{p:.{precision}f}",
-                        sig
-                    )
-                else:
-                    line = fmt_str.format(name[:29], f"{coef:.{precision}f}")
-                
-                lines.append(line)
-            
-            lines.append("-" * 80)
-            if ses and t_stats and p_vals:
+            has_se = bool(ses and t_stats and p_vals)
+            lines.extend(
+                format_coef_table(
+                    coef_names=coef_names,
+                    coefs=coefs,
+                    ses=ses if has_se else None,
+                    t_stats=t_stats if has_se else None,
+                    p_vals=p_vals if has_se else None,
+                    precision=precision,
+                )
+            )
+            if has_se:
                 lines.append("Significance: *** p<0.001, ** p<0.01, * p<0.05, . p<0.10")
     
     # First stage diagnostics for IV models

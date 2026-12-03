@@ -260,7 +260,7 @@ def compute_vcov_dispatch(
     if vcov_spec.vcov_type == 'CRV':
         agg = compute_residual_aggregates_numpy(
             theta=theta, X=X, y=y, weights=weights, residuals=residuals,
-            cluster_ids=cluster_ids, compute_cluster_scores=True,
+            cluster_ids=cluster_ids, compute_rss=False, compute_cluster_scores=True,
             Z=Z, is_iv=is_iv,
         )
         context = VcovContext(
@@ -303,6 +303,7 @@ def compute_vcov_dispatch(
         agg = compute_residual_aggregates_numpy(
             theta=theta, X=X, y=y, weights=weights, residuals=residuals,
             XtX_inv=XtX_inv if compute_lev else None,
+            compute_rss=False,
             compute_meat=True, compute_leverages=compute_lev,
             Z=Z, is_iv=is_iv, sum_y_sq=sum_y_sq,
         )

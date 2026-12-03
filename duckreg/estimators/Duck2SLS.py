@@ -117,6 +117,8 @@ class Duck2SLS(DuckEstimator):
             duckdb_kwargs=duckdb_kwargs,
             fitter=fitter,
             remove_singletons=remove_singletons,
+            max_iterations=max_iterations,
+            tolerance=tolerance,
             **kwargs,
         )
 
@@ -132,7 +134,7 @@ class Duck2SLS(DuckEstimator):
         # Formula extractions
         self.outcome_vars    = formula.get_outcome_names()
         self.fe_cols         = formula.get_fe_names()
-        self.cluster_col     = formula.cluster.name if formula.cluster else None
+        self.cluster_col     = None
         self.endogenous_vars = formula.get_endogenous_display_names()
         self.instrument_vars = formula.get_instrument_display_names()
         self.exogenous_vars  = [
@@ -252,19 +254,6 @@ class Duck2SLS(DuckEstimator):
         return self.conn.execute(f"SELECT {select_sql} FROM {table}").fetchdf().dropna()
 
     @property
-    def _effective_cluster_col(self) -> Optional[str]:
-        """Cluster column resolved from formula or ``vcov_spec.cluster_vars``."""
-        if self.cluster_col:
-            return self.cluster_col
-        if (
-            self.vcov_spec is not None
-            and self.vcov_spec.is_clustered
-            and self.vcov_spec.cluster_vars
-        ):
-            return self.vcov_spec.cluster_vars[0]
-        return None
-
-    @property
     def _cluster_staging_col(self) -> Optional[str]:
         """Column name for the cluster variable as it appears in the staging table.
 
@@ -282,28 +271,6 @@ class Duck2SLS(DuckEstimator):
     @property
     def first_stage(self) -> Dict[str, FirstStageResults]:
         return self._first_stage_results
-
-    @property
-    def results(self) -> Optional[RegressionResults]:
-        if self._results is not None:
-            return self._results
-        if self.point_estimate is None:
-            return None
-        df_t = (
-            self.vcov_meta.get("dft")
-            if isinstance(getattr(self, "vcov_meta", None), dict)
-            else None
-        )
-        self._results = RegressionResults(
-            coefficients=self.point_estimate,
-            coef_names=getattr(self, "coef_names_", []),
-            vcov=getattr(self, "vcov", None),
-            n_obs=getattr(self, "n_obs", None),
-            n_compressed=self.n_compressed_rows,
-            se_type=getattr(self, "_se_type", None),
-            df_t=int(df_t) if df_t is not None else None,
-        )
-        return self._results
 
     def get_first_stage_f_stats(self) -> Dict[str, Optional[float]]:
         """Get F-statistics for all first stages."""
@@ -349,7 +316,6 @@ class Duck2SLS(DuckEstimator):
             self.formula, self.conn, self.table_name
         )
         boolean_cols = self._get_boolean_columns()
-        unit_col     = self.fe_cols[0] if self.fe_cols else None
         eff_cluster  = self._effective_cluster_col
         cluster_alias = self._CLUSTER_ALIAS if eff_cluster else None
 
@@ -362,7 +328,7 @@ class Duck2SLS(DuckEstimator):
         if dependency_sql:
             select_parts.append(dependency_sql)
 
-        outcomes_sql = self.formula.get_outcomes_select_sql(unit_col, "year", boolean_cols)
+        outcomes_sql = self.formula.get_outcomes_select_sql(boolean_cols)
         if outcomes_sql:
             select_parts.append(outcomes_sql)
 
@@ -370,17 +336,17 @@ class Duck2SLS(DuckEstimator):
         for var in self.formula.covariates:
             if var.is_intercept() or var.display_name in self.endogenous_vars:
                 continue
-            expr = var.get_sql_expression(unit_col, "year")
+            expr = var.get_sql_expression()
             expr = cast_if_boolean(expr, var.name, boolean_cols)
             select_parts.append(f"{expr} AS {quote_identifier(var.sql_name)}")
         for inter in self.formula.interactions:
-            select_parts.append(inter.get_select_sql(unit_col, "year", boolean_cols))
+            select_parts.append(inter.get_select_sql(boolean_cols))
 
-        endog_sql = self.formula.get_endogenous_select_sql(unit_col, "year", boolean_cols)
+        endog_sql = self.formula.get_endogenous_select_sql(boolean_cols)
         if endog_sql:
             select_parts.append(endog_sql)
 
-        inst_sql = self.formula.get_instruments_select_sql(unit_col, "year", boolean_cols)
+        inst_sql = self.formula.get_instruments_select_sql(boolean_cols)
         if inst_sql:
             select_parts.append(inst_sql)
 
@@ -392,9 +358,6 @@ class Duck2SLS(DuckEstimator):
             )
             if cluster_sql:
                 select_parts.append(cluster_sql)
-
-        # Row index
-        select_parts.append("ROW_NUMBER() OVER () AS _row_idx")
 
         self.conn.execute(f"""
         CREATE OR REPLACE TABLE {self._STAGING_TABLE} AS
@@ -513,25 +476,18 @@ class Duck2SLS(DuckEstimator):
 
         variables = outcome_sql + exog_sql + actual_endog_sql + inst_sql
 
-        backend = self.demean_backend
-        if backend == "auto":
-            projected = 3 * int(self.n_obs or 0) * 8 * max(1, len(variables) + len(self.fe_cols))
-            backend = "numpy" if projected < min(2 * 1024**3, self._duckdb_memory_budget()) else "duckdb"
-            self.estimated_memory = projected
-        self.resolved_demean_backend = backend
-        transformer_cls = IterativeDemeanTransformer
-        if backend == "numpy":
-            from ..core.transformers.numpy_demean import NumpyDemeanTransformer
-            transformer_cls = NumpyDemeanTransformer
-        transformer = transformer_cls(
-            conn=self.conn, table_name=self._STAGING_TABLE,
-            fe_cols=self._resolve_fe_sql_names() if self.fe_cols else [],
-            cluster_col=cluster_col, remove_singletons=False,
+        transformer = self._build_demean_transformer(
+            source_table=self._STAGING_TABLE,
+            fe_sql_names=self._resolve_fe_sql_names() if self.fe_cols else [],
+            n_var_cols=len(variables),
+            cluster_col=cluster_col,
+            remove_singletons=False,
             fe_nesting=self.formula.get_fe_nesting(),
             carry_cols=self._get_transformer_carry_cols(),
             merged_fe_component_map=self.formula.get_merged_fe_component_map(),
-            max_iterations=self.max_iterations, tolerance=self.tolerance,
+            n_rows=self.n_obs,
         )
+        backend = self.resolved_demean_backend
         self._demean_result_table = transformer.fit_transform(variables, where_clause="")
         if backend == "numpy":
             materialized = "_numpy_iv_demeaned"
@@ -714,11 +670,11 @@ class Duck2SLS(DuckEstimator):
         for sql_name in self._outcome_sql:
             q = quote_identifier(sql_name)
             select_parts.append(f"{q} AS {quote_identifier(f'sum_{sql_name}')}")
-            select_parts.append(f"{q} * {q} AS {quote_identifier(f'sum_{sql_name}_sq')}")
+            select_parts.append(f"CAST({q} AS DOUBLE) * CAST({q} AS DOUBLE) AS {quote_identifier(f'sum_{sql_name}_sq')}")
         for sql_name in self._actual_endog_sql:
             q = quote_identifier(sql_name)
             select_parts.append(f"{q} AS {quote_identifier(f'sum_{sql_name}')}")
-            select_parts.append(f"{q} * {q} AS {quote_identifier(f'sum_{sql_name}_sq')}")
+            select_parts.append(f"CAST({q} AS DOUBLE) * CAST({q} AS DOUBLE) AS {quote_identifier(f'sum_{sql_name}_sq')}")
             if sql_name not in group_cols:
                 select_parts.append(f"{q} AS {q}")
         self.conn.execute(f"""
@@ -749,8 +705,8 @@ class Duck2SLS(DuckEstimator):
         SELECT *,
                1 AS {q_weight},
                {q_out} AS {q_sum},
-               {q_out} * {q_out} AS {q_sum_sq},
-               {q_out} * {q_out} AS {q_out_sq}
+               CAST({q_out} AS DOUBLE) * CAST({q_out} AS DOUBLE) AS {q_sum_sq},
+               CAST({q_out} AS DOUBLE) * CAST({q_out} AS DOUBLE) AS {q_out_sq}
         FROM {self._DEMEANED_STAGING}
         """)
 
@@ -914,8 +870,8 @@ class Duck2SLS(DuckEstimator):
         fitted_col   = f"fitted_{endog_sql}"
         if x_sql:
             expr_parts = [
-                f"({float(coefs[i])} * "
-                f"{quote_identifier(self._demean_transformer.residual_column_name(col))})"
+                f"({float(coefs[i]):.17e} * "
+                f"CAST({quote_identifier(self._demean_transformer.residual_column_name(col))} AS DOUBLE))"
                 for i, col in enumerate(x_sql)
             ]
             fitted_expr = " + ".join(expr_parts)
@@ -1221,9 +1177,9 @@ class Duck2SLS(DuckEstimator):
         """
         fitted_col = f"fitted_{endog_sql}"
 
-        expr_parts = [str(float(coefs[0]))]
+        expr_parts = [f"{float(coefs[0]):.17e}"]
         for i, col in enumerate(x_sql):
-            expr_parts.append(f"({float(coefs[i + 1])} * {quote_identifier(col)})")
+            expr_parts.append(f"({float(coefs[i + 1]):.17e} * CAST({quote_identifier(col)} AS DOUBLE))")
         fitted_expr = " + ".join(expr_parts)
 
         if fitted_col not in self._get_table_columns(self._STAGING_TABLE):

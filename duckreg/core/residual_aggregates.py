@@ -29,6 +29,7 @@ import duckdb
 from .sql_builders import (
     build_residual_expr,
     build_meat_query,
+    build_exact_stratum_ss_expr,
     build_exact_meat_query,
     build_cluster_scores_query,
     build_leverage_expr,
@@ -36,6 +37,19 @@ from .sql_builders import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _unpack_symmetric_meat(values, k: int) -> np.ndarray:
+    """Reconstruct a symmetric (k, k) matrix from upper-triangle row values."""
+    meat = np.zeros((k, k))
+    idx = 0
+    for i in range(k):
+        for j in range(i, k):
+            val = values[idx] if values[idx] is not None else 0.0
+            meat[i, j] = val
+            meat[j, i] = val
+            idx += 1
+    return meat
 
 
 def compute_residual_aggregates_numpy(
@@ -50,6 +64,7 @@ def compute_residual_aggregates_numpy(
     compute_scores: bool = False,
     compute_meat: bool = False,
     compute_cluster_scores: bool = False,
+    compute_cluster_meat: bool = False,
     compute_leverages: bool = False,
     Z: Optional[np.ndarray] = None,
     is_iv: bool = False,
@@ -165,6 +180,7 @@ def compute_residual_aggregates_sql(
     compute_scores: bool = False,
     compute_meat: bool = False,
     compute_cluster_scores: bool = False,
+    compute_cluster_meat: bool = False,
     compute_leverages: bool = False,
     where_clause: str = "",
     z_cols: Optional[List[str]] = None,
@@ -267,18 +283,17 @@ def compute_residual_aggregates_sql(
     # RSS
     if compute_rss:
         if sum_y_sq_col is not None and not is_iv:
-            q_y = quote_identifier(y_col)
-            q_y_sq = quote_identifier(sum_y_sq_col)
-            fitted_terms = " + ".join(
-                f"({theta[i]:.17e}) * ({col if col == '1' else quote_identifier(col)})"
-                for i, col in enumerate(residual_x_for_expr)
+            rss_x_cols = residual_x_for_expr[1:] if add_intercept else residual_x_for_expr
+            exact_ss = build_exact_stratum_ss_expr(
+                theta=theta,
+                x_cols=rss_x_cols,
+                sum_y_col=y_col,
+                sum_y_sq_col=sum_y_sq_col,
+                weight_col=weight_col,
+                add_intercept=add_intercept,
             )
-            fitted_expr = f"({fitted_terms})"
             rss_query = f"""
-            SELECT GREATEST(
-                SUM({q_y_sq} - 2.0 * {fitted_expr} * {q_y} + {q_weight} * POW({fitted_expr}, 2)),
-                0.0
-            ) AS rss
+            SELECT SUM({exact_ss}) AS rss
             FROM {q_table}
             {where_clause}
             """
@@ -290,8 +305,31 @@ def compute_residual_aggregates_sql(
             """
         result['rss'] = float(conn.execute(rss_query).fetchone()[0])
     
+    # Cluster meat (out-of-core CRV: aggregates G x k -> k x k inside DuckDB)
+    if compute_cluster_meat:
+        if cluster_col is None:
+            raise ValueError("cluster_col required for compute_cluster_meat")
+        cols_for_scores = z_cols if (is_iv and z_cols is not None) else x_cols
+        cluster_scores_query = build_cluster_scores_query(
+            table_name, cols_for_scores, residual_expr, weight_col, cluster_col, where_clause, add_intercept
+        )
+        meat_parts = [
+            f"SUM(score_{i} * score_{j}) AS meat_{i}_{j}"
+            for i in range(k_scores)
+            for j in range(i, k_scores)
+        ]
+        query = f"""
+        WITH scores AS ({cluster_scores_query})
+        SELECT COUNT(*) AS n_clusters, {', '.join(meat_parts)}
+        FROM scores
+        """
+        row = conn.execute(query).fetchone()
+        n_clusters = int(row[0]) if row and row[0] is not None else 0
+        result['meat'] = _unpack_symmetric_meat(row[1:], k_scores) if row else np.zeros((k_scores, k_scores))
+        result['n_clusters'] = n_clusters
+
     # Cluster scores (takes priority over meat/scores)
-    if compute_cluster_scores:
+    elif compute_cluster_scores:
         if cluster_col is None:
             raise ValueError("cluster_col required for compute_cluster_scores")
         
@@ -342,14 +380,7 @@ def compute_residual_aggregates_sql(
             )
         
         meat_result = conn.execute(query).fetchone()
-        meat = np.zeros((k_scores, k_scores))
-        idx = 0
-        for i in range(k_scores):
-            for j in range(i, k_scores):
-                meat[i, j] = meat_result[idx]
-                meat[j, i] = meat_result[idx]
-                idx += 1
-        result['meat'] = meat
+        result['meat'] = _unpack_symmetric_meat(meat_result, k_scores)
     
     # Scores (individual rows, less efficient)
     elif compute_scores:

@@ -738,17 +738,18 @@ def compute_hetero_vcov(
 
 def compute_cluster_vcov(
     bread: np.ndarray,
-    cluster_scores: np.ndarray,
+    cluster_scores: Optional[np.ndarray],
     context: VcovContext,
     G: int,
     ssc_config: SSCConfig = None,
     is_iv: bool = False,
     tXZ: Optional[np.ndarray] = None,
     tZZinv: Optional[np.ndarray] = None,
-    tZX: Optional[np.ndarray] = None
+    tZX: Optional[np.ndarray] = None,
+    meat: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
-    Compute cluster-robust variance from cluster-level scores.
+    Compute cluster-robust variance from cluster-level scores or precomputed meat.
     
     Matches pyfixest's vcov() method for vcov_type == "CRV".
     
@@ -758,7 +759,7 @@ def compute_cluster_vcov(
     ----------
     bread : np.ndarray
         (X'X)^{-1}, shape (k, k)
-    cluster_scores : np.ndarray
+    cluster_scores : np.ndarray, optional
         Cluster-level score matrix, shape (G, k)
         Each row is the sum of scores within a cluster
     context : VcovContext
@@ -771,6 +772,8 @@ def compute_cluster_vcov(
         Whether this is IV regression
     tXZ, tZZinv, tZX : np.ndarray, optional
         IV matrices for sandwich computation
+    meat : np.ndarray, optional
+        Pre-computed cluster meat matrix ``sum_g s_g s_g'``, shape (k, k).
         
     Returns
     -------
@@ -780,8 +783,11 @@ def compute_cluster_vcov(
     if ssc_config is None:
         ssc_config = SSCConfig.default()
 
-    # Compute meat from cluster scores
-    meat = cluster_scores.T @ cluster_scores
+    # Compute meat from cluster scores unless already computed out-of-core
+    if meat is None:
+        if cluster_scores is None:
+            raise ValueError("Either cluster_scores or meat must be provided")
+        meat = cluster_scores.T @ cluster_scores
     
     # Apply IV correction if needed
     if is_iv and tXZ is not None and tZZinv is not None and tZX is not None:

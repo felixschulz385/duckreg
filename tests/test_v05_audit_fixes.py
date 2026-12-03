@@ -779,3 +779,274 @@ def test_numpy_demean_float_validation_and_converged_flag():
     )
     assert m.as_dict()["estimation_info"]["converged"] is True
 
+
+# ============================================================================
+# Ponytail review regression tests (Findings 1-18)
+# ============================================================================
+
+
+def test_large_mean_y_no_catastrophic_cancellation_duckdb():
+    """Finding 1: large-mean y must produce accurate positive SEs on DuckDB (iid and HC1)."""
+    rng = np.random.default_rng(201)
+    n = 300
+    x = rng.normal(size=n)
+    x_bin = rng.integers(0, 3, size=n).astype(float)
+    y_cont = 1e8 + 2.0 * x + rng.normal(0.0, 0.2, size=n)
+    y_comp = 1e8 + 2.0 * x_bin + rng.normal(0.0, 0.2, size=n)
+    df_cont = pd.DataFrame({"y": y_cont, "x": x})
+    df_comp = pd.DataFrame({"y": y_comp, "x": x_bin})
+
+    for df_case, comp in ((df_cont, -1), (df_comp, None)):
+        for se in ("iid", "HC1"):
+            m_np = duckreg("y ~ x", data=df_case, fitter="numpy", compression=comp, se_method=se)
+            m_db = duckreg("y ~ x", data=df_case, fitter="duckdb", compression=comp, se_method=se)
+            se_np = m_np.se().to_numpy()
+            se_db = m_db.se().to_numpy()
+            assert np.all(np.isfinite(se_db)) and np.all(se_db > 0)
+            np.testing.assert_allclose(se_db, se_np, rtol=1e-5)
+
+
+def test_int32_large_values_no_overflow():
+    """Finding 2: INT32 outcome/regressors >= 50_000 must not overflow in SQL multiplication."""
+    rng = np.random.default_rng(202)
+    n = 200
+    x = (50_000 + rng.integers(0, 5_000, size=n)).astype(np.int32)
+    z = (60_000 + rng.integers(0, 5_000, size=n)).astype(np.int32)
+    endog = (55_000 + (z - 60_000) + rng.integers(-200, 200, size=n)).astype(np.int32)
+    y = (70_000 + 2 * (endog - 55_000) + (x - 50_000) + rng.integers(-200, 200, size=n)).astype(np.int32)
+    df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog})
+
+    for formula in ("y ~ x", "y ~ x | | (endog ~ z)"):
+        m_np = duckreg(formula, data=df, fitter="numpy", se_method="HC1")
+        m_db = duckreg(formula, data=df, fitter="duckdb", se_method="HC1")
+        np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-6)
+        np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-5)
+
+
+def test_coef_names_parity_duckdb_vs_numpy():
+    """Finding 3: fitter='duckdb' and fitter='numpy' produce identical coef_names_."""
+    rng = np.random.default_rng(203)
+    n = 200
+    df = pd.DataFrame({
+        "y": rng.normal(size=n),
+        "x1": rng.uniform(0.5, 5.0, size=n),
+        "x2": rng.normal(size=n),
+        "fe": np.repeat(np.arange(10), 20),
+    })
+
+    for formula in ("y ~ log(x1) + I(x2^2)", "y ~ log(x1) + I(x2^2) | fe"):
+        m_np = duckreg(formula, data=df, fitter="numpy")
+        m_db = duckreg(formula, data=df, fitter="duckdb")
+        assert m_db.coef_names_ == m_np.coef_names_
+        np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-8)
+
+
+def test_sql_reserved_words_across_roles():
+    """Finding 4: SQL reserved words ('order', 'group') work as outcome, endog, inst, mediator."""
+    rng = np.random.default_rng(204)
+    n = 200
+    group = rng.normal(size=n)
+    x = rng.normal(size=n)
+    endog = 0.7 * group + 0.2 * x + rng.normal(0, 0.3, size=n)
+    order = 1.5 * endog + 0.5 * x + rng.normal(0, 0.3, size=n)
+    df = pd.DataFrame({"order": order, "group": group, "x": x, "endog": endog})
+
+    m_ols = duckreg("order ~ x + group", data=df, fitter="duckdb", se_method="HC1")
+    assert "group" in m_ols.coef_names_
+
+    m_iv = duckreg("order ~ x | | (endog ~ group)", data=df, fitter="duckdb", se_method="HC1")
+    assert "endog" in m_iv.coef_names_
+
+    m_iv2 = duckreg("y ~ x | | (order ~ group)", data=df.rename(columns={"endog": "y"}), fitter="duckdb")
+    assert "order" in m_iv2.coef_names_
+
+    for med_fitter in ("numpy", "duckdb"):
+        m_med = duckreg("group ~ x + via(order)", data=df, fitter=med_fitter, se_method="HC1")
+        assert "order" in m_med.mediation_results.mediator_results
+
+
+def test_formula_parser_literals_scinotation_compound_collisions_and_merged_fe():
+    """Findings 5, 6, 7, 8: string literals, sci notation, compound transforms, sql_name collisions, JSON merged FE."""
+    rng = np.random.default_rng(205)
+    n = 120
+    df = pd.DataFrame({
+        "y": rng.normal(size=n),
+        "x": rng.uniform(0.5, 5.0, size=n),
+        "x1": rng.uniform(0.5, 3.0, size=n),
+        "x2": rng.uniform(0.5, 3.0, size=n),
+        "state": rng.choice(["CA", "NY", "TX"], size=n),
+        "a": np.where(np.arange(n) < 60, "new_york", "new"),
+        "b": np.where(np.arange(n) < 60, "tech", "york_tech"),
+    })
+    df["y"] = 2.0 * (df["state"] == "CA").astype(float) + 0.5 * np.log(df["x"] + 1e-6) + rng.normal(0, 0.1, size=n)
+
+    # Finding 5: string literal 'CA' must not appear as a source column
+    f_lit = FormulaParser().parse("y ~ (state == 'CA') + log(x + 1e-6) + log(x1 + x2)")
+    null_cols = set(f_lit.get_source_columns_for_null_check())
+    assert "CA" not in null_cols
+    assert {"y", "state", "x", "x1", "x2"}.issubset(null_cols)
+    m_lit = duckreg("y ~ (state == 'CA') + log(x + 1e-6) + log(x1 + x2)", data=df)
+    assert np.all(np.isfinite(m_lit.coef().to_numpy()))
+
+    # Finding 7: colliding expressions must receive distinct sql_names
+    f_col = FormulaParser().parse("y ~ I(x + 1) + I(x - 1) + I(x * 2) + I(x / 2)")
+    sql_names = f_col.get_covariate_sql_names()
+    assert len(sql_names) == len(set(sql_names)) == 4
+    m_col = duckreg("y ~ I(x + 1) + I(x - 1)", data=df)
+    assert len(m_col.coef()) == 3
+
+    # Finding 8: ("new_york", "tech") and ("new", "york_tech") must remain 2 distinct FE groups
+    df_fe = df.copy()
+    df_fe["y"] = np.where(df_fe["a"] == "new_york", 100.0, -100.0) + 2.0 * df_fe["x"] + rng.normal(0, 0.1, size=n)
+    m_mfe = duckreg("y ~ x | a^b", data=df_fe, demean_backend="duckdb")
+    np.testing.assert_allclose(m_mfe.coef()["x"], 2.0, atol=0.1)
+
+
+def test_first_stage_to_string_prints_estimates():
+    """Finding 9: FirstStageResults.to_string() must print regressor/instrument estimates, not just header."""
+    rng = np.random.default_rng(206)
+    n = 200
+    x = rng.normal(size=n)
+    z = rng.normal(size=n)
+    endog = 1.5 * z - 0.5 * x + rng.normal(0, 0.3, size=n)
+    y = 2.0 * endog + x + rng.normal(0, 0.3, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog})
+
+    m = duckreg("y ~ x | | (endog ~ z)", data=df)
+    text = m.first_stage["endog"].to_string()
+    assert "REGRESSION RESULTS" not in text
+    assert "Variable" in text
+    assert "z" in text
+    assert "x" in text
+    assert "1.5" in text or f"{m.first_stage['endog'].coefficients.flatten()[2]:.4f}" in text
+
+
+def test_combined_via_and_iv_raises_not_implemented():
+    """Finding 10: combining via(...) with IV must raise NotImplementedError."""
+    df = pd.DataFrame({
+        "y": np.ones(20), "x": np.arange(20, dtype=float),
+        "m": np.arange(20, dtype=float), "endog": np.arange(20, dtype=float),
+        "z": np.arange(20, dtype=float),
+    })
+    with pytest.raises(NotImplementedError, match="mediation"):
+        duckreg("y ~ x + via(m) | | (endog ~ z)", data=df)
+
+
+def test_crv1_duckdb_out_of_core_and_mediation_duckdb_parity():
+    """Finding 11: DuckDB CRV1 and DuckMediation(fitter='duckdb') match NumPy."""
+    rng = np.random.default_rng(207)
+    G, rep = 20, 15
+    n = G * rep
+    cl = np.repeat(np.arange(G), rep)
+    fe = np.tile(np.arange(5), n // 5)
+    x = rng.normal(size=n)
+    c = rng.normal(size=n)
+    m1 = 0.8 * x + 0.3 * c + rng.normal(0, 0.4, size=n)
+    y = 0.5 * x + 1.2 * m1 + 0.4 * c + rng.normal(0, 0.4, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "c": c, "m1": m1, "cl": cl, "fe": fe})
+
+    # CRV1 DuckDB vs NumPy (OLS and FE)
+    for formula in ("y ~ x + c", "y ~ x + c | fe"):
+        m_np = duckreg(formula, data=df, fitter="numpy", se_method={"CRV1": "cl"})
+        m_db = duckreg(formula, data=df, fitter="duckdb", se_method={"CRV1": "cl"})
+        np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-7)
+        np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-6)
+
+    # DuckMediation(fitter='duckdb') vs NumPy (no FE and with FE, HC1 and CRV1)
+    for formula, se in (
+        ("y ~ x + c + via(m1)", "HC1"),
+        ("y ~ x + c + via(m1) | fe", {"CRV1": "cl"}),
+    ):
+        med_np = duckreg(formula, data=df, fitter="numpy", se_method=se)
+        med_db = duckreg(formula, data=df, fitter="duckdb", se_method=se)
+        np.testing.assert_allclose(
+            med_db.mediation_results.outcome_result.coefficients.flatten(),
+            med_np.mediation_results.outcome_result.coefficients.flatten(),
+            rtol=1e-7,
+        )
+        np.testing.assert_allclose(
+            med_db.mediation_results.outcome_result.std_errors,
+            med_np.mediation_results.outcome_result.std_errors,
+            rtol=1e-6,
+        )
+        np.testing.assert_allclose(
+            med_db.mediation_results.effects.total_indirect,
+            med_np.mediation_results.effects.total_indirect,
+            rtol=1e-7,
+        )
+        np.testing.assert_allclose(
+            med_db.mediation_results.effects.total_indirect_se,
+            med_np.mediation_results.effects.total_indirect_se,
+            rtol=1e-6,
+        )
+
+
+def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path):
+    """Findings 13 & 14: post-fit release, cache_dir cleanup, explicit db_name preserved, FE kwargs forwarded."""
+    rng = np.random.default_rng(208)
+    n = 150
+    fe = np.repeat(np.arange(10), 15)
+    x = rng.normal(size=n)
+    z = rng.normal(size=n)
+    endog = 0.8 * z + 0.2 * x + rng.normal(0, 0.3, size=n)
+    m1 = 0.6 * x + rng.normal(0, 0.3, size=n)
+    y = 1.2 * endog + 0.5 * x + 0.4 * m1 + rng.normal(0, 0.3, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog, "m1": m1, "fe": fe})
+    pq_path = tmp_path / "panel.parquet"
+    df.to_parquet(pq_path)
+
+    # Temp cache_dir DB file is cleaned up on close()
+    cache_dir = tmp_path / "cache"
+    m_cache = duckreg("y ~ x | fe", data=pq_path, cache_dir=str(cache_dir))
+    assert m_cache._closed is True
+    assert list(cache_dir.glob("*.db*")) == []
+
+    # Explicit user db_name is NOT deleted on close()
+    explicit_db = tmp_path / "keep_me.db"
+    m_explicit = duckreg("y ~ x | fe", data=pq_path, db_name=str(explicit_db))
+    assert m_explicit._closed is True
+    assert explicit_db.exists()
+
+    # Post-fit release of _frame and _eq_data arrays (keeping eq_spec & XtX_inv intact)
+    m_fe = duckreg("y ~ x | fe", data=df, demean_backend="numpy")
+    assert m_fe._transformer._frame is None
+
+    m_med = duckreg(
+        "y ~ x + via(m1) | fe", data=df, demean_backend="duckdb",
+        check_interval=7, convergence_sample=0.8, min_iterations_before_check=2,
+        check_interval_growth=False, max_check_interval=15,
+        singleton_pruning="one_pass", fe_order="descending_groups",
+        drop_constant_variables=True, residual_type="FLOAT", tolerance=1e-6,
+    )
+    assert m_med._eq_data["m1"]["X"] is None
+    assert m_med._eq_data["m1"]["y"] is None
+    assert m_med._eq_data["m1"]["eq_spec"] is not None
+    assert m_med._demean_transformer.check_interval == 7
+    assert m_med._demean_transformer.convergence_sample == 0.8
+    assert m_med._demean_transformer.min_iterations_before_check == 2
+    assert m_med._demean_transformer.check_interval_growth is False
+    assert m_med._demean_transformer.max_check_interval == 15
+    assert m_med._demean_transformer.singleton_pruning == "one_pass"
+    assert m_med._demean_transformer.fe_order == "descending_groups"
+    assert m_med._demean_transformer.drop_constant_variables is True
+    assert m_med._demean_transformer.residual_type == "FLOAT"
+
+    # FE params forwarded to Duck2SLS as well
+    m_iv = duckreg(
+        "y ~ x | fe | (endog ~ z)", data=df, demean_backend="duckdb",
+        check_interval=6, convergence_sample=0.9, min_iterations_before_check=3,
+        check_interval_growth=False, max_check_interval=12,
+        singleton_pruning="one_pass", fe_order="ascending_groups",
+        drop_constant_variables=True, residual_type="FLOAT", tolerance=1e-6,
+    )
+    assert m_iv._demean_transformer.check_interval == 6
+    assert m_iv._demean_transformer.convergence_sample == 0.9
+    assert m_iv._demean_transformer.min_iterations_before_check == 3
+    assert m_iv._demean_transformer.check_interval_growth is False
+    assert m_iv._demean_transformer.max_check_interval == 12
+    assert m_iv._demean_transformer.singleton_pruning == "one_pass"
+    assert m_iv._demean_transformer.fe_order == "ascending_groups"
+    assert m_iv._demean_transformer.drop_constant_variables is True
+    assert m_iv._demean_transformer.residual_type == "FLOAT"
+
+

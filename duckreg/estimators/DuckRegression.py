@@ -128,6 +128,7 @@ class DuckRegression(DuckLinearModel):
                     f"CAST(({col_expr}) AS DOUBLE) * CAST(({col_expr}) AS DOUBLE) "
                     f"AS {quote_identifier(f'sum_{var.sql_name}_sq')}"
                 )
+                outcome_parts.append(f"CAST(0 AS DOUBLE) AS {quote_identifier(f'sum_{var.sql_name}_wss')}")
             leading_select = f"{', '.join(select_parts)}, " if select_parts else ""
             self.agg_query = f"""
             SELECT {leading_select}1 AS {q_weight}, {', '.join(outcome_parts)}
@@ -152,7 +153,8 @@ class DuckRegression(DuckLinearModel):
             ([eff_cluster] if append_cluster else []) +
             [weight_col] + 
             [f"sum_{v.sql_name}" for v in self.formula.outcomes] + 
-            [f"sum_{v.sql_name}_sq" for v in self.formula.outcomes]
+            [f"sum_{v.sql_name}_sq" for v in self.formula.outcomes] +
+            [f"sum_{v.sql_name}_wss" for v in self.formula.outcomes]
         )
 
     def _ensure_data_fetched(self, force: bool = False):

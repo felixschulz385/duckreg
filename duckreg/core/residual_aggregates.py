@@ -33,10 +33,29 @@ from .sql_builders import (
     build_exact_meat_query,
     build_cluster_scores_query,
     build_leverage_expr,
-    build_leverage_query
 )
 
 logger = logging.getLogger(__name__)
+
+
+def stratum_within_ss(
+    y_mean: np.ndarray,
+    weights: np.ndarray,
+    within_ss: Optional[np.ndarray] = None,
+    sum_y_sq: Optional[np.ndarray] = None,
+) -> Optional[np.ndarray]:
+    """Per-stratum sum of squared deviations of y around its stratum mean.
+
+    Prefers the stable ``within_ss`` column. ``sum_y_sq - n*ybar^2`` is the
+    fallback for data compressed without it and cancels when mean(y) >> sd(y).
+    Returns None when neither is available.
+    """
+    if within_ss is not None:
+        return np.asarray(within_ss, dtype=np.float64).reshape(-1)
+    if sum_y_sq is not None:
+        sq = np.asarray(sum_y_sq, dtype=np.float64).reshape(-1)
+        return np.maximum(0.0, sq - weights * (np.asarray(y_mean).reshape(-1) ** 2))
+    return None
 
 
 def _unpack_symmetric_meat(values, k: int) -> np.ndarray:
@@ -64,11 +83,11 @@ def compute_residual_aggregates_numpy(
     compute_scores: bool = False,
     compute_meat: bool = False,
     compute_cluster_scores: bool = False,
-    compute_cluster_meat: bool = False,
-    compute_leverages: bool = False,
     Z: Optional[np.ndarray] = None,
     is_iv: bool = False,
     sum_y_sq: Optional[np.ndarray] = None,
+    hc_type: Optional[str] = None,
+    within_ss: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
     """
     Numpy backend for residual aggregates computation.
@@ -93,7 +112,7 @@ def compute_residual_aggregates_numpy(
     cluster_ids : np.ndarray, optional
         Cluster identifiers (n,), required for compute_cluster_scores
     XtX_inv : np.ndarray, optional
-        (X'X)^{-1} matrix (k, k), required for compute_leverages
+        (X'X)^{-1} matrix (k, k), used for HC2/HC3 leverage scaling
     Z : np.ndarray, optional
         Instrument matrix (n, m) for IV regressions. When provided with is_iv=True,
         scores will be computed as Z * residuals instead of X * residuals.
@@ -116,14 +135,13 @@ def compute_residual_aggregates_numpy(
     else:
         residuals = residuals.flatten()
 
-    # Exact per-stratum residual SS when compressed strata carry sum(y^2):
+    # Exact per-stratum residual SS when compressed strata carry within-stratum SS:
     #   ss_g = sum_{i in g} (y_i - y_bar_g)^2 + n_g * (y_bar_g - x_g @ theta)^2
-    if sum_y_sq is not None and not is_iv:
-        sq = np.asarray(sum_y_sq, dtype=np.float64).reshape(-1)
-        within_ss = np.maximum(0.0, sq - weights * (y_flat ** 2))
-        stratum_ss = within_ss + (residuals ** 2) * weights
-    else:
-        stratum_ss = (residuals ** 2) * weights
+    stratum_ss = (residuals ** 2) * weights
+    if not is_iv:
+        within = stratum_within_ss(y_flat, weights, within_ss, sum_y_sq)
+        if within is not None:
+            stratum_ss = within + stratum_ss
 
     # RSS: exact sum of squared residuals across all observations
     if compute_rss:
@@ -140,9 +158,14 @@ def compute_residual_aggregates_numpy(
         if compute_scores:
             result['scores'] = scores
 
-    # Meat: sum_g X_g' X_g * ss_g
+    # Meat: sum_g X_g' X_g * ss_g  (HC2/HC3: ss_g / (1-h_g) or / (1-h_g)^2).
+    # x is constant within a stratum, so stratum leverage is each member's leverage.
     if compute_meat:
-        meat_scores = score_matrix * np.sqrt(stratum_ss).reshape(-1, 1)
+        meat_ss = stratum_ss
+        if hc_type in ("HC2", "HC3") and XtX_inv is not None and not is_iv:
+            denom = np.maximum(1.0 - np.sum((X @ XtX_inv) * X, axis=1), 1e-10)
+            meat_ss = stratum_ss / (denom if hc_type == "HC2" else denom ** 2)
+        meat_scores = score_matrix * np.sqrt(meat_ss).reshape(-1, 1)
         result['meat'] = meat_scores.T @ meat_scores
 
     # Cluster scores
@@ -154,13 +177,6 @@ def compute_residual_aggregates_numpy(
         cluster_scores_arr, G = _compute_cluster_scores(scores, cluster_ids)
         result['cluster_scores'] = cluster_scores_arr
         result['n_clusters'] = G
-    
-    # Leverages
-    if compute_leverages:
-        if XtX_inv is None:
-            raise ValueError("XtX_inv required for compute_leverages")
-        # h_ii = x_i' (X'X)^{-1} x_i = sum_j sum_l x_ij * inv_jl * x_il
-        result['leverages'] = np.sum((X @ XtX_inv) * X, axis=1)
     
     return result
 
@@ -177,16 +193,14 @@ def compute_residual_aggregates_sql(
     residual_x_cols: Optional[List[str]] = None,
     XtX_inv: Optional[np.ndarray] = None,
     compute_rss: bool = True,
-    compute_scores: bool = False,
     compute_meat: bool = False,
-    compute_cluster_scores: bool = False,
     compute_cluster_meat: bool = False,
-    compute_leverages: bool = False,
     where_clause: str = "",
     z_cols: Optional[List[str]] = None,
     is_iv: bool = False,
     sum_y_sq_col: Optional[str] = None,
     hc_type: Optional[str] = None,
+    within_ss_col: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     SQL backend for residual aggregates computation.
@@ -213,14 +227,14 @@ def compute_residual_aggregates_sql(
     weight_col : str
         Weight column name
     cluster_col : str, optional
-        Cluster column, required for compute_cluster_scores
+        Cluster column, required for compute_cluster_meat
     add_intercept : bool
         Whether to include intercept
     residual_x_cols : List[str], optional
         Alternative X columns for residual computation.
         If provided, must match length of x_cols (+1 if add_intercept).
     XtX_inv : np.ndarray, optional
-        (X'X)^{-1} matrix, required for compute_leverages
+        (X'X)^{-1} matrix, used for HC2/HC3 leverage scaling
     compute_* : bool
         Flags for which quantities to compute
     where_clause : str, optional
@@ -282,7 +296,7 @@ def compute_residual_aggregates_sql(
 
     # RSS
     if compute_rss:
-        if sum_y_sq_col is not None and not is_iv:
+        if (within_ss_col or sum_y_sq_col) and not is_iv:
             rss_x_cols = residual_x_for_expr[1:] if add_intercept else residual_x_for_expr
             exact_ss = build_exact_stratum_ss_expr(
                 theta=theta,
@@ -291,6 +305,7 @@ def compute_residual_aggregates_sql(
                 sum_y_sq_col=sum_y_sq_col,
                 weight_col=weight_col,
                 add_intercept=add_intercept,
+                within_ss_col=within_ss_col,
             )
             rss_query = f"""
             SELECT SUM({exact_ss}) AS rss
@@ -328,26 +343,6 @@ def compute_residual_aggregates_sql(
         result['meat'] = _unpack_symmetric_meat(row[1:], k_scores) if row else np.zeros((k_scores, k_scores))
         result['n_clusters'] = n_clusters
 
-    # Cluster scores (takes priority over meat/scores)
-    elif compute_cluster_scores:
-        if cluster_col is None:
-            raise ValueError("cluster_col required for compute_cluster_scores")
-        
-        # Use z_cols for IV, x_cols for OLS
-        cols_for_scores = z_cols if (is_iv and z_cols is not None) else x_cols
-        
-        # Note: build_cluster_scores_query expects cols without intercept
-        # and add_intercept parameter
-        query = build_cluster_scores_query(
-            table_name, cols_for_scores, residual_expr, weight_col, cluster_col, where_clause, add_intercept
-        )
-        
-        df = conn.execute(query).fetchdf()
-        cluster_scores_arr = df[[f"score_{i}" for i in range(k_scores)]].values
-        result['cluster_scores'] = cluster_scores_arr
-        result['n_clusters'] = len(df)
-    
-    # Meat (more efficient than scores -> multiply)
     elif compute_meat:
         # Use z_cols for IV, x_cols for OLS
         cols_for_scores = z_cols if (is_iv and z_cols is not None) else x_cols
@@ -360,7 +355,7 @@ def compute_residual_aggregates_sql(
 
         # When sum_y_sq_col is available and not IV, use exact meat formula that
         # accounts for within-stratum y variation under grouped compression.
-        if sum_y_sq_col is not None and not is_iv:
+        if (within_ss_col or sum_y_sq_col) and not is_iv:
             query = build_exact_meat_query(
                 table_name=table_name,
                 x_cols=cols_for_scores,
@@ -371,6 +366,7 @@ def compute_residual_aggregates_sql(
                 where_clause=where_clause,
                 add_intercept=add_intercept,
                 row_scale_expr=row_scale_expr,
+                within_ss_col=within_ss_col,
             )
         else:
             # Note: build_meat_query expects cols without intercept and add_intercept parameter
@@ -381,31 +377,5 @@ def compute_residual_aggregates_sql(
         
         meat_result = conn.execute(query).fetchone()
         result['meat'] = _unpack_symmetric_meat(meat_result, k_scores)
-    
-    # Scores (individual rows, less efficient)
-    elif compute_scores:
-        score_cols = [
-            f"({col if col == '1' else quote_identifier(col)}) * {residual_expr} * {q_weight} AS score_{i}"
-            for i, col in enumerate(score_cols_list)
-        ]
-        
-        query = f"""
-        SELECT {', '.join(score_cols)}
-        FROM {q_table}
-        {where_clause}
-        """
-        
-        df = conn.execute(query).fetchdf()
-        result['scores'] = df.values
-    
-    # Leverages
-    if compute_leverages:
-        if XtX_inv is None:
-            raise ValueError("XtX_inv required for compute_leverages")
-        
-        # Note: build_leverage_query now expects x_cols without intercept and add_intercept parameter
-        query = build_leverage_query(table_name, x_cols, XtX_inv, where_clause, add_intercept)
-        result['leverages'] = conn.execute(query).fetchdf()['leverage'].values
-    
-    return result
 
+    return result

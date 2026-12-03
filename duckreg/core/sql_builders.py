@@ -169,7 +169,7 @@ def build_agg_columns(
     """
     Build aggregation column expressions for outcomes.
     
-    Creates COUNT(*), SUM(y), and SUM(y²) columns for each outcome variable.
+    Creates COUNT(*), SUM(y), SUM(y²) and the within-stratum SS columns for each outcome variable.
     This is used for data compression and sufficient statistics computation.
     """
     if not outcome_vars:
@@ -185,6 +185,12 @@ def build_agg_columns(
         agg_parts.append(
             f"SUM(CAST(({col_expr}) AS DOUBLE) * CAST(({col_expr}) AS DOUBLE)) "
             f"as {quote_identifier(f'sum_{var.sql_name}_sq')}"
+        )
+        # Within-stratum sum of squared deviations. VAR_POP is computed stably, unlike
+        # sum(y^2) - sum(y)^2/n, which loses all precision when mean(y) >> sd(y).
+        agg_parts.append(
+            f"COUNT(*) * VAR_POP(CAST(({col_expr}) AS DOUBLE)) "
+            f"as {quote_identifier(f'sum_{var.sql_name}_wss')}"
         )
     return agg_parts
 
@@ -307,6 +313,37 @@ def build_cross_xtz_query(
     """
 
 
+def _flat_meat_query(
+    table_name: str,
+    x_cols: List[str],
+    row_weight_expr: str,
+    where_clause: str,
+    add_intercept: bool,
+) -> str:
+    """Meat ``sum_g x_g x_g' * w_g`` with the per-row weight expression built once.
+
+    The weight expression (fitted values, leverages) is evaluated in a subquery, so
+    the SQL text grows as O(k^2) instead of repeating it inside every one of the
+    k(k+1)/2 SUM terms.
+    """
+    from ..utils.formula_parser import quote_identifier
+
+    all_x_cols = ["1"] + [_quote_col(c) for c in x_cols] if add_intercept else [_quote_col(c) for c in x_cols]
+    k = len(all_x_cols)
+    inner = ", ".join(
+        [f"CAST(({c}) AS DOUBLE) AS __x{i}" for i, c in enumerate(all_x_cols)]
+        + [f"CAST(({row_weight_expr}) AS DOUBLE) AS __w"]
+    )
+    meat_parts = [
+        f"SUM(__x{i} * __x{j} * __w) AS meat_{i}_{j}"
+        for i in range(k) for j in range(i, k)
+    ]
+    return f"""
+    SELECT {', '.join(meat_parts)}
+    FROM (SELECT {inner} FROM {quote_identifier(table_name)} {where_clause}) _m
+    """
+
+
 def build_meat_query(
     table_name: str,
     x_cols: List[str],
@@ -327,57 +364,62 @@ def build_meat_query(
         raise ValueError("residual_expr cannot be empty")
     if not weight_col or not weight_col.strip():
         raise ValueError("weight_col cannot be empty")
-    
-    quoted_table = quote_identifier(table_name)
-    quoted_weight = quote_identifier(weight_col)
-    all_x_cols = ["1"] + [_quote_col(c) for c in x_cols] if add_intercept else [_quote_col(c) for c in x_cols]
-    k = len(all_x_cols)
-    meat_parts = []
-    
-    scale_suffix = f" * ({row_scale_expr})" if row_scale_expr else ""
-    for i in range(k):
-        for j in range(i, k):
-            col_i = f"CAST(({all_x_cols[i]}) AS DOUBLE)"
-            col_j = f"CAST(({all_x_cols[j]}) AS DOUBLE)"
-            meat_parts.append(
-                f"SUM({col_i} * {col_j} * "
-                f"POW(CAST(({residual_expr}) AS DOUBLE), 2) * ({quoted_weight}){scale_suffix}) AS meat_{i}_{j}"
-            )
-    
-    return f"""
-    SELECT {', '.join(meat_parts)}
-    FROM {quoted_table}
-    {where_clause}
+
+    scale = f" * ({row_scale_expr})" if row_scale_expr else ""
+    row_weight = (
+        f"POW(CAST(({residual_expr}) AS DOUBLE), 2) * ({quote_identifier(weight_col)}){scale}"
+    )
+    return _flat_meat_query(table_name, x_cols, row_weight, where_clause, add_intercept)
+
+
+def build_within_ss_expr(
+    sum_y_col: str,
+    weight_col: str = "count",
+    within_ss_col: Optional[str] = None,
+    sum_y_sq_col: Optional[str] = None,
+) -> Optional[str]:
+    """SQL for the within-stratum sum of squared deviations of y, or None if unavailable.
+
+    Prefers the stable ``within_ss_col`` (``COUNT*VAR_POP``). Falls back to
+    ``sum(y^2) - sum(y)^2/n``, which cancels badly when mean(y) >> sd(y); that
+    fallback exists only for tables compressed without the within-SS column.
     """
+    if within_ss_col:
+        return f"CAST({_quote_col(within_ss_col)} AS DOUBLE)"
+    if sum_y_sq_col:
+        q_y, q_w = _quote_col(sum_y_col), _quote_col(weight_col)
+        return (
+            f"CASE WHEN {q_w} = 1 THEN 0.0 ELSE GREATEST(CAST({_quote_col(sum_y_sq_col)} AS DOUBLE)"
+            f" - POW(CAST({q_y} AS DOUBLE), 2) / CAST({q_w} AS DOUBLE), 0.0) END"
+        )
+    return None
 
 
 def build_exact_stratum_ss_expr(
     theta: np.ndarray,
     x_cols: List[str],
     sum_y_col: str,
-    sum_y_sq_col: str,
+    sum_y_sq_col: Optional[str] = None,
     weight_col: str = "count",
     add_intercept: bool = False,
+    within_ss_col: Optional[str] = None,
 ) -> str:
-    """Build exact per-stratum residual sum-of-squares expression without cancellation."""
+    """Per-stratum residual SS: within-stratum SS + n * (ybar - x'theta)^2."""
     all_x_cols = ["1"] + [_quote_col(c) for c in x_cols] if add_intercept else [_quote_col(c) for c in x_cols]
     if len(theta) != len(all_x_cols):
         raise ValueError(
             f"theta length ({len(theta)}) must match number of columns ({len(all_x_cols)})"
         )
-    fitted_terms = " + ".join(
+    within = build_within_ss_expr(sum_y_col, weight_col, within_ss_col, sum_y_sq_col)
+    if within is None:
+        raise ValueError("within_ss_col or sum_y_sq_col is required")
+    fitted_expr = "(" + " + ".join(
         f"({theta[i]:.17e}) * ({col})" for i, col in enumerate(all_x_cols)
-    )
-    fitted_expr = f"({fitted_terms})"
-    q_y = _quote_col(sum_y_col)
-    q_y_sq = _quote_col(sum_y_sq_col)
-    q_w = _quote_col(weight_col)
+    ) + ")"
+    q_y, q_w = _quote_col(sum_y_col), _quote_col(weight_col)
     return (
-        f"CASE WHEN {q_w} = 1 "
-        f"THEN POW(CAST({q_y} AS DOUBLE) - {fitted_expr}, 2) "
-        f"ELSE GREATEST(CAST({q_y_sq} AS DOUBLE) - POW(CAST({q_y} AS DOUBLE), 2) / CAST({q_w} AS DOUBLE), 0.0) "
-        f"+ CAST({q_w} AS DOUBLE) * POW((CAST({q_y} AS DOUBLE) / CAST({q_w} AS DOUBLE)) - {fitted_expr}, 2) "
-        f"END"
+        f"({within} + CAST({q_w} AS DOUBLE) * "
+        f"POW((CAST({q_y} AS DOUBLE) / CAST({q_w} AS DOUBLE)) - {fitted_expr}, 2))"
     )
 
 
@@ -386,50 +428,29 @@ def build_exact_meat_query(
     x_cols: List[str],
     theta: np.ndarray,
     sum_y_col: str,
-    sum_y_sq_col: str,
+    sum_y_sq_col: Optional[str] = None,
     weight_col: str = "count",
     where_clause: str = "",
     add_intercept: bool = False,
     row_scale_expr: Optional[str] = None,
+    within_ss_col: Optional[str] = None,
 ) -> str:
-    """Build SQL query for exact meat matrix using stored per-stratum sum-of-squares."""
-    from ..utils.formula_parser import quote_identifier
-
+    """Build SQL query for exact meat matrix using per-stratum within-SS."""
     if not table_name or not table_name.strip():
         raise ValueError("table_name cannot be empty")
     if not x_cols and not add_intercept:
         raise ValueError("x_cols cannot be empty if add_intercept is False")
     if theta is None or len(theta) == 0:
         raise ValueError("theta cannot be empty")
-    if not sum_y_col or not sum_y_sq_col:
-        raise ValueError("sum_y_col and sum_y_sq_col cannot be empty")
-
-    quoted_table = quote_identifier(table_name)
-    all_x_cols = ["1"] + [_quote_col(c) for c in x_cols] if add_intercept else [_quote_col(c) for c in x_cols]
-    k = len(all_x_cols)
+    if not sum_y_col or not (sum_y_sq_col or within_ss_col):
+        raise ValueError("sum_y_col and sum_y_sq_col (or within_ss_col) cannot be empty")
 
     exact_ss = build_exact_stratum_ss_expr(
-        theta=theta,
-        x_cols=x_cols,
-        sum_y_col=sum_y_col,
-        sum_y_sq_col=sum_y_sq_col,
-        weight_col=weight_col,
-        add_intercept=add_intercept,
+        theta=theta, x_cols=x_cols, sum_y_col=sum_y_col, sum_y_sq_col=sum_y_sq_col,
+        weight_col=weight_col, add_intercept=add_intercept, within_ss_col=within_ss_col,
     )
-
-    scale_suffix = f" * ({row_scale_expr})" if row_scale_expr else ""
-    meat_parts = []
-    for i in range(k):
-        for j in range(i, k):
-            meat_parts.append(
-                f"SUM(CAST(({all_x_cols[i]}) AS DOUBLE) * CAST(({all_x_cols[j]}) AS DOUBLE) * ({exact_ss}){scale_suffix}) AS meat_{i}_{j}"
-            )
-
-    return f"""
-    SELECT {', '.join(meat_parts)}
-    FROM {quoted_table}
-    {where_clause}
-    """
+    scale = f" * ({row_scale_expr})" if row_scale_expr else ""
+    return _flat_meat_query(table_name, x_cols, f"{exact_ss}{scale}", where_clause, add_intercept)
 
 
 def build_cluster_scores_query(
@@ -499,27 +520,6 @@ def build_leverage_expr(
     return " + ".join(h_terms)
 
 
-def build_leverage_query(
-    table_name: str,
-    x_cols: List[str],
-    XtX_inv: np.ndarray,
-    where_clause: str = "",
-    add_intercept: bool = False
-) -> str:
-    """Build SQL query for leverage values: h_ii = x_i' (X'X)^{-1} x_i."""
-    from ..utils.formula_parser import quote_identifier
-
-    if not table_name or not table_name.strip():
-        raise ValueError("table_name cannot be empty")
-    h_expr = build_leverage_expr(x_cols, XtX_inv, add_intercept=add_intercept)
-    
-    return f"""
-    SELECT {h_expr} AS leverage
-    FROM {quote_identifier(table_name)}
-    {where_clause}
-    """
-
-
 # ============================================================================
 # Exports
 # ============================================================================
@@ -536,6 +536,7 @@ __all__ = [
     'build_cross_xtz_query',
     'build_meat_query',
     'build_exact_meat_query',
+    'build_exact_stratum_ss_expr',
+    'build_within_ss_expr',
     'build_cluster_scores_query',
-    'build_leverage_query',
 ]

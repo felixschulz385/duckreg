@@ -624,7 +624,8 @@ class DuckEstimator(ABC):
         )
 
     def _release_numpy_state(self):
-        for name in ("_numpy_X", "_numpy_y", "_numpy_weights", "_numpy_cluster_ids", "_numpy_sum_y_sq"):
+        for name in ("_numpy_X", "_numpy_y", "_numpy_weights", "_numpy_cluster_ids",
+                     "_numpy_sum_y_sq", "_numpy_within_ss"):
             setattr(self, name, None)
 
     def _prepare_duckdb_fallback(self):

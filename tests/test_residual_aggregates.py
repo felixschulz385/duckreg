@@ -361,77 +361,6 @@ class TestNumpyClusterScores:
 
 
 # ============================================================================
-# ── 6. compute_residual_aggregates_numpy — leverages
-# ============================================================================
-
-
-class TestNumpyLeverages:
-
-    def test_leverages_shape(self):
-        n, k = 20, 3
-        X = np.random.randn(n, k)
-        y = np.random.randn(n)
-        theta = np.zeros(k)
-        XtX_inv = np.linalg.inv(X.T @ X)
-        agg = compute_residual_aggregates_numpy(
-            theta=theta, X=X, y=y, weights=np.ones(n),
-            XtX_inv=XtX_inv, compute_leverages=True, compute_rss=False
-        )
-        assert agg["leverages"].shape == (n,)
-
-    def test_leverages_in_zero_one(self):
-        """Hat matrix diagonal elements are in [0, 1]."""
-        np.random.seed(2)
-        n, k = 30, 3
-        X = np.random.randn(n, k)
-        y = np.random.randn(n)
-        theta = np.zeros(k)
-        XtX_inv = np.linalg.inv(X.T @ X)
-        h = compute_residual_aggregates_numpy(
-            theta=theta, X=X, y=y, weights=np.ones(n),
-            XtX_inv=XtX_inv, compute_leverages=True, compute_rss=False
-        )["leverages"]
-        assert np.all(h >= -1e-10)
-        assert np.all(h <= 1.0 + 1e-10)
-
-    def test_leverages_sum_equals_k(self):
-        """Sum of leverages = trace(H) = k (number of columns)."""
-        np.random.seed(3)
-        n, k = 50, 4
-        X = np.random.randn(n, k)
-        y = np.random.randn(n)
-        theta = np.zeros(k)
-        XtX_inv = np.linalg.inv(X.T @ X)
-        h = compute_residual_aggregates_numpy(
-            theta=theta, X=X, y=y, weights=np.ones(n),
-            XtX_inv=XtX_inv, compute_leverages=True, compute_rss=False
-        )["leverages"]
-        assert h.sum() == pytest.approx(k, abs=1e-8)
-
-    def test_leverages_manual_formula(self):
-        """For X = I_n, h_ii = x_i' (X'X)^-1 x_i = 1 for all i."""
-        n = 5
-        X = np.eye(n)
-        XtX_inv = np.eye(n)
-        theta = np.zeros(n)
-        h = compute_residual_aggregates_numpy(
-            theta=theta, X=X, y=np.zeros(n), weights=np.ones(n),
-            XtX_inv=XtX_inv, compute_leverages=True, compute_rss=False
-        )["leverages"]
-        assert np.allclose(h, np.ones(n))
-
-    def test_missing_xtx_inv_raises(self):
-        X = np.ones((4, 2))
-        y = np.ones(4)
-        theta = np.zeros(2)
-        with pytest.raises(ValueError, match="XtX_inv required"):
-            compute_residual_aggregates_numpy(
-                theta=theta, X=X, y=y, weights=np.ones(4),
-                compute_leverages=True, compute_rss=False
-            )
-
-
-# ============================================================================
 # ── 7. compute_residual_aggregates_numpy — IV path
 # ============================================================================
 
@@ -514,19 +443,6 @@ class TestNumpyMultipleFlags:
         )
         assert "rss" in agg
         assert "meat" in agg
-
-    def test_scores_and_leverages_together(self):
-        X = X_CANONICAL
-        y = Y_CANONICAL
-        theta = THETA_CANONICAL
-        XtX_inv = np.linalg.inv(X.T @ X)
-        agg = compute_residual_aggregates_numpy(
-            theta=theta, X=X, y=y, weights=W_CANONICAL,
-            XtX_inv=XtX_inv,
-            compute_rss=False, compute_scores=True, compute_leverages=True
-        )
-        assert "scores" in agg
-        assert "leverages" in agg
 
     def test_empty_result_when_all_flags_false(self):
         X = np.ones((3, 1))
@@ -676,151 +592,6 @@ class TestSQLMeat:
 
 
 # ============================================================================
-# ── 11. compute_residual_aggregates_sql — cluster scores
-# ============================================================================
-
-
-class TestSQLClusterScores:
-
-    @pytest.fixture
-    def conn_with_clusters(self):
-        c = _make_conn()
-        n = N_CANONICAL
-        cluster_ids = (np.arange(n) % 6).tolist()
-        _seed_table(
-            c, "canon_cl",
-            x1_vals=X_CANONICAL_RAW[:, 0].tolist(),
-            x2_vals=X_CANONICAL_RAW[:, 1].tolist(),
-            y_vals=Y_CANONICAL.tolist(),
-            cluster_vals=cluster_ids,
-        )
-        yield c, cluster_ids
-        c.close()
-
-    def test_cluster_scores_shape(self, conn_with_clusters):
-        conn, cids = conn_with_clusters
-        G = len(set(cids))
-        k = 3  # intercept + x1 + x2
-        agg = compute_residual_aggregates_sql(
-            theta=THETA_CANONICAL, conn=conn, table_name="canon_cl",
-            x_cols=["x1", "x2"], y_col="sum_y", weight_col="count",
-            cluster_col="cluster_id",
-            compute_cluster_scores=True, compute_rss=False, add_intercept=True
-        )
-        assert agg["cluster_scores"].shape == (G, k)
-
-    def test_n_clusters_correct(self, conn_with_clusters):
-        conn, cids = conn_with_clusters
-        G = len(set(cids))
-        agg = compute_residual_aggregates_sql(
-            theta=THETA_CANONICAL, conn=conn, table_name="canon_cl",
-            x_cols=["x1", "x2"], y_col="sum_y", weight_col="count",
-            cluster_col="cluster_id",
-            compute_cluster_scores=True, compute_rss=False, add_intercept=True
-        )
-        assert agg["n_clusters"] == G
-
-    def test_cluster_scores_match_numpy(self, conn_with_clusters):
-        """SQL and numpy cluster scores must sum to the same total."""
-        conn, cids = conn_with_clusters
-        cids_arr = np.array(cids)
-
-        agg_sql = compute_residual_aggregates_sql(
-            theta=THETA_CANONICAL, conn=conn, table_name="canon_cl",
-            x_cols=["x1", "x2"], y_col="sum_y", weight_col="count",
-            cluster_col="cluster_id",
-            compute_cluster_scores=True, compute_rss=False, add_intercept=True
-        )
-        agg_np = compute_residual_aggregates_numpy(
-            theta=THETA_CANONICAL, X=X_CANONICAL, y=Y_CANONICAL,
-            weights=W_CANONICAL, cluster_ids=cids_arr,
-            compute_cluster_scores=True, compute_rss=False
-        )
-        # Sum over clusters must agree
-        assert np.allclose(
-            agg_sql["cluster_scores"].sum(axis=0),
-            agg_np["cluster_scores"].sum(axis=0),
-            atol=1e-9, rtol=1e-6,
-        )
-
-    def test_missing_cluster_col_raises(self):
-        conn = _make_conn()
-        tbl = _canonical_table(conn)
-        with pytest.raises(ValueError, match="cluster_col required"):
-            compute_residual_aggregates_sql(
-                theta=THETA_CANONICAL, conn=conn, table_name=tbl,
-                x_cols=["x1", "x2"], y_col="sum_y", weight_col="count",
-                compute_cluster_scores=True, compute_rss=False
-            )
-        conn.close()
-
-
-# ============================================================================
-# ── 12. compute_residual_aggregates_sql — leverages
-# ============================================================================
-
-
-class TestSQLLeverages:
-
-    @pytest.fixture
-    def conn(self):
-        c = _make_conn()
-        yield c
-        c.close()
-
-    def test_leverages_shape(self, conn):
-        tbl = _canonical_table(conn)
-        XtX_inv = np.linalg.inv(X_CANONICAL.T @ X_CANONICAL)
-        agg = compute_residual_aggregates_sql(
-            theta=THETA_CANONICAL, conn=conn, table_name=tbl,
-            x_cols=["x1", "x2"], y_col="sum_y", weight_col="count",
-            XtX_inv=XtX_inv,
-            compute_leverages=True, compute_rss=False, add_intercept=True
-        )
-        assert agg["leverages"].shape == (N_CANONICAL,)
-
-    def test_leverages_in_zero_one(self, conn):
-        tbl = _canonical_table(conn)
-        XtX_inv = np.linalg.inv(X_CANONICAL.T @ X_CANONICAL)
-        h = compute_residual_aggregates_sql(
-            theta=THETA_CANONICAL, conn=conn, table_name=tbl,
-            x_cols=["x1", "x2"], y_col="sum_y", weight_col="count",
-            XtX_inv=XtX_inv,
-            compute_leverages=True, compute_rss=False, add_intercept=True
-        )["leverages"]
-        assert np.all(h >= -1e-10)
-        assert np.all(h <= 1.0 + 1e-10)
-
-    def test_leverages_match_numpy(self, conn):
-        tbl = _canonical_table(conn)
-        XtX_inv = np.linalg.inv(X_CANONICAL.T @ X_CANONICAL)
-
-        h_sql = compute_residual_aggregates_sql(
-            theta=THETA_CANONICAL, conn=conn, table_name=tbl,
-            x_cols=["x1", "x2"], y_col="sum_y", weight_col="count",
-            XtX_inv=XtX_inv,
-            compute_leverages=True, compute_rss=False, add_intercept=True
-        )["leverages"]
-
-        h_np = compute_residual_aggregates_numpy(
-            theta=THETA_CANONICAL, X=X_CANONICAL, y=Y_CANONICAL,
-            weights=W_CANONICAL, XtX_inv=XtX_inv,
-            compute_leverages=True, compute_rss=False
-        )["leverages"]
-
-        assert np.allclose(h_sql, h_np, atol=1e-9, rtol=1e-6)
-
-    def test_missing_xtx_inv_raises(self, conn):
-        tbl = _canonical_table(conn)
-        with pytest.raises(ValueError, match="XtX_inv required"):
-            compute_residual_aggregates_sql(
-                theta=THETA_CANONICAL, conn=conn, table_name=tbl,
-                x_cols=["x1", "x2"], y_col="sum_y", weight_col="count",
-                compute_leverages=True, compute_rss=False
-            )
-
-
-# ============================================================================
 # ── 13. compute_residual_aggregates_sql — residual_x_cols
 # ============================================================================
 
@@ -904,7 +675,7 @@ class TestSQLIV:
         yield c
         c.close()
 
-    def test_iv_cluster_scores_use_z_cols(self, conn_with_z):
+    def test_iv_cluster_meat_uses_z_cols(self, conn_with_z):
         n = N_CANONICAL
         cluster_ids = (np.arange(n) % 5).tolist()
         conn_with_z.execute("ALTER TABLE iv_t ADD COLUMN IF NOT EXISTS cluster_id INT")
@@ -916,12 +687,12 @@ class TestSQLIV:
             theta=THETA_CANONICAL, conn=conn_with_z, table_name="iv_t",
             x_cols=["x1", "x2"], y_col="sum_y", weight_col="count",
             cluster_col="cluster_id",
-            compute_cluster_scores=True, compute_rss=False,
+            compute_cluster_meat=True, compute_rss=False,
             add_intercept=True, z_cols=["z1"], is_iv=True
         )
-        G = 5
         k_z = 2  # intercept + z1
-        assert agg["cluster_scores"].shape == (G, k_z)
+        assert agg["n_clusters"] == 5
+        assert agg["meat"].shape == (k_z, k_z)
 
     def test_iv_meat_uses_z_cols(self, conn_with_z):
         agg = compute_residual_aggregates_sql(

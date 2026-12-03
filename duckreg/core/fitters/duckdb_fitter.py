@@ -38,10 +38,47 @@ class DuckDBFitter(BaseFitter):
         super().__init__(alpha=alpha, se_type=se_type)
         self.conn = conn
         self._last_result: Optional[FitterResult] = None
+        self._ss_cols_cache: Dict[Tuple[str, str, str], Tuple[Optional[str], Optional[str]]] = {}
 
     # ------------------------------------------------------------------
     # fit
     # ------------------------------------------------------------------
+
+    def _resolve_ss_cols(
+        self, table_name: str, y_col: str, weight_col: str
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """Find the within-stratum SS columns of ``y_col`` in ``table_name``.
+
+        Returns ``(within_ss_col, sum_y_sq_col)``: the stable ``<y>_wss`` column when
+        present, else the legacy ``<y>_sq`` column. Raises when neither exists and
+        some stratum holds more than one observation, because the residual SS would
+        silently miss all within-stratum variance (SEs too small).
+        """
+        from ...utils.formula_parser import quote_identifier
+        key = (table_name, y_col, weight_col)
+        if key in self._ss_cols_cache:
+            return self._ss_cols_cache[key]
+        y_bare = y_col.strip('"').strip("'")
+        present = {
+            r[0] for r in self.conn.execute(
+                f"SELECT column_name FROM (DESCRIBE SELECT * FROM {quote_identifier(table_name)})"
+            ).fetchall()
+        }
+        wss, sq = f"{y_bare}_wss", f"{y_bare}_sq"
+        if wss in present:
+            return self._ss_cols_cache.setdefault(key, (wss, None))
+        if sq in present:
+            return self._ss_cols_cache.setdefault(key, (None, sq))
+        max_n = self.conn.execute(
+            f"SELECT MAX({quote_identifier(weight_col)}) FROM {quote_identifier(table_name)}"
+        ).fetchone()[0]
+        if max_n is not None and max_n > 1:
+            raise ValueError(
+                f"Table '{table_name}' has strata with count > 1 but no '{wss}' or '{sq}' "
+                f"column; the within-stratum variance of '{y_bare}' cannot be recovered. "
+                f"Compress with SUM(y*y) and COUNT(*)*VAR_POP(y) alongside SUM(y)."
+            )
+        return self._ss_cols_cache.setdefault(key, (None, None))
 
     def fit(
         self,
@@ -55,19 +92,37 @@ class DuckDBFitter(BaseFitter):
         residual_x_cols: Optional[List[str]] = None,
     ) -> FitterResult:
         """Fit WLS model using DuckDB sufficient statistics."""
-        sum_y_sq_col = f"{y_col}_sq"
         XtX, Xty, n_obs, sum_y, sum_y_sq, coef_names = compute_sufficient_stats_sql(
             conn=self.conn, table_name=table_name, x_cols=x_cols,
             y_col=y_col, weight_col=weight_col, add_intercept=add_intercept,
-            alpha=self.alpha, sum_y_sq_col=sum_y_sq_col,
+            alpha=self.alpha, sum_y_sq_col=f"{y_col}_sq",
         )
 
         theta = (coefficients.flatten() if coefficients is not None
                  else safe_solve(XtX, Xty, self.alpha))
 
-        rss = sum_y_sq - theta @ Xty
+        # rss and tss from per-stratum residuals, not sum(y^2) - theta'X'y, which
+        # cancels catastrophically when mean(y) >> sd(y).
+        within_col, sq_col = self._resolve_ss_cols(table_name, y_col, weight_col)
+        # One scan for both: per-stratum SS around the fit (rss) and around ybar (tss).
+        from ..sql_builders import build_exact_stratum_ss_expr, build_residual_expr
+        from ...utils.formula_parser import quote_identifier
         mean_y = sum_y / n_obs
-        tss = sum_y_sq - n_obs * (mean_y ** 2)
+        q_y, q_w = quote_identifier(y_col), quote_identifier(weight_col)
+        if within_col or sq_col:
+            ss_kw = dict(sum_y_col=y_col, sum_y_sq_col=sq_col, weight_col=weight_col,
+                         within_ss_col=within_col)
+            rss_expr = build_exact_stratum_ss_expr(
+                theta=theta, x_cols=x_cols, add_intercept=add_intercept, **ss_kw)
+            tss_expr = build_exact_stratum_ss_expr(
+                theta=np.array([mean_y]), x_cols=[], add_intercept=True, **ss_kw)
+        else:  # observation-level table: no within-stratum variance
+            all_x = ["1"] + list(x_cols) if add_intercept else list(x_cols)
+            rss_expr = f"POW({build_residual_expr(theta, all_x, y_col, weight_col)}, 2) * {q_w}"
+            tss_expr = f"POW({q_y} / {q_w} - ({mean_y:.17e}), 2) * {q_w}"
+        rss, tss = (float(v) for v in self.conn.execute(
+            f"SELECT SUM({rss_expr}), SUM({tss_expr}) FROM {quote_identifier(table_name)}"
+        ).fetchone())
         r_squared = max(0.0, 1.0 - rss / tss) if tss > 0 else 0.0
 
         result = FitterResult(
@@ -82,7 +137,6 @@ class DuckDBFitter(BaseFitter):
             Xty=Xty,
             n_clusters=None,
             vcov_meta={},
-            extra={"sum_y_sq": sum_y_sq},
         )
         self._last_result = result
         return result
@@ -158,19 +212,6 @@ class DuckDBFitter(BaseFitter):
             aggregates.update({'tXZ': tXZ, 'tZZinv': tZZinv, 'tZX': tZX})
 
         # Dispatch
-        def _resolve_sum_y_sq_col() -> Optional[str]:
-            from ...utils.formula_parser import quote_identifier
-            y_bare = y_col.strip('"').strip("'")
-            sq_col = f"{y_bare}_sq"
-            try:
-                col_exists = self.conn.execute(
-                    f"SELECT column_name FROM (DESCRIBE SELECT * FROM {quote_identifier(table_name)}) "
-                    f"WHERE column_name = '{sq_col}'"
-                ).fetchone()
-                return sq_col if col_exists else None
-            except Exception:
-                return None
-
         if vcov_spec.vcov_type == "CRV":
             agg = compute_residual_aggregates_sql(
                 theta=theta, conn=self.conn, table_name=table_name,
@@ -196,16 +237,11 @@ class DuckDBFitter(BaseFitter):
             })
 
         elif vcov_spec.vcov_type == 'iid':
-            saved_sum_y_sq = (
-                result.extra.get("sum_y_sq") if result is not None and result.extra else None
-            )
+            # fit() already computed the exact rss for these coefficients.
             can_reuse_rss = (
                 self.alpha == 0
                 and result is not None
                 and result.rss is not None
-                and result.rss > 0
-                and saved_sum_y_sq is not None
-                and result.rss > 1e-10 * abs(saved_sum_y_sq)
                 and residual_x_cols is None
                 and not is_iv
                 and (
@@ -213,15 +249,18 @@ class DuckDBFitter(BaseFitter):
                     or np.allclose(theta, result.coefficients.flatten())
                 )
             )
-            rss = (result.rss if can_reuse_rss
-                   else compute_residual_aggregates_sql(
-                       theta=theta, conn=self.conn, table_name=table_name,
-                       x_cols=x_cols, y_col=y_col, weight_col=weight_col,
-                       add_intercept=add_intercept,
-                       residual_x_cols=residual_x_cols, compute_rss=True,
-                       is_iv=is_iv,
-                       sum_y_sq_col=None if is_iv else _resolve_sum_y_sq_col(),
-                   )['rss'])
+            if can_reuse_rss:
+                rss = result.rss
+            else:
+                within_col, sq_col = (None, None) if is_iv else self._resolve_ss_cols(
+                    table_name, y_col, weight_col)
+                rss = compute_residual_aggregates_sql(
+                    theta=theta, conn=self.conn, table_name=table_name,
+                    x_cols=x_cols, y_col=y_col, weight_col=weight_col,
+                    add_intercept=add_intercept,
+                    residual_x_cols=residual_x_cols, compute_rss=True,
+                    is_iv=is_iv, within_ss_col=within_col, sum_y_sq_col=sq_col,
+                )['rss']
             context = VcovContext(
                 N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
                 k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
@@ -235,12 +274,8 @@ class DuckDBFitter(BaseFitter):
 
         else:
             compute_lev = vcov_spec.vcov_detail in ["HC2", "HC3"]
-            if compute_lev:
-                logger.warning(
-                    f"{vcov_spec.vcov_detail} with compressed data: leverages at "
-                    f"stratum level. Approximation when strata have multiple observations."
-                )
-            sum_y_sq_col_for_meat = _resolve_sum_y_sq_col()
+            within_col, sq_col = (None, None) if is_iv else self._resolve_ss_cols(
+                table_name, y_col, weight_col)
 
             agg = compute_residual_aggregates_sql(
                 theta=theta, conn=self.conn, table_name=table_name,
@@ -248,14 +283,13 @@ class DuckDBFitter(BaseFitter):
                 add_intercept=add_intercept, residual_x_cols=residual_x_cols,
                 XtX_inv=XtX_inv if compute_lev else None,
                 compute_rss=False,
-                compute_meat=True, compute_leverages=False,
+                compute_meat=True,
                 z_cols=z_cols, is_iv=is_iv,
-                sum_y_sq_col=sum_y_sq_col_for_meat,
+                sum_y_sq_col=sq_col, within_ss_col=within_col,
                 hc_type=vcov_spec.vcov_detail if compute_lev else None,
             )
             vcov, vcov_meta = compute_hetero_vcov(
                 bread=XtX_inv, meat=agg['meat'],
-                leverages=None,  # already incorporated into SQL meat for HC2/HC3
                 vcov_type_detail=vcov_spec.vcov_detail,
                 ssc_config=vcov_spec.ssc,
                 N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,

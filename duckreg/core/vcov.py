@@ -22,7 +22,7 @@ from __future__ import annotations
 import numpy as np
 import logging
 import warnings
-from typing import Dict, Any, Tuple, Optional, Literal, List
+from typing import Dict, Any, Tuple, Optional, List
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -33,7 +33,6 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 # Type aliases for clarity
-WeightType = Literal["aweights", "fweights"]
 
 
 @dataclass
@@ -331,51 +330,6 @@ def parse_vcov_specification(
 
 
 # ============================================================================
-# Bread Matrix Computation (pyfixest-style)
-# ============================================================================
-
-def compute_bread(
-    hessian: np.ndarray,
-    is_iv: bool = False,
-    tXZ: Optional[np.ndarray] = None,
-    tZZinv: Optional[np.ndarray] = None,
-    tZX: Optional[np.ndarray] = None
-) -> np.ndarray:
-    """
-    Compute the bread matrix (X'X)^{-1} for sandwich variance estimators.
-    
-    For OLS: bread = (X'X)^{-1} = inv(hessian)
-    For IV:  bread = (X'Z (Z'Z)^{-1} Z'X)^{-1}
-    
-    Parameters
-    ----------
-    hessian : np.ndarray
-        The hessian matrix (X'X for OLS), shape (k, k)
-    is_iv : bool
-        Whether this is an IV regression
-    tXZ : np.ndarray, optional
-        X'Z matrix for IV, shape (k, m)
-    tZZinv : np.ndarray, optional
-        (Z'Z)^{-1} matrix for IV, shape (m, m)
-    tZX : np.ndarray, optional
-        Z'X matrix for IV, shape (m, k)
-        
-    Returns
-    -------
-    np.ndarray
-        Bread matrix (k, k)
-    """
-    if is_iv:
-        if tXZ is None or tZZinv is None or tZX is None:
-            raise ValueError("tXZ, tZZinv, and tZX required for IV bread computation")
-        # For IV: bread = (X'Z (Z'Z)^{-1} Z'X)^{-1}
-        return np.linalg.pinv(tXZ @ tZZinv @ tZX)
-    else:
-        # For OLS: bread = (X'X)^{-1}
-        return np.linalg.pinv(hessian)
-
-
-# ============================================================================
 # Small Sample Correction (SSC)
 # ============================================================================
 
@@ -444,14 +398,11 @@ def compute_ssc(
     # Apply cluster adjustments for CRV/HAC
     G_adj_value = 1.0
     if vcov_type in ("CRV", "cluster", "CRV1", "HAC") and ssc_config.Gadj:
-        if ssc_config.Gdf == "conventional":
-            G_adj_value = G / (G - 1) if G > 1 else 1.0
-        elif ssc_config.Gdf == "min":
-            G_min = np.min(G) if hasattr(G, '__iter__') else G
-            G_adj_value = G_min / (G_min - 1) if G_min > 1 else 1.0
-        else:
+        if ssc_config.Gdf not in ("conventional", "min"):
             raise ValueError(f"Gdf must be 'conventional' or 'min', got: {ssc_config.Gdf}")
-    
+        # One-way clustering only (multi-way is rejected), so 'min' == 'conventional'.
+        G_adj_value = G / (G - 1) if G > 1 else 1.0
+
     # Compute total SSC
     ssc = adj_value * G_adj_value * vcov_sign
     
@@ -462,36 +413,6 @@ def compute_ssc(
         dft = G - 1
     
     return ssc, dfk, dft
-
-
-# ============================================================================
-# Sandwich Computation
-# ============================================================================
-
-def sandwich_from_meat(
-    bread: np.ndarray,
-    meat: np.ndarray,
-    ssc: float
-) -> np.ndarray:
-    """
-    Compute sandwich variance: ssc * bread @ meat @ bread.
-    
-    Parameters
-    ----------
-    bread : np.ndarray
-        (X'X)^{-1} or equivalent bread matrix (k x k)
-    meat : np.ndarray
-        Meat matrix, e.g., sum of outer products of scores (k x k)
-    ssc : float
-        Small sample correction factor
-        
-    Returns
-    -------
-    np.ndarray
-        Variance-covariance matrix (k x k), symmetrized
-    """
-    vcov = ssc * (bread @ meat @ bread)
-    return 0.5 * (vcov + vcov.T)  # Ensure symmetry
 
 
 # ============================================================================
@@ -570,17 +491,11 @@ def compute_iid_vcov(
 
 def compute_hetero_vcov(
     bread: np.ndarray,
-    scores: Optional[np.ndarray] = None,
-    meat: Optional[np.ndarray] = None,
-    X: Optional[np.ndarray] = None,
-    hessian: Optional[np.ndarray] = None,
-    weights: Optional[np.ndarray] = None,
-    weights_type: Optional[WeightType] = None,
-    leverages: Optional[np.ndarray] = None,
+    meat: np.ndarray,
+    N: int,
+    k: Optional[int] = None,
     vcov_type_detail: str = "HC1",
     ssc_config: SSCConfig = None,
-    N: Optional[int] = None,
-    k: Optional[int] = None,
     k_fe: int = 0,
     n_fe: int = 0,
     k_fe_nested: int = 0,
@@ -588,147 +503,52 @@ def compute_hetero_vcov(
     is_iv: bool = False,
     tXZ: Optional[np.ndarray] = None,
     tZZinv: Optional[np.ndarray] = None,
-    tZX: Optional[np.ndarray] = None
+    tZX: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
-    Compute heteroskedasticity-robust variance from scores or pre-computed meat.
-    
-    Matches pyfixest's vcov() method for vcov_type == "hetero".
-    
-    Supports HC1, HC2, HC3. For HC2/HC3, provide either:
-    - X and hessian for automatic leverage computation
-    - Or leverages directly
-    
-    For IV: applies IV correction to meat before sandwich computation.
-    
+    Heteroskedasticity-robust sandwich from a pre-computed meat matrix.
+
+    Matches pyfixest's vcov() method for vcov_type == "hetero". The HC2/HC3
+    leverage adjustment is already inside ``meat`` (the fitters build it
+    per stratum, which is exact because x is constant within a stratum).
+
     Parameters
     ----------
-    bread : np.ndarray
-        (X'X)^{-1}, shape (k, k)
-    scores : np.ndarray, optional
-        Score matrix X * u_hat, shape (n, k)
-    meat : np.ndarray, optional
-        Pre-computed meat matrix (k, k)
-    X : np.ndarray, optional
-        Design matrix (n, k), required for HC2/HC3 if leverages not provided
-    hessian : np.ndarray, optional
-        X'X matrix (k, k), required for HC2/HC3 if leverages not provided
-    weights : np.ndarray, optional
-        Weights array (n,)
-    weights_type : str, optional
-        "aweights" or "fweights"
-    leverages : np.ndarray, optional
-        Leverage values h_ii (n,) for HC2/HC3 adjustment
-    vcov_type_detail : str
-        "hetero", "HC1", "HC2", or "HC3"
-    ssc_config : SSCConfig
-        SSC configuration (required; use SSCConfig.default() for defaults)
-    N : int, optional
-        Number of observations
-    k : int, optional
-        Number of parameters
-    k_fe, n_fe : int
-        Fixed effects parameters
-    is_iv : bool
-        Whether this is IV regression
-    tXZ, tZZinv, tZX : np.ndarray, optional
-        IV matrices for sandwich computation
-        
+    bread : (k, k) ``(X'X)^{-1}`` (or the IV bread)
+    meat : (k, k) ``sum_i s_i s_i'``
+    N : number of observations
+    ssc_config : SSC configuration (None means defaults)
+    is_iv, tXZ, tZZinv, tZX : IV matrices; applies the IV correction to ``meat``
+
     Returns
     -------
-    Tuple[np.ndarray, Dict[str, Any]]
-        (vcov matrix, metadata dict)
+    (vcov matrix, metadata dict)
     """
     if k is None:
         k = bread.shape[0]
-
     if ssc_config is None:
         ssc_config = SSCConfig.default()
 
-    # Compute meat if not provided
-    if meat is None:
-        if scores is None:
-            raise ValueError("Either scores or meat must be provided")
-        
-        if N is None:
-            N = scores.shape[0]
-        
-        # Determine transformed scores based on vcov type
-        if vcov_type_detail in ["hetero", "HC1"]:
-            transformed_scores = scores.copy()
-        elif vcov_type_detail in ["HC2", "HC3"]:
-            # Compute leverage if not provided
-            if leverages is None:
-                if X is not None and hessian is not None:
-                    # leverage = x_i' (X'X)^{-1} x_i = sum_j sum_l x_ij * inv_jl * x_il
-                    leverages = np.sum((X @ np.linalg.inv(hessian)) * X, axis=1)
-                else:
-                    logger.warning(
-                        f"{vcov_type_detail} requires leverages (h_ii values) for proper adjustment. "
-                        f"Falling back to HC1. To fix: provide X and hessian, or leverages directly."
-                    )
-                    vcov_type_detail = "HC1"
-            
-            if leverages is not None:
-                # For fweights, divide leverage by weights (pyfixest convention)
-                if weights_type == "fweights" and weights is not None:
-                    leverages = leverages / weights.flatten()
-                
-                if vcov_type_detail == "HC2":
-                    # Scale by 1 / sqrt(1 - h_ii)
-                    adjustment = 1.0 / np.sqrt(np.maximum(1.0 - leverages, 1e-10))
-                else:  # HC3
-                    # Scale by 1 / (1 - h_ii)
-                    adjustment = 1.0 / np.maximum(1.0 - leverages, 1e-10)
-                
-                transformed_scores = scores * adjustment.reshape(-1, 1)
-            else:
-                transformed_scores = scores.copy()
-        else:
-            transformed_scores = scores.copy()
-        
-        # For fweights, need to divide by sqrt(weights)
-        if weights_type == "fweights" and weights is not None:
-            transformed_scores = transformed_scores / np.sqrt(weights.reshape(-1, 1))
-        
-        meat = transformed_scores.T @ transformed_scores
-    else:
-        if N is None:
-            raise ValueError("N must be provided when using pre-computed meat")
-    
-    # Compute SSC - for hetero, G = N (fixest convention)
     context = VcovContext(
-        N=N,
-        k=k,
-        k_fe=k_fe,
-        n_fe=n_fe,
-        k_fe_nested=k_fe_nested,
-        n_fe_fully_nested=n_fe_fully_nested,
+        N=N, k=k, k_fe=k_fe, n_fe=n_fe,
+        k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
     )
-    ssc, dfk, dft = compute_ssc(
-        ssc_config=ssc_config,
-        context=context,
-        G=N,
-        vcov_type="hetero",
-        vcov_sign=1
-    )
-    
-    # Apply IV correction if needed
+    # for hetero, G = N (fixest convention)
+    ssc, dfk, dft = compute_ssc(ssc_config, context, G=N, vcov_type="hetero", vcov_sign=1)
+
     if is_iv and tXZ is not None and tZZinv is not None and tZX is not None:
         meat = tXZ @ tZZinv @ meat @ tZZinv @ tZX
-    
+
     vcov = ssc * (bread @ meat @ bread)
-    # Symmetrize
     vcov = 0.5 * (vcov + vcov.T)
-    
+
     vcov_meta = {
         'ssc': ssc,
         'dfk': dfk,
         'dft': dft,
         'vcov_type': 'hetero',
-        'vcov_type_detail': vcov_type_detail
+        'vcov_type_detail': vcov_type_detail,
     }
-    
     return vcov, vcov_meta
 
 
@@ -869,12 +689,10 @@ __all__ = [
     
     # Core computation functions
     'compute_ssc',
-    'compute_bread',
     'compute_iid_vcov',
     'compute_hetero_vcov',
     'compute_cluster_vcov',
     
     # Helper functions
-    'sandwich_from_meat',
     'compute_cluster_scores',
 ]

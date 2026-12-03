@@ -2,7 +2,7 @@
 Base classes and shared helpers for OLS fitters.
 
 Contains:
-- DEFAULT_ALPHA, CONDITION_NUMBER_THRESHOLD
+- DEFAULT_ALPHA
 - _resolve_vcov_spec        — centralised VcovSpec builder
 - FitterResult              — estimation result container
 - _validate_and_prepare_data / _compute_weighted_matrices
@@ -203,6 +203,7 @@ def compute_vcov_dispatch(
     vcov_type: Optional[str] = None,
     ssc_config: Optional[Dict[str, Any]] = None,
     sum_y_sq: Optional[np.ndarray] = None,
+    within_ss: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
     """Unified variance-covariance computation dispatcher.
 
@@ -278,7 +279,7 @@ def compute_vcov_dispatch(
     elif vcov_spec.vcov_type == 'iid':
         agg = compute_residual_aggregates_numpy(
             theta=theta, X=X, y=y, weights=weights, residuals=residuals,
-            compute_rss=True, Z=Z, is_iv=is_iv, sum_y_sq=sum_y_sq,
+            compute_rss=True, Z=Z, is_iv=is_iv, sum_y_sq=sum_y_sq, within_ss=within_ss,
         )
         context = VcovContext(
             N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
@@ -293,44 +294,14 @@ def compute_vcov_dispatch(
 
     else:
         # Heteroskedastic (HC1 / HC2 / HC3)
-        compute_lev = vcov_spec.vcov_detail in ["HC2", "HC3"]
-        is_compressed = not np.all(weights == 1)
-        if compute_lev and is_compressed:
-            logger.warning(
-                f"{vcov_spec.vcov_detail} with compressed data: leverages at "
-                f"stratum level. Approximation when strata have multiple observations."
-            )
         agg = compute_residual_aggregates_numpy(
             theta=theta, X=X, y=y, weights=weights, residuals=residuals,
-            XtX_inv=XtX_inv if compute_lev else None,
-            compute_rss=False,
-            compute_meat=True, compute_leverages=compute_lev,
-            Z=Z, is_iv=is_iv, sum_y_sq=sum_y_sq,
+            XtX_inv=XtX_inv, compute_rss=False, compute_meat=True,
+            Z=Z, is_iv=is_iv, sum_y_sq=sum_y_sq, within_ss=within_ss,
+            hc_type=vcov_spec.vcov_detail,
         )
-        # For HC2/HC3: recompute meat with per-observation leverage adjustment.
-        # compute_residual_aggregates_numpy returns the raw (HC1-style) meat;
-        # compute_hetero_vcov ignores leverages when meat is pre-computed.
-        # Apply the correction here before the call.
-        if compute_lev and 'leverages' in agg:
-            h = agg['leverages']
-            if vcov_spec.vcov_detail == "HC2":
-                adj_scale = 1.0 / np.sqrt(np.maximum(1.0 - h, 1e-10))
-            else:  # HC3
-                adj_scale = 1.0 / np.maximum(1.0 - h, 1e-10)
-            y_flat = y.flatten()
-            _resid = residuals.flatten() if residuals is not None else (y_flat - X @ theta)
-            if sum_y_sq is not None and not is_iv:
-                sq = np.asarray(sum_y_sq, dtype=np.float64).reshape(-1)
-                stratum_ss = np.maximum(0.0, sq - weights * (y_flat ** 2)) + (_resid ** 2) * weights
-                row_scale = np.sqrt(stratum_ss) * adj_scale
-            else:
-                row_scale = _resid * np.sqrt(weights) * adj_scale
-            score_x = Z if (is_iv and Z is not None) else X
-            adj_scores = score_x * row_scale.reshape(-1, 1)
-            agg['meat'] = adj_scores.T @ adj_scores
         vcov, vcov_meta = compute_hetero_vcov(
             bread=XtX_inv, meat=agg['meat'],
-            leverages=None,  # already incorporated into meat above
             vcov_type_detail=vcov_spec.vcov_detail,
             ssc_config=vcov_spec.ssc,
             N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
@@ -338,8 +309,6 @@ def compute_vcov_dispatch(
             is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
         )
         aggregates['meat'] = agg['meat']
-        if 'leverages' in agg:
-            aggregates['leverages'] = agg['leverages']
 
     return vcov, vcov_meta, aggregates
 

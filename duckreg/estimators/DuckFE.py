@@ -364,6 +364,7 @@ class DuckFE(DuckLinearModel):
                 q_sum_sq = quote_identifier(f"sum_{v.sql_name}_sq")
                 outcome_select.append(f"{q_v} AS {q_sum}")
                 outcome_select.append(f"{q_v} * {q_v} AS {q_sum_sq}")
+                outcome_select.append(f"CAST(0 AS DOUBLE) AS {quote_identifier(f'sum_{v.sql_name}_wss')}")
             select_cols = [quote_identifier(c) for c in rhs_cols]
             if cluster_out_col:
                 select_cols.append(quote_identifier(cluster_out_col))
@@ -395,6 +396,10 @@ class DuckFE(DuckLinearModel):
                 q_sum_sq = quote_identifier(f"sum_{v.sql_name}_sq")
                 outcome_aggs.append(f"SUM({q_v}) AS {q_sum}")
                 outcome_aggs.append(f"SUM({q_v} * {q_v}) AS {q_sum_sq}")
+                outcome_aggs.append(
+                    f"COUNT(*) * VAR_POP(CAST({q_v} AS DOUBLE)) AS "
+                    f"{quote_identifier(f'sum_{v.sql_name}_wss')}"
+                )
 
             group_select = ", ".join(select_parts) if select_parts else "1"
             group_by_clause = f"GROUP BY {', '.join(group_parts)}" if group_parts else ""

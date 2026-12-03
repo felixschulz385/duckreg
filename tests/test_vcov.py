@@ -11,7 +11,6 @@ Structure
 4.  TestVcovParsing     — parse_vcov_specification + parse_cluster_vars, all types + error paths
 5.  TestComputeSSC      — compute_ssc for every (k_fixef × vcov_type × G_df) combination vs pyfixest
 6.  TestComputeBread    — OLS bread, IV bread, missing-IV-matrices error
-7.  TestSandwichMeat    — sandwich_from_meat symmetry and scaling
 8.  TestIIDVcov         — vcov_iid (legacy) + compute_iid_vcov (no FE, with FE, weighted)
 9.  TestHeteroVcov      — vcov_hetero (legacy) + compute_hetero_vcov (HC1/HC2/HC3/hetero, FE, weighted)
 10. TestClusterVcov     — compute_cluster_scores + vcov_crv1 (legacy) + compute_cluster_vcov (G_df variants, FE)
@@ -31,9 +30,7 @@ from duckreg.core.vcov import (
     VcovContext,
     VcovSpec,
     parse_vcov_specification,
-    compute_bread,
     compute_ssc,
-    sandwich_from_meat,
     compute_iid_vcov,
     compute_hetero_vcov,
     compute_cluster_vcov,
@@ -480,67 +477,6 @@ class TestComputeSSC:
 
 
 # ============================================================================
-# 6. TestComputeBread
-# ============================================================================
-
-class TestComputeBread:
-
-    def test_ols_bread_is_xtx_inverse(self, simple):
-        X = simple['X']
-        XtX = X.T @ X
-        bread = compute_bread(XtX, is_iv=False)
-        np.testing.assert_allclose(bread @ XtX, np.eye(4), atol=1e-10)
-
-    def test_ols_bread_symmetric(self, simple):
-        XtX = simple['X'].T @ simple['X']
-        bread = compute_bread(XtX, is_iv=False)
-        np.testing.assert_allclose(bread, bread.T, atol=1e-12)
-
-    def test_iv_bread(self, simple, rng):
-        X, n, k = simple['X'], simple['n'], simple['k']
-        Z = np.column_stack([X, rng.standard_normal(n)])   # over-identified
-        sqw = np.ones((n, 1))
-        Xw, Zw = X * sqw, Z * sqw
-        tXZ = Xw.T @ Zw
-        tZZ = Zw.T @ Zw + 1e-8 * np.eye(Z.shape[1])
-        tZZinv = safe_inv(tZZ, use_pinv=True)
-        tZX = tXZ.T
-        # dummy hessian (not used for IV)
-        bread = compute_bread(np.eye(k), is_iv=True, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX)
-        assert bread.shape == (k, k)
-        np.testing.assert_allclose(bread, bread.T, atol=1e-10)
-
-    def test_iv_bread_missing_matrices_raises(self, simple):
-        XtX = simple['X'].T @ simple['X']
-        with pytest.raises(ValueError):
-            compute_bread(XtX, is_iv=True)
-
-
-# ============================================================================
-# 7. TestSandwichMeat
-# ============================================================================
-
-class TestSandwichMeat:
-
-    def test_sandwich_scaling(self, simple):
-        X = simple['X']
-        XtX = X.T @ X
-        bread = safe_inv(XtX, use_pinv=True)
-        meat = np.eye(4)
-        vcov = sandwich_from_meat(bread, meat, ssc=2.0)
-        expected = 2.0 * bread @ meat @ bread
-        expected = 0.5 * (expected + expected.T)
-        np.testing.assert_allclose(vcov, expected, atol=1e-12)
-
-    def test_sandwich_symmetry(self, simple):
-        X = simple['X']
-        bread = safe_inv(X.T @ X, use_pinv=True)
-        meat = (X.T @ X) * 1.5    # arbitrary PD matrix
-        vcov = sandwich_from_meat(bread, meat, ssc=1.0)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-
-
-# ============================================================================
 # 8. TestIIDVcov
 # ============================================================================
 
@@ -620,41 +556,12 @@ class TestHeteroVcov:
         ctx = VcovContext(N=n, k=k)
         ssc, dfk, dft = compute_ssc(cfg, ctx, G=n, vcov_type='hetero')
         vcov, meta = compute_hetero_vcov(
-            bread=XtXinv, scores=sc, vcov_type_detail=hc_type,
+            bread=XtXinv, meat=sc.T @ sc, vcov_type_detail=hc_type,
             ssc_config=cfg, N=n, k=k)
         assert vcov.shape == (k, k)
         np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
         assert meta['vcov_type'] == 'hetero'
         assert meta['vcov_type_detail'] == hc_type
-
-    @pytest.mark.parametrize("hc_type", ["HC2", "HC3"])
-    def test_compute_hetero_hc2_hc3(self, heteroskedastic, hc_type):
-        X, y, w, theta, XtXinv, resid, sc = self._setup(heteroskedastic)
-        n, k = heteroskedastic['n'], heteroskedastic['k']
-        leverages = np.sum(X @ XtXinv * X, axis=1)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full'})
-        vcov, meta = compute_hetero_vcov(
-            bread=XtXinv, scores=sc, leverages=leverages,
-            vcov_type_detail=hc_type, ssc_config=cfg, N=n, k=k)
-        assert vcov.shape == (k, k)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-        assert meta['vcov_type_detail'] == hc_type
-
-    def test_hc2_hc3_larger_than_hc1(self, heteroskedastic):
-        """HC2/HC3 SE should be >= HC1 SE (leverage correction inflates)."""
-        X, y, w, theta, XtXinv, resid, sc = self._setup(heteroskedastic)
-        n, k = heteroskedastic['n'], heteroskedastic['k']
-        leverages = np.sum(X @ XtXinv * X, axis=1)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full'})
-        vcov_hc1, _ = compute_hetero_vcov(
-            bread=XtXinv, scores=sc, vcov_type_detail='HC1',
-            ssc_config=cfg, N=n, k=k)
-        vcov_hc3, _ = compute_hetero_vcov(
-            bread=XtXinv, scores=sc, leverages=leverages,
-            vcov_type_detail='HC3', ssc_config=cfg, N=n, k=k)
-        se_hc1 = np.sqrt(np.diag(vcov_hc1))
-        se_hc3 = np.sqrt(np.diag(vcov_hc3))
-        assert np.all(se_hc3 >= se_hc1 - 1e-10)
 
     def test_compute_hetero_with_fe(self, with_fe):
         X, y, n, k = with_fe['X'], with_fe['y'], with_fe['n'], with_fe['k']
@@ -663,7 +570,7 @@ class TestHeteroVcov:
         sc = scores(X, resid)
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'nonnested'})
         vcov, meta = compute_hetero_vcov(
-            bread=XtXinv, scores=sc, vcov_type_detail='HC1',
+            bread=XtXinv, meat=sc.T @ sc, vcov_type_detail='HC1',
             ssc_config=cfg, N=n, k=k, k_fe=kfe, n_fe=nfe)
         assert vcov.shape == (k, k)
 
@@ -677,38 +584,17 @@ class TestHeteroVcov:
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'nonnested'})
 
         _, meta_no_nest = compute_hetero_vcov(
-            bread=XtXinv, scores=sc, vcov_type_detail='HC1',
+            bread=XtXinv, meat=sc.T @ sc, vcov_type_detail='HC1',
             ssc_config=cfg, N=n, k=k, k_fe=kfe, n_fe=nfe,
             k_fe_nested=0)
         _, meta_nested = compute_hetero_vcov(
-            bread=XtXinv, scores=sc, vcov_type_detail='HC1',
+            bread=XtXinv, meat=sc.T @ sc, vcov_type_detail='HC1',
             ssc_config=cfg, N=n, k=k, k_fe=kfe, n_fe=nfe,
             k_fe_nested=kfenested)
 
         # k_fe_nested reduces dfk → larger (N-dfk) → smaller N/(N-dfk) → smaller SSC
         assert meta_nested['dfk'] == meta_no_nest['dfk'] - kfenested
         assert meta_nested['ssc'] < meta_no_nest['ssc']
-
-    def test_compute_hetero_from_precomputed_meat(self, heteroskedastic):
-        X, y, w, theta, XtXinv, resid, sc = self._setup(heteroskedastic)
-        n, k = heteroskedastic['n'], heteroskedastic['k']
-        meat = sc.T @ sc
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full'})
-        vcov_from_meat, _ = compute_hetero_vcov(
-            bread=XtXinv, meat=meat, vcov_type_detail='HC1',
-            ssc_config=cfg, N=n, k=k)
-        vcov_from_scores, _ = compute_hetero_vcov(
-            bread=XtXinv, scores=sc, vcov_type_detail='HC1',
-            ssc_config=cfg, N=n, k=k)
-        np.testing.assert_allclose(vcov_from_meat, vcov_from_scores, rtol=1e-8)
-
-    def test_missing_scores_and_meat_raises(self, simple):
-        X = simple['X']
-        XtXinv = safe_inv(X.T @ X, use_pinv=True)
-        cfg = SSCConfig()
-        with pytest.raises(ValueError):
-            compute_hetero_vcov(bread=XtXinv, vcov_type_detail='HC1',
-                                ssc_config=cfg, N=500, k=4)
 
 
 # ============================================================================

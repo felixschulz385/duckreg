@@ -275,9 +275,10 @@ class DuckLinearModel(DuckEstimator):
         y, X, n = self.collect_data(data=self.df_compressed)
         cluster_ids = self._get_cluster_ids_from_df()
         sum_y_sq = self._get_sum_y_sq_from_df()
+        within_ss = self._get_within_ss_from_df()
         self._numpy_y, self._numpy_X = y, X
         self._numpy_weights, self._numpy_cluster_ids = n, cluster_ids
-        self._numpy_sum_y_sq = sum_y_sq
+        self._numpy_sum_y_sq, self._numpy_within_ss = sum_y_sq, within_ss
         
         numpy_fitter = NumpyFitter(alpha=0.0, se_type="stata")
         self._fitter_result = numpy_fitter.fit(
@@ -285,6 +286,7 @@ class DuckLinearModel(DuckEstimator):
             coef_names=getattr(self, 'coef_names_', None),
             cluster_ids=cluster_ids,
             sum_y_sq=sum_y_sq,
+            within_ss=within_ss,
         )
         
         self._update_coef_names()
@@ -333,15 +335,22 @@ class DuckLinearModel(DuckEstimator):
             return self.df_compressed[cluster_col].values
         return None
 
-    def _get_sum_y_sq_from_df(self) -> Optional[np.ndarray]:
-        """Get exact per-stratum sum(y^2) values from compressed dataframe when available."""
+    def _get_stratum_col_from_df(self, suffix: str) -> Optional[np.ndarray]:
+        """Per-stratum outcome column ``sum_<y><suffix>`` from the compressed frame, if present."""
         if self.df_compressed is None or not self.formula.outcomes:
             return None
-        sq_cols = [f"sum_{v.sql_name}_sq" for v in self.formula.outcomes]
-        if not all(col in self.df_compressed.columns for col in sq_cols):
+        cols = [f"sum_{v.sql_name}{suffix}" for v in self.formula.outcomes]
+        if not all(col in self.df_compressed.columns for col in cols):
             return None
-        values = self.df_compressed[sq_cols].to_numpy(dtype=np.float64)
-        return values[:, 0] if values.shape[1] == 1 else values
+        return self.df_compressed[cols[0]].to_numpy(dtype=np.float64)
+
+    def _get_sum_y_sq_from_df(self) -> Optional[np.ndarray]:
+        """Per-stratum sum(y^2) (legacy within-SS source) from the compressed frame."""
+        return self._get_stratum_col_from_df("_sq")
+
+    def _get_within_ss_from_df(self) -> Optional[np.ndarray]:
+        """Stable per-stratum within-SS from the compressed frame."""
+        return self._get_stratum_col_from_df("_wss")
 
     def _update_coef_names(self):
         """Update coefficient names from formula when not already populated."""
@@ -393,10 +402,12 @@ class DuckLinearModel(DuckEstimator):
             y, X, n = self.collect_data(data=self.df_compressed)
             cluster_ids = self._get_cluster_ids_from_df()
             sum_y_sq = self._get_sum_y_sq_from_df()
+            within_ss = self._get_within_ss_from_df()
         else:
             y, X, n = self._numpy_y, self._numpy_X, self._numpy_weights
             cluster_ids = self._numpy_cluster_ids
             sum_y_sq = getattr(self, "_numpy_sum_y_sq", None)
+            within_ss = getattr(self, "_numpy_within_ss", None)
         k_fe, n_fe, k_fe_nested, n_fe_fully_nested = self._get_vcov_fe_params()
         
         # Resolve vcov_spec: use stored spec or default to HC1
@@ -419,6 +430,7 @@ class DuckLinearModel(DuckEstimator):
             n_fe_fully_nested=n_fe_fully_nested,
             existing_result=self._fitter_result,
             sum_y_sq=sum_y_sq,
+            within_ss=within_ss,
         )
 
         self.vcov = vcov

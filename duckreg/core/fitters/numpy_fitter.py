@@ -10,6 +10,7 @@ from ..linalg import safe_solve, safe_inv
 from ..vcov import VcovSpec
 from .. import compute_sufficient_stats_numpy, compute_residual_aggregates_numpy
 from ..suffstats import SuffStats
+from ..residual_aggregates import stratum_within_ss
 from .base import (
     DEFAULT_ALPHA,
     BaseFitter,
@@ -46,6 +47,7 @@ class NumpyFitter(BaseFitter):
         k_fe: int = 0,
         n_fe: int = 0,
         sum_y_sq: Optional[np.ndarray] = None,
+        within_ss: Optional[np.ndarray] = None,
     ) -> FitterResult:
         """Fit WLS model using numpy."""
         X, y, weights, n_rows, n_obs = _validate_and_prepare_data(X, y, weights)
@@ -60,19 +62,24 @@ class NumpyFitter(BaseFitter):
 
         theta = (np.asarray(coefficients) if coefficients is not None
                  else safe_solve(XtX, Xty, self.alpha))
-        if np.asarray(theta).ndim == 2 and np.asarray(theta).shape[1] == 1:
-            theta = np.asarray(theta).flatten()
+        theta = np.asarray(theta, dtype=np.float64)
+        if theta.ndim == 2 and theta.shape[1] == 1:
+            theta = theta.reshape(-1)
 
-        if np.asarray(theta).ndim == 1:
-            rss = sum_y_sq_total - theta @ np.asarray(Xty).flatten()
-        else:
-            rss = np.asarray(sum_y_sq_total) - np.sum(theta * np.asarray(Xty), axis=0)
-        mean_y = sum_y / n_obs
-        tss = np.asarray(sum_y_sq_total - n_obs * (mean_y ** 2), dtype=float)
-        rss_arr = np.asarray(rss, dtype=float)
-        ratio = np.divide(rss_arr, tss, out=np.ones_like(tss), where=tss > 0)
-        r_squared_values = np.where(tss > 0, np.maximum(0.0, 1.0 - ratio), 0.0)
-        r_squared = float(r_squared_values) if np.ndim(r_squared_values) == 0 else r_squared_values
+        # rss and tss from per-stratum residuals: the sum(y^2) - theta'X'y shortcut
+        # cancels catastrophically when mean(y) >> sd(y). Columns of y are outcomes.
+        Xf, yf, wf = (np.asarray(a, dtype=np.float64) for a in (X, y, weights))
+        w_col = wf.reshape(-1, 1)
+        within = stratum_within_ss(yf[:, 0], wf, within_ss, sum_y_sq) if yf.shape[1] == 1 else None
+        within_total = 0.0 if within is None else float(within.sum())
+        resid = yf - (Xf @ theta).reshape(yf.shape)
+        rss = within_total + np.sum(w_col * resid ** 2, axis=0)
+        mean_y = np.sum(w_col * yf, axis=0) / n_obs
+        tss = within_total + np.sum(w_col * (yf - mean_y) ** 2, axis=0)
+        ratio = np.divide(rss, tss, out=np.ones_like(tss), where=tss > 0)
+        r_squared = np.where(tss > 0, np.maximum(0.0, 1.0 - ratio), 0.0)
+        if rss.size == 1:
+            rss, r_squared = float(rss[0]), float(r_squared[0])
 
         result = FitterResult(
             coefficients=theta,
@@ -114,6 +121,7 @@ class NumpyFitter(BaseFitter):
         vcov_type: Optional[str] = None,
         ssc_config: Optional[Dict[str, Any]] = None,
         sum_y_sq: Optional[np.ndarray] = None,
+        within_ss: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
         """Compute variance-covariance matrix."""
         vcov_spec = _resolve_vcov_spec(vcov_spec, vcov_type, ssc_config, cluster_ids is not None)
@@ -152,6 +160,7 @@ class NumpyFitter(BaseFitter):
             k_fe=k_fe, n_fe=n_fe,
             k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
             Z=Z, is_iv=is_iv, alpha=self.alpha, sum_y_sq=sum_y_sq,
+            within_ss=within_ss,
         )
 
 

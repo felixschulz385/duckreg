@@ -49,3 +49,4 @@ foreign/*
 .local/*
 .github/*
 benchmarks/logs/*
+duckreg/_scm_version.py

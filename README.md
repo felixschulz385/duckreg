@@ -295,8 +295,17 @@ pdoc duckreg -o docs/ --math
 
 The GitHub Actions configuration currently:
 
-- runs tests on Python 3.9, 3.10, 3.11, and 3.12,
-- builds and deploys `pdoc` documentation from `master`.
+- runs tests on Python 3.9, 3.10, 3.11, and 3.12 on `master`/`main` and `v*` tags,
+- builds and deploys `pdoc` documentation on `master`/`main` and `v*` tags.
+
+### Versioning and releases
+
+Package versions are derived automatically from Git tags (`vX.Y.Z`) via `setuptools-scm` in [`pyproject.toml`](pyproject.toml). To cut a release from the main branch:
+
+```bash
+git tag -a v0.5.1 -m "v0.5.1"
+git push origin master --tags
+```
 
 ## Benchmarks and notebooks
 

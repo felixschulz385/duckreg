@@ -1,13 +1,13 @@
 name: website
 
-# build the documentation whenever there are new commits on master
+# build the documentation whenever there are new commits on master/main or release tags
 on:
   push:
     branches:
       - master
-    # Alternative: only build for tags.
-    # tags:
-    #   - '*'
+      - main
+    tags:
+      - 'v*'
 
 # security: restrict permissions for CI jobs.
 permissions:
@@ -19,12 +19,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
 
-      # ADJUST THIS: install all dependencies (including pdoc)
-      - run: pip install -e .
+      - run: pip install -e ".[docs]"
       # ADJUST THIS: build your documentation into docs/.
       # We use a custom build script for pdoc itself, ideally you just run `pdoc -o docs/ ...` here.
       - run: pdoc duckreg -o docs/ --math

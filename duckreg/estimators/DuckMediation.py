@@ -597,6 +597,7 @@ class DuckMediation(DuckEstimator):
             k_fe_nested, n_fe_fully_nested = 0, 0
 
         eq_results: Dict[str, RegressionResults] = {}
+        eq_ssc: Dict[str, float] = {}
 
         for eq_name, (eq_fitter, raw, eq) in self._eq_raw.items():
             spec: EquationSpec = eq["eq_spec"]
@@ -629,6 +630,7 @@ class DuckMediation(DuckEstimator):
                     n_fe_fully_nested=n_fe_fully_nested,
                     existing_result=raw,
                 )
+            eq_ssc[eq_name] = float(vcov_meta.get("ssc", 1.0))
             eq_results[eq_name] = RegressionResults(
                 coefficients=raw.coefficients.reshape(-1, 1),
                 coef_names=spec.coef_names,
@@ -646,8 +648,9 @@ class DuckMediation(DuckEstimator):
         med_results     = {k: v for k, v in eq_results.items() if k != "__outcome__"}
         outcome_result  = eq_results.get("__outcome__")
 
+        a_cov = self._mediator_cross_cov(vcov_spec, med_results, eq_ssc)
         effects = (
-            self._compute_effects(med_results, outcome_result)
+            self._compute_effects(med_results, outcome_result, a_cov=a_cov)
             if outcome_result is not None else None
         )
 
@@ -900,14 +903,16 @@ class DuckMediation(DuckEstimator):
         self,
         med_results: Dict[str, RegressionResults],
         outcome_result: RegressionResults,
+        a_cov: Optional[np.ndarray] = None,
     ) -> MediationEffects:
         """Compute direct / indirect / total indirect / total effects.
 
-        Uses the delta method with a block-diagonal assumption across separate
-        equations (i.e. zero covariance between mediator-equation coefficients
-        and outcome-equation coefficients).  Within the outcome equation the
-        full vcov matrix is used, capturing covariance between direct-effect
-        and path-B coefficients.
+        Uses the delta method, taking the mediator-equation block and the
+        outcome-equation block as uncorrelated (the usual Sobel-type
+        assumption).  Within the outcome equation the full vcov matrix is used.
+        Across mediator equations, ``a_cov[j, k, l] = Cov(A[j,k], A[j,l])`` is
+        used when given: it is not zero when mediator errors are correlated, and
+        omitting it mis-states the total indirect and total effect SEs.
 
         Parameters
         ----------
@@ -988,13 +993,19 @@ class DuckMediation(DuckEstimator):
         # ── total indirect effect TIE[j] = sum_k IE[j,k] ─────────────
         TIE = IE.sum(axis=1)  # (ne,)
 
+        def med_part_of(j: int) -> float:
+            """Var(sum_k B_k * A[j,k]) over A, holding B fixed (delta method)."""
+            if a_cov is not None and a_cov.shape == (ne, nm, nm):
+                cov = a_cov[j].copy()
+                np.fill_diagonal(cov, A_var[j])
+                return float(B @ cov @ B)
+            return float(np.sum(B ** 2 * A_var[j]))
+
         TIE_var = np.zeros(ne)
         if out_vcov is not None:
             for j in range(ne):
                 # Contribution from mediator-equation vcovs (block-diagonal)
-                med_part = float(sum(
-                    B[k] ** 2 * A_var[j, k] for k in range(nm)
-                ))
+                med_part = med_part_of(j)
                 # Contribution from outcome-equation vcov (B cross-terms)
                 g = np.zeros(len(out_coefs))
                 for k in range(nm):
@@ -1011,9 +1022,7 @@ class DuckMediation(DuckEstimator):
         TE_var = np.zeros(ne)
         if out_vcov is not None:
             for j in range(ne):
-                med_part = float(sum(
-                    B[k] ** 2 * A_var[j, k] for k in range(nm)
-                ))
+                med_part = med_part_of(j)
                 # Gradient w.r.t. outcome coefs: 1 at DE_idx[j], A[j,k] at b_idx[k]
                 g_te = np.zeros(len(out_coefs))
                 de_i = de_idx[j] if j < len(de_idx) else -1
@@ -1050,6 +1059,130 @@ class DuckMediation(DuckEstimator):
             total=TE,
             total_se=TE_se if out_vcov is not None else None,
         )
+
+    # ------------------------------------------------------------------
+    # Cross-mediator covariance of the path-A coefficients
+    # ------------------------------------------------------------------
+
+    def _mediator_cross_cov(
+        self,
+        vcov_spec: VcovSpec,
+        med_results: Dict[str, RegressionResults],
+        eq_ssc: Dict[str, float],
+    ) -> Optional[np.ndarray]:
+        """``Cov(A[j,k], A[j,l])`` across mediator equations, shape ``(ne, nm, nm)``.
+
+        All mediator equations share one design matrix X, so the covariance of
+        exposure coefficient ``p`` in equations k and l is
+        ``ssc * sum_i s_i u_i^2 e_ki e_li`` with ``u = X (X'X)^{-1} e_p`` (heteroskedastic),
+        ``ssc * bread_pp * e_k'e_l / (N-1)`` (iid), or the clustered analogue.
+        Returns None with one mediator, or when equations differ in regressors.
+        """
+        names = [m for m in self.mediators_sql if m in med_results]
+        if len(names) < 2:
+            return None
+        specs = [self._eq_data[m]["eq_spec"] for m in names]
+        if any(sp.regressors != specs[0].regressors or sp.has_intercept != specs[0].has_intercept
+               for sp in specs):
+            logger.warning(
+                "Mediator equations have different regressors; covariance across "
+                "mediator equations is ignored in total indirect / total effect SEs."
+            )
+            return None
+        raws = [self._eq_raw[m][1] for m in names]
+        bread = raws[0].XtX_inv
+        thetas = [np.asarray(r.coefficients, dtype=np.float64).reshape(-1) for r in raws]
+        ssc = float(np.mean([eq_ssc[m] for m in names]))
+        off = specs[0].intercept_offset()
+        ne, nm = len(self.exposures_sql), len(names)
+        p_idx = [off + j for j in specs[0].exposure_indices]
+        detail = vcov_spec.vcov_detail
+        hc_pow = {"HC2": 1, "HC3": 2}.get(detail, 0)
+        N = max(1, int(self.n_obs))
+
+        out = np.zeros((ne, nm, nm))
+        if self.fitter == "duckdb":
+            meat = self._cross_meat_sql(vcov_spec, specs, thetas, bread, p_idx, hc_pow)
+        else:
+            meat = self._cross_meat_numpy(vcov_spec, names, thetas, bread, p_idx, hc_pow)
+        for j_idx, p in enumerate(p_idx[:ne]):
+            m = meat[j_idx]
+            out[j_idx] = ssc * (bread[p, p] * m / (N - 1 if N > 1 else 1) if vcov_spec.vcov_type == "iid" else m)
+        return out
+
+    def _cross_meat_numpy(self, vcov_spec, names, thetas, bread, p_idx, hc_pow):
+        X = np.asarray(self._eq_data[names[0]]["X"], dtype=np.float64)
+        E = np.column_stack([
+            np.asarray(self._eq_data[m]["y"], dtype=np.float64).reshape(-1) - X @ th
+            for m, th in zip(names, thetas)
+        ])
+        if vcov_spec.vcov_type == "iid":
+            return [E.T @ E for _ in p_idx]
+        s = np.ones(len(X))
+        if hc_pow:
+            h = np.sum((X @ bread) * X, axis=1)
+            s = 1.0 / np.maximum(1.0 - h, 1e-10) ** hc_pow
+        ids = self._eq_data[names[0]]["cluster_ids"] if vcov_spec.vcov_type == "CRV" else None
+        meats = []
+        for p in p_idx:
+            u = X @ bread[:, p]
+            if ids is None:
+                Psi = E * (u * np.sqrt(s))[:, None]
+                meats.append(Psi.T @ Psi)
+            else:
+                _, codes = np.unique(np.asarray(ids).reshape(-1), return_inverse=True)
+                Psi = E * u[:, None]
+                S = np.column_stack([
+                    np.bincount(codes, weights=Psi[:, k]) for k in range(Psi.shape[1])
+                ])
+                meats.append(S.T @ S)
+        return meats
+
+    def _cross_meat_sql(self, vcov_spec, specs, thetas, bread, p_idx, hc_pow):
+        from ..core.sql_builders import _quote_col, build_residual_expr, build_leverage_expr
+        from ..utils.formula_parser import quote_identifier
+
+        spec = specs[0]  # regressors are identical across mediator equations
+        x_cols = ["1"] + list(spec.regressors) if spec.has_intercept else list(spec.regressors)
+        q_view = quote_identifier(self._FIT_VIEW)
+        resid = [
+            f"CAST({build_residual_expr(th, x_cols, sp.dependent, self._weight_col)} AS DOUBLE) AS __e{k}"
+            for k, (th, sp) in enumerate(zip(thetas, specs))
+        ]
+        nm = len(thetas)
+
+        def u_expr(p):
+            return " + ".join(f"({bread[c, p]:.17e}) * ({_quote_col(x)})" for c, x in enumerate(x_cols))
+
+        if vcov_spec.vcov_type == "iid":
+            sums = ", ".join(f"SUM(__e{k} * __e{l})" for k in range(nm) for l in range(nm))
+            row = self.conn.execute(f"SELECT {sums} FROM (SELECT {', '.join(resid)} FROM {q_view})").fetchone()
+            return [np.array(row, dtype=np.float64).reshape(nm, nm) for _ in p_idx]
+
+        meats = []
+        for p in p_idx:
+            if vcov_spec.vcov_type == "CRV":
+                q_cl = quote_identifier(self._cluster_staging_col)
+                scores = ", ".join(f"SUM(__u * __e{k}) AS a{k}" for k in range(nm))
+                df = self.conn.execute(
+                    f"SELECT {scores} FROM (SELECT {', '.join(resid)}, ({u_expr(p)}) AS __u, "
+                    f"{q_cl} AS __cl FROM {q_view}) GROUP BY __cl"
+                ).fetchdf()
+                S = df.to_numpy(dtype=np.float64)
+                meats.append(S.T @ S)
+            else:
+                scale = f"POW({u_expr(p)}, 2)"
+                if hc_pow:
+                    h = build_leverage_expr(
+                        list(spec.regressors), bread, add_intercept=spec.has_intercept
+                    )
+                    scale += f" / POW(GREATEST(1.0 - ({h}), 1e-10), {hc_pow})"
+                sums = ", ".join(f"SUM(__e{k} * __e{l} * __s)" for k in range(nm) for l in range(nm))
+                row = self.conn.execute(
+                    f"SELECT {sums} FROM (SELECT {', '.join(resid)}, ({scale}) AS __s FROM {q_view})"
+                ).fetchone()
+                meats.append(np.array(row, dtype=np.float64).reshape(nm, nm))
+        return meats
 
     # ------------------------------------------------------------------
     # Helpers

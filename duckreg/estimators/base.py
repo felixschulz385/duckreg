@@ -687,6 +687,28 @@ class DuckEstimator(ABC):
         self._boolean_cols = set(self.conn.execute(query).fetchdf()['column_name'].tolist())
         return self._boolean_cols
 
+    def _get_float_columns(self) -> set:
+        """Floating-point model columns of the source table (cached).
+
+        A float NaN is not NULL, so ``IS NOT NULL`` keeps it and it would poison the
+        stratum sums; these columns also get an ``isfinite`` filter.
+        """
+        if getattr(self, '_float_cols', None) is not None:
+            return self._float_cols
+        formula = getattr(self, "formula", None) or getattr(self, "_formula", None)
+        table = getattr(self, "table_name", None)
+        if formula is None or table is None or self.conn is None:
+            return set()
+        cols_sql = ', '.join(f"'{c}'" for c in formula.get_source_columns_for_null_check())
+        if not cols_sql:
+            return set()
+        rows = self.conn.execute(
+            f"SELECT column_name FROM (DESCRIBE SELECT * FROM {table}) "
+            f"WHERE column_name IN ({cols_sql}) AND column_type IN ('DOUBLE', 'FLOAT')"
+        ).fetchall()
+        self._float_cols = {r[0] for r in rows}
+        return self._float_cols
+
     def _get_table_columns(self, table_name: str) -> set:
         """Get column names from a table"""
         return set(
@@ -726,6 +748,12 @@ class DuckEstimator(ABC):
         else:
             where = f"WHERE ({user_subset})" if user_subset else ""
 
+        # isfinite, not NOT isnan: DuckDB 2.0.1 folds isnan() to false on parquet scans
+        # (column statistics exclude NaN); isfinite also drops +-inf, which poisons sums too.
+        nan_checks = [f"isfinite({quote_identifier(c)})" for c in sorted(self._get_float_columns())]
+        if nan_checks and where:
+            where = f"{where} AND {' AND '.join(nan_checks)}"
+
         eff_cluster = getattr(self, "_effective_cluster_col", None)
         merged_names = (
             {mfe.sql_name for mfe in formula.merged_fes}
@@ -754,6 +782,8 @@ class DuckEstimator(ABC):
         k_fe_nested = 0
         n_fe_fully_nested = 0
         already_nested = set()
+        # Level counts are known for free after iterative demeaning; they prune scans.
+        levels = getattr(getattr(self, "_transformer", None), "_fe_level_counts", None) or {}
 
         # (A) FE-to-FE nesting: if every fe_b maps to one fe_a, the coarser
         # parent fe_a (index j) is spanned by fe_b and is the redundant FE.
@@ -764,6 +794,9 @@ class DuckEstimator(ABC):
                 fe_b_sql = quote_identifier(fe_b)
                 for j, fe_a in enumerate(fe_cols):
                     if i == j or j in already_nested:
+                        continue
+                    # fe_b can only nest in fe_a if fe_a has no more levels than fe_b
+                    if levels.get(fe_a, 0) > levels.get(fe_b, float("inf")):
                         continue
                     fe_a_sql = quote_identifier(fe_a)
                     row = self.conn.execute(f"""

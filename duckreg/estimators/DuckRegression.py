@@ -166,7 +166,7 @@ class DuckRegression(DuckLinearModel):
         
         self.df_compressed = self.conn.execute(
             f"SELECT * FROM {self._COMPRESSED_VIEW}"
-        ).fetchdf().dropna()
+        ).fetchdf()
         
         if hasattr(self, '_expected_cols'):
             self.df_compressed.columns = self._expected_cols

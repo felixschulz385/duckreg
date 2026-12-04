@@ -749,8 +749,11 @@ class TestDemeanConvergence:
         assert t.n_iterations == 1
         conn.close()
 
-    def test_numpy_max_iterations_exceeded_raises(self):
+    def test_numpy_max_iterations_exceeded_raises(self, monkeypatch):
         from duckreg.core.transformers import NumpyDemeanTransformer
+        import duckreg.core.transformers.numpy_demean as nd
+
+        monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)  # force MAP, not the direct solve
 
         conn = self._make_conn()
         t = NumpyDemeanTransformer(
@@ -1525,3 +1528,26 @@ def test_float_residual_type_is_deprecated():
                        "fe": np.repeat(np.arange(6), 10)})
     with pytest.warns(DeprecationWarning, match="residual_type='FLOAT'"):
         duckreg("y ~ x | fe", data=df, residual_type="FLOAT", tolerance=1e-6)
+
+
+def test_numpy_direct_matches_map(monkeypatch):
+    import duckreg.core.transformers.numpy_demean as nd
+    from duckreg.core.transformers import NumpyDemeanTransformer
+
+    rng = np.random.default_rng(3)
+    start = rng.integers(0, 20, 150)
+    pix = np.repeat(np.arange(150), 5)
+    yr = (start[:, None] + np.arange(5)).ravel()
+    df = pd.DataFrame({"pix": pix, "yr": yr, "x": rng.standard_normal(len(pix)) + 0.1 * pix})
+    out = {}
+    for name, limit in (("direct", 10_000), ("map", 0)):
+        monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", limit)
+        conn = duckdb.connect()
+        conn.register("d", df)
+        t = NumpyDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],
+                                   remove_singletons=False, tolerance=1e-12, max_iterations=20000)
+        t.fit_transform(["x"])
+        assert t.demean_method == ("direct" if name == "direct" else "map")
+        out[name] = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()["x"].to_numpy()
+        conn.close()
+    np.testing.assert_allclose(out["direct"], out["map"], atol=1e-7)

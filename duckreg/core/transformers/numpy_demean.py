@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from .base import FETransformer
+from .two_way_solve import MAX_DENSE_LEVELS, demean_two_way
 
 logger = logging.getLogger(__name__)
 
@@ -62,6 +63,7 @@ class NumpyDemeanTransformer(FETransformer):
         self.residual_type = residual_type
         self.n_iterations = 0
         self.converged: Optional[bool] = None
+        self.demean_method = "map"
         self._resid_name_map = {}
         self._fe_total_levels = 0
         self._frame = None
@@ -153,7 +155,15 @@ class NumpyDemeanTransformer(FETransformer):
                         dropped.add(p)
             ordered_pairs = [(codes[i], counts[i]) for i in order if i not in dropped]
 
-            if len(ordered_pairs) == 1:
+            if len(ordered_pairs) == 2 and min(len(c) for _, c in ordered_pairs) <= MAX_DENSE_LEVELS:
+                # Exact solve, no sweeps.
+                (ca, _), (cb, _) = ordered_pairs
+                cols = active_indices
+                values[:, cols] = demean_two_way(ca, cb, values[:, cols].astype(np.float64), self.tolerance)
+                self.n_iterations = 1
+                self.converged = True
+                self.demean_method = "direct"
+            elif len(ordered_pairs) == 1:
                 code, count = ordered_pairs[0]
                 for j in active_indices:
                     sums = np.bincount(code, weights=values[:, j], minlength=len(count))

@@ -82,6 +82,7 @@ def _run_both_ways(monkeypatch, fit):
     for name, limit in (("direct", 10_000), ("map", 0)):
         monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", limit)
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", limit)
+        monkeypatch.setattr(nd, "PROBE_SWEEPS", 8 if limit else 0)
         out[name] = fit()
     return out
 
@@ -132,3 +133,66 @@ def test_mediation_two_way_fe_direct_matches_map(monkeypatch):
     for a, b in zip(r["direct"], r["map"]):
         np.testing.assert_allclose(a, b, rtol=1e-6)
     assert methods == ["direct", "map"]
+
+
+def _dummy_resid_multi(codes, X):
+    D = np.column_stack(
+        [(c == i) for f, c in enumerate(codes) for i in np.unique(c)[(1 if f else 0):]]
+    ).astype(float)
+    return X - D @ np.linalg.lstsq(D, X, rcond=None)[0]
+
+
+@pytest.mark.parametrize("shape", ["three_fe", "two_fe_via_pcg", "level_nested"])
+def test_pcg_matches_dummy_regression(shape):
+    from duckreg.core.transformers.two_way_solve import demean_pcg
+
+    rng = np.random.default_rng(2)
+    start = rng.integers(0, 16, 80)
+    a = np.repeat(np.arange(80), 5)
+    t = (start[:, None] + np.arange(5)).ravel()
+    crop = rng.integers(0, 6, len(a))
+    if shape == "three_fe":
+        codes = [a, t, crop]
+    elif shape == "two_fe_via_pcg":
+        codes = [a, t]
+    else:  # a level of `crop` sits inside one unit: zero Jacobi diagonal after eliminating units
+        crop = np.where(a == 0, 99, crop)
+        codes = [a, t, crop]
+    codes = [np.unique(c, return_inverse=True)[1] for c in codes]
+    X = rng.standard_normal((len(a), 3)) + 0.3 * a[:, None]
+    X[:, 2] += 1e6
+    np.testing.assert_allclose(demean_pcg(codes, X), _dummy_resid_multi(codes, X), atol=1e-6)
+
+
+def test_three_fe_numpy_matches_pyfixest():
+    pf = pytest.importorskip("pyfixest")
+    from duckreg import duckreg
+
+    df = _staggered_df(n_units=300)
+    df["crop"] = np.random.default_rng(4).integers(0, 8, len(df))
+    ref = pf.feols("y ~ x1 + x2 | unit + year + crop", data=df, vcov="HC1")
+    fit = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, se_method="HC1", demean_backend="numpy")
+    assert fit._transformer.demean_method == "pcg-memory"
+    np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-7)
+    np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-7)
+
+
+@pytest.mark.parametrize("scale", [1e-6, 1.0, 1e9])
+def test_weakly_connected_graph_exact_at_any_scale(scale):
+    """The F1 graph (3 cross-block movers) returned a wrong beta from MAP; the exact path must not."""
+    import pandas as pd
+    from duckreg import duckreg
+
+    rng = np.random.default_rng(0)
+    w = np.repeat(np.arange(600), 5)
+    f = (w // 300) * 30 + rng.integers(0, 30, len(w))
+    f[:3] = 59 - f[:3] % 30  # three cross-block movers
+    x = rng.standard_normal(len(w)) + 0.5 * (w % 7) + 0.3 * (f % 5)
+    y = 1.0 * x + 0.01 * w + 0.02 * f + rng.standard_normal(len(w))
+    df = pd.DataFrame({"y": y * scale, "x": x * scale, "w": w, "f": f})
+    D = np.column_stack([(w == i) for i in range(600)] + [(f == j) for j in range(1, 60)]).astype(float)
+    Z = np.column_stack([x, y]) - D @ np.linalg.lstsq(D, np.column_stack([x, y]), rcond=None)[0]
+    beta = (Z[:, 0] @ Z[:, 1]) / (Z[:, 0] @ Z[:, 0])
+    for backend in ("numpy", "duckdb"):
+        fit = duckreg("y ~ x | w + f", data=df, demean_backend=backend, remove_singletons=False)
+        np.testing.assert_allclose(float(fit.point_estimate[0]), beta, rtol=1e-8)

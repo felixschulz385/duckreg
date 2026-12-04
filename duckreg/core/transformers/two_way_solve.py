@@ -76,3 +76,82 @@ def demean_two_way(code_a, code_b, values, rtol=1e-8):
     if err.max() > rtol:
         raise RuntimeError(f"direct two-way solve left relative group means {err.max():.2e} > {rtol:.1e}")
     return out
+
+
+def demean_pcg(codes, values, rtol=1e-8, max_iter=None):
+    """Absorb any number of FEs: eliminate the largest analytically, run Jacobi-PCG on the rest.
+
+    ``codes`` are dense 0-based int codes (one array per FE), ``values`` is (n, k) float64 and
+    is not modified. All k columns share each matvec. Raises ``RuntimeError`` if the iteration
+    cap is hit or the post-solve group means exceed ``rtol`` of each input column's SD.
+    """
+    order = np.argsort([-(c.max() + 1) for c in codes], kind="stable")
+    code_a, rest = codes[order[0]], [codes[i] for i in order[1:]]
+    n_a = np.bincount(code_a).astype(np.float64)
+    L = [int(c.max()) + 1 for c in rest]
+    off = np.concatenate([[0], np.cumsum(L)])
+    R = int(off[-1])
+    n_l = np.concatenate([np.bincount(c, minlength=l) for c, l in zip(rest, L)]).astype(np.float64)
+
+    def mean_a(t):
+        return np.column_stack(
+            [np.bincount(code_a, weights=t[:, j], minlength=len(n_a)) for j in range(t.shape[1])]
+        )[code_a] / n_a[code_a][:, None]
+
+    def d_rest(g):  # (R, k) -> (n, k)
+        return sum(g[off[f] + rest[f]] for f in range(len(rest)))
+
+    def d_rest_t(t):  # (n, k) -> (R, k)
+        return np.vstack([
+            np.column_stack([np.bincount(c, weights=t[:, j], minlength=l) for j in range(t.shape[1])])
+            for c, l in zip(rest, L)
+        ])
+
+    def matvec(g):
+        t = d_rest(g)
+        return d_rest_t(t - mean_a(t))
+
+    x = values - values.mean(axis=0)
+    sd = x.std(axis=0)
+    sd[~(sd > 0)] = 1.0
+    b = d_rest_t(x - mean_a(x))
+
+    # Jacobi diagonal: A_ll = n_l - sum_a N_la^2 / n_a. Levels with A_ll ~ 0 are fixed at 0.
+    diag = n_l.copy()
+    for f, (c, l) in enumerate(zip(rest, L)):
+        cells, cnt = np.unique(code_a.astype(np.int64) * l + c, return_counts=True)
+        diag[off[f]:off[f + 1]] -= np.bincount(cells % l, weights=cnt**2 / n_a[cells // l], minlength=l)
+    free = diag > 1e-10 * n_l
+    inv_m = np.where(free, 1.0 / np.where(free, diag, 1.0), 0.0)[:, None]
+
+    max_iter = max_iter or max(200, 2 * R)
+    g = np.zeros_like(b)
+    r = b * free[:, None]
+    z = inv_m * r
+    p = z.copy()
+    rz = (r * z).sum(axis=0)
+    stop = 0.1 * rtol * sd  # group-mean units: residual / level count
+    for it in range(max_iter):
+        if (np.max(np.abs(r) / n_l[:, None], axis=0) <= stop).all():
+            break
+        Ap = matvec(p) * free[:, None]
+        alpha = rz / np.where((p * Ap).sum(axis=0) > 0, (p * Ap).sum(axis=0), np.inf)
+        g += alpha * p
+        r -= alpha * Ap
+        z = inv_m * r
+        rz_new = (r * z).sum(axis=0)
+        p = z + (rz_new / np.where(rz > 0, rz, np.inf)) * p
+        rz = rz_new
+    else:
+        raise RuntimeError(f"PCG did not converge after {max_iter} iterations (tolerance {rtol:.1e})")
+
+    t = x - d_rest(g)
+    out = t - mean_a(t)
+    err = max(
+        (np.abs(np.column_stack([np.bincount(c, weights=out[:, j], minlength=l) for j in range(out.shape[1])])
+                / np.bincount(c, minlength=l)[:, None]).max(axis=0) / sd).max()
+        for c, l in zip(rest, L)
+    )
+    if err > rtol:
+        raise RuntimeError(f"PCG left relative group means {err:.2e} > {rtol:.1e}")
+    return out

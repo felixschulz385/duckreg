@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from .base import FETransformer
-from .two_way_solve import MAX_DENSE_LEVELS, PROBE_SWEEPS, demean_two_way
+from .two_way_solve import MAX_DENSE_LEVELS, PROBE_SWEEPS, demean_pcg, demean_two_way
 
 logger = logging.getLogger(__name__)
 
@@ -157,7 +157,7 @@ class NumpyDemeanTransformer(FETransformer):
 
             # Two FEs: sweep a few times first (near-balanced panels converge in ~6, where the
             # exact solve would cost more); if not converged, finish exactly from there.
-            probe = len(ordered_pairs) == 2 and min(len(c) for _, c in ordered_pairs) <= MAX_DENSE_LEVELS
+            probe = PROBE_SWEEPS > 0 and len(ordered_pairs) >= 2
             if len(ordered_pairs) == 1:
                 code, count = ordered_pairs[0]
                 for j in active_indices:
@@ -202,13 +202,19 @@ class NumpyDemeanTransformer(FETransformer):
                             self.converged = True
                             break
                 if not self.converged and probe:
-                    (ca, _), (cb, _) = ordered_pairs
                     # partially demeaned values are still x minus an FE-spanned part: exact
-                    values[:, active_indices] = demean_two_way(
-                        ca, cb, values[:, active_indices].astype(np.float64), self.tolerance
-                    )
+                    cur = values[:, active_indices].astype(np.float64)
+                    if len(ordered_pairs) == 2 and min(len(c) for _, c in ordered_pairs) <= MAX_DENSE_LEVELS:
+                        values[:, active_indices] = demean_two_way(
+                            ordered_pairs[0][0], ordered_pairs[1][0], cur, self.tolerance
+                        )
+                        self.demean_method = "direct"
+                    else:
+                        values[:, active_indices] = demean_pcg(
+                            [c for c, _ in ordered_pairs], cur, self.tolerance
+                        )
+                        self.demean_method = "pcg-memory"
                     self.converged = True
-                    self.demean_method = "direct"
                 elif not self.converged:
                     raise RuntimeError(
                         f"NumPy MAP did not converge after {self.max_iterations} iterations "

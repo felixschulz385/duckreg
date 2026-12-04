@@ -686,6 +686,7 @@ def force_map(monkeypatch):
 
     monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)
     monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)
+    monkeypatch.setattr(nd, "PROBE_SWEEPS", 0)
 
 
 class TestDemeanConvergence:
@@ -767,6 +768,7 @@ class TestDemeanConvergence:
         import duckreg.core.transformers.numpy_demean as nd
 
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)  # force MAP, not the direct solve
+        monkeypatch.setattr(nd, "PROBE_SWEEPS", 0)
 
         conn = self._make_conn()
         t = NumpyDemeanTransformer(
@@ -1559,6 +1561,7 @@ def test_numpy_direct_matches_map(monkeypatch):
     out = {}
     for name, limit in (("direct", 10_000), ("map", 0)):
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", limit)
+        monkeypatch.setattr(nd, "PROBE_SWEEPS", 8 if limit else 0)
         conn = duckdb.connect()
         conn.register("d", df)
         t = NumpyDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],

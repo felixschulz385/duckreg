@@ -688,7 +688,7 @@ def generate_parquet(case: dict[str, Any], path: Path, chunk_size: int = 250_000
 
 
 def dataset_path(run_id: str, case: dict[str, Any]) -> Path:
-    dataset_id = stable_id({**{field: case[field] for field in DATA_FIELDS},
+    dataset_id = stable_id({**{field: case.get(field) for field in DATA_FIELDS},
                             "data_schema": DATA_SCHEMA}, 16)
     return run_dir(run_id) / "data" / f"{dataset_id}.parquet"
 
@@ -999,6 +999,7 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
                         "wall_seconds": wall,
                         "cpu_seconds": cpu,
                     })
+                    atomic_json(output, record)  # partial record survives a kill at the time limit
                 record["warnings"] = sorted({
                     f"{item.category.__name__}: {item.message}" for item in caught
                 })[:20]
@@ -1045,18 +1046,23 @@ def execute_scenario(run_id: str, scenario: dict[str, Any], use_srun: bool = Fal
             command = ["srun", "--exclusive", "--nodes=1", "--ntasks=1", "--mem=0",
                        f"--cpus-per-task={scenario['threads']}", *command]
         limit = scenario.get("map_timeout_minutes") if package == "duckreg-map" else None
+        if limit:
+            path.unlink(missing_ok=True)  # a stale record must not pass as this run's partial
         try:
             proc = subprocess.run(command, cwd=REPO_ROOT,
                                   timeout=limit * 60 if limit else None)
         except subprocess.TimeoutExpired:
             # Censored: the true time is above the limit, reported as a lower bound.
+            partial = load_json(path) if path.exists() else {}
+            done = partial.get("measurements") or []
             atomic_json(path, {
-                "schema_version": SCHEMA_VERSION, "run_id": run_id,
+                **partial, "schema_version": SCHEMA_VERSION, "run_id": run_id,
                 "scenario_id": scenario["scenario_id"], "package": package,
                 "status": "timeout", "case": scenario,
-                "measurements": [{"phase": "cold", "iteration": 0,
-                                  "wall_seconds": limit * 60.0, "cpu_seconds": None}],
-                "error": f"Censored at map_timeout_minutes={limit}",
+                # finished fits are real times; with none, the limit bounds the first fit from below
+                "measurements": done or [{"phase": "cold", "iteration": 0,
+                                          "wall_seconds": limit * 60.0, "cpu_seconds": None}],
+                "error": f"Censored at map_timeout_minutes={limit}; {len(done)} fits finished",
             })
             failures += 1
             continue
@@ -1177,7 +1183,7 @@ def collect_results(run_id: str) -> pd.DataFrame:
     unconstrained: dict[str, dict[str, Any]] = {}
     for case in manifest:
         if case.get("memory_gb") is not None:
-            key = stable_id({field: case[field] for field in IDENTITY_FIELDS})
+            key = stable_id({field: case.get(field) for field in IDENTITY_FIELDS})
             if key not in unconstrained or case["memory_gb"] > unconstrained[key]["memory_gb"]:
                 unconstrained[key] = case
 
@@ -1190,12 +1196,12 @@ def collect_results(run_id: str) -> pd.DataFrame:
             meta_path = dataset_path(run_id, case).with_suffix(".json")
             if meta_path.exists():
                 reference = load_json(meta_path).get("reference", {}).get(case["model"])
-        if reference:  # exact reference: judge every package against it, never pairwise
+        if reference:  # exact reference: judge every package's coefficients against it
             for package in case["packages"]:
                 result = loaded[scenario_id, package]
                 if result.get("status") == "success":
-                    checks[package] = _reference_comparison(result, reference)
-        elif duck.get("status") == "success" and case["model"] != "diagnostic":
+                    checks[f"{package}:reference"] = _reference_comparison(result, reference)
+        if duck.get("status") == "success" and case["model"] != "diagnostic":
             for package in BASELINES:
                 other = loaded.get((scenario_id, package), {})
                 if other.get("status") == "success":
@@ -1204,7 +1210,7 @@ def collect_results(run_id: str) -> pd.DataFrame:
             if mapped.get("status") == "success":
                 checks["duckreg-map"] = _comparison(duck, mapped)
             if case.get("memory_gb") is not None:
-                twin = unconstrained[stable_id({f: case[f] for f in IDENTITY_FIELDS})]
+                twin = unconstrained[stable_id({f: case.get(f) for f in IDENTITY_FIELDS})]
                 unconstrained_duck = loaded.get((twin["scenario_id"], "duckreg"), {})
                 if twin["scenario_id"] != scenario_id and unconstrained_duck.get("status") == "success":
                     checks["duckreg_unconstrained"] = _comparison(duck, unconstrained_duck)
@@ -1215,8 +1221,8 @@ def collect_results(run_id: str) -> pd.DataFrame:
             submission = submissions.get(scenario_id, {})
             # DuckReg also answers for its unconstrained twin; each other arm only for itself.
             mine = {name: check for name, check in checks.items()
-                    if name == package or (package == "duckreg" and
-                                           name in {*BASELINES, "duckreg_unconstrained"} and not reference)}
+                    if name in {package, f"{package}:reference"} or
+                    (package == "duckreg" and name in {*BASELINES, "duckreg_unconstrained"})}
             method = (value.get("extra") or {}).get("demean_method")
             path_note = None
             if status == "success" and package == "duckreg-map" and method != "map":

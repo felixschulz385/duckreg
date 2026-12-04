@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .base import FETransformer
-from .two_way_solve import MAX_DENSE_LEVELS, solve_reduced
+from .two_way_solve import MAX_DENSE_LEVELS, PROBE_SWEEPS, solve_reduced
 from ...utils.formula_parser import NestedFixedEffect
 
 logger = logging.getLogger(__name__)
@@ -419,7 +419,18 @@ class IterativeDemeanTransformer(FETransformer):
             len(self._map_fe_code_order) == 2
             and min(self._fe_level_counts.values()) <= MAX_DENSE_LEVELS
         ):
-            self._run_direct_two_way(map_resid_cols)
+            # Sweep a few times first (near-balanced panels converge in ~6, where the exact
+            # solve costs more); if not converged, finish exactly from the partial result,
+            # which is still x minus an FE-spanned part.
+            full_cap, self.max_iterations = self.max_iterations, min(PROBE_SWEEPS, self.max_iterations)
+            try:
+                self._run_map(map_resid_cols)
+            except RuntimeError:
+                swept = self.max_iterations
+                self._run_direct_two_way(map_resid_cols)
+                self.n_iterations = swept + 1  # probe sweeps plus the exact solve
+            finally:
+                self.max_iterations = full_cap
         else:
             logger.debug(
                 "Direct solve not applicable (%d FE(s) to sweep, level counts %s); using MAP",

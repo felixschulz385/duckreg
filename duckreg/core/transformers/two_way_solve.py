@@ -8,6 +8,8 @@ from scipy.sparse.csgraph import connected_components
 # shortcut: dense Cholesky of the R x R reduced system, fine to ~10k levels (5 s, 0.8 GB);
 # larger R needs the banded/PCG paths from the demeaning plan (section 10.5).
 MAX_DENSE_LEVELS = 10_000
+# MAP sweeps tried before the exact solve: near-balanced panels converge in ~6 sweeps.
+PROBE_SWEEPS = 8
 
 
 def _group_mean(code: np.ndarray, count: np.ndarray, values: np.ndarray) -> np.ndarray:

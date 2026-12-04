@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from .base import FETransformer
-from .two_way_solve import MAX_DENSE_LEVELS, demean_two_way
+from .two_way_solve import MAX_DENSE_LEVELS, PROBE_SWEEPS, demean_two_way
 
 logger = logging.getLogger(__name__)
 
@@ -155,15 +155,10 @@ class NumpyDemeanTransformer(FETransformer):
                         dropped.add(p)
             ordered_pairs = [(codes[i], counts[i]) for i in order if i not in dropped]
 
-            if len(ordered_pairs) == 2 and min(len(c) for _, c in ordered_pairs) <= MAX_DENSE_LEVELS:
-                # Exact solve, no sweeps.
-                (ca, _), (cb, _) = ordered_pairs
-                cols = active_indices
-                values[:, cols] = demean_two_way(ca, cb, values[:, cols].astype(np.float64), self.tolerance)
-                self.n_iterations = 1
-                self.converged = True
-                self.demean_method = "direct"
-            elif len(ordered_pairs) == 1:
+            # Two FEs: sweep a few times first (near-balanced panels converge in ~6, where the
+            # exact solve would cost more); if not converged, finish exactly from there.
+            probe = len(ordered_pairs) == 2 and min(len(c) for _, c in ordered_pairs) <= MAX_DENSE_LEVELS
+            if len(ordered_pairs) == 1:
                 code, count = ordered_pairs[0]
                 for j in active_indices:
                     sums = np.bincount(code, weights=values[:, j], minlength=len(count))
@@ -175,7 +170,7 @@ class NumpyDemeanTransformer(FETransformer):
                 last_max_mean = float("inf")
                 # Within-scale per variable, set after the first sweep (relative tolerance).
                 inv_scale = np.ones(values.shape[1])
-                for iteration in range(self.max_iterations):
+                for iteration in range(PROBE_SWEEPS if probe else self.max_iterations):
                     max_sweep_mean = 0.0
                     for code, count in ordered_pairs:
                         for j in active_indices:
@@ -206,7 +201,15 @@ class NumpyDemeanTransformer(FETransformer):
                         if max_mean <= self.tolerance:
                             self.converged = True
                             break
-                if not self.converged:
+                if not self.converged and probe:
+                    (ca, _), (cb, _) = ordered_pairs
+                    # partially demeaned values are still x minus an FE-spanned part: exact
+                    values[:, active_indices] = demean_two_way(
+                        ca, cb, values[:, active_indices].astype(np.float64), self.tolerance
+                    )
+                    self.converged = True
+                    self.demean_method = "direct"
+                elif not self.converged:
                     raise RuntimeError(
                         f"NumPy MAP did not converge after {self.max_iterations} iterations "
                         f"(max relative group mean={last_max_mean:.2e}, "

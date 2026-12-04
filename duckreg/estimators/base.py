@@ -1,5 +1,6 @@
 """Base estimator class for all DuckDB-based estimators"""
 import logging
+import warnings
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any, List
 
@@ -118,6 +119,13 @@ class DuckEstimator(ABC):
         self.singleton_pruning = singleton_pruning
         self.fe_order = fe_order
         self.drop_constant_variables = drop_constant_variables
+        if residual_type == "FLOAT":
+            warnings.warn(
+                "residual_type='FLOAT' is deprecated and will be removed: on DuckDB it only "
+                "rounds the inputs to float32 and gains nothing.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
         self.residual_type = residual_type
         self._cleanup_db = bool(cleanup_db)
         self._closed = False

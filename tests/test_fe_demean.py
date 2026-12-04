@@ -1515,3 +1515,13 @@ def test_nested_fe_dropped_from_sweeps(backend):
         conn.close()
     assert iters[0] == iters[1]
     np.testing.assert_allclose(res[0], res[1], atol=1e-7)
+
+
+def test_float_residual_type_is_deprecated():
+    from duckreg import duckreg
+
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({"y": rng.standard_normal(60), "x": rng.standard_normal(60),
+                       "fe": np.repeat(np.arange(6), 10)})
+    with pytest.warns(DeprecationWarning, match="residual_type='FLOAT'"):
+        duckreg("y ~ x | fe", data=df, residual_type="FLOAT", tolerance=1e-6)

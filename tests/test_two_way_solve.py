@@ -196,3 +196,20 @@ def test_weakly_connected_graph_exact_at_any_scale(scale):
     for backend in ("numpy", "duckdb"):
         fit = duckreg("y ~ x | w + f", data=df, demean_backend=backend, remove_singletons=False)
         np.testing.assert_allclose(float(fit.point_estimate[0]), beta, rtol=1e-8)
+
+
+@pytest.mark.parametrize("shape", ["three_fe", "level_nested"])
+def test_duckdb_sql_pcg_matches_numpy_and_pyfixest(shape):
+    from duckreg import duckreg
+
+    df = _staggered_df(n_units=300)
+    rng = np.random.default_rng(4)
+    df["crop"] = rng.integers(0, 8, len(df))
+    if shape == "level_nested":  # a crop level sits inside one unit: zero Jacobi diagonal
+        df.loc[df["unit"] == df["unit"].iloc[0], "crop"] = 99
+    kw = dict(se_method="HC1", remove_singletons=False)
+    a = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, demean_backend="duckdb", **kw)
+    b = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, demean_backend="numpy", **kw)
+    assert a._transformer.demean_method == "pcg-sql"
+    np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-7)
+    np.testing.assert_allclose(np.sqrt(np.diag(a.vcov)), np.sqrt(np.diag(b.vcov)), rtol=1e-7)

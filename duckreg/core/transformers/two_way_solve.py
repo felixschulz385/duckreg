@@ -78,6 +78,32 @@ def demean_two_way(code_a, code_b, values, rtol=1e-8):
     return out
 
 
+def pcg(matvec, b, free, inv_m, n_l, stop, max_iter):
+    """Jacobi-preconditioned CG for ``A g = b`` on all columns of ``b`` at once.
+
+    ``free`` masks levels fixed at 0, ``inv_m`` is the inverse Jacobi diagonal (R, 1), ``stop`` the
+    per-column bound on ``max |r| / n_l`` (group-mean units). Raises ``RuntimeError`` at the cap.
+    """
+    g = np.zeros_like(b)
+    r = b * free[:, None]
+    z = inv_m * r
+    p = z.copy()
+    rz = (r * z).sum(axis=0)
+    for _ in range(max_iter):
+        if (np.max(np.abs(r) / n_l[:, None], axis=0) <= stop).all():
+            return g
+        Ap = matvec(p) * free[:, None]
+        pAp = (p * Ap).sum(axis=0)
+        alpha = rz / np.where(pAp > 0, pAp, np.inf)
+        g += alpha * p
+        r -= alpha * Ap
+        z = inv_m * r
+        rz_new = (r * z).sum(axis=0)
+        p = z + (rz_new / np.where(rz > 0, rz, np.inf)) * p
+        rz = rz_new
+    raise RuntimeError(f"PCG did not converge after {max_iter} iterations")
+
+
 def demean_pcg(codes, values, rtol=1e-8, max_iter=None):
     """Absorb any number of FEs: eliminate the largest analytically, run Jacobi-PCG on the rest.
 
@@ -124,26 +150,7 @@ def demean_pcg(codes, values, rtol=1e-8, max_iter=None):
     free = diag > 1e-10 * n_l
     inv_m = np.where(free, 1.0 / np.where(free, diag, 1.0), 0.0)[:, None]
 
-    max_iter = max_iter or max(200, 2 * R)
-    g = np.zeros_like(b)
-    r = b * free[:, None]
-    z = inv_m * r
-    p = z.copy()
-    rz = (r * z).sum(axis=0)
-    stop = 0.1 * rtol * sd  # group-mean units: residual / level count
-    for it in range(max_iter):
-        if (np.max(np.abs(r) / n_l[:, None], axis=0) <= stop).all():
-            break
-        Ap = matvec(p) * free[:, None]
-        alpha = rz / np.where((p * Ap).sum(axis=0) > 0, (p * Ap).sum(axis=0), np.inf)
-        g += alpha * p
-        r -= alpha * Ap
-        z = inv_m * r
-        rz_new = (r * z).sum(axis=0)
-        p = z + (rz_new / np.where(rz > 0, rz, np.inf)) * p
-        rz = rz_new
-    else:
-        raise RuntimeError(f"PCG did not converge after {max_iter} iterations (tolerance {rtol:.1e})")
+    g = pcg(matvec, b, free, inv_m, n_l, 0.1 * rtol * sd, max_iter or max(200, 2 * R))
 
     t = x - d_rest(g)
     out = t - mean_a(t)

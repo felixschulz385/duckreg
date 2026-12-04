@@ -685,6 +685,7 @@ def force_map(monkeypatch):
     import duckreg.core.transformers.numpy_demean as nd
 
     monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)
+    monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
     monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)
     monkeypatch.setattr(nd, "PROBE_SWEEPS", 0)
 
@@ -756,6 +757,7 @@ class TestDemeanConvergence:
         import duckreg.core.transformers.iterative_demean as idm
 
         monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)  # force MAP, not the direct solve
+        monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
         conn = self._make_conn()
         t = self._transformer(conn, max_iterations=1, tolerance=1e-12)
         with pytest.raises(RuntimeError, match="did not converge"):
@@ -1563,7 +1565,7 @@ def test_duckdb_direct_gate_ignores_dropped_nested_fe(monkeypatch):
             tolerance=1e-8, max_iterations=20_000,
         )
         t.fit_transform(["x"])
-        assert t.demean_method == "map"
+        assert t.demean_method == "pcg-sql"
         r = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
         res.append(np.sort(r["x"].to_numpy()))
         conn.close()
@@ -1616,6 +1618,7 @@ def test_duckdb_direct_matches_map(monkeypatch):
     out = {}
     for name, limit in (("direct", 10_000), ("map", 0)):
         monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", limit)
+        monkeypatch.setattr(idm, "PROBE_SWEEPS", 8 if limit else 0)
         conn = duckdb.connect()
         conn.register("d", df)
         t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],

@@ -12,8 +12,8 @@ are ignored by Git.
 Create the dedicated Python 3.11 benchmark environment with:
 
 ```bash
-conda env create -f benchmarks/environment.yml
-conda activate duckreg-bench
+uv venv --python 3.11 && source .venv/bin/activate
+uv pip install -e . pyfixest matplotlib pyarrow
 ```
 
 ## Profiles
@@ -30,6 +30,18 @@ The standard profile is an in-memory speed comparison. It changes one
 performance dimension at a time. Its scaling track covers 100K, 1M, and 10M
 rows. Additional scenarios isolate 20-covariate width, compressible inputs,
 low/high FE cardinality, and four-thread execution.
+
+## Panel shapes
+
+Track kind `panel` builds hard demeaning graphs. `nFE1` is units (workers), `nFE2` is
+periods (firms), and `N` is derived from the shape. Regressors load on the FE effects.
+
+| `fe_structure` | Extra field | Rows | Graph |
+| --- | --- | --- | --- |
+| `random_missing` | `missing` (share) | `round(units * periods * (1 - missing))` | near-balanced, MAP converges in ~6 sweeps |
+| `staggered` | `window` W | `units * W` | each unit observed in W contiguous periods, slow MAP |
+| `workfirm` | `movers` m | `units * 5` | two firm blocks joined by m movers |
+| `staggered_3fe` | `window`, `nFE3` | `units * W` | staggered plus a random `fe3` with `nFE3` levels |
 
 ## Out-of-core profile
 

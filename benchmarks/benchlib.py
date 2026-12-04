@@ -7,6 +7,7 @@ import gc
 import hashlib
 import html
 import importlib.metadata
+import itertools
 import json
 import math
 import os
@@ -35,14 +36,25 @@ REPO_ROOT = BENCH_DIR.parent
 RUNS_DIR = BENCH_DIR / "runs"
 CONFIG_DIR = BENCH_DIR / "configs"
 SCHEMA_VERSION = 1
-PACKAGES = ("duckreg", "pyfixest", "fixest")
+# duckreg-map is duckreg with the 8-sweep probe off (full MAP); it exists only to settle
+# whether full MAP can be deleted, and is not a baseline.
+PACKAGES = ("duckreg", "duckreg-map", "pyfixest", "fixest")
 BASELINES = ("pyfixest", "fixest")
 IDENTITY_FIELDS = (
     "track", "model", "N", "K", "nFE1", "nFE2", "fe_structure",
     "data_regime", "input_mode", "vcov", "threads", "seed",
+    "window", "missing", "movers", "nFE3", "demean_backend",
 )
 # Fields that define a generated dataset; scenarios sharing them share one parquet file.
-DATA_FIELDS = ("N", "K", "nFE1", "nFE2", "fe_structure", "data_regime", "seed")
+DATA_FIELDS = ("N", "K", "nFE1", "nFE2", "fe_structure", "data_regime", "seed",
+               "window", "missing", "movers", "nFE3")
+# Panel shapes: nFE1 = units (workers), nFE2 = periods (firms); N follows from the shape.
+PANEL_STRUCTURES = ("random_missing", "staggered", "workfirm", "staggered_3fe")
+WORKFIRM_SPELLS = 5  # observations per worker
+# Bump when a generator changes, so datasets from older code are never reused.
+# 2: parquet "balanced" fe2 is no longer a function of fe1 when nFE2 divides nFE1.
+DATA_SCHEMA = 2
+REFERENCE_MAX_ROWS = 2_000_000
 R_SETUP_ENV = "DUCKREG_BENCH_R_SETUP"
 
 
@@ -191,6 +203,8 @@ def _base_case(track: str, profile: dict[str, Any]) -> dict[str, Any]:
         "nFE1": 1_000,
         "nFE2": 200,
         "fe_structure": "balanced",
+        "window": None, "missing": None, "movers": None, "nFE3": None,
+        "demean_backend": None,  # numpy | duckdb; None leaves duckreg's automatic choice
         "data_regime": "continuous",
         "input_mode": "memory",
         "vcov": "HC1",
@@ -234,6 +248,27 @@ def _expand_track(item: dict[str, Any], profile: dict[str, Any]) -> list[dict[st
     elif kind == "fe_cardinality":
         for pair in item["levels"]:
             cases.append(dict(base, nFE1=int(pair[0]), nFE2=int(pair[1])))
+    elif kind == "panel":
+        # One case per combination of the listed shape parameters; N is derived.
+        for structure, units, periods, window, missing, movers, model, vcov in itertools.product(
+                _values(item, "fe_structure", []), _values(item, "units", []),
+                _values(item, "periods", [None]), _values(item, "window", [None]),
+                _values(item, "missing", [None]), _values(item, "movers", [None]),
+                _values(item, "models", [base["model"]]), _values(item, "vcovs", [base["vcov"]])):
+            case = dict(base, fe_structure=structure, nFE1=int(units), model=model, vcov=vcov,
+                        nFE2=int(periods) if periods is not None else base["nFE2"],
+                        window=window if structure.startswith("staggered") else None,
+                        missing=missing if structure == "random_missing" else None,
+                        movers=movers if structure == "workfirm" else None,
+                        demean_backend=item.get("demean_backend"),
+                        nFE3=item.get("nFE3") if structure == "staggered_3fe" else None,
+                        threads=int(item.get("threads", base["threads"])),
+                        K=int(item.get("K", base["K"])))
+            for key in ("memory_gb", "time_minutes", "map_timeout_minutes"):
+                if key in item:
+                    case[key] = int(item[key])
+            case["N"] = panel_rows(case)
+            cases.append(case)
     elif kind == "explicit":
         for values in item["scenarios"]:
             cases.append(dict(base, **values))
@@ -295,8 +330,20 @@ def _validate_case(case: dict[str, Any]) -> None:
         raise ValueError(f"Unknown model: {case['model']!r}")
     if case["vcov"] not in {"HC1", "CRV1", "none"}:
         raise ValueError(f"Unknown vcov: {case['vcov']!r}")
-    if case["fe_structure"] not in {"balanced", "sparse"}:
-        raise ValueError(f"Unknown FE structure: {case['fe_structure']!r}")
+    if case.get("demean_backend") not in {None, "numpy", "duckdb"}:
+        raise ValueError(f"Unknown demean_backend: {case['demean_backend']!r}")
+    structure = case["fe_structure"]
+    if structure not in {"balanced", "sparse", *PANEL_STRUCTURES}:
+        raise ValueError(f"Unknown FE structure: {structure!r}")
+    if structure in PANEL_STRUCTURES:
+        required = {"random_missing": "missing", "staggered": "window", "workfirm": "movers",
+                    "staggered_3fe": "window"}[structure]
+        needed = [required, *(["nFE3"] if structure == "staggered_3fe" else [])]
+        for field in needed:
+            if case.get(field) is None:
+                raise ValueError(f"{structure} needs {field!r}: {case!r}")
+        if int(case["N"]) != panel_rows(case):
+            raise ValueError(f"N must be {panel_rows(case)} for {structure}: {case!r}")
     if case["data_regime"] not in {"continuous", "compressible"}:
         raise ValueError(f"Unknown data regime: {case['data_regime']!r}")
     if case["input_mode"] not in {"memory", "parquet"}:
@@ -422,16 +469,97 @@ def configure_threads(threads: int) -> None:
     os.environ.setdefault("PYTHONHASHSEED", "0")
 
 
+def panel_rows(case: dict[str, Any]) -> int:
+    """Number of rows implied by a panel shape (units = nFE1, periods = nFE2)."""
+    units, periods, structure = int(case["nFE1"]), int(case["nFE2"]), case["fe_structure"]
+    if structure == "random_missing":
+        return int(round(units * periods * (1 - float(case["missing"]))))
+    if structure in {"staggered", "staggered_3fe"}:
+        if not 1 <= int(case["window"]) <= periods:
+            raise ValueError(f"window must be in 1..nFE2: {case!r}")
+        return units * int(case["window"])
+    if structure == "workfirm":
+        if periods < 2 or periods % 2 or int(case["movers"]) > units:
+            raise ValueError(f"workfirm needs even nFE2 >= 2 and movers <= nFE1: {case!r}")
+        return units * WORKFIRM_SPELLS
+    raise ValueError(f"Not a panel structure: {structure!r}")
+
+
+def _panel_fes(case: dict[str, Any], rng: np.random.Generator) -> list[np.ndarray]:
+    """FE id arrays of a panel shape, generators from notes/demeaning-experiments/pcg1.py."""
+    units, periods, structure = int(case["nFE1"]), int(case["nFE2"]), case["fe_structure"]
+    if structure == "random_missing":
+        cells = np.sort(rng.choice(units * periods, panel_rows(case), replace=False))
+        return [cells // periods, cells % periods]
+    if structure in {"staggered", "staggered_3fe"}:
+        window = int(case["window"])
+        start = rng.integers(0, periods - window + 1, units)
+        unit = np.repeat(np.arange(units, dtype=np.int64), window)
+        period = (start[:, None] + np.arange(window)).ravel()
+        fes = [unit, period]
+        if structure == "staggered_3fe":
+            fes.append(rng.integers(0, int(case["nFE3"]), len(unit)))
+        return fes
+    # workfirm: two firm blocks joined by `movers` workers with one spell in the other block
+    half = periods // 2
+    block = rng.integers(0, 2, units)
+    worker = np.repeat(np.arange(units, dtype=np.int64), WORKFIRM_SPELLS)
+    firm = rng.integers(0, half, len(worker)) + half * np.repeat(block, WORKFIRM_SPELLS)
+    movers = rng.choice(units, int(case["movers"]), replace=False)
+    firm[movers * WORKFIRM_SPELLS] = rng.integers(0, half, len(movers)) + half * (1 - block[movers])
+    return [worker, firm]
+
+
+class _PanelDraws:
+    """Outcome draws for a panel shape: regressors load on the FE effects (scale 3), so
+    slow demeaning shows up in beta, not only in timing."""
+
+    def __init__(self, case: dict[str, Any], fes: list[np.ndarray], rng: np.random.Generator):
+        self.k, self.fes = int(case["K"]), fes
+        self.beta = np.linspace(0.5, 1.5, self.k)
+        levels = [int(f.max()) + 1 for f in fes]
+        self.effects = [rng.normal(size=n) for n in levels]
+        self.loadings = [3 * rng.normal(size=(n, self.k + 1)) for n in levels]  # x1..xK, D
+
+    def block(self, rows: slice, rng: np.random.Generator, regime: str) -> dict[str, Any]:
+        fes = [f[rows] for f in self.fes]
+        size = len(fes[0])
+        if regime != "continuous":
+            raise ValueError("Panel shapes need data_regime 'continuous'")
+        load = sum(l[f] for l, f in zip(self.loadings, fes))
+        x = rng.normal(size=(size, self.k)) + load[:, :self.k]
+        instrument = rng.normal(size=size)
+        error = rng.normal(size=size)
+        treatment = 0.8 * instrument + 0.6 * error + rng.normal(size=size) + load[:, self.k]
+        outcome = (1.5 * treatment + x @ self.beta + error +
+                   sum(e[f] for e, f in zip(self.effects, fes)))
+        values: dict[str, Any] = {"y": outcome, "D": treatment, "Z": instrument}
+        values.update({f"fe{i + 1}": f for i, f in enumerate(fes)})
+        values.update({f"x{i + 1}": x[:, i] for i in range(self.k)})
+        return values
+
+
 def _balanced_ids(n: int, groups: int, rng: np.random.Generator) -> np.ndarray:
     values = np.arange(n, dtype=np.int64) % groups
     rng.shuffle(values)
     return values
 
 
+def _frame_digest(frame: pd.DataFrame) -> str:
+    sample = np.linspace(0, len(frame) - 1, min(len(frame), 1024), dtype=np.int64)
+    return hashlib.sha256(
+        pd.util.hash_pandas_object(frame.iloc[sample], index=True).values.tobytes()).hexdigest()
+
+
 def generate_data(case: dict[str, Any]) -> tuple[pd.DataFrame, dict[str, float], str, float]:
     started = time.perf_counter()
     n, k = int(case["N"]), int(case["K"])
     rng = np.random.default_rng(int(case["seed"]))
+    if case["fe_structure"] in PANEL_STRUCTURES:
+        draws = _PanelDraws(case, _panel_fes(case, rng), rng)
+        frame = pd.DataFrame(draws.block(slice(None), rng, case["data_regime"]))
+        return (frame, {"D": 1.5, **{f"x{i + 1}": float(b) for i, b in enumerate(draws.beta)}},
+                _frame_digest(frame), time.perf_counter() - started)
     if case["fe_structure"] == "balanced":
         fe1 = _balanced_ids(n, int(case["nFE1"]), rng)
         fe2 = _balanced_ids(n, int(case["nFE2"]), rng)
@@ -460,12 +588,29 @@ def generate_data(case: dict[str, Any]) -> tuple[pd.DataFrame, dict[str, float],
         "y": outcome, "D": treatment, "Z": instrument, "fe1": fe1, "fe2": fe2,
     }
     values.update({f"x{i + 1}": x[:, i] for i in range(k)})
+    if case.get("nFE3"):  # warm-up frames for 3-FE cases; not structured
+        values["fe3"] = rng.integers(0, int(case["nFE3"]), n, dtype=np.int64)
     frame = pd.DataFrame(values)
-    sample = np.linspace(0, n - 1, min(n, 1024), dtype=np.int64)
-    hashed = pd.util.hash_pandas_object(frame.iloc[sample], index=True).values.tobytes()
-    digest = hashlib.sha256(hashed).hexdigest()
+    digest = _frame_digest(frame)
     truth = {"D": 1.5, **{f"x{i + 1}": float(beta[i]) for i in range(k)}}
     return frame, truth, digest, time.perf_counter() - started
+
+
+def _balanced_parquet_fes(index: np.ndarray, nfe1: int, nfe2: int
+                          ) -> tuple[np.ndarray, np.ndarray]:
+    # i // nfe1 shifts fe2 each pass over fe1, so fe2 is not a function of fe1.
+    return index % nfe1, (index * 31 + index // nfe1) % nfe2
+
+
+def _assert_not_nested(n: int, nfe1: int, nfe2: int) -> None:
+    """Fail if fe2 is constant within every fe1 level (a one-way FE in disguise)."""
+    if n <= nfe1 or nfe1 <= nfe2:
+        return  # every fe1 level has one row, or fe1 is nested in fe2 by size
+    index = np.arange(min(n, 4 * nfe1, 2_000_000), dtype=np.int64)
+    fe1, fe2 = _balanced_parquet_fes(index, nfe1, nfe2)
+    pairs = np.unique(fe1 * nfe2 + fe2).size
+    if pairs <= np.unique(fe1).size:
+        raise ValueError(f"fe2 is nested in fe1 for nFE1={nfe1}, nFE2={nfe2}")
 
 
 def generate_parquet(case: dict[str, Any], path: Path, chunk_size: int = 250_000
@@ -477,10 +622,17 @@ def generate_parquet(case: dict[str, Any], path: Path, chunk_size: int = 250_000
     started = time.perf_counter()
     n, k = int(case["N"]), int(case["K"])
     nfe1, nfe2 = int(case["nFE1"]), int(case["nFE2"])
+    if case["fe_structure"] == "balanced":
+        _assert_not_nested(n, nfe1, nfe2)
     rng = np.random.default_rng(int(case["seed"]))
     beta = np.linspace(0.5, 1.5, k)
-    fe1_effect = rng.normal(size=nfe1)
-    fe2_effect = rng.normal(size=nfe2)
+    draws = None
+    if case["fe_structure"] in PANEL_STRUCTURES:
+        draws = _PanelDraws(case, _panel_fes(case, rng), rng)
+        beta = draws.beta
+    else:  # old shapes draw these first; keep their stream unchanged
+        fe1_effect = rng.normal(size=nfe1)
+        fe2_effect = rng.normal(size=nfe2)
     digest = hashlib.sha256()
     writer = None
     try:
@@ -488,9 +640,17 @@ def generate_parquet(case: dict[str, Any], path: Path, chunk_size: int = 250_000
             stop = min(n, start + chunk_size)
             size = stop - start
             index = np.arange(start, stop, dtype=np.int64)
+            if draws is not None:
+                frame = pd.DataFrame(draws.block(slice(start, stop), rng, case["data_regime"]))
+                digest.update(pd.util.hash_pandas_object(
+                    frame.iloc[:min(32, size)], index=True).values.tobytes())
+                table = pa.Table.from_pandas(frame, preserve_index=False)
+                if writer is None:
+                    writer = pq.ParquetWriter(path, table.schema, compression="zstd")
+                writer.write_table(table)
+                continue
             if case["fe_structure"] == "balanced":
-                fe1 = index % nfe1
-                fe2 = (index * 31) % nfe2
+                fe1, fe2 = _balanced_parquet_fes(index, nfe1, nfe2)
             elif case["fe_structure"] == "sparse":
                 fe1 = rng.integers(0, nfe1, size, dtype=np.int64)
                 fe2 = rng.integers(0, nfe2, size, dtype=np.int64)
@@ -527,10 +687,15 @@ def generate_parquet(case: dict[str, Any], path: Path, chunk_size: int = 250_000
     return truth, digest.hexdigest(), time.perf_counter() - started
 
 
+def dataset_path(run_id: str, case: dict[str, Any]) -> Path:
+    dataset_id = stable_id({**{field: case[field] for field in DATA_FIELDS},
+                            "data_schema": DATA_SCHEMA}, 16)
+    return run_dir(run_id) / "data" / f"{dataset_id}.parquet"
+
+
 def ensure_dataset(run_id: str, case: dict[str, Any]) -> tuple[Path, dict[str, Any]]:
     """Generate a scenario's parquet once per run on shared storage and reuse it."""
-    dataset_id = stable_id({field: case[field] for field in DATA_FIELDS}, 16)
-    path = run_dir(run_id) / "data" / f"{dataset_id}.parquet"
+    path = dataset_path(run_id, case)
     meta_path = path.with_suffix(".json")
     if not meta_path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -540,9 +705,50 @@ def ensure_dataset(run_id: str, case: dict[str, Any]) -> tuple[Path, dict[str, A
             os.replace(tmp, path)  # concurrent writers produce identical bytes
         finally:
             tmp.unlink(missing_ok=True)
-        atomic_json(meta_path, {"truth": truth, "data_digest": digest,
-                                "data_generation_seconds": seconds})
+        meta = {"truth": truth, "data_digest": digest, "data_generation_seconds": seconds}
+        if case["fe_structure"] in PANEL_STRUCTURES and int(case["N"]) <= REFERENCE_MAX_ROWS:
+            meta["reference"] = reference_beta(path, case)  # untimed
+        atomic_json(meta_path, meta)
     return path, load_json(meta_path)
+
+
+def reference_beta(path: Path, case: dict[str, Any]) -> dict[str, dict[str, float]]:
+    """Exact coefficients by sparse CG on the FE dummy normal equations at a tight tolerance.
+
+    Independent of every package under test, so a baseline that stops early is caught too.
+    Returns {"fe": coefs, "iv": coefs} (D and x1..xK).
+    """
+    import scipy.sparse as sp
+    from scipy.sparse.linalg import cg
+
+    frame = pd.read_parquet(path)
+    n, k = len(frame), int(case["K"])
+    blocks = []
+    for name in ("fe1", "fe2", "fe3"):
+        if name in frame:
+            codes = pd.factorize(frame[name])[0]
+            blocks.append(sp.csr_matrix((np.ones(n), (np.arange(n), codes))))
+    design = sp.hstack(blocks).tocsr()
+    gram = (design.T @ design).tocsr()
+    inv_diag = 1.0 / np.maximum(gram.diagonal(), 1.0)
+
+    def demean(v: np.ndarray) -> np.ndarray:
+        gamma, info = cg(gram, design.T @ v, rtol=1e-13, atol=0.0, maxiter=50_000,
+                         M=sp.diags(inv_diag))
+        if info:
+            raise RuntimeError(f"reference CG did not converge (info={info})")
+        return v - design @ gamma
+
+    xs = [f"x{i + 1}" for i in range(k)]
+    cols = {name: demean(frame[name].to_numpy(float)) for name in ["y", "D", "Z", *xs]}
+    y = cols["y"]
+    regressors = np.column_stack([cols["D"], *[cols[x] for x in xs]])
+    names = ["D", *xs]
+    fe = np.linalg.lstsq(regressors, y, rcond=None)[0]
+    instruments = np.column_stack([cols["Z"], *[cols[x] for x in xs]])
+    fitted = instruments @ np.linalg.lstsq(instruments, regressors, rcond=None)[0]
+    iv = np.linalg.lstsq(fitted, y, rcond=None)[0]
+    return {"fe": dict(zip(names, map(float, fe))), "iv": dict(zip(names, map(float, iv)))}
 
 
 def run_fixest(case: dict[str, Any], parquet: str, scratch: Path) -> dict[str, Any]:
@@ -575,15 +781,16 @@ def run_fixest(case: dict[str, Any], parquet: str, scratch: Path) -> dict[str, A
 def formulas(case: dict[str, Any]) -> tuple[str, str]:
     x_vars = " + ".join(f"x{i + 1}" for i in range(int(case["K"])))
     model = case["model"]
+    fes = "fe1 + fe2" + (" + fe3" if case.get("nFE3") else "")
     if model == "pooled":
         formula = f"y ~ D + {x_vars}"
         return formula, formula
     if model == "fe":
-        formula = f"y ~ D + {x_vars} | fe1 + fe2"
+        formula = f"y ~ D + {x_vars} | {fes}"
         return formula, formula
     if model == "iv":
-        return (f"y ~ {x_vars} | fe1 + fe2 | (D ~ Z)",
-                f"y ~ {x_vars} | fe1 + fe2 | D ~ Z")
+        return (f"y ~ {x_vars} | {fes} | (D ~ Z)",
+                f"y ~ {x_vars} | {fes} | D ~ Z")
     raise ValueError(f"Unknown model: {model}")
 
 
@@ -604,7 +811,7 @@ def _normalise_series(values: pd.Series) -> dict[str, float]:
 
 
 def _extract_result(package: str, model: Any) -> tuple[dict[str, float], dict[str, float], int, dict[str, Any]]:
-    if package == "duckreg":
+    if package.startswith("duckreg"):
         coef = _normalise_series(model.coef())
         se = _normalise_series(model.se())
         nobs_value = getattr(model, "nobs", None)
@@ -620,6 +827,10 @@ def _extract_result(package: str, model: Any) -> tuple[dict[str, float], dict[st
             "resolved_compression": getattr(model, "resolved_compression", None),
             "map_iterations": getattr(model, "map_iterations", None),
             "n_compressed_rows": getattr(model, "n_compressed_rows", None),
+            "resolved_demean_backend": getattr(model, "resolved_demean_backend", None),
+            "demean_method": getattr(
+                getattr(model, "_transformer", None) or getattr(model, "_demean_transformer", None),
+                "demean_method", None),
         }
     else:
         tidy = model.tidy()
@@ -633,8 +844,13 @@ def _extract_result(package: str, model: Any) -> tuple[dict[str, float], dict[st
 def prepare_fit(package: str, case: dict[str, Any]):
     """Import a package and build its formula outside the timed region."""
     duck_formula, fixest_formula = formulas(case)
-    if package == "duckreg":
+    if package.startswith("duckreg"):
         from duckreg import duckreg
+        if package == "duckreg-map":
+            # Set on the importing modules: they bind PROBE_SWEEPS at import (as the tests do).
+            from duckreg.core.transformers import iterative_demean, numpy_demean
+            iterative_demean.PROBE_SWEEPS = numpy_demean.PROBE_SWEEPS = 0
+        backend = {"demean_backend": case["demean_backend"]} if case.get("demean_backend") else {}
 
         se_method: str | dict[str, str] = case["vcov"]
         if case["vcov"] == "CRV1":
@@ -645,7 +861,7 @@ def prepare_fit(package: str, case: dict[str, Any]):
         def fit(data: Any):
             return duckreg(
                 duck_formula, data, se_method=se_method, fe_method="demean",
-                fitter="duckdb", threads=int(case["threads"]),
+                fitter="duckdb", threads=int(case["threads"]), **backend,
                 memory_limit=f"{memory_mb}MB",
                 max_temp_directory_size=f"{max(job_gb, 100)}GB",
             )
@@ -763,7 +979,8 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
             # Untimed fit on a tiny frame: pyfixest's numba JIT otherwise costs ~40 s
             # inside the first timed fit, which would dominate single cold runs.
             fit(generate_data(dict(case, N=2000, nFE1=min(int(case["nFE1"]), 50),
-                                   nFE2=min(int(case["nFE2"]), 20)))[0])
+                                   nFE2=min(int(case["nFE2"]), 20),
+                                   fe_structure="balanced"))[0])
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
                 for iteration in range(total):
@@ -827,7 +1044,22 @@ def execute_scenario(run_id: str, scenario: dict[str, Any], use_srun: bool = Fal
             # --mem=0: each step may use the whole job cap, which is the budget under test.
             command = ["srun", "--exclusive", "--nodes=1", "--ntasks=1", "--mem=0",
                        f"--cpus-per-task={scenario['threads']}", *command]
-        proc = subprocess.run(command, cwd=REPO_ROOT)
+        limit = scenario.get("map_timeout_minutes") if package == "duckreg-map" else None
+        try:
+            proc = subprocess.run(command, cwd=REPO_ROOT,
+                                  timeout=limit * 60 if limit else None)
+        except subprocess.TimeoutExpired:
+            # Censored: the true time is above the limit, reported as a lower bound.
+            atomic_json(path, {
+                "schema_version": SCHEMA_VERSION, "run_id": run_id,
+                "scenario_id": scenario["scenario_id"], "package": package,
+                "status": "timeout", "case": scenario,
+                "measurements": [{"phase": "cold", "iteration": 0,
+                                  "wall_seconds": limit * 60.0, "cpu_seconds": None}],
+                "error": f"Censored at map_timeout_minutes={limit}",
+            })
+            failures += 1
+            continue
         if proc.returncode and not path.exists():
             if proc.returncode in {-9, 137}:
                 status = "oom"
@@ -897,11 +1129,28 @@ def _comparison(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
+def _reference_comparison(result: dict[str, Any], reference: dict[str, float]) -> dict[str, Any]:
+    """Coefficients against the exact reference; SEs are not checked here."""
+    rtol = 1e-6
+    common = sorted(set(result["coefficients"]) & set(reference))
+    out = {"valid": True, "reason": None, "max_coef_relative_error": None,
+           "max_se_relative_error": None}
+    if not common:
+        out.update(valid=False, reason="coefficient_name_mismatch")
+        return out
+    errors = [abs(result["coefficients"][n] - reference[n]) / max(abs(reference[n]), 1e-12)
+              for n in common]
+    out["max_coef_relative_error"] = max(errors)
+    if max(errors) > rtol:
+        out.update(valid=False, reason="reference_mismatch")
+    return out
+
+
 RESULT_FIELDS = [
     "run_id", "scenario_id", "package", *IDENTITY_FIELDS, "memory_gb", "diagnostic",
     "phase", "iteration", "status", "validation_status", "validation_reason",
     "wall_seconds", "cpu_seconds", "peak_rss_mb", "data_generation_seconds",
-    "nobs", "max_coef_relative_error", "max_se_relative_error", "job_id",
+    "nobs", "demean_method", "max_coef_relative_error", "max_se_relative_error", "job_id",
     "node", "slurm_state", "slurm_max_rss", "error",
 ]
 
@@ -936,23 +1185,46 @@ def collect_results(run_id: str) -> pd.DataFrame:
         scenario_id = case["scenario_id"]
         duck = loaded.get((scenario_id, "duckreg"), {})
         checks: dict[str, dict[str, Any]] = {}
-        if duck.get("status") == "success" and case["model"] != "diagnostic":
+        reference = None
+        if case["input_mode"] == "parquet" and case["model"] in {"fe", "iv"}:
+            meta_path = dataset_path(run_id, case).with_suffix(".json")
+            if meta_path.exists():
+                reference = load_json(meta_path).get("reference", {}).get(case["model"])
+        if reference:  # exact reference: judge every package against it, never pairwise
+            for package in case["packages"]:
+                result = loaded[scenario_id, package]
+                if result.get("status") == "success":
+                    checks[package] = _reference_comparison(result, reference)
+        elif duck.get("status") == "success" and case["model"] != "diagnostic":
             for package in BASELINES:
                 other = loaded.get((scenario_id, package), {})
                 if other.get("status") == "success":
                     checks[package] = _comparison(duck, other)
+            mapped = loaded.get((scenario_id, "duckreg-map"), {})
+            if mapped.get("status") == "success":
+                checks["duckreg-map"] = _comparison(duck, mapped)
             if case.get("memory_gb") is not None:
                 twin = unconstrained[stable_id({f: case[f] for f in IDENTITY_FIELDS})]
-                reference = loaded.get((twin["scenario_id"], "duckreg"), {})
-                if twin["scenario_id"] != scenario_id and reference.get("status") == "success":
-                    checks["duckreg_unconstrained"] = _comparison(duck, reference)
+                unconstrained_duck = loaded.get((twin["scenario_id"], "duckreg"), {})
+                if twin["scenario_id"] != scenario_id and unconstrained_duck.get("status") == "success":
+                    checks["duckreg_unconstrained"] = _comparison(duck, unconstrained_duck)
 
         for package in case["packages"]:
             value = loaded[scenario_id, package]
             status = value.get("status", "parse_error")
             submission = submissions.get(scenario_id, {})
-            mine = checks if package == "duckreg" else {
-                name: check for name, check in checks.items() if name == package}
+            # DuckReg also answers for its unconstrained twin; each other arm only for itself.
+            mine = {name: check for name, check in checks.items()
+                    if name == package or (package == "duckreg" and
+                                           name in {*BASELINES, "duckreg_unconstrained"} and not reference)}
+            method = (value.get("extra") or {}).get("demean_method")
+            path_note = None
+            if status == "success" and package == "duckreg-map" and method != "map":
+                status, path_note = "path_error", "duckreg-map did not end in map"
+            elif (status == "success" and package == "duckreg" and method == "map" and
+                  case["fe_structure"] in PANEL_STRUCTURES and case["fe_structure"] != "random_missing" and
+                  case.get("window") != case["nFE2"]):  # window == periods is a balanced panel
+                path_note = "auto ended in map on a hard shape (tests nothing new)"
             validation = None
             validation_status = "not_applicable"
             validation_reason = None
@@ -983,7 +1255,9 @@ def collect_results(run_id: str) -> pd.DataFrame:
                     iteration=measurement.get("iteration"),
                     status=status,
                     validation_status=validation_status,
-                    validation_reason=validation_reason,
+                    validation_reason="; ".join(
+                        x for x in (validation_reason, path_note) if x) or None,
+                    demean_method=method,
                     wall_seconds=measurement.get("wall_seconds"),
                     cpu_seconds=measurement.get("cpu_seconds"),
                     peak_rss_mb=value.get("peak_rss_mb"),
@@ -1072,7 +1346,7 @@ def budget_table(frame: pd.DataFrame) -> pd.DataFrame:
     per = per.merge(reference.rename(columns={"seconds": "unconstrained_seconds"}),
                     on=[*keys, "package"], how="left")
     per["ooc_penalty"] = per["seconds"] / per["unconstrained_seconds"]
-    baselines = reference[reference["package"] != "duckreg"]
+    baselines = reference[reference["package"].isin(BASELINES)]
     if baselines.empty:
         per["best_baseline_unconstrained_seconds"] = np.nan
     else:

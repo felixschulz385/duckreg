@@ -740,16 +740,25 @@ class TestDemeanConvergence:
         conn_loose.close()
         conn_tight.close()
 
-    def test_max_iterations_exceeded_warns(self, caplog):
-        """Setting max_iterations=1 on a two-way panel must trigger a convergence warning."""
-        caplog.set_level(logging.WARNING)
+    def test_max_iterations_exceeded_raises(self):
+        """Exhausting max_iterations on a two-way panel must raise, not return a wrong fit."""
         conn = self._make_conn()
         t = self._transformer(conn, max_iterations=1, tolerance=1e-12)
-        t.fit_transform(["x1", "x2", "y"])
-        assert any("MAP did not converge" in r.message for r in caplog.records), (
-            "Expected convergence warning when max_iterations is exhausted"
-        )
+        with pytest.raises(RuntimeError, match="did not converge"):
+            t.fit_transform(["x1", "x2", "y"])
         assert t.n_iterations == 1
+        conn.close()
+
+    def test_numpy_max_iterations_exceeded_raises(self):
+        from duckreg.core.transformers import NumpyDemeanTransformer
+
+        conn = self._make_conn()
+        t = NumpyDemeanTransformer(
+            conn=conn, table_name="panel", fe_cols=["unit", "year"],
+            remove_singletons=False, max_iterations=1, tolerance=1e-12,
+        )
+        with pytest.raises(RuntimeError, match="did not converge"):
+            t.fit_transform(["x1", "x2", "y"])
         conn.close()
 
     def test_min_iterations_before_check_defers_nonfinal_checks(self):
@@ -924,8 +933,9 @@ class TestDemeanConvergence:
         maxima = _max_abs_group_mean(transformed, ["unit", "year"], ["x_fast", "x_slow"])
 
         assert t_both.n_iterations >= t_fast.n_iterations
-        assert maxima["unit"] < 1e-8
-        assert maxima["year"] < 1e-8
+        # tolerance is relative to each variable's within-SD (x_slow has SD ~1e6)
+        assert maxima["unit"] < 1e-8 * 2e6
+        assert maxima["year"] < 1e-8 * 2e6
         conn_fast.close()
         conn_both.close()
 
@@ -1447,3 +1457,30 @@ class TestSingletonRemovalDemean:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.parametrize("backend", ["duckdb", "numpy"])
+def test_relative_tolerance_is_scale_invariant(backend):
+    """Weakly connected worker-firm graph: rescaling the data must not change the sweep path."""
+    from duckreg.core.transformers import NumpyDemeanTransformer
+
+    rng = np.random.default_rng(0)
+    n_w, n_f = 300, 30
+    w = np.repeat(np.arange(n_w), 5)
+    f = (w // (n_w // 2)) * (n_f // 2) + rng.integers(0, n_f // 2, len(w))
+    f[:30] = n_f - 1 - f[:30] % (n_f // 2)  # cross-block movers
+    x = rng.standard_normal(len(w)) + 0.5 * (w % 7) + 0.3 * (f % 5)
+    out, iters = [], []
+    for scale in (1.0, 1e-6):
+        conn = duckdb.connect()
+        conn.register("d", pd.DataFrame({"w": w, "f": f, "x": x * scale}))
+        cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
+        t = cls(conn=conn, table_name="d", fe_cols=["w", "f"], remove_singletons=False,
+                tolerance=1e-8, max_iterations=5000)
+        t.fit_transform(["x"])
+        res = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
+        out.append(np.sort(res["x"].to_numpy()) / scale)
+        iters.append(t.n_iterations)
+        conn.close()
+    assert iters[0] == iters[1]
+    np.testing.assert_allclose(out[0], out[1], atol=1e-6)

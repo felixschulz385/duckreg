@@ -1,6 +1,7 @@
 """Iterative demeaning transformer (Method of Alternating Projections)."""
 
 import logging
+import math
 from typing import Dict, List, Literal, Optional
 
 import duckdb
@@ -845,8 +846,14 @@ class IterativeDemeanTransformer(FETransformer):
         self.converged = True
         logger.debug("Applied exact balanced Cartesian FE shortcut")
 
-    def _build_convergence_sql(self, resid_cols: List[str], source_relation: str) -> str:
-        """Build SQL for the maximum absolute remaining FE-group mean."""
+    def _build_convergence_sql(
+        self,
+        resid_cols: List[str],
+        source_relation: str,
+        scales: Optional[List[float]] = None,
+    ) -> str:
+        """Build SQL for the maximum remaining FE-group mean, relative to ``scales``."""
+        scales = scales or [1.0] * len(resid_cols)
         avg_aliases = [f"_avg_{idx}" for idx, _ in enumerate(resid_cols)]
         averages = ", ".join(
             f"AVG({self.qident(resid_col)}) AS {self.qident(avg_aliases[idx])}"
@@ -858,7 +865,10 @@ class IterativeDemeanTransformer(FETransformer):
         return (
             "SELECT MAX(ABS(avg_val)) AS max_group_mean FROM ("
             "SELECT UNNEST(["
-            + ", ".join(self.qident(alias) for alias in avg_aliases)
+            + ", ".join(
+                f"{self.qident(alias)} / {scales[idx]!r}"
+                for idx, alias in enumerate(avg_aliases)
+            )
             + "]) AS avg_val FROM (SELECT "
             + averages
             + f" FROM {source_relation} GROUP BY GROUPING SETS ({grouping_sets})) _agg"
@@ -866,9 +876,13 @@ class IterativeDemeanTransformer(FETransformer):
         )
 
     def _build_group_sampled_convergence_sql(
-        self, resid_cols: List[str], source_relation: str
+        self,
+        resid_cols: List[str],
+        source_relation: str,
+        scales: Optional[List[float]] = None,
     ) -> str:
         """Build convergence SQL using complete deterministic FE-group samples."""
+        scales = scales or [1.0] * len(resid_cols)
         modulo = 1_000_000
         threshold = max(1, min(modulo, int(self.convergence_sample * modulo)))
         ctes = []
@@ -892,7 +906,10 @@ class IterativeDemeanTransformer(FETransformer):
             )
             union_parts.append(
                 "SELECT UNNEST(["
-                + ", ".join(self.qident(alias) for alias in avg_aliases)
+                + ", ".join(
+                    f"{self.qident(alias)} / {scales[idx]!r}"
+                    for idx, alias in enumerate(avg_aliases)
+                )
                 + f"]) AS avg_val FROM {cte_name}"
             )
             count_parts.append(f"SELECT COUNT(*) AS n_groups FROM {cte_name}")
@@ -1099,6 +1116,23 @@ class IterativeDemeanTransformer(FETransformer):
                         f"{self.qident('_resid_store')}"
                     )
 
+                if iteration == 0:
+                    # Within-scale: SD after one sweep, so tolerance is relative to each
+                    # variable's own scale (absolute means misjudge mixed-scale data).
+                    sds = self.conn.execute(
+                        "SELECT "
+                        + ", ".join(f"STDDEV_POP({self.qident(c)})" for c in resid_cols)
+                        + " FROM _resid_store"
+                    ).fetchone()
+                    scales = [float(v) if v and math.isfinite(v) and v > 0 else 1.0 for v in sds]
+                    conv_sql_exact = self._build_convergence_sql(
+                        resid_cols, "_resid_store", scales
+                    )
+                    if self.convergence_sample < 1.0:
+                        conv_sql_sampled = self._build_group_sampled_convergence_sql(
+                            resid_cols, "_resid_store", scales
+                        )
+
                 if not should_check:
                     continue
 
@@ -1161,12 +1195,11 @@ class IterativeDemeanTransformer(FETransformer):
             else:
                 self.n_iterations = self.max_iterations
                 self.converged = False
-                logger.warning(
-                    "MAP did not converge after %d iterations "
-                    "(max_group_mean=%.2e, tolerance=%.2e)",
-                    self.max_iterations,
-                    max_group_mean,
-                    self.tolerance,
+                raise RuntimeError(
+                    f"MAP did not converge after {self.max_iterations} iterations "
+                    f"(max relative group mean={max_group_mean:.2e}, "
+                    f"tolerance={self.tolerance:.2e}). Raise max_iterations or tolerance; "
+                    "weakly connected fixed-effect graphs converge slowly."
                 )
         finally:
             logger.debug("MAP cleanup starting")

@@ -154,6 +154,8 @@ class NumpyDemeanTransformer(FETransformer):
             else:
                 self.converged = False
                 last_max_mean = float("inf")
+                # Within-scale per variable, set after the first sweep (relative tolerance).
+                inv_scale = np.ones(values.shape[1])
                 for iteration in range(self.max_iterations):
                     max_sweep_mean = 0.0
                     for code, count in ordered_pairs:
@@ -161,9 +163,14 @@ class NumpyDemeanTransformer(FETransformer):
                             sums = np.bincount(code, weights=values[:, j], minlength=len(count))
                             means = sums / count
                             step_max = float(np.max(np.abs(means)))
+                            step_max *= inv_scale[j]
                             if step_max > max_sweep_mean:
                                 max_sweep_mean = step_max
                             values[:, j] -= means[code]
+                    if iteration == 0:
+                        for j in active_indices:
+                            sd = float(np.std(values[:, j]))
+                            inv_scale[j] = 1.0 / sd if np.isfinite(sd) and sd > 0 else 1.0
                     self.n_iterations = iteration + 1
                     last_max_mean = max_sweep_mean
                     if max_sweep_mean <= self.tolerance:
@@ -172,18 +179,20 @@ class NumpyDemeanTransformer(FETransformer):
                         for code, count in ordered_pairs:
                             for j in active_indices:
                                 sums = np.bincount(code, weights=values[:, j], minlength=len(count))
-                                max_mean = max(max_mean, float(np.max(np.abs(sums / count))))
+                                max_mean = max(
+                                    max_mean,
+                                    float(np.max(np.abs(sums / count))) * inv_scale[j],
+                                )
                         last_max_mean = max_mean
                         if max_mean <= self.tolerance:
                             self.converged = True
                             break
                 if not self.converged:
-                    logger.warning(
-                        "NumPy MAP did not converge after %d iterations "
-                        "(max_group_mean=%.2e, tolerance=%.2e)",
-                        self.max_iterations,
-                        last_max_mean,
-                        self.tolerance,
+                    raise RuntimeError(
+                        f"NumPy MAP did not converge after {self.max_iterations} iterations "
+                        f"(max relative group mean={last_max_mean:.2e}, "
+                        f"tolerance={self.tolerance:.2e}). Raise max_iterations or tolerance; "
+                        "weakly connected fixed-effect graphs converge slowly."
                     )
         else:
             self.n_iterations = 0

@@ -142,7 +142,16 @@ class NumpyDemeanTransformer(FETransformer):
                 order.sort(key=lambda idx: (len(counts[idx]), idx))
             elif self.fe_order == "descending_groups":
                 order.sort(key=lambda idx: (-len(counts[idx]), idx))
-            ordered_pairs = [(codes[i], counts[i]) for i in order]
+            # Drop FEs spanned by a finer FE (parent levels are unions of child levels).
+            dropped = set()
+            for c in range(len(codes)):
+                for p in range(len(codes)):
+                    if p == c or p in dropped or c in dropped or len(counts[p]) > len(counts[c]):
+                        continue
+                    pairs = np.unique(codes[c].astype(np.int64) * len(counts[p]) + codes[p])
+                    if len(pairs) == len(counts[c]):
+                        dropped.add(p)
+            ordered_pairs = [(codes[i], counts[i]) for i in order if i not in dropped]
 
             if len(ordered_pairs) == 1:
                 code, count = ordered_pairs[0]

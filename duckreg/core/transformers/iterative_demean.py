@@ -670,6 +670,27 @@ class IterativeDemeanTransformer(FETransformer):
                 key=lambda spec: (-fe_counts[spec["fe_col"]], original_order.index(spec["fe_col"])),
             )
 
+        # An FE whose levels are unions of another FE's levels (e.g. year inside
+        # country-year) is spanned by the finer FE: sweeping it is redundant and costs
+        # a full table rewrite per sweep. fe_cols is untouched, so the df correction is.
+        dropped = set()
+        for child in original_order:
+            for parent in original_order:
+                if parent == child or parent in dropped or child in dropped:
+                    continue
+                if fe_counts[parent] > fe_counts[child]:
+                    continue
+                child_sql, parent_sql = self.qident(child), self.qident(parent)
+                multi = self.conn.execute(
+                    f"SELECT 1 FROM {result_table_sql} GROUP BY {child_sql} "
+                    f"HAVING COUNT(DISTINCT {parent_sql}) > 1 LIMIT 1"
+                ).fetchone()
+                if multi is None:
+                    dropped.add(parent)
+        if dropped:
+            logger.debug("Dropping nested FE(s) from MAP sweeps: %s", sorted(dropped))
+            ordered_specs = [s for s in ordered_specs if s["fe_col"] not in dropped]
+
         self._map_fe_code_order = ordered_specs
         logger.debug(
             "MAP FE ordering: original=%s, distinct_counts=%s, mode=%s, chosen=%s",

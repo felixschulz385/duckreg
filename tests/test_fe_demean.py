@@ -1484,3 +1484,34 @@ def test_relative_tolerance_is_scale_invariant(backend):
         conn.close()
     assert iters[0] == iters[1]
     np.testing.assert_allclose(out[0], out[1], atol=1e-6)
+
+
+@pytest.mark.parametrize("backend", ["duckdb", "numpy"])
+def test_nested_fe_dropped_from_sweeps(backend):
+    """year nested in country-year: pix+year+cy must equal pix+cy, with the same sweep count."""
+    from duckreg.core.transformers import NumpyDemeanTransformer
+
+    rng = np.random.default_rng(1)
+    pix = np.repeat(np.arange(200), 10)
+    t0 = np.tile(np.arange(10), 200)
+    t0 = (t0 + (pix % 3)) % 10  # staggered so MAP needs several sweeps
+    keep = rng.random(len(pix)) > 0.2
+    pix, t0 = pix[keep], t0[keep]
+    cy = (pix % 4) * 100 + t0  # cy is finer than yr, so yr is redundant
+    df = pd.DataFrame({"pix": pix, "yr": cy % 100, "cy": cy,
+                       "x": rng.standard_normal(len(pix)) + 0.1 * pix})
+    res, iters = [], []
+    for fes in (["pix", "yr", "cy"], ["pix", "cy"]):
+        conn = duckdb.connect()
+        conn.register("d", df)
+        cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
+        t = cls(conn=conn, table_name="d", fe_cols=fes, remove_singletons=False, tolerance=1e-10)
+        t.fit_transform(["x"])
+        r = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
+        res.append(np.sort(r["x"].to_numpy()))
+        iters.append(t.n_iterations)
+        if backend == "duckdb":
+            assert len(t._map_fe_code_order) == 2  # redundant yr is not swept
+        conn.close()
+    assert iters[0] == iters[1]
+    np.testing.assert_allclose(res[0], res[1], atol=1e-7)

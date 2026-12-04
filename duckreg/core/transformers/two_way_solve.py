@@ -18,6 +18,29 @@ def _group_mean(code: np.ndarray, count: np.ndarray, values: np.ndarray) -> np.n
     return out / count[:, None]
 
 
+def solve_reduced(n_a, n_b, ca, cb, c, B):
+    """Solve ``A gamma = B`` for the smaller FE after eliminating the larger one.
+
+    ``(ca, cb, c)`` is the cell table (distinct code pairs with counts), ``n_*`` the level
+    counts, ``B`` the (R, k) right-hand side. Returns gamma with one level per connected
+    component pinned to 0 (a shift within a component is undone by re-projecting on ``a``).
+    """
+    R = len(n_b)
+    if R > MAX_DENSE_LEVELS:
+        raise ValueError(f"direct two-way solve needs <= {MAX_DENSE_LEVELS} levels in the smaller FE; got {R}")
+    N = sp.csr_matrix((c.astype(np.float64), (ca, cb)), shape=(len(n_a), R))
+    A = np.diag(n_b) - (N.T @ sp.diags(1.0 / n_a) @ N).toarray()
+
+    # A is a graph Laplacian: singular, one null vector per connected component. Pin one b level each.
+    _, comp = connected_components(sp.bmat([[None, N], [N.T, None]], format="csr"), directed=False)
+    pinned = np.unique(comp[len(n_a):], return_index=True)[1]
+    free = np.setdiff1d(np.arange(R), pinned)
+    gamma = np.zeros_like(B)
+    if len(free):
+        gamma[free] = cho_solve(cho_factor(A[np.ix_(free, free)]), B[free])
+    return gamma
+
+
 def demean_two_way(code_a, code_b, values, rtol=1e-8):
     """Return ``values`` with both FEs partialled out, exactly (no iteration).
 
@@ -30,9 +53,6 @@ def demean_two_way(code_a, code_b, values, rtol=1e-8):
     n_a = np.bincount(code_a).astype(np.float64)
     n_b = np.bincount(code_b).astype(np.float64)
     R = len(n_b)
-    if R > MAX_DENSE_LEVELS:
-        raise ValueError(f"direct two-way solve needs <= {MAX_DENSE_LEVELS} levels in the smaller FE; got {R}")
-
     x = values - values.mean(axis=0)
     # B without cancellation: sum over b of the a-demeaned values.
     xa = x - _group_mean(code_a, n_a, x)[code_a]
@@ -41,18 +61,7 @@ def demean_two_way(code_a, code_b, values, rtol=1e-8):
     # cell table: one row per distinct (a, b) pair
     key = code_a.astype(np.int64) * R + code_b
     cells, c = np.unique(key, return_counts=True)
-    ca, cb = cells // R, cells % R
-    N = sp.csr_matrix((c.astype(np.float64), (ca, cb)), shape=(len(n_a), R))
-    A = np.diag(n_b) - (N.T @ sp.diags(1.0 / n_a) @ N).toarray()
-
-    # A is a graph Laplacian: singular, one null vector per connected component. Pin one b level each.
-    _, comp = connected_components(sp.bmat([[None, N], [N.T, None]], format="csr"), directed=False)
-    comp_b = comp[len(n_a):]
-    pinned = np.unique(comp_b, return_index=True)[1]
-    free = np.setdiff1d(np.arange(R), pinned)
-    gamma = np.zeros_like(B)
-    if len(free):
-        gamma[free] = cho_solve(cho_factor(A[np.ix_(free, free)]), B[free])
+    gamma = solve_reduced(n_a, n_b, cells // R, cells % R, c, B)
 
     x1 = x - gamma[code_b]
     out = x1 - _group_mean(code_a, n_a, x1)[code_a]

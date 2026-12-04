@@ -5,8 +5,11 @@ import math
 from typing import Dict, List, Literal, Optional
 
 import duckdb
+import numpy as np
+import pandas as pd
 
 from .base import FETransformer
+from .two_way_solve import MAX_DENSE_LEVELS, solve_reduced
 from ...utils.formula_parser import NestedFixedEffect
 
 logger = logging.getLogger(__name__)
@@ -170,6 +173,7 @@ class IterativeDemeanTransformer(FETransformer):
         self.duckdb_threads = duckdb_threads
         self.n_iterations: Optional[int] = None
         self.converged: Optional[bool] = None
+        self.demean_method = "map"
         self._fe_total_levels: int = 0
         self._fe_level_counts: Dict[str, int] = {}
         self._resid_name_map: Dict[str, str] = {}
@@ -411,7 +415,13 @@ class IterativeDemeanTransformer(FETransformer):
             )
             return self._RESULT_TABLE
 
-        self._run_map(map_resid_cols)
+        if (
+            len(self._map_fe_code_order) == 2
+            and min(self._fe_level_counts.values()) <= MAX_DENSE_LEVELS
+        ):
+            self._run_direct_two_way(map_resid_cols)
+        else:
+            self._run_map(map_resid_cols)
         self._compute_fe_levels()
         self._fitted = True
         logger.debug(
@@ -789,8 +799,8 @@ class IterativeDemeanTransformer(FETransformer):
         )
         return is_complete
 
-    def _replace_result_with_select(self, select_parts: List[str]) -> None:
-        """Replace ``demeaned_data`` with a final projection."""
+    def _replace_result_with_select(self, select_parts: List[str], joins: str = "") -> None:
+        """Replace ``demeaned_data`` with a final projection (``joins`` follow ``src``)."""
         result_table_sql = self.qident(self._RESULT_TABLE)
         final_table_sql = self.qident("_result_final")
         try:
@@ -798,7 +808,7 @@ class IterativeDemeanTransformer(FETransformer):
                 f"""
                 CREATE OR REPLACE TABLE {final_table_sql} AS
                 SELECT {', '.join(select_parts)}
-                FROM {result_table_sql} src
+                FROM {result_table_sql} src {joins}
                 """
             )
             self.conn.execute(f"DROP TABLE {result_table_sql}")
@@ -818,6 +828,90 @@ class IterativeDemeanTransformer(FETransformer):
             f"{source_alias}.{self.qident(col)}"
             for col in self._non_resid_columns(extra_cols)
         ]
+
+    def _run_direct_two_way(self, resid_cols: List[str], rtol: float = 1e-8) -> None:
+        """Exact two-FE absorption: level-sized solve plus one CTAS, no sweeps."""
+        a_col, b_col = sorted(
+            (spec["fe_col"] for spec in self._map_fe_code_order),
+            key=lambda c: -self._fe_level_counts[c],
+        )
+        q, res = self.qident, self.qident(self._RESULT_TABLE)
+        tmp = ["_dw_a", "_dw_b", "_dw_gamma"]
+        self._drop_tables_if_exist(tmp)
+        try:
+            for name, col in (("_dw_a", a_col), ("_dw_b", b_col)):
+                self.conn.execute(
+                    f"CREATE TABLE {name} AS SELECT {q(col)}, "
+                    f"CAST(ROW_NUMBER() OVER (ORDER BY {q(col)}) - 1 AS INTEGER) AS code "
+                    f"FROM (SELECT DISTINCT {q(col)} FROM {res}) t"
+                )
+            joins = (
+                f"JOIN _dw_a da ON src.{q(a_col)} = da.{q(a_col)} "
+                f"JOIN _dw_b db ON src.{q(b_col)} = db.{q(b_col)}"
+            )
+            cells = self.conn.execute(
+                f"SELECT da.code AS ca, db.code AS cb, COUNT(*) AS c FROM {res} src {joins} "
+                "GROUP BY 1, 2"
+            ).fetchnumpy()
+            ca, cb, c = (np.asarray(cells[k]) for k in ("ca", "cb", "c"))
+            n_a = np.bincount(ca, weights=c).astype(np.float64)
+            n_b = np.bincount(cb, weights=c).astype(np.float64)
+            R = len(n_b)
+
+            # B_b = sum over b of (x - mean_a(x)): a-demeaned in a window, no S_t - N'(S_i/n_i).
+            inner = ", ".join(
+                f"src.{q(r)} - AVG(src.{q(r)}) OVER (PARTITION BY da.code) AS {q(f'_v{i}')}"
+                for i, r in enumerate(resid_cols)
+            )
+            outer = ", ".join(f"SUM({q(f'_v{i}')})" for i in range(len(resid_cols)))
+            rows = self.conn.execute(
+                f"SELECT cb, {outer} FROM (SELECT db.code AS cb, {inner} FROM {res} src {joins}) "
+                "GROUP BY cb ORDER BY cb"
+            ).fetchall()
+            B = np.array([r[1:] for r in rows], dtype=np.float64).reshape(R, len(resid_cols))
+            gamma = solve_reduced(n_a, n_b, ca, cb, c, B)
+
+            gamma_df = pd.DataFrame(gamma, columns=[f"_g{i}" for i in range(len(resid_cols))])
+            gamma_df["code"] = np.arange(R)
+            self.conn.register("_dw_gamma_df", gamma_df)
+            self.conn.execute("CREATE TABLE _dw_gamma AS SELECT * FROM _dw_gamma_df")
+            self.conn.unregister("_dw_gamma_df")
+            sd = np.array(self.conn.execute(
+                "SELECT " + ", ".join(f"STDDEV_POP({q(r)})" for r in resid_cols) + f" FROM {res}"
+            ).fetchone(), dtype=np.float64)
+
+            gidx = {r: i for i, r in enumerate(resid_cols)}
+            select_parts = self._build_passthrough_projection("src")
+            for r in self._resid_name_map.values():
+                if r in gidx:
+                    e = f"(src.{q(r)} - g.{q(f'_g{gidx[r]}')})"
+                    select_parts.append(f"{e} - AVG({e}) OVER (PARTITION BY da.code) AS {q(r)}")
+                else:
+                    select_parts.append(f"src.{q(r)}")
+            self._replace_result_with_select(
+                select_parts, joins + " JOIN _dw_gamma g ON db.code = g.code"
+            )
+
+            # post-solve guard: remaining b-group means relative to each input column's SD
+            sd[~(sd > 0)] = 1.0
+            means = self.conn.execute(
+                "SELECT " + ", ".join(f"AVG({q(r)})" for r in resid_cols)
+                + f" FROM {self.qident(self._RESULT_TABLE)} GROUP BY {q(b_col)}"
+            ).fetchnumpy()
+            err = max(
+                float(np.nanmax(np.abs(np.asarray(v, dtype=np.float64)))) / sd[i]
+                for i, v in enumerate(means.values())
+            )
+            if err > rtol:
+                raise RuntimeError(
+                    f"direct two-way solve left relative group means {err:.2e} > {rtol:.1e}"
+                )
+        finally:
+            self._drop_tables_if_exist(tmp)
+        self.n_iterations = 1
+        self.converged = True
+        self.demean_method = "direct"
+        logger.debug("Applied exact direct two-way solve (R=%d)", R)
 
     def _run_oneway_exact(self, resid_cols: List[str]) -> None:
         """Demean exactly in one pass for a single FE dimension."""

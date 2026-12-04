@@ -678,6 +678,16 @@ class TestDuckDBMemoryBehavior:
 # TestDemeanConvergence — IterativeDemeanTransformer edge cases
 # ============================================================================
 
+@pytest.fixture
+def force_map(monkeypatch):
+    """Disable the direct two-way solve so tests exercise the MAP sweeps."""
+    import duckreg.core.transformers.iterative_demean as idm
+    import duckreg.core.transformers.numpy_demean as nd
+
+    monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)
+    monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)
+
+
 class TestDemeanConvergence:
     """Direct tests for IterativeDemeanTransformer convergence behaviour."""
 
@@ -740,8 +750,11 @@ class TestDemeanConvergence:
         conn_loose.close()
         conn_tight.close()
 
-    def test_max_iterations_exceeded_raises(self):
+    def test_max_iterations_exceeded_raises(self, monkeypatch):
         """Exhausting max_iterations on a two-way panel must raise, not return a wrong fit."""
+        import duckreg.core.transformers.iterative_demean as idm
+
+        monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)  # force MAP, not the direct solve
         conn = self._make_conn()
         t = self._transformer(conn, max_iterations=1, tolerance=1e-12)
         with pytest.raises(RuntimeError, match="did not converge"):
@@ -942,6 +955,7 @@ class TestDemeanConvergence:
         conn_fast.close()
         conn_both.close()
 
+    @pytest.mark.usefixtures("force_map")
     def test_sampled_convergence_requires_exact_confirmation(self):
         conn = self._make_conn()
         t = IterativeDemeanTransformer(
@@ -970,6 +984,7 @@ class TestDemeanConvergence:
         assert t.n_iterations == 2
         conn.close()
 
+    @pytest.mark.usefixtures("force_map")
     def test_empty_group_sample_falls_back_to_exact_check(self):
         conn = self._make_conn()
         t = IterativeDemeanTransformer(
@@ -1462,6 +1477,7 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
 
+@pytest.mark.usefixtures("force_map")
 @pytest.mark.parametrize("backend", ["duckdb", "numpy"])
 def test_relative_tolerance_is_scale_invariant(backend):
     """Weakly connected worker-firm graph: rescaling the data must not change the sweep path."""
@@ -1489,6 +1505,7 @@ def test_relative_tolerance_is_scale_invariant(backend):
     np.testing.assert_allclose(out[0], out[1], atol=1e-6)
 
 
+@pytest.mark.usefixtures("force_map")
 @pytest.mark.parametrize("backend", ["duckdb", "numpy"])
 def test_nested_fe_dropped_from_sweeps(backend):
     """year nested in country-year: pix+year+cy must equal pix+cy, with the same sweep count."""
@@ -1551,3 +1568,29 @@ def test_numpy_direct_matches_map(monkeypatch):
         out[name] = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()["x"].to_numpy()
         conn.close()
     np.testing.assert_allclose(out["direct"], out["map"], atol=1e-7)
+
+
+def test_duckdb_direct_matches_map(monkeypatch):
+    import duckreg.core.transformers.iterative_demean as idm
+
+    rng = np.random.default_rng(3)
+    start = rng.integers(0, 20, 150)
+    pix = np.repeat(np.arange(150), 5)
+    yr = (start[:, None] + np.arange(5)).ravel()
+    df = pd.DataFrame({"pix": pix, "yr": yr, "x": rng.standard_normal(len(pix)) + 0.1 * pix,
+                       "y": 1e6 + rng.standard_normal(len(pix)) + 0.2 * yr})
+    out = {}
+    for name, limit in (("direct", 10_000), ("map", 0)):
+        monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", limit)
+        conn = duckdb.connect()
+        conn.register("d", df)
+        t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],
+                                       remove_singletons=False, tolerance=1e-12, max_iterations=20000)
+        tbl = t.fit_transform(["x", "y"])
+        assert t.demean_method == name
+        out[name] = conn.execute(
+            f"SELECT {t.transform_query(['x', 'y'])} FROM {tbl} ORDER BY pix, yr"
+        ).fetchnumpy()
+        conn.close()
+    for v in ("x", "y"):
+        np.testing.assert_allclose(out["direct"][v], out["map"][v], atol=1e-6)

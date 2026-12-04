@@ -417,7 +417,9 @@ class IterativeDemeanTransformer(FETransformer):
 
         if (
             len(self._map_fe_code_order) == 2
-            and min(self._fe_level_counts.values()) <= MAX_DENSE_LEVELS
+            # remaining FEs only: a nested FE dropped from the sweeps may be the smallest
+            and min(self._fe_level_counts[s["fe_col"]] for s in self._map_fe_code_order)
+            <= MAX_DENSE_LEVELS
         ):
             # Sweep a few times first (near-balanced panels converge in ~6, where the exact
             # solve costs more); if not converged, finish exactly from the partial result,

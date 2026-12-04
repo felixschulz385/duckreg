@@ -1539,6 +1539,37 @@ def test_nested_fe_dropped_from_sweeps(backend):
     np.testing.assert_allclose(res[0], res[1], atol=1e-7)
 
 
+def test_duckdb_direct_gate_ignores_dropped_nested_fe(monkeypatch):
+    """pix+yr+cy with cy above the dense limit: the small, dropped yr must not open the
+    direct-solve gate (it used to reach solve_reduced and raise ValueError)."""
+    from duckreg.core.transformers import iterative_demean as idm
+    from duckreg.core.transformers import two_way_solve as tws
+
+    monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 100)  # yr = 30 levels, cy ~ 190
+    monkeypatch.setattr(tws, "MAX_DENSE_LEVELS", 100)
+    # staggered 6-year windows: the 8 probe sweeps do not converge, so the gate matters
+    rng = np.random.default_rng(1)
+    pix = np.repeat(np.arange(400), 6)
+    yr = (rng.integers(0, 24, 400)[:, None] + np.arange(6)).ravel()
+    cy = np.repeat(rng.integers(0, 8, 400), 6) * 100 + yr
+    df = pd.DataFrame({"pix": pix, "yr": yr, "cy": cy,
+                       "x": rng.standard_normal(len(pix)) + 0.1 * yr})
+    res = []
+    for fes in (["pix", "yr", "cy"], ["pix", "cy"]):
+        conn = duckdb.connect()
+        conn.register("d", df)
+        t = IterativeDemeanTransformer(
+            conn=conn, table_name="d", fe_cols=fes, remove_singletons=False,
+            tolerance=1e-8, max_iterations=20_000,
+        )
+        t.fit_transform(["x"])
+        assert t.demean_method == "map"
+        r = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
+        res.append(np.sort(r["x"].to_numpy()))
+        conn.close()
+    np.testing.assert_allclose(res[0], res[1], atol=1e-7)
+
+
 def test_float_residual_type_is_deprecated():
     from duckreg import duckreg
 

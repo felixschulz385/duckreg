@@ -421,6 +421,11 @@ class IterativeDemeanTransformer(FETransformer):
         ):
             self._run_direct_two_way(map_resid_cols)
         else:
+            logger.debug(
+                "Direct solve not applicable (%d FE(s) to sweep, level counts %s); using MAP",
+                len(self._map_fe_code_order),
+                self._fe_level_counts,
+            )
             self._run_map(map_resid_cols)
         self._compute_fe_levels()
         self._fitted = True

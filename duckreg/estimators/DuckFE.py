@@ -568,6 +568,8 @@ class DuckFE(DuckLinearModel):
                     "residual_type": self.residual_type,
                     "max_iterations": self.max_iterations,
                     "converged": getattr(self._transformer, "converged", None),
+                    "demean_method": getattr(self._transformer, "demean_method", None),
+                    "demean_iterations": getattr(self._transformer, "n_iterations", None),
                 }
             )
         return result

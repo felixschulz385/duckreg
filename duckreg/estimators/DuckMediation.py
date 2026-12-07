@@ -24,6 +24,7 @@ multi-equation mediation).
 """
 
 import logging
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -31,7 +32,7 @@ import numpy as np
 import pandas as pd
 
 from .base import DuckEstimator, SEMethod
-from ..core.linalg import safe_inv, safe_solve
+from ..core.linalg import safe_inv, safe_solve, select_full_rank_columns
 from ..core.fitters.numpy_fitter import NumpyFitter
 from ..core.fitters.base import FitterResult
 from ..core.transformers import IterativeDemeanTransformer
@@ -464,8 +465,39 @@ class DuckMediation(DuckEstimator):
         else:
             self._stage_demean()
 
+    def _apply_eq_collinearity(
+        self,
+        spec: EquationSpec,
+        dropped_collinear: List[str],
+        kept_indices: List[int],
+    ) -> None:
+        """Validate and apply dropped collinear controls for one equation."""
+        if not dropped_collinear:
+            return
+        focal_indices = set(spec.exposure_indices) | set(spec.mediator_indices)
+        focal_names = {
+            spec.display_map.get(spec.regressors[i], spec.regressors[i])
+            for i in focal_indices
+            if i < len(spec.regressors)
+        }
+        bad_focal = [name for name in dropped_collinear if name in focal_names]
+        if bad_focal:
+            raise ValueError(
+                f"Exposure or mediator variable(s) are collinear or absorbed by "
+                f"fixed effects: {bad_focal}."
+            )
+        if spec.has_intercept and 0 not in kept_indices:
+            raise ValueError("Intercept is collinear; cannot estimate mediation equation.")
+        offset = spec.intercept_offset()
+        kept_reg_pos = [i - offset for i in kept_indices if not (spec.has_intercept and i == 0)]
+        spec.regressors = [spec.regressors[p] for p in kept_reg_pos]
+        for name in dropped_collinear:
+            if name not in self.dropped_collinear:
+                self.dropped_collinear.append(name)
+
     def estimate(self) -> np.ndarray:
         """Run OLS for each equation; return outcome-equation coefficients."""
+        self.dropped_collinear = []
         mediator_names = [name for name in self._eq_data if name != "__outcome__"]
         if self.fitter == "duckdb":
             from ..core.fitters.duckdb_fitter import DuckDBFitter
@@ -473,7 +505,9 @@ class DuckMediation(DuckEstimator):
             for name in mediator_names:
                 eq = self._eq_data[name]
                 spec: EquationSpec = eq["eq_spec"]
-                fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
+                fitter = DuckDBFitter(
+                    conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
+                )
                 raw = fitter.fit(
                     table_name=self._FIT_VIEW,
                     x_cols=spec.regressors,
@@ -481,7 +515,10 @@ class DuckMediation(DuckEstimator):
                     weight_col=self._weight_col,
                     add_intercept=spec.has_intercept,
                     cluster_col=self._cluster_staging_col,
+                    coef_names=spec.coef_names,
+                    allow_collinear_drop=bool(self.controls_sql),
                 )
+                self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
                 if shared_xtx_inv is None and raw.XtX is not None:
                     shared_xtx_inv = safe_inv(raw.XtX, use_pinv=True)
                 raw.XtX_inv = shared_xtx_inv
@@ -490,7 +527,9 @@ class DuckMediation(DuckEstimator):
             if "__outcome__" in self._eq_data:
                 eq = self._eq_data["__outcome__"]
                 spec = eq["eq_spec"]
-                fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
+                fitter = DuckDBFitter(
+                    conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
+                )
                 raw = fitter.fit(
                     table_name=self._FIT_VIEW,
                     x_cols=spec.regressors,
@@ -498,35 +537,68 @@ class DuckMediation(DuckEstimator):
                     weight_col=self._weight_col,
                     add_intercept=spec.has_intercept,
                     cluster_col=self._cluster_staging_col,
+                    coef_names=spec.coef_names,
+                    allow_collinear_drop=bool(self.controls_sql),
                 )
+                self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
                 raw.coef_names = spec.coef_names
                 self._eq_raw["__outcome__"] = (fitter, raw, eq)
         else:
             if mediator_names:
                 first = self._eq_data[mediator_names[0]]
+                first_spec: EquationSpec = first["eq_spec"]
                 X = np.asarray(first["X"], dtype=np.float64)
                 Y = np.column_stack([
                     np.asarray(self._eq_data[name]["y"], dtype=np.float64).reshape(-1)
                     for name in mediator_names
                 ])
                 XtX = X.T @ X
+                kept_idx, dropped_med = select_full_rank_columns(
+                    XtX, first_spec.coef_names, tol=self.collin_tol
+                )
+                if dropped_med:
+                    for name in mediator_names:
+                        sp = self._eq_data[name]["eq_spec"]
+                        self._apply_eq_collinearity(sp, dropped_med, kept_idx)
+                        self._eq_data[name]["X"] = np.asarray(
+                            self._eq_data[name]["X"], dtype=np.float64
+                        )[:, kept_idx]
+                    warnings.warn(
+                        f"The following collinear variable(s) have been dropped: {dropped_med}",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                    X = X[:, kept_idx]
+                    XtX = X.T @ X
                 XtX_inv = safe_inv(XtX, use_pinv=True)
                 coefficients = safe_solve(XtX, X.T @ Y)
                 for j, name in enumerate(mediator_names):
                     eq = self._eq_data[name]
-                    fitter = NumpyFitter(alpha=0.0, se_type="stata")
+                    fitter = NumpyFitter(alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
                     raw = FitterResult(
                         coefficients=coefficients[:, j],
                         coef_names=eq["eq_spec"].coef_names,
                         n_obs=len(eq["y"]), XtX=XtX, XtX_inv=XtX_inv, Xty=X.T @ eq["y"],
+                        dropped_collinear=list(dropped_med),
                     )
                     self._eq_raw[name] = (fitter, raw, eq)
                 self.metadata["batched_mediator_equations"] = len(mediator_names)
 
             if "__outcome__" in self._eq_data:
                 eq = self._eq_data["__outcome__"]
-                fitter = NumpyFitter(alpha=0.0, se_type="stata")
-                raw = fitter.fit(X=eq["X"], y=eq["y"], weights=np.ones(len(eq["y"])))
+                spec = eq["eq_spec"]
+                fitter = NumpyFitter(alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
+                raw = fitter.fit(
+                    X=eq["X"],
+                    y=eq["y"],
+                    weights=np.ones(len(eq["y"])),
+                    coef_names=spec.coef_names,
+                    allow_collinear_drop=bool(self.controls_sql),
+                )
+                if raw.dropped_collinear:
+                    self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
+                    eq["X"] = np.asarray(eq["X"], dtype=np.float64)[:, raw.kept_indices]
+                    raw.kept_indices = list(range(len(raw.kept_indices)))
                 self._eq_raw["__outcome__"] = (fitter, raw, eq)
 
         # Populate point-estimate MediationResults so se_method="none" has full results.
@@ -539,6 +611,7 @@ class DuckMediation(DuckEstimator):
                 vcov=None,
                 n_obs=self.n_obs,
                 se_type=SEMethod.NONE,
+                dropped_collinear=list(raw.dropped_collinear),
             )
         med_results = {k: v for k, v in eq_results.items() if k != "__outcome__"}
         outcome_result = eq_results.get("__outcome__")
@@ -626,6 +699,7 @@ class DuckMediation(DuckEstimator):
                 n_obs=self.n_obs,
                 se_type=vcov_meta.get("vcov_type_detail", se_method),
                 df_t=int(vcov_meta["dft"]) if vcov_meta.get("dft") is not None else None,
+                dropped_collinear=list(raw.dropped_collinear),
             )
 
         self._se_type = vcov_spec.vcov_detail

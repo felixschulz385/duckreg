@@ -69,6 +69,7 @@ class DuckEstimator(ABC):
         singleton_pruning: str = "iterative",
         fe_order: str = "input",
         drop_constant_variables: bool = False,
+        collin_tol: float = 1e-12,
         cleanup_db: bool = False,
     ):
         logger.debug(f"DuckEstimator.__init__: db={db_name}, table={table_name}")
@@ -109,6 +110,10 @@ class DuckEstimator(ABC):
         self.singleton_pruning = singleton_pruning
         self.fe_order = fe_order
         self.drop_constant_variables = drop_constant_variables
+        if collin_tol < 0:
+            raise ValueError(f"collin_tol must be non-negative, got {collin_tol!r}")
+        self.collin_tol = float(collin_tol)
+        self.dropped_collinear: List[str] = []
         self._cleanup_db = bool(cleanup_db)
         self._closed = False
         
@@ -158,6 +163,7 @@ class DuckEstimator(ABC):
             n_compressed=getattr(self, "n_compressed_rows", None),
             se_type=getattr(self, "_se_type", None),
             df_t=int(df_t) if df_t is not None else None,
+            dropped_collinear=list(getattr(self, "dropped_collinear", []) or []),
         )
         return self._results
 

@@ -51,6 +51,7 @@ def duckreg(
     singleton_pruning: str = "iterative",
     fe_order: str = "input",
     drop_constant_variables: bool = False,
+    collin_tol: float = 1e-12,
     **kwargs,
 ) -> object:
     """High-level API for DuckReg regression with lfe/fixest-style formula.
@@ -107,6 +108,8 @@ def duckreg(
             ``"ascending_groups"``, or ``"descending_groups"``.
         drop_constant_variables: For FE demeaning, skip variables that are
             constant after filtering and set them to zero when FEs are present.
+        collin_tol: Relative variance tolerance for dropping collinear or
+            FE-absorbed regressors (default ``1e-12``).
         **kwargs: DuckDB resource settings passed directly as keyword arguments:
 
             * ``threads`` (int) – number of DuckDB threads.
@@ -283,6 +286,7 @@ def duckreg(
         vcov_spec=vcov_spec,
         retain_compressed=retain_compressed,
         demean_backend=demean_backend,
+        collin_tol=collin_tol,
         cleanup_db=_cleanup_db,
     )
     _demean_extra = {
@@ -334,6 +338,7 @@ def duckreg(
             formula=parsed_formula,
             retain_compressed=retain_compressed,
             demean_backend=demean_backend,
+            collin_tol=collin_tol,
             cleanup_db=_cleanup_db,
             **_demean_extra,
         )

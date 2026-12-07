@@ -87,6 +87,8 @@ class FitterResult:
     Xty: Optional[np.ndarray] = None
     n_clusters: Optional[int] = None
     vcov_meta: Dict[str, Any] = field(default_factory=dict)
+    dropped_collinear: List[str] = field(default_factory=list)
+    kept_indices: Optional[List[int]] = None
     extra: Dict[str, Any] = field(default_factory=dict)
 
     # Residual statistics for vcov recomputation
@@ -127,6 +129,8 @@ class FitterResult:
             result["n_clusters"] = self.n_clusters
         if self.vcov_meta:
             result["vcov_meta"] = self.vcov_meta
+        if self.dropped_collinear:
+            result["dropped_collinear"] = list(self.dropped_collinear)
         for attr in ['XtX_inv', 'meat', 'scores', 'cluster_scores', 'leverages', 'residuals']:
             val = getattr(self, attr)
             if val is not None:
@@ -332,9 +336,10 @@ class BaseFitter(ABC):
     - is_iv : flag for IV estimation
     """
 
-    def __init__(self, alpha: float = DEFAULT_ALPHA, se_type: str = "stata"):
+    def __init__(self, alpha: float = DEFAULT_ALPHA, se_type: str = "stata", collin_tol: float = 1e-12):
         self.alpha = alpha
         self.se_type = se_type
+        self.collin_tol = collin_tol
 
     @abstractmethod
     def fit(self, **kwargs) -> 'FitterResult':

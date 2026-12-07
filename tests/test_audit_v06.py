@@ -36,18 +36,26 @@ def test_large_mean_outcome_ses_match_raw_ols(fitter, se_method):
 
 # ---------------------------------------------------------------- finding 2
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_dummy_trap_raises(fitter):
+@pytest.mark.parametrize("se_method", ["iid", "HC1"])
+def test_dummy_trap_drops_with_warning(fitter, se_method):
     rng = np.random.default_rng(2)
     n = 5000
     a = rng.integers(0, 2, size=n).astype(float)
     df = pd.DataFrame({"a": a, "b": 1.0 - a, "x": rng.normal(size=n)})
     df["y"] = 1.0 + 2.0 * df["a"] + df["x"] + rng.normal(size=n)
-    with pytest.raises(ValueError, match="collinear"):
-        duckreg("y ~ a + b + x", data=df, se_method="HC1", fitter=fitter)
+    with pytest.warns(UserWarning, match="b"):
+        m = duckreg("y ~ a + b + x", data=df, se_method=se_method, fitter=fitter)
+    ref = duckreg("y ~ a + x", data=df, se_method=se_method, fitter=fitter)
+    assert list(m.coef_names_) == ["Intercept", "a", "x"]
+    assert m.results.dropped_collinear == ["b"]
+    assert "Dropped (collinear): b" in m.summary()
+    np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
+    np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
+    assert m.results.df_t == ref.results.df_t
 
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_time_invariant_regressor_with_unit_fe_raises(fitter):
+def test_time_invariant_regressor_with_unit_fe_drops_with_warning(fitter):
     rng = np.random.default_rng(3)
     ids = np.repeat(np.arange(200), 10)
     female = (rng.random(200) < 0.5).astype(float)[ids]
@@ -55,8 +63,24 @@ def test_time_invariant_regressor_with_unit_fe_raises(fitter):
         "y": rng.normal(size=ids.size), "x": rng.normal(size=ids.size),
         "female": female, "id": ids,
     })
-    with pytest.raises(ValueError, match="collinear"):
-        duckreg("y ~ x + female | id", data=df, se_method="HC1", fitter=fitter)
+    with pytest.warns(UserWarning, match="female"):
+        m = duckreg("y ~ x + female | id", data=df, se_method="HC1", fitter=fitter)
+    ref = duckreg("y ~ x | id", data=df, se_method="HC1", fitter=fitter)
+    assert list(m.coef_names_) == ["x"]
+    assert m.results.dropped_collinear == ["female"]
+    np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
+    np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
+    assert m.results.df_t == ref.results.df_t
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+def test_all_regressors_absorbed_by_fe_raises(fitter):
+    rng = np.random.default_rng(3)
+    ids = np.repeat(np.arange(200), 10)
+    female = (rng.random(200) < 0.5).astype(float)[ids]
+    df = pd.DataFrame({"y": rng.normal(size=ids.size), "female": female, "id": ids})
+    with pytest.raises(ValueError, match="collinear|absorbed"):
+        duckreg("y ~ female | id", data=df, se_method="HC1", fitter=fitter)
 
 
 # ---------------------------------------------------------------- finding 5
@@ -224,7 +248,7 @@ def test_cross_mediator_cov_diagonal_matches_equation_vcov(fitter, se_method, mo
 
 
 @pytest.mark.parametrize("demean_backend", ["numpy", "duckdb"])
-def test_time_invariant_regressor_with_two_way_fe_on_unbalanced_panel_raises(demean_backend):
+def test_time_invariant_regressor_with_two_way_fe_on_unbalanced_panel_drops(demean_backend):
     rng = np.random.default_rng(7)
     rows = [(i, t) for i in range(300)
             for t in rng.choice(12, size=rng.integers(4, 12), replace=False)]
@@ -232,21 +256,156 @@ def test_time_invariant_regressor_with_two_way_fe_on_unbalanced_panel_raises(dem
     df["female"] = (rng.random(300) < 0.5).astype(float)[df["id"]]
     df["x"] = rng.normal(size=len(df))
     df["y"] = df["x"] + rng.normal(size=len(df))
-    with pytest.raises(ValueError, match="collinear.*female"):
-        duckreg("y ~ x + female | id + year", data=df, se_method="HC1",
+    with pytest.warns(UserWarning, match="female"):
+        m = duckreg("y ~ x + female | id + year", data=df, se_method="HC1",
+                    demean_backend=demean_backend)
+    ref = duckreg("y ~ x | id + year", data=df, se_method="HC1",
+                  demean_backend=demean_backend)
+    assert list(m.coef_names_) == ["x"]
+    assert m.results.dropped_collinear == ["female"]
+    np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
+    np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
+
+
+@pytest.mark.parametrize("demean_backend", ["numpy", "duckdb"])
+def test_single_absorbed_regressor_with_two_way_fe_raises(demean_backend):
+    rng = np.random.default_rng(7)
+    rows = [(i, t) for i in range(150)
+            for t in rng.choice(8, size=rng.integers(4, 8), replace=False)]
+    df = pd.DataFrame(rows, columns=["id", "year"])
+    df["female"] = (rng.random(150) < 0.5).astype(float)[df["id"]]
+    df["y"] = rng.normal(size=len(df))
+    with pytest.raises(ValueError, match="collinear|absorbed"):
+        duckreg("y ~ female | id + year", data=df, se_method="HC1",
                 demean_backend=demean_backend)
 
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_redundant_instrument_raises_in_2sls(fitter):
+def test_redundant_instrument_drops_with_warning_in_2sls(fitter):
     rng = np.random.default_rng(1)
     n = 2000
     z = rng.normal(size=n)
     x = z + rng.normal(size=n)
     df = pd.DataFrame({"y": x + rng.normal(size=n), "x": x, "z": z, "z2": 2 * z,
                        "w": rng.normal(size=n), "g": rng.integers(0, 10, n)})
-    with pytest.raises(ValueError, match="collinear.*z2"):
-        duckreg("y ~ w | g | (x ~ z + z2)", data=df, fitter=fitter)
+    with pytest.warns(UserWarning, match="z2"):
+        m = duckreg("y ~ w | g | (x ~ z + z2)", data=df, fitter=fitter)
+    ref = duckreg("y ~ w | g | (x ~ z)", data=df, fitter=fitter)
+    assert m.results.dropped_collinear == ["z2"]
+    np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
+    np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+def test_2sls_underidentified_or_absorbed_endog_raises(fitter):
+    rng = np.random.default_rng(11)
+    n = 1000
+    g = rng.integers(0, 20, n)
+    z = (g % 5).astype(float)  # absorbed by FE g
+    x = rng.normal(size=n)
+    df = pd.DataFrame({"y": x + rng.normal(size=n), "x": x, "z": z,
+                       "w": rng.normal(size=n), "g": g})
+    with pytest.raises(ValueError, match="underidentified|collinear|absorbed"):
+        duckreg("y ~ w | g | (x ~ z)", data=df, fitter=fitter)
+    df["x_abs"] = z
+    df["z_ok"] = rng.normal(size=n)
+    with pytest.raises(ValueError, match="collinear|absorbed"):
+        duckreg("y ~ w | g | (x_abs ~ z_ok)", data=df, fitter=fitter)
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+def test_mediation_drops_collinear_control_and_rejects_collinear_exposure(fitter):
+    from duckreg import DuckMediation
+
+    rng = np.random.default_rng(12)
+    n = 1000
+    x = rng.normal(size=n)
+    c1 = rng.normal(size=n)
+    m = 0.5 * x + c1 + rng.normal(size=n)
+    y = 0.4 * x + 0.8 * m + c1 + rng.normal(size=n)
+    df = pd.DataFrame({"y": y, "x": x, "m": m, "c1": c1, "c2": 3.0 * c1})
+
+    med = DuckMediation(
+        db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
+        mediators=["m"], controls=["c1", "c2"], fitter=fitter, seed=1,
+    )
+    med.conn.register("data", df)
+    with pytest.warns(UserWarning, match="c2"):
+        med.fit(se_method="HC1")
+
+    ref = DuckMediation(
+        db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
+        mediators=["m"], controls=["c1"], fitter=fitter, seed=1,
+    )
+    ref.conn.register("data", df)
+    ref.fit(se_method="HC1")
+    np.testing.assert_allclose(med.mediation_results.effects.direct, ref.mediation_results.effects.direct, rtol=1e-10)
+    np.testing.assert_allclose(med.mediation_results.effects.total_indirect, ref.mediation_results.effects.total_indirect, rtol=1e-10)
+    np.testing.assert_allclose(med.mediation_results.effects.total_indirect_se, ref.mediation_results.effects.total_indirect_se, rtol=1e-10)
+
+    df_bad = pd.DataFrame({"y": y, "x": x, "x_dup": 2.0 * x, "m": m})
+    with pytest.raises(ValueError, match="collinear|absorbed"):
+        duckreg("y ~ x + x_dup + via(m)", data=df_bad, fitter=fitter, se_method="HC1")
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "fe1"}])
+def test_collinearity_crv1_and_fe_parity(fitter, se_method):
+    rng = np.random.default_rng(42)
+    n = 1200
+    fe1 = np.repeat(np.arange(40), 30)
+    fe2 = np.tile(np.arange(30), 40)
+    x = rng.normal(size=n)
+    a_i = (fe1 % 5).astype(float)
+    b_t = (fe2 % 3).astype(float)
+    d1 = rng.integers(0, 2, size=n).astype(float)
+    d2 = 1.0 - d1
+    y = 1.0 + 1.5 * x + 0.7 * d1 + 0.3 * a_i - 0.4 * b_t + rng.normal(size=n)
+    df = pd.DataFrame({"y": y, "x": x, "x_dup": 2.0 * x, "d1": d1, "d2": d2,
+                       "a_i": a_i, "b_t": b_t, "fe1": fe1, "fe2": fe2})
+    pairs = [
+        ("y ~ x + x_dup", "y ~ x"),
+        ("y ~ d1 + d2", "y ~ d1"),
+        ("y ~ x + a_i | fe1", "y ~ x | fe1"),
+        ("y ~ x + a_i + b_t | fe1 + fe2", "y ~ x | fe1 + fe2"),
+    ]
+    for collin_f, clean_f in pairs:
+        ref = duckreg(clean_f, data=df, se_method=se_method, fitter=fitter)
+        with pytest.warns(UserWarning):
+            fit = duckreg(collin_f, data=df, se_method=se_method, fitter=fitter)
+        np.testing.assert_allclose(fit.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
+        np.testing.assert_allclose(fit.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
+        assert fit.results.df_t == ref.results.df_t
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "fe1"}])
+def test_collinearity_matches_pyfixest(fitter, se_method):
+    pf = pytest.importorskip("pyfixest")
+    rng = np.random.default_rng(42)
+    n = 1200
+    fe1 = np.repeat(np.arange(40), 30)
+    fe2 = np.tile(np.arange(30), 40)
+    x = rng.normal(size=n)
+    a_i = (fe1 % 5).astype(float)
+    b_t = (fe2 % 3).astype(float)
+    d1 = rng.integers(0, 2, size=n).astype(float)
+    d2 = 1.0 - d1
+    y = 1.0 + 1.5 * x + 0.7 * d1 + 0.3 * a_i - 0.4 * b_t + rng.normal(size=n)
+    df = pd.DataFrame({"y": y, "x": x, "x_dup": 2.0 * x, "d1": d1, "d2": d2,
+                       "a_i": a_i, "b_t": b_t, "fe1": fe1, "fe2": fe2})
+    for formula in (
+        "y ~ x + x_dup",
+        "y ~ d1 + d2",
+        "y ~ x + a_i | fe1",
+        "y ~ x + a_i + b_t | fe1 + fe2",
+    ):
+        ref = pf.feols(formula, data=df, vcov=se_method)
+        with pytest.warns(UserWarning):
+            fit = duckreg(formula, data=df, se_method=se_method, fitter=fitter)
+        np.testing.assert_allclose(fit.coef().to_numpy(), np.asarray(ref.coef()), rtol=1e-7)
+        np.testing.assert_allclose(fit.se().to_numpy(), np.asarray(ref.se()), rtol=1e-7)
+        assert fit.results.df_t == ref._N - ref._df_k if not isinstance(se_method, dict) else fit.results.df_t == ref._G - 1
 
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])

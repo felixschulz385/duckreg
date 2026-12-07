@@ -277,8 +277,8 @@ class DuckLinearModel(DuckEstimator):
         self._numpy_weights, self._numpy_cluster_ids = n, cluster_ids
         self._numpy_sum_y_sq, self._numpy_within_ss = sum_y_sq, within_ss
         
-        self._update_coef_names()  # so a collinearity error names the real columns
-        numpy_fitter = NumpyFitter(alpha=0.0, se_type="stata")
+        self._update_coef_names()  # so collinearity checks name the display columns
+        numpy_fitter = NumpyFitter(alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
         self._fitter_result = numpy_fitter.fit(
             X=X, y=y, weights=n,
             coef_names=getattr(self, 'coef_names_', None),
@@ -286,8 +286,8 @@ class DuckLinearModel(DuckEstimator):
             sum_y_sq=sum_y_sq,
             within_ss=within_ss,
         )
-        
-        self._update_coef_names()
+
+        self._apply_fitter_collinearity(self._fitter_result)
         return self._fitter_result.coefficients
     
     def _estimate_duckdb(self) -> np.ndarray:
@@ -296,20 +296,33 @@ class DuckLinearModel(DuckEstimator):
         y_col = self._get_y_col_for_duckdb()
         cluster_col = self._get_cluster_col_for_vcov()
         view_cols = self._get_view_columns()
-        
-        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
+
+        self._update_coef_names()
+        duckdb_fitter = DuckDBFitter(
+            conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
+        )
         self._fitter_result = duckdb_fitter.fit(
             table_name=self._COMPRESSED_VIEW,
             x_cols=x_cols,
             y_col=y_col,
             weight_col=self._weight_col,
             add_intercept=self._needs_intercept_for_duckdb(),
-            cluster_col=cluster_col if cluster_col in view_cols else None
+            cluster_col=cluster_col if cluster_col in view_cols else None,
+            coef_names=getattr(self, 'coef_names_', None),
         )
-        
-        self._update_coef_names()
 
+        self._apply_fitter_collinearity(self._fitter_result)
         return self._fitter_result.coefficients
+
+    def _apply_fitter_collinearity(self, fitter_result: FitterResult) -> None:
+        """Sync coef_names_, _coef_sql_names, and dropped_collinear after fitting."""
+        self.dropped_collinear = list(getattr(fitter_result, "dropped_collinear", []) or [])
+        if fitter_result.dropped_collinear:
+            self.coef_names_ = list(fitter_result.coef_names)
+            kept = fitter_result.kept_indices
+            if kept is not None and getattr(self, "_coef_sql_names", None):
+                if len(self._coef_sql_names) >= len(kept):
+                    self._coef_sql_names = [self._coef_sql_names[i] for i in kept]
     
     def _get_y_col_for_duckdb(self) -> str:
         """Get the unquoted y column name for DuckDB fitter."""
@@ -412,7 +425,7 @@ class DuckLinearModel(DuckEstimator):
         vcov_spec = self.vcov_spec if self.vcov_spec is not None else VcovSpec.build('HC1', None)
 
         # Use NumpyFitter for vcov computation
-        fitter = NumpyFitter(alpha=0.0, se_type="stata")
+        fitter = NumpyFitter(alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
         
         vcov, vcov_meta, _ = fitter.fit_vcov(
             X=X,
@@ -452,7 +465,7 @@ class DuckLinearModel(DuckEstimator):
         cluster_col = self._get_cluster_col_for_vcov()
         view_cols = self._get_view_columns()
         
-        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
+        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
         vcov, vcov_meta, _ = duckdb_fitter.fit_vcov(
             table_name=self._COMPRESSED_VIEW,
             x_cols=x_cols,

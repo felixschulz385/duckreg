@@ -64,13 +64,18 @@ def test_staggered_panel_matches_pyfixest(backend, vcov):
 
 
 @pytest.mark.parametrize("backend", ["duckdb", "numpy"])
-def test_regressor_absorbed_by_two_way_fe_raises(backend):
+def test_regressor_absorbed_by_two_way_fe_drops_with_warning(backend):
     from duckreg import duckreg
 
     df = _staggered_df()
     df["z"] = 0.3 * df["unit"] + 2.0 * df["year"]  # a_i + b_t
-    with pytest.raises(ValueError, match="collinear"):
-        duckreg("y ~ x1 + z | unit + year", data=df, demean_backend=backend)
+    with pytest.warns(UserWarning, match="z"):
+        fit = duckreg("y ~ x1 + z | unit + year", data=df, demean_backend=backend)
+    ref = duckreg("y ~ x1 | unit + year", data=df, demean_backend=backend)
+    assert list(fit.coef_names_) == ["x1"]
+    assert fit.results.dropped_collinear == ["z"]
+    np.testing.assert_allclose(fit.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
+    np.testing.assert_allclose(fit.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
 
 
 def _run_both_ways(monkeypatch, fit):

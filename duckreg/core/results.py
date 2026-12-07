@@ -35,6 +35,7 @@ class RegressionResults:
     n_compressed: Optional[int] = None
     se_type: Optional[str] = None
     df_t: Optional[int] = None
+    dropped_collinear: List[str] = field(default_factory=list)
     # Version and timestamp for reproducibility
     duckreg_version: str = field(default_factory=lambda: __version__)
     computed_at: str = field(default_factory=_get_timestamp)
@@ -180,6 +181,8 @@ class RegressionResults:
         )
         if self.std_errors is not None:
             lines.append("Significance codes: *** p<0.001, ** p<0.01, * p<0.05, . p<0.10")
+        if self.dropped_collinear:
+            lines.append(f"Dropped (collinear): {', '.join(self.dropped_collinear)}")
         
         lines.append("=" * 80)
         return "\n".join(lines)
@@ -227,6 +230,8 @@ class RegressionResults:
                 'ci_lower': (self.coefficients.flatten() - crit * self.std_errors).tolist(),
                 'ci_upper': (self.coefficients.flatten() + crit * self.std_errors).tolist(),
             })
+        if self.dropped_collinear:
+            result['dropped_collinear'] = list(self.dropped_collinear)
         return result
 
 
@@ -461,6 +466,7 @@ class ModelSummary:
     # Results
     coefficients: Optional[Dict[str, Any]] = None
     first_stage: Optional[Dict[str, Any]] = None
+    dropped_collinear: List[str] = field(default_factory=list)
     
     # IV diagnostics
     weak_instruments: Optional[bool] = None
@@ -526,7 +532,8 @@ class ModelSummary:
                 "weak_instruments": self.weak_instruments,
                 "first_stage_f_stats": self.first_stage_f_stats,
             }
-        
+        if self.dropped_collinear:
+            result["model_spec"]["dropped_collinear"] = list(self.dropped_collinear)
         return result
     
     @classmethod
@@ -560,6 +567,11 @@ class ModelSummary:
         # Coefficients
         if hasattr(estimator, 'results') and estimator.results:
             kwargs["coefficients"] = estimator.results.to_dict()
+            kwargs["dropped_collinear"] = list(
+                getattr(estimator.results, 'dropped_collinear', []) or []
+            )
+        elif getattr(estimator, 'dropped_collinear', None):
+            kwargs["dropped_collinear"] = list(estimator.dropped_collinear)
         
         # IV-specific
         if hasattr(estimator, 'endogenous_vars'):

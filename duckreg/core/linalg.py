@@ -4,6 +4,7 @@ Linear algebra operations with numerical stability.
 Extracted from LinAlgHelper for reuse across modules.
 """
 
+from typing import List, Optional, Sequence, Tuple
 import numpy as np
 import logging
 
@@ -43,7 +44,7 @@ def collinear_columns(XtX: np.ndarray, tol: float = 1e-12) -> list:
     d = np.diag(XtX)
     if d.size == 0:
         return []
-    floor = 1e-24 * max(d.max(), 0.0)
+    floor = max(1e-24 * max(float(d.max()), 0.0), 1e-24)
     kept, flagged = [], []
     for j in range(d.size):
         if d[j] <= floor:
@@ -59,9 +60,40 @@ def collinear_columns(XtX: np.ndarray, tol: float = 1e-12) -> list:
     return flagged
 
 
-def raise_if_collinear(XtX: np.ndarray, coef_names=None) -> None:
+def select_full_rank_columns(
+    XtX: np.ndarray,
+    coef_names: Optional[Sequence[str]] = None,
+    tol: float = 1e-12,
+) -> Tuple[List[int], List[str]]:
+    """Return ``(kept_indices, dropped_names)`` for a full-rank subset of ``XtX``.
+
+    Columns are scanned left-to-right (matching ``fixest`` / ``pyfixest``).
+    Raises ``ValueError`` if all columns are collinear or absorbed.
+    """
+    n_cols = int(np.asarray(XtX).shape[0])
+    if n_cols == 0:
+        return [], []
+    bad = set(collinear_columns(XtX, tol=tol))
+    kept = [i for i in range(n_cols) if i not in bad]
+    if not kept:
+        names = (
+            [coef_names[i] for i in range(n_cols)]
+            if coef_names is not None
+            else [f"column {i}" for i in range(n_cols)]
+        )
+        raise ValueError(
+            f"All regressors are perfectly collinear or absorbed by fixed effects: {names}."
+        )
+    dropped = [
+        coef_names[i] if coef_names is not None else f"column {i}"
+        for i in sorted(bad)
+    ]
+    return kept, dropped
+
+
+def raise_if_collinear(XtX: np.ndarray, coef_names=None, tol: float = 1e-12) -> None:
     """Raise ValueError naming collinear columns of ``XtX`` (no silent ridge/pinv)."""
-    bad = collinear_columns(XtX)
+    bad = collinear_columns(XtX, tol=tol)
     if bad:
         names = [coef_names[i] if coef_names else f"column {i}" for i in bad]
         raise ValueError(

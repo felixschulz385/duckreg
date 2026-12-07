@@ -4,9 +4,10 @@ In-memory OLS estimation using numpy.
 
 import numpy as np
 import logging
+import warnings
 from typing import List, Tuple, Optional, Dict, Any
 
-from ..linalg import safe_solve, safe_inv, raise_if_collinear
+from ..linalg import safe_solve, safe_inv, select_full_rank_columns
 from ..vcov import VcovSpec
 from .. import compute_sufficient_stats_numpy, compute_residual_aggregates_numpy
 from ..suffstats import SuffStats
@@ -27,8 +28,8 @@ logger = logging.getLogger(__name__)
 class NumpyFitter(BaseFitter):
     """In-memory OLS estimation using numpy."""
 
-    def __init__(self, alpha: float = DEFAULT_ALPHA, se_type: str = "stata"):
-        super().__init__(alpha=alpha, se_type=se_type)
+    def __init__(self, alpha: float = DEFAULT_ALPHA, se_type: str = "stata", collin_tol: float = 1e-12):
+        super().__init__(alpha=alpha, se_type=se_type, collin_tol=collin_tol)
         self._last_result: Optional[FitterResult] = None
 
     # ------------------------------------------------------------------
@@ -48,6 +49,7 @@ class NumpyFitter(BaseFitter):
         n_fe: int = 0,
         sum_y_sq: Optional[np.ndarray] = None,
         within_ss: Optional[np.ndarray] = None,
+        allow_collinear_drop: bool = True,
     ) -> FitterResult:
         """Fit WLS model using numpy."""
         X, y, weights, n_rows, n_obs = _validate_and_prepare_data(X, y, weights)
@@ -60,8 +62,26 @@ class NumpyFitter(BaseFitter):
         if coef_names is None:
             coef_names = coef_names_ss
 
+        kept_indices = list(range(XtX.shape[0]))
+        dropped_collinear: List[str] = []
         if coefficients is None and not self.alpha:
-            raise_if_collinear(XtX, coef_names)
+            kept_indices, dropped_collinear = select_full_rank_columns(
+                XtX, coef_names, tol=self.collin_tol
+            )
+            if dropped_collinear:
+                if not allow_collinear_drop:
+                    raise ValueError(
+                        f"Perfectly collinear regressors: {dropped_collinear}."
+                    )
+                warnings.warn(
+                    f"The following collinear variable(s) have been dropped: {dropped_collinear}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                XtX = XtX[np.ix_(kept_indices, kept_indices)]
+                Xty = Xty[kept_indices]
+                coef_names = [coef_names[i] for i in kept_indices]
+
         theta = (np.asarray(coefficients) if coefficients is not None
                  else safe_solve(XtX, Xty, self.alpha))
         theta = np.asarray(theta, dtype=np.float64)
@@ -71,10 +91,11 @@ class NumpyFitter(BaseFitter):
         # rss and tss from per-stratum residuals: the sum(y^2) - theta'X'y shortcut
         # cancels catastrophically when mean(y) >> sd(y). Columns of y are outcomes.
         Xf, yf, wf = (np.asarray(a, dtype=np.float64) for a in (X, y, weights))
+        X_kept = Xf[:, kept_indices] if dropped_collinear else Xf
         w_col = wf.reshape(-1, 1)
         within = stratum_within_ss(yf[:, 0], wf, within_ss, sum_y_sq) if yf.shape[1] == 1 else None
         within_total = 0.0 if within is None else float(within.sum())
-        resid = yf - (Xf @ theta).reshape(yf.shape)
+        resid = yf - (X_kept @ theta).reshape(yf.shape)
         rss = within_total + np.sum(w_col * resid ** 2, axis=0)
         mean_y = np.sum(w_col * yf, axis=0) / n_obs
         tss = within_total + np.sum(w_col * (yf - mean_y) ** 2, axis=0)
@@ -95,6 +116,8 @@ class NumpyFitter(BaseFitter):
             Xty=np.asarray(Xty),
             n_clusters=None,
             vcov_meta={},
+            dropped_collinear=dropped_collinear,
+            kept_indices=kept_indices,
         )
         self._last_result = result
         return result
@@ -130,6 +153,15 @@ class NumpyFitter(BaseFitter):
 
         result = existing_result or self._last_result
         X, y, weights, n_rows, n_obs = _validate_and_prepare_data(X, y, weights)
+
+        # Slice X (and residual_X if passed) to kept columns when collinearity dropped columns.
+        # Note: Z in 2SLS has its own column set and is NOT sliced by kept_indices.
+        if result is not None and result.kept_indices is not None and result.dropped_collinear:
+            kept = result.kept_indices
+            if X.shape[1] > len(kept):
+                X = X[:, kept]
+            if residual_X is not None and residual_X.shape[1] > len(kept):
+                residual_X = residual_X[:, kept]
         n_features = X.shape[1]
 
         if coefficients is None:

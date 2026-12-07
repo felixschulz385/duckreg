@@ -209,10 +209,10 @@ class DuckRegression(DuckLinearModel):
 
         y = y.reshape(-1, 1) if y.ndim == 1 else y
 
-        # Set coefficient names (intercept + non-intercept covariates + interactions)
-        covariate_display_names = [
-            v.display_name for v in self.formula.covariates if not v.is_intercept()
-        ] + [i.name for i in self.formula.interactions]
-        self.coef_names_ = ['Intercept'] + covariate_display_names
+        if not getattr(self, "coef_names_", None):
+            covariate_display_names = [
+                v.display_name for v in self.formula.covariates if not v.is_intercept()
+            ] + [i.name for i in self.formula.interactions]
+            self.coef_names_ = ['Intercept'] + covariate_display_names
 
         return y, X, n

@@ -5,12 +5,19 @@ Out-of-core OLS estimation using DuckDB sufficient statistics.
 import numpy as np
 import logging
 import warnings
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Sequence, Tuple, Optional, Dict, Any, Union
 
 import duckdb
 
 from ..linalg import safe_solve, safe_inv, select_full_rank_columns
-from ..vcov import VcovContext, VcovSpec, compute_iid_vcov, compute_hetero_vcov, compute_cluster_vcov
+from ..vcov import (
+    VcovContext,
+    VcovSpec,
+    compute_iid_vcov,
+    compute_hetero_vcov,
+    compute_cluster_vcov,
+    compute_twoway_cluster_vcov,
+)
 from .. import (
     compute_sufficient_stats_sql,
     compute_residual_aggregates_sql,
@@ -184,7 +191,7 @@ class DuckDBFitter(BaseFitter):
         weight_col: str = "count",
         add_intercept: bool = True,
         coefficients: Optional[np.ndarray] = None,
-        cluster_col: Optional[str] = None,
+        cluster_col: Union[str, Sequence[str], None] = None,
         vcov_spec: VcovSpec = None,
         residual_x_cols: Optional[List[str]] = None,
         k_fe: int = 0,
@@ -271,16 +278,23 @@ class DuckDBFitter(BaseFitter):
                 N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
                 k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
             )
-            vcov, vcov_meta = compute_cluster_vcov(
-                bread=XtX_inv, cluster_scores=None,
-                context=context, G=agg['n_clusters'], ssc_config=vcov_spec.ssc,
-                is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
-                meat=agg['meat'],
-            )
-            aggregates.update({
-                'meat': agg['meat'],
-                'n_clusters': agg['n_clusters'],
-            })
+            if 'meat_twoway' in agg:
+                (m1, g1), (m2, g2), (m12, g12) = agg['meat_twoway']
+                vcov, vcov_meta = compute_twoway_cluster_vcov(
+                    bread=XtX_inv, context=context,
+                    meat_1=m1, G1=g1, meat_2=m2, G2=g2, meat_12=m12, G12=g12,
+                    ssc_config=vcov_spec.ssc,
+                    is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                )
+            else:
+                vcov, vcov_meta = compute_cluster_vcov(
+                    bread=XtX_inv, cluster_scores=None,
+                    context=context, G=agg['n_clusters'], ssc_config=vcov_spec.ssc,
+                    is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                    meat=agg['meat'],
+                )
+                aggregates['meat'] = agg['meat']
+            aggregates['n_clusters'] = agg['n_clusters']
 
         elif vcov_spec.vcov_type == 'iid':
             # fit() already computed the exact rss for these coefficients.

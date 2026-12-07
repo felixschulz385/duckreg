@@ -257,17 +257,18 @@ def test_2sls_first_stage_honors_se_method_and_reserved_fe_name():
 # ============================================================================
 
 
-def test_twoway_and_unsupported_vcov_raise():
-    """Items 1 & 2: two-way clustering and unsupported SE types must raise explicitly."""
+def test_threeway_and_unsupported_vcov_raise():
+    """Items 1 & 2: three-way clustering and unsupported SE types must raise explicitly."""
     rng = np.random.default_rng(41)
     df = pd.DataFrame({
         "y": rng.standard_normal(40),
         "x": rng.standard_normal(40),
         "c1": np.repeat(np.arange(4), 10),
         "c2": np.tile(np.arange(5), 8),
+        "c3": np.arange(40) % 3,
     })
     with pytest.raises(VcovTypeNotSupportedError):
-        duckreg("y ~ x", data=df, se_method={"CRV1": "c1 + c2"})
+        duckreg("y ~ x", data=df, se_method={"CRV1": "c1 + c2 + c3"})
     for bad in ({"CRV3": "c1"}, "CRV3", "NW", "DK", "nid"):
         with pytest.raises(VcovTypeNotSupportedError):
             duckreg("y ~ x", data=df, se_method=bad)

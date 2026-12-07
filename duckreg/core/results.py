@@ -545,6 +545,11 @@ class ModelSummary:
         from .._version import __version__
         
         # Common fields
+        eff_clusters = getattr(estimator, '_effective_cluster_cols', None)
+        if eff_clusters:
+            cluster_summary = " + ".join(eff_clusters)
+        else:
+            cluster_summary = getattr(estimator, 'cluster_col', None)
         kwargs = {
             "duckreg_version": __version__,
             "computed_at": _get_timestamp(),
@@ -552,7 +557,7 @@ class ModelSummary:
             "outcome_vars": getattr(estimator, 'outcome_vars', []),
             "covariate_vars": getattr(estimator, 'covariates', []),
             "fe_cols": getattr(estimator, 'fe_cols', []),
-            "cluster_col": getattr(estimator, 'cluster_col', None),
+            "cluster_col": cluster_summary,
             "fe_method": getattr(estimator, 'fe_method', None),
             "n_obs": getattr(estimator, 'n_obs', None),
             "n_compressed": getattr(estimator, 'n_compressed_rows', None),

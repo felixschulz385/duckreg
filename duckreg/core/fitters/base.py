@@ -23,6 +23,7 @@ from ..vcov import (
     compute_iid_vcov,
     compute_hetero_vcov,
     compute_cluster_vcov,
+    compute_twoway_cluster_vcov,
 )
 from .. import (
     compute_sufficient_stats_numpy,
@@ -272,12 +273,23 @@ def compute_vcov_dispatch(
             N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
             k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
         )
-        vcov, vcov_meta = compute_cluster_vcov(
-            bread=XtX_inv, cluster_scores=agg['cluster_scores'],
-            context=context, G=agg['n_clusters'], ssc_config=vcov_spec.ssc,
-            is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
-        )
-        aggregates['cluster_scores'] = agg['cluster_scores']
+        if 'cluster_scores_twoway' in agg:
+            (cs1, g1), (cs2, g2), (cs12, g12) = agg['cluster_scores_twoway']
+            vcov, vcov_meta = compute_twoway_cluster_vcov(
+                bread=XtX_inv, context=context,
+                meat_1=cs1.T @ cs1, G1=g1,
+                meat_2=cs2.T @ cs2, G2=g2,
+                meat_12=cs12.T @ cs12, G12=g12,
+                ssc_config=vcov_spec.ssc,
+                is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+            )
+        else:
+            vcov, vcov_meta = compute_cluster_vcov(
+                bread=XtX_inv, cluster_scores=agg['cluster_scores'],
+                context=context, G=agg['n_clusters'], ssc_config=vcov_spec.ssc,
+                is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+            )
+            aggregates['cluster_scores'] = agg['cluster_scores']
         aggregates['n_clusters'] = agg['n_clusters']
 
     elif vcov_spec.vcov_type == 'iid':

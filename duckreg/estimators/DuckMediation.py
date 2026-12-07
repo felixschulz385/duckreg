@@ -319,20 +319,54 @@ class DuckMediation(DuckEstimator):
     # ------------------------------------------------------------------
 
     @property
+    def _cluster_staging_cols(self) -> List[str]:
+        """Names of cluster columns in the staging / transformed table."""
+        eff_cols = self._effective_cluster_cols
+        if not eff_cols:
+            return []
+        fe_names_set = set(self.fe_cols)
+        if self._formula is not None:
+            fe_names_set.update(self._formula.get_fe_sql_names())
+        result: List[str] = []
+        for idx, eff in enumerate(eff_cols):
+            if eff in fe_names_set:
+                result.append(eff)
+            else:
+                result.append(self._CLUSTER_ALIAS if idx == 0 else f"__cluster_{idx}__")
+        return result
+
+    @property
     def _cluster_staging_col(self) -> Optional[str]:
-        """Name of the cluster column in the staging / transformed table."""
-        eff = self._effective_cluster_col
-        if not eff:
+        """Name of the primary cluster column in the staging / transformed table."""
+        cols = self._cluster_staging_cols
+        return cols[0] if cols else None
+
+    def _cluster_fitter_arg(self):
+        """Return None, str, or List[str] for DuckDBFitter."""
+        cols = self._cluster_staging_cols
+        if not cols:
             return None
-        if eff in self.fe_cols:
-            return eff
-        return self._CLUSTER_ALIAS
+        return cols[0] if len(cols) == 1 else cols
+
+    def _extract_cluster_ids(self, df: pd.DataFrame):
+        """Extract cluster IDs from *df* (1D array or [arr1, arr2])."""
+        cols = self._cluster_staging_cols
+        if not cols:
+            return None
+        missing = [c for c in cols if c not in df.columns]
+        if missing:
+            raise ValueError(f"Cluster column(s) {missing} missing from mediation staging DataFrame.")
+        if len(cols) == 1:
+            return df[cols[0]].values
+        return [df[c].values for c in cols]
 
     def _get_transformer_carry_cols(self) -> List[str]:
-        """Columns needed for FE nesting validation/decomposition."""
-        if self._formula is None:
-            return []
-        return self._formula.get_fe_dependency_sql_names()
+        """Columns needed for FE nesting validation/decomposition and extra cluster vars."""
+        cols = list(self._formula.get_fe_dependency_sql_names()) if self._formula is not None else []
+        for c in self._cluster_staging_cols[1:]:
+            if c not in cols:
+                cols.append(c)
+        return cols
 
     # ------------------------------------------------------------------
     # Pipeline (DuckEstimator interface)
@@ -382,7 +416,8 @@ class DuckMediation(DuckEstimator):
             bool_cols = set()
         self._boolean_cols = bool_cols
 
-        eff_cluster = self._effective_cluster_col
+        eff_clusters = self._effective_cluster_cols
+        staging_clusters = self._cluster_staging_cols
 
         select_parts = []
         if self._formula is not None:
@@ -419,19 +454,20 @@ class DuckMediation(DuckEstimator):
                 for fe_col in self.fe_cols:
                     select_parts.append(quote_identifier(fe_col))
 
-        # Always alias non-FE cluster columns to _CLUSTER_ALIAS so _cluster_staging_col
+        # Always alias non-FE cluster columns so _cluster_staging_cols
         # stays consistent even when clustering on an exposure, mediator, or control.
         fe_names_set = set(self.fe_cols)
         if self._formula is not None:
             fe_names_set.update(self._formula.get_fe_sql_names())
-        if eff_cluster and eff_cluster not in fe_names_set:
-            select_parts.append(f"{quote_identifier(eff_cluster)} AS {self._CLUSTER_ALIAS}")
+        for eff_c, st_c in zip(eff_clusters, staging_clusters):
+            if eff_c not in fe_names_set:
+                select_parts.append(f"{quote_identifier(eff_c)} AS {quote_identifier(st_c)}")
 
         if self._formula is not None:
             where_clause = self._build_where_clause(self.subset)
         else:
             null_cols = [
-                c for c in all_raw + self.fe_cols + ([eff_cluster] if eff_cluster else [])
+                c for c in all_raw + self.fe_cols + eff_clusters
                 if c and not c.startswith("(")
             ]
             null_checks = [f"{quote_identifier(c)} IS NOT NULL" for c in dict.fromkeys(null_cols)]
@@ -514,7 +550,7 @@ class DuckMediation(DuckEstimator):
                     y_col=spec.dependent,
                     weight_col=self._weight_col,
                     add_intercept=spec.has_intercept,
-                    cluster_col=self._cluster_staging_col,
+                    cluster_col=self._cluster_fitter_arg(),
                     coef_names=spec.coef_names,
                     allow_collinear_drop=bool(self.controls_sql),
                 )
@@ -536,7 +572,7 @@ class DuckMediation(DuckEstimator):
                     y_col=spec.dependent,
                     weight_col=self._weight_col,
                     add_intercept=spec.has_intercept,
-                    cluster_col=self._cluster_staging_col,
+                    cluster_col=self._cluster_fitter_arg(),
                     coef_names=spec.coef_names,
                     allow_collinear_drop=bool(self.controls_sql),
                 )
@@ -652,13 +688,14 @@ class DuckMediation(DuckEstimator):
                 self._formula.get_fe_sql_names() if self._formula is not None else self.fe_cols
             )
             k_fe_nested, n_fe_fully_nested = self._compute_fe_nesting_for_table(
-                self._STAGING_TABLE, fe_sql_names, self._cluster_staging_col
+                self._STAGING_TABLE, fe_sql_names, self._cluster_staging_cols
             )
         else:
             k_fe_nested, n_fe_fully_nested = 0, 0
 
         eq_results: Dict[str, RegressionResults] = {}
         eq_ssc: Dict[str, float] = {}
+        eq_meta: Dict[str, Dict[str, Any]] = {}
 
         for eq_name, (eq_fitter, raw, eq) in self._eq_raw.items():
             spec: EquationSpec = eq["eq_spec"]
@@ -670,7 +707,7 @@ class DuckMediation(DuckEstimator):
                     weight_col=self._weight_col,
                     add_intercept=spec.has_intercept,
                     coefficients=raw.coefficients,
-                    cluster_col=self._cluster_staging_col,
+                    cluster_col=self._cluster_fitter_arg(),
                     vcov_spec=vcov_spec,
                     k_fe=k_fe, n_fe=n_fe,
                     k_fe_nested=k_fe_nested,
@@ -692,6 +729,7 @@ class DuckMediation(DuckEstimator):
                     existing_result=raw,
                 )
             eq_ssc[eq_name] = float(vcov_meta.get("ssc", 1.0))
+            eq_meta[eq_name] = vcov_meta
             eq_results[eq_name] = RegressionResults(
                 coefficients=raw.coefficients.reshape(-1, 1),
                 coef_names=spec.coef_names,
@@ -710,6 +748,7 @@ class DuckMediation(DuckEstimator):
         med_results     = {k: v for k, v in eq_results.items() if k != "__outcome__"}
         outcome_result  = eq_results.get("__outcome__")
 
+        self._eq_vcov_meta = eq_meta
         a_cov = self._mediator_cross_cov(vcov_spec, med_results, eq_ssc)
         effects = (
             self._compute_effects(med_results, outcome_result, a_cov=a_cov)
@@ -801,19 +840,13 @@ class DuckMediation(DuckEstimator):
             logger.debug(f"_stage_no_fe (duckdb): n_obs={self.n_obs}, n_mediator_eqs={len(self.mediators_sql)}")
             return
 
-        cluster_col = self._cluster_staging_col
-
         df = (
             self.conn.execute(f"SELECT * FROM {self._STAGING_TABLE}")
             .fetchdf()
             .dropna(subset=all_vars)
         )
         self.n_obs = len(df)
-        ids = (
-            df[cluster_col].values
-            if cluster_col and cluster_col in df.columns
-            else None
-        )
+        ids = self._extract_cluster_ids(df)
 
         # ── mediator equations ───────────────────────────────────────
         for med in self.mediators_sql:
@@ -861,7 +894,8 @@ class DuckMediation(DuckEstimator):
             + self.mediators_sql
             + self.controls_sql
         )
-        cluster_col  = self._cluster_staging_col
+        staging_clusters = self._cluster_staging_cols
+        cluster_col  = staging_clusters[0] if staging_clusters else None
 
         fe_sql_names = (
             self._formula.get_fe_sql_names() if self._formula is not None else self.fe_cols
@@ -890,8 +924,9 @@ class DuckMediation(DuckEstimator):
         parts: List[str] = []
         if fe_sql_names:
             parts.append(", ".join(quote_identifier(c) for c in fe_sql_names))
-        if cluster_col and cluster_col not in fe_sql_names:
-            parts.append(quote_identifier(cluster_col))
+        for sc in staging_clusters:
+            if sc not in fe_sql_names:
+                parts.append(quote_identifier(sc))
         parts.append(rename_frag)
 
         self.conn.execute(f"""
@@ -913,11 +948,7 @@ class DuckMediation(DuckEstimator):
             .dropna(subset=all_vars)
         )
         self.n_obs = len(df)
-        ids = (
-            df[cluster_col].values
-            if cluster_col and cluster_col in df.columns
-            else None
-        )
+        ids = self._extract_cluster_ids(df)
 
         # ── mediator equations (no intercept) ────────────────────────
         for med in self.mediators_sql:
@@ -1155,6 +1186,8 @@ class DuckMediation(DuckEstimator):
         bread = raws[0].XtX_inv
         thetas = [np.asarray(r.coefficients, dtype=np.float64).reshape(-1) for r in raws]
         ssc = float(np.mean([eq_ssc[m] for m in names]))
+        eq_meta = getattr(self, "_eq_vcov_meta", None) or {}
+        ssc_terms = eq_meta.get(names[0], {}).get("ssc_terms")
         off = specs[0].intercept_offset()
         ne, nm = len(self.exposures_sql), len(names)
         p_idx = [off + j for j in specs[0].exposure_indices]
@@ -1164,15 +1197,19 @@ class DuckMediation(DuckEstimator):
 
         out = np.zeros((ne, nm, nm))
         if self.fitter == "duckdb":
-            meat = self._cross_meat_sql(vcov_spec, specs, thetas, bread, p_idx, hc_pow)
+            meat = self._cross_meat_sql(vcov_spec, specs, thetas, bread, p_idx, hc_pow, ssc_terms=ssc_terms)
         else:
-            meat = self._cross_meat_numpy(vcov_spec, names, thetas, bread, p_idx, hc_pow)
+            meat = self._cross_meat_numpy(vcov_spec, names, thetas, bread, p_idx, hc_pow, ssc_terms=ssc_terms)
+        is_twoway = vcov_spec.vcov_type == "CRV" and ssc_terms is not None
         for j_idx, p in enumerate(p_idx[:ne]):
             m = meat[j_idx]
-            out[j_idx] = ssc * (bread[p, p] * m / (N - 1 if N > 1 else 1) if vcov_spec.vcov_type == "iid" else m)
+            if is_twoway:
+                out[j_idx] = m
+            else:
+                out[j_idx] = ssc * (bread[p, p] * m / (N - 1 if N > 1 else 1) if vcov_spec.vcov_type == "iid" else m)
         return out
 
-    def _cross_meat_numpy(self, vcov_spec, names, thetas, bread, p_idx, hc_pow):
+    def _cross_meat_numpy(self, vcov_spec, names, thetas, bread, p_idx, hc_pow, ssc_terms=None):
         X = np.asarray(self._eq_data[names[0]]["X"], dtype=np.float64)
         E = np.column_stack([
             np.asarray(self._eq_data[m]["y"], dtype=np.float64).reshape(-1) - X @ th
@@ -1191,16 +1228,24 @@ class DuckMediation(DuckEstimator):
             if ids is None:
                 Psi = E * (u * np.sqrt(s))[:, None]
                 meats.append(Psi.T @ Psi)
-            else:
-                _, codes = np.unique(np.asarray(ids).reshape(-1), return_inverse=True)
+            elif isinstance(ids, (list, tuple)) and len(ids) == 2:
+                from ..core.vcov import compute_cluster_scores as _ccs
                 Psi = E * u[:, None]
-                S = np.column_stack([
-                    np.bincount(codes, weights=Psi[:, k]) for k in range(Psi.shape[1])
-                ])
+                s1, _ = _ccs(Psi, ids[0])
+                s2, _ = _ccs(Psi, ids[1])
+                _, code1 = np.unique(np.asarray(ids[0]).reshape(-1), return_inverse=True)
+                _, code2 = np.unique(np.asarray(ids[1]).reshape(-1), return_inverse=True)
+                g2_stride = int(code2.max()) + 1 if len(code2) else 0
+                s12, _ = _ccs(Psi, code1.astype(np.int64) * g2_stride + code2.astype(np.int64))
+                w1, w2, w12 = ssc_terms if ssc_terms is not None else (1.0, 1.0, -1.0)
+                meats.append(w1 * (s1.T @ s1) + w2 * (s2.T @ s2) + w12 * (s12.T @ s12))
+            else:
+                from ..core.vcov import compute_cluster_scores as _ccs
+                S, _ = _ccs(E * u[:, None], ids)
                 meats.append(S.T @ S)
         return meats
 
-    def _cross_meat_sql(self, vcov_spec, specs, thetas, bread, p_idx, hc_pow):
+    def _cross_meat_sql(self, vcov_spec, specs, thetas, bread, p_idx, hc_pow, ssc_terms=None):
         from ..core.sql_builders import _quote_col, build_residual_expr, build_leverage_expr
         from ..utils.formula_parser import quote_identifier
 
@@ -1222,16 +1267,29 @@ class DuckMediation(DuckEstimator):
             return [np.array(row, dtype=np.float64).reshape(nm, nm) for _ in p_idx]
 
         meats = []
+        cluster_cols = self._cluster_staging_cols if vcov_spec.vcov_type == "CRV" else []
         for p in p_idx:
             if vcov_spec.vcov_type == "CRV":
-                q_cl = quote_identifier(self._cluster_staging_col)
                 scores = ", ".join(f"SUM(__u * __e{k}) AS a{k}" for k in range(nm))
-                df = self.conn.execute(
-                    f"SELECT {scores} FROM (SELECT {', '.join(resid)}, ({u_expr(p)}) AS __u, "
-                    f"{q_cl} AS __cl FROM {q_view}) GROUP BY __cl"
-                ).fetchdf()
-                S = df.to_numpy(dtype=np.float64)
-                meats.append(S.T @ S)
+                base_sub = f"SELECT {', '.join(resid)}, ({u_expr(p)}) AS __u, {', '.join(quote_identifier(c) for c in cluster_cols)} FROM {q_view}"
+
+                def _group_meat(cols_sub):
+                    grp = ", ".join(quote_identifier(c) for c in cols_sub)
+                    df = self.conn.execute(
+                        f"SELECT {scores} FROM ({base_sub}) GROUP BY {grp}"
+                    ).fetchdf()
+                    S = df.to_numpy(dtype=np.float64)
+                    return S.T @ S
+
+                if len(cluster_cols) == 2:
+                    w1, w2, w12 = ssc_terms if ssc_terms is not None else (1.0, 1.0, -1.0)
+                    meats.append(
+                        w1 * _group_meat([cluster_cols[0]])
+                        + w2 * _group_meat([cluster_cols[1]])
+                        + w12 * _group_meat(cluster_cols)
+                    )
+                else:
+                    meats.append(_group_meat(cluster_cols))
             else:
                 scale = f"POW({u_expr(p)}, 2)"
                 if hc_pow:

@@ -76,10 +76,11 @@ def duckreg(
             files, an in-memory pandas/Polars/PyArrow DataFrame, or a DuckDB
             relation object.
         se_method: Standard error method.  Either a string (``'iid'``, ``'HC1'``,
-            ``'HC2'``, ``'HC3'``, ``'none'``) or a dict specifying one-way
-            cluster-robust SEs::
+            ``'HC2'``, ``'HC3'``, ``'none'``) or a dict specifying one-way or
+            two-way cluster-robust SEs::
 
                 se_method = {"CRV1": "state"}          # one-way clustering
+                se_method = {"CRV1": "state + year"}   # two-way clustering
 
         fe_method: Method for handling fixed effects (``'auto'`` or ``'demean'``).
             When fixed effects are present, ``'auto'`` selects ``'demean'``
@@ -313,9 +314,14 @@ def duckreg(
             if not v.is_intercept() and v.name not in med_names
         ] + [i.name for i in parsed_formula.interactions]
 
-        # Resolve cluster column (first cluster var from VcovSpec, if present)
+        # Resolve single cluster_col only for 1-way clustering; 2-way reads vcov_spec.cluster_vars.
         _cluster_col: Optional[str] = None
-        if vcov_spec is not None and vcov_spec.is_clustered and vcov_spec.cluster_vars:
+        if (
+            vcov_spec is not None
+            and vcov_spec.is_clustered
+            and vcov_spec.cluster_vars
+            and len(vcov_spec.cluster_vars) == 1
+        ):
             _cluster_col = vcov_spec.cluster_vars[0]
 
         _med_fe_method = resolved_fe_method if fe_cols else None

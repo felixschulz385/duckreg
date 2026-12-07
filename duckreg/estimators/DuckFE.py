@@ -122,8 +122,12 @@ class DuckFE(DuckLinearModel):
         ] + [inter.sql_name for inter in self.formula.interactions]
 
     def _get_transformer_carry_cols(self) -> List[str]:
-        """Columns needed for FE nesting validation/decomposition."""
-        return self.formula.get_fe_dependency_sql_names()
+        """Columns needed for FE nesting validation/decomposition and extra cluster vars."""
+        cols = list(self.formula.get_fe_dependency_sql_names())
+        for extra_c in self._effective_cluster_cols[1:]:
+            if extra_c not in cols:
+                cols.append(extra_c)
+        return cols
 
     def _drop_staging_if_exists(self) -> None:
         """Drop _STAGING_TABLE unconditionally, regardless of whether it is a
@@ -260,22 +264,28 @@ class DuckFE(DuckLinearModel):
         extra = self._transformer.extra_regressors
 
         transformed_select = self._transformer.transform_query(all_variables + extra)
-        eff_cluster = self._effective_cluster_col
+        eff_clusters = self._effective_cluster_cols
         rhs_cols = cov_sql + extra
         weight_col = self._weight_col
         q_weight = quote_identifier(weight_col)
-        # If the cluster column is also a demeaned regressor/outcome, preserve
-        # the undemeaned cluster IDs under _CLUSTER_ALIAS to avoid duplicate names.
-        cluster_collides = bool(eff_cluster) and eff_cluster in set(all_variables + extra)
-        cluster_out_col = self._CLUSTER_ALIAS if cluster_collides else eff_cluster
-        self._cluster_compressed_col = cluster_out_col
-        if eff_cluster:
-            if cluster_collides:
-                cluster_part_select = f", {quote_identifier(eff_cluster)} AS {quote_identifier(cluster_out_col)}"
+        # If a cluster column is also a demeaned regressor/outcome, preserve
+        # the undemeaned cluster IDs under an alias to avoid duplicate names.
+        collide_set = set(all_variables + extra)
+        cluster_out_cols: List[str] = []
+        cluster_part_selects: List[str] = []
+        for idx, eff_c in enumerate(eff_clusters):
+            if eff_c in collide_set:
+                alias = self._CLUSTER_ALIAS if len(eff_clusters) == 1 else f"__cluster_{idx}__"
+                cluster_out_cols.append(alias)
+                cluster_part_selects.append(
+                    f", {quote_identifier(eff_c)} AS {quote_identifier(alias)}"
+                )
             else:
-                cluster_part_select = f", {quote_identifier(eff_cluster)}"
-        else:
-            cluster_part_select = ""
+                cluster_out_cols.append(eff_c)
+                cluster_part_selects.append(f", {quote_identifier(eff_c)}")
+        self._cluster_compressed_cols = list(cluster_out_cols)
+        self._cluster_compressed_col = cluster_out_cols[0] if cluster_out_cols else None
+        cluster_part_select = "".join(cluster_part_selects)
         self.strata_cols = list(rhs_cols)
         self._rhs_cols = list(rhs_cols)
 
@@ -289,8 +299,8 @@ class DuckFE(DuckLinearModel):
                 outcome_select.append(f"{q_v} * {q_v} AS {q_sum_sq}")
                 outcome_select.append(f"CAST(0 AS DOUBLE) AS {quote_identifier(f'sum_{v.sql_name}_wss')}")
             select_cols = [quote_identifier(c) for c in rhs_cols]
-            if cluster_out_col:
-                select_cols.append(quote_identifier(cluster_out_col))
+            for c_out in dict.fromkeys(cluster_out_cols):
+                select_cols.append(quote_identifier(c_out))
             leading_select = f"{', '.join(select_cols)}, " if select_cols else ""
             self.agg_query = f"""
             SELECT {leading_select}1 AS {q_weight},
@@ -307,8 +317,8 @@ class DuckFE(DuckLinearModel):
                 sel, grp = build_round_expr(quote_identifier(col), col, self.round_strata)
                 select_parts.append(sel)
                 group_parts.append(grp)
-            if cluster_out_col:
-                q_cluster = quote_identifier(cluster_out_col)
+            for c_out in dict.fromkeys(cluster_out_cols):
+                q_cluster = quote_identifier(c_out)
                 select_parts.append(q_cluster)
                 group_parts.append(q_cluster)
 
@@ -444,7 +454,7 @@ class DuckFE(DuckLinearModel):
         result = self._compute_fe_nesting_for_table(
             self._result_table,
             self._transformer.fe_cols,
-            self._effective_cluster_col,
+            self._effective_cluster_cols,
         )
         self._fe_nesting_cache = result
         return result
@@ -456,13 +466,18 @@ class DuckFE(DuckLinearModel):
     def _get_x_cols_for_duckdb(self) -> List[str]:
         return self._get_rhs_cov_sql_names() + self._transformer.extra_regressors
 
-    def _get_cluster_col_for_vcov(self) -> Optional[str]:
-        if getattr(self, "_cluster_compressed_col", None):
-            return self._cluster_compressed_col
-        eff = self._effective_cluster_col
+    def _get_cluster_cols_for_vcov(self) -> List[str]:
+        if getattr(self, "_cluster_compressed_cols", None):
+            return list(self._cluster_compressed_cols)
+        eff = self._effective_cluster_cols
         if eff:
-            return getattr(self._transformer, "cluster_col", eff)
-        return None
+            primary = getattr(self._transformer, "cluster_col", eff[0])
+            return [primary] + eff[1:]
+        return []
+
+    def _get_cluster_col_for_vcov(self) -> Optional[str]:
+        cols = self._get_cluster_cols_for_vcov()
+        return cols[0] if cols else None
 
     # -------------------------------------------------------------------------
     # Summary

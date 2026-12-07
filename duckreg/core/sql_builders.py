@@ -22,7 +22,7 @@ API Design Principles:
 
 import numpy as np
 import logging
-from typing import List, Optional, Tuple, Set
+from typing import List, Optional, Sequence, Set, Tuple, Union
 
 logger = logging.getLogger(__name__)
 
@@ -458,7 +458,7 @@ def build_cluster_scores_query(
     x_cols: List[str],
     residual_expr: str,
     weight_col: str,
-    cluster_col: str,
+    cluster_col: Union[str, Sequence[str]],
     where_clause: str = "",
     add_intercept: bool = False
 ) -> str:
@@ -473,12 +473,13 @@ def build_cluster_scores_query(
         raise ValueError("residual_expr cannot be empty")
     if not weight_col or not weight_col.strip():
         raise ValueError("weight_col cannot be empty")
-    if not cluster_col or not cluster_col.strip():
+    cluster_cols = [cluster_col] if isinstance(cluster_col, str) else list(cluster_col)
+    if not cluster_cols or any(not c or not str(c).strip() for c in cluster_cols):
         raise ValueError("cluster_col cannot be empty")
     
     quoted_table = quote_identifier(table_name)
     quoted_weight = quote_identifier(weight_col)
-    quoted_cluster = quote_identifier(cluster_col)
+    quoted_clusters = ", ".join(quote_identifier(c) for c in cluster_cols)
     all_x_cols = ["1"] + [_quote_col(c) for c in x_cols] if add_intercept else [_quote_col(c) for c in x_cols]
     score_cols = [
         f"SUM(({col}) * {residual_expr} * {quoted_weight}) AS score_{i}"
@@ -486,10 +487,10 @@ def build_cluster_scores_query(
     ]
     
     return f"""
-    SELECT {quoted_cluster}, {', '.join(score_cols)}
+    SELECT {quoted_clusters}, {', '.join(score_cols)}
     FROM {quoted_table}
     {where_clause}
-    GROUP BY {quoted_cluster}
+    GROUP BY {quoted_clusters}
     """
 
 

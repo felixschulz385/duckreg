@@ -298,11 +298,15 @@ def parse_vcov_specification(
     elif vcov_type_detail == "CRV1":
         vcov_type = "CRV"
         is_clustered = True
-        clustervar = deparse_vcov if deparse_vcov else None
-        if clustervar and len(clustervar) > 1:
+        clustervar = (
+            list(dict.fromkeys(v for v in deparse_vcov if v))
+            if deparse_vcov
+            else None
+        )
+        if clustervar and len(clustervar) > 2:
             raise VcovTypeNotSupportedError(
-                f"Two-way (multi-way) clustering is not supported: {clustervar}. "
-                f"Provide a single cluster variable, e.g. {{'CRV1': '{clustervar[0]}'}}."
+                f"Three-way or higher clustering is not supported: {clustervar}. "
+                f"Provide one or two cluster variables, e.g. {{'CRV1': '{clustervar[0]} + {clustervar[1]}'}}."
             )
 
     elif vcov_type_detail in ["CRV3", "NW", "DK", "nid"]:
@@ -400,7 +404,6 @@ def compute_ssc(
     if vcov_type in ("CRV", "cluster", "CRV1", "HAC") and ssc_config.Gadj:
         if ssc_config.Gdf not in ("conventional", "min"):
             raise ValueError(f"Gdf must be 'conventional' or 'min', got: {ssc_config.Gdf}")
-        # One-way clustering only (multi-way is rejected), so 'min' == 'conventional'.
         G_adj_value = G / (G - 1) if G > 1 else 1.0
 
     # Compute total SSC
@@ -632,6 +635,82 @@ def compute_cluster_vcov(
     return vcov, vcov_meta
 
 
+def compute_twoway_cluster_vcov(
+    bread: np.ndarray,
+    context: VcovContext,
+    meat_1: np.ndarray,
+    G1: int,
+    meat_2: np.ndarray,
+    G2: int,
+    meat_12: np.ndarray,
+    G12: int,
+    ssc_config: Optional[SSCConfig] = None,
+    is_iv: bool = False,
+    tXZ: Optional[np.ndarray] = None,
+    tZZinv: Optional[np.ndarray] = None,
+    tZX: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, Dict[str, Any]]:
+    """Compute two-way CRV1 variance via Cameron-Gelbach-Miller (2011):
+
+        V = V_{c1} + V_{c2} - V_{c1 cap c2}.
+
+    With ``Gdf='min'`` (the default), all three terms use ``G = min(G1, G2)``.
+    With ``Gdf='conventional'``, each term uses its own cluster count ``G_m``.
+    Negative eigenvalues beyond floating-point noise trigger a ``UserWarning``
+    and are clamped to zero.
+    """
+    if ssc_config is None:
+        ssc_config = SSCConfig.default()
+
+    if ssc_config.Gdf == "min":
+        g_eff = min(G1, G2)
+        ssc, dfk, dft = compute_ssc(ssc_config, context, G=g_eff, vcov_type="CRV", vcov_sign=1)
+        meat = ssc * (meat_1 + meat_2 - meat_12)
+        ssc_terms = (ssc, ssc, -ssc)
+    else:
+        ssc1, dfk, _ = compute_ssc(ssc_config, context, G=G1, vcov_type="CRV", vcov_sign=1)
+        ssc2, _, _ = compute_ssc(ssc_config, context, G=G2, vcov_type="CRV", vcov_sign=1)
+        ssc12, _, _ = compute_ssc(ssc_config, context, G=G12, vcov_type="CRV", vcov_sign=-1)
+        meat = ssc1 * meat_1 + ssc2 * meat_2 + ssc12 * meat_12
+        ssc = ssc1
+        ssc_terms = (ssc1, ssc2, ssc12)
+        dft = min(G1, G2) - 1
+
+    if is_iv and tXZ is not None and tZZinv is not None and tZX is not None:
+        meat = tXZ @ tZZinv @ meat @ tZZinv @ tZX
+
+    vcov = bread @ meat @ bread
+    vcov = 0.5 * (vcov + vcov.T)
+
+    eigvals, eigvecs = np.linalg.eigh(vcov)
+    scale = max(1.0, float(np.max(np.abs(eigvals)))) if eigvals.size else 1.0
+    min_eig = float(np.min(eigvals)) if eigvals.size else 0.0
+    if min_eig < -1e-12 * scale:
+        warnings.warn(
+            "Two-way cluster variance-covariance matrix is not positive semi-definite; "
+            "negative eigenvalues have been clamped to zero.",
+            UserWarning,
+            stacklevel=2,
+        )
+    if min_eig < 0.0:
+        eigvals = np.maximum(eigvals, 0.0)
+        vcov = (eigvecs * eigvals) @ eigvecs.T
+        vcov = 0.5 * (vcov + vcov.T)
+
+    vcov_meta = {
+        'ssc': ssc,
+        'ssc_terms': ssc_terms,
+        'dfk': dfk,
+        'dft': dft,
+        'vcov_type': 'cluster',
+        'vcov_type_detail': 'CRV1',
+        'n_clusters': min(G1, G2),
+        'n_clusters_by_var': [G1, G2],
+        'n_clusters_intersection': G12,
+    }
+    return vcov, vcov_meta
+
+
 # ============================================================================
 # Helper: Aggregate scores by cluster
 # ============================================================================
@@ -692,6 +771,7 @@ __all__ = [
     'compute_iid_vcov',
     'compute_hetero_vcov',
     'compute_cluster_vcov',
+    'compute_twoway_cluster_vcov',
     
     # Helper functions
     'compute_cluster_scores',

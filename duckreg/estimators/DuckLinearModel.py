@@ -139,9 +139,14 @@ class DuckLinearModel(DuckEstimator):
         self._df_compressed = value
         self._data_fetched = value is not None
 
+    def _get_cluster_cols_for_vcov(self) -> List[str]:
+        """Get cluster column names for vcov computation."""
+        return self._effective_cluster_cols
+
     def _get_cluster_col_for_vcov(self) -> Optional[str]:
-        """Get cluster column name for vcov computation."""
-        return self._effective_cluster_col
+        """Get primary cluster column name for vcov computation."""
+        cols = self._get_cluster_cols_for_vcov()
+        return cols[0] if cols else None
 
     def _get_vcov_fe_params(self) -> Tuple[int, int, int, int]:
         """Return (k_fe, n_fe, k_fe_nested, n_fe_fully_nested) for VcovContext.
@@ -339,12 +344,17 @@ class DuckLinearModel(DuckEstimator):
         """Determine if DuckDBFitter should add an intercept."""
         return not self.fe_cols
 
-    def _get_cluster_ids_from_df(self) -> Optional[np.ndarray]:
-        """Get cluster IDs from compressed dataframe"""
-        cluster_col = self._get_cluster_col_for_vcov()
-        if cluster_col and self.df_compressed is not None and cluster_col in self.df_compressed.columns:
-            return self.df_compressed[cluster_col].values
-        return None
+    def _get_cluster_ids_from_df(self):
+        """Get cluster IDs from compressed dataframe (1D array or [c1, c2])."""
+        cluster_cols = self._get_cluster_cols_for_vcov()
+        if not cluster_cols or self.df_compressed is None:
+            return None
+        missing = [c for c in cluster_cols if c not in self.df_compressed.columns]
+        if missing:
+            raise ValueError(f"Cluster column(s) {missing} missing from compressed data.")
+        if len(cluster_cols) == 1:
+            return self.df_compressed[cluster_cols[0]].values
+        return [self.df_compressed[c].values for c in cluster_cols]
 
     def _get_stratum_col_from_df(self, suffix: str) -> Optional[np.ndarray]:
         """Per-stratum outcome column ``sum_<y><suffix>`` from the compressed frame, if present."""
@@ -462,9 +472,16 @@ class DuckLinearModel(DuckEstimator):
         # Compute using DuckDB fitter
         x_cols = self._get_x_cols_for_duckdb()
         y_col = self._get_y_col_for_duckdb()
-        cluster_col = self._get_cluster_col_for_vcov()
-        view_cols = self._get_view_columns()
-        
+        cluster_cols = self._get_cluster_cols_for_vcov()
+        view_cols = set(self._get_view_columns())
+        if cluster_cols:
+            missing = [c for c in cluster_cols if c not in view_cols]
+            if missing:
+                raise ValueError(f"Cluster column(s) {missing} missing from compressed view.")
+            cluster_arg = cluster_cols[0] if len(cluster_cols) == 1 else cluster_cols
+        else:
+            cluster_arg = None
+
         duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
         vcov, vcov_meta, _ = duckdb_fitter.fit_vcov(
             table_name=self._COMPRESSED_VIEW,
@@ -473,7 +490,7 @@ class DuckLinearModel(DuckEstimator):
             weight_col=self._weight_col,
             add_intercept=self._needs_intercept_for_duckdb(),
             coefficients=self.point_estimate,
-            cluster_col=cluster_col if cluster_col in view_cols else None,
+            cluster_col=cluster_arg,
             vcov_spec=vcov_spec,
             k_fe=k_fe,
             n_fe=n_fe,

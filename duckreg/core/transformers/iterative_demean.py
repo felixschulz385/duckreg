@@ -954,18 +954,19 @@ class IterativeDemeanTransformer(FETransformer):
                 f"FROM {res} src {joins} GROUP BY ALL ORDER BY ca"
             )
             n_a = np.zeros(self._fe_level_counts[a_col])
-            for ca, n in self.conn.execute("SELECT ca, SUM(c) FROM _pcg_cells GROUP BY ca").fetchall():
-                n_a[ca] = n
+            # fetchnumpy, not fetchall: one Python tuple per level is ~110 B each (20M levels ~ 2 GB)
+            got = self.conn.execute("SELECT ca, SUM(c) AS n FROM _pcg_cells GROUP BY ca").fetchnumpy()
+            n_a[got["ca"]] = got["n"]
             n_l, diag = np.zeros(R), np.zeros(R)
             na_tbl = pd.DataFrame({"ca": np.arange(len(n_a)), "n": n_a})
             self.conn.register("_pcg_na_df", na_tbl)
             for i in range(m):
-                for l, n, d in self.conn.execute(
-                    f"SELECT l{i}, SUM(nla), SUM(nla * nla / n) FROM ("
+                got = self.conn.execute(
+                    f"SELECT l{i} AS l, SUM(nla) AS n, SUM(nla * nla / n) AS d FROM ("
                     f"SELECT ca, l{i}, SUM(c) AS nla FROM _pcg_cells GROUP BY ca, l{i}) t "
                     "JOIN _pcg_na_df USING (ca) GROUP BY l" + str(i)
-                ).fetchall():
-                    n_l[l], diag[l] = n, d
+                ).fetchnumpy()
+                n_l[got["l"]], diag[got["l"]] = got["n"], got["d"]
             self.conn.unregister("_pcg_na_df")
             diag = n_l - diag  # Jacobi diagonal A_ll = n_l - sum_a N_la^2 / n_a
 

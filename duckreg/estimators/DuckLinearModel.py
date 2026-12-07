@@ -1,8 +1,8 @@
 """
 Base class for linear model estimators.
 
-This module provides the shared functionality for OLS estimators that use
-either demeaning or Mundlak device for fixed effects.
+This module provides the shared functionality for single-stage linear OLS
+estimators (pooled OLS and demeaned fixed-effects models).
 
 Architecture:
 - DuckLinearModel extends DuckEstimator
@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 class DuckLinearModel(DuckEstimator):
-    """Base class for single-stage linear models (OLS, Mundlak).
+    """Base class for single-stage linear models (pooled OLS, demeaned FE).
     
     This class handles:
     - Formula-based model specification
@@ -163,9 +163,6 @@ class DuckLinearModel(DuckEstimator):
         Default ``(0, 0, 0, 0)`` is correct for:
 
         * :class:`DuckRegression` – no fixed effects at all.
-        * :class:`DuckFE` (Mundlak method) – FE parameters appear as explicit
-          regressors and are already counted in ``k``; no additional DOF
-          adjustment is needed.
 
         Must be overridden for :class:`DuckFE` (iterative demean method), where
         fixed effects are absorbed via demeaning and are *not* present in ``X``.
@@ -378,7 +375,7 @@ class DuckLinearModel(DuckEstimator):
             formula=self.formula,
             fe_method='demean',  # DuckLinearModel uses demeaning by default
             include_intercept=include_intercept,
-            fe_cols=None,  # No Mundlak means in base class
+            fe_cols=None,
             is_iv=False
         )
         # Store sql_names for potential use in SQL column selection

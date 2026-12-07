@@ -16,7 +16,7 @@ Direct, specific indirect, total indirect, and total effects are derived
 from the estimated equation-level coefficients using the delta method for
 analytical standard errors.
 
-Supported FE methods: ``'demean'`` (iterative MAP), ``'mundlak'``.
+Supported FE methods: ``'demean'`` (iterative MAP / exact FE solver).
 Supported SE types: anything accepted by :class:`~duckreg.core.vcov.VcovSpec`.
 Supported backends: ``'numpy'`` (always) and ``'duckdb'`` (staged to numpy
 after FE absorption — pure DuckDB aggregation is not yet implemented for
@@ -37,7 +37,6 @@ from ..core.fitters.base import FitterResult
 from ..core.transformers import IterativeDemeanTransformer
 from ..core.vcov import VcovSpec
 from ..core.results import RegressionResults, MediationEffects, MediationResults
-from ..utils.api import MUNDLAK_DISABLED_MESSAGE
 
 
 # ============================================================================
@@ -132,11 +131,10 @@ class DuckMediation(DuckEstimator):
         Column names of control variables C.
     fe_cols : List[str], optional
         Column names of the fixed-effect dimensions.
-    fe_method : {'demean', 'mundlak'}
+    fe_method : {'demean'}
         FE absorption strategy.  Ignored when ``fe_cols`` is empty.
-        ``'demean'`` (default) absorbs FEs once via iterative MAP and runs
-        all equations without an intercept.  ``'mundlak'`` augments each
-        equation with within-group means of its covariates.
+        ``'demean'`` (default) absorbs FEs once via iterative demeaning and runs
+        all equations without an intercept.
     cluster_col : str, optional
         Column name for cluster-robust standard errors.  Can also be
         supplied via ``se_method={'CRV1': 'col'}`` at :meth:`fit` time.
@@ -158,14 +156,6 @@ class DuckMediation(DuckEstimator):
         Maximum MAP iterations for the ``'demean'`` path.
     tolerance : float
         MAP convergence tolerance.
-    fe_types : Dict[str, str], optional
-        Manual FE type overrides for the Mundlak path
-        (``{'fe_col': 'fixed' | 'asymptotic'}``).
-    cardinality_threshold : int
-        Cardinality at or below which a FE is classified as *fixed*
-        (Mundlak path only).
-    max_fixed_fe_levels : int
-        Upper cardinality limit for *fixed* FEs (Mundlak path only).
     duckdb_kwargs : Dict, optional
         DuckDB resource settings (e.g. ``threads``, ``memory_limit``).
     """
@@ -287,13 +277,11 @@ class DuckMediation(DuckEstimator):
         self.outcome_vars   = [outcome]
         self.covariates     = self.exposures_sql + self.mediators_sql + self.controls_sql
 
-        if self.fe_method is not None and self.fe_method not in ("demean", "mundlak"):
+        if self.fe_method is not None and self.fe_method != "demean":
             raise ValueError(
-                f"DuckMediation: fe_method must be 'demean' or 'mundlak', "
+                f"DuckMediation: fe_method must be 'demean', "
                 f"got {self.fe_method!r}."
             )
-        if self.fe_cols and self.fe_method == "mundlak":
-            raise NotImplementedError(MUNDLAK_DISABLED_MESSAGE)
 
         # ── FE transformer settings ──────────────────────────────────────
         self.max_iterations        = max_iterations

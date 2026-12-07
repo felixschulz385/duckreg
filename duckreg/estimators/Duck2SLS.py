@@ -1,28 +1,22 @@
 """
 Two-Stage Least Squares (2SLS) / Instrumental Variables Estimator
 
-Refactored to use the same FETransformer architecture as DuckFE.  Fixed-effect
-absorption in both stages is delegated to MundlakTransformer (or, for the
-special case of no fixed effects, the stage is simply a plain OLS).
+Uses the FETransformer architecture for fixed-effect absorption (via
+iterative demeaning / exact FE solvers, or plain OLS when no FEs are present).
 
 Pipeline
 --------
 1. ``prepare_data()``:  build ``_iv_staging`` from the source table using the
-   same formula-helper pattern as DuckFE, plus a ``_row_idx`` column for
-   reliable row-level joins between the transformer's ``design_matrix`` and the
-   staging table.
+   formula helpers and apply singleton removal when FEs are present.
 
 2. ``compress_data()`` (= first + second stage setup):
 
-   a. For each endogenous variable, run ``MundlakTransformer`` on
-      ``_iv_staging`` with ``covariate_cols = exog + instruments``
-      (Mundlak path), **or** demean all variables once up front via
-      ``IterativeDemeanTransformer`` (demean path).
+   a. When fixed effects are present, demean outcome, exogenous covariates,
+      endogenous variables, and instruments once via the FE transformer, then
+      run first-stage OLS to generate fitted endogenous columns.
 
-   b. Run ``MundlakTransformer`` on the updated ``_iv_staging`` with
-      ``covariate_cols = exog + fitted_endog + instruments`` (all three so that
-      both X-extra and Z-extra Mundlak means are available).  Create a
-      compressed view (DuckDB path) or fetch numpy arrays directly.
+   b. When no fixed effects are present, run first-stage OLS on ``_iv_staging``
+      directly and set up the second-stage view / arrays.
 
 Standard Error Computation
 --------------------------
@@ -34,9 +28,9 @@ where::
 
     Bread   = (X̂'X̂)⁻¹
     Meat_IV = (X̂'Z)(Z'Z)⁻¹ Ω (Z'Z)⁻¹ (Z'X̂)
-    Ω       = X'diag(e²w)X  (inner meat, evaluated at *actual* X)
+    Ω       = Z'diag(e²w)Z  (inner meat, evaluated at *actual* X residuals)
     X̂      = design matrix with fitted endogenous
-    Z       = instrument matrix (intercept + exog + instruments + FE controls)
+    Z       = instrument matrix (intercept + exog + instruments)
 """
 
 import logging
@@ -54,36 +48,26 @@ from ..core.fitters.duckdb_fitter import DuckDBFitter
 from ..core.vcov import VcovSpec
 from ..core.results import RegressionResults, FirstStageResults
 from ..utils.formula_parser import cast_if_boolean, quote_identifier
-from ..utils.api import MUNDLAK_DISABLED_MESSAGE
 
 logger = logging.getLogger(__name__)
 
 
 class Duck2SLS(DuckEstimator):
-    """Two-Stage Least Squares estimator using transformer-based FE absorption.
+    """Two-Stage Least Squares estimator with optional FE absorption.
 
-    Fixed effects are absorbed via the Mundlak device: group-means of
-    covariates and instruments are added as explicit regressors.  The
-    transformer handles FE profiling (fixed vs. asymptotic), Wooldridge
-    correction for unbalanced panels, and all column bookkeeping.
+    When fixed effects are specified, FEs are absorbed via iterative demeaning
+    (MAP) / exact FE solvers and both stages run without an intercept.
 
     Parameters
     ----------
     db_name, table_name, formula
         Standard DuckEstimator / formula arguments.
     method : str
-        FE absorption strategy.  ``'mundlak'`` (default) adds within-group
-        means of all covariates and instruments.  ``'demean'`` absorbs FEs via
-        iterative demeaning (MAP) and runs both stages without an intercept.
-    fe_types, cardinality_threshold, singleton_threshold, max_fixed_fe_levels
-        Forwarded to :class:`MundlakTransformer` for FE classification
-        (``method='mundlak'`` only).
+        FE absorption strategy.  Only ``'demean'`` is supported.
     max_iterations, tolerance
-        Forwarded to :class:`IterativeDemeanTransformer` for MAP convergence
-        (``method='demean'`` only).
+        Forwarded to the FE demean transformer for convergence.
     fitter : {'numpy', 'duckdb'}
-        Estimation backend.  Note: when ``method='demean'``, the numpy
-        backend is always used regardless of this setting.
+        Estimation backend.
     """
 
     _STAGING_TABLE   = "_iv_staging"
@@ -143,13 +127,9 @@ class Duck2SLS(DuckEstimator):
             formula.get_endogenous_display_names()
         ] + [inter.name for inter in formula.interactions]
 
-        if self.method == "mundlak":
-            if self.fe_cols:
-                raise NotImplementedError(MUNDLAK_DISABLED_MESSAGE)
-            self.method = "demean"
-        elif self.method != "demean":
+        if self.method != "demean":
             raise ValueError(
-                f"Duck2SLS: unsupported method '{self.method}'. "
+                f"Duck2SLS: unsupported method {self.method!r}. "
                 "Valid option is 'demean'."
             )
 

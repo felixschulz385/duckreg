@@ -9,23 +9,10 @@ chosen FE method.
 Supported methods
 -----------------
 ``'iterative_demean'``
-    Method of Alternating Projections (MAP).  Absorbs FEs by iterative
-    demeaning.  Correct for any panel structure including unbalanced multi-way
-    FE.  No intercept; robust DOF correction via :attr:`df_correction`.
-
-``'mundlak'``
-    Mundlak device.  Includes within-group means of covariates as explicit
-    regressors (and binary dummies for low-cardinality FEs).  Uses the
-    Wooldridge correction for unbalanced panels.  Keeps data in levels;
-    estimates both within- and between-group effects.  Not recommended for
-    unbalanced panels.
-
-``'auto_fe'``
-    Automatic routing: each FE dimension is independently routed based on a
-    cheap cardinality estimate on a random row sample.  Very low and very
-    high cardinality dimensions use Mundlak; intermediate cardinality
-    dimensions use MAP.  Hybrid cases apply Mundlak augmentation first, then
-    MAP demeaning on the augmented data.
+    Absorbs fixed effects via iterative alternating projections (MAP) and
+    exact direct / PCG solvers.  Correct for any panel structure including
+    unbalanced multi-way FE.  No intercept; robust DOF correction via
+    :attr:`df_correction`.
 """
 
 import logging
@@ -37,7 +24,6 @@ import pandas as pd
 from .DuckLinearModel import DuckLinearModel
 from ..core.transformers import IterativeDemeanTransformer
 from ..utils.formula_parser import TransformType, quote_identifier
-from ..utils.api import MUNDLAK_DISABLED_MESSAGE
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +35,7 @@ class DuckFE(DuckLinearModel):
     ----------
     *args
         Positional arguments forwarded to :class:`DuckLinearModel`.
-    method : {'iterative_demean', 'mundlak', 'auto_fe'}
+    method : {'iterative_demean'}
         FE absorption strategy.  Default is ``'iterative_demean'``.
     max_iterations : int
         *(Iterative demean only)* Maximum iteration budget for probe / PCG fallback.
@@ -63,20 +49,6 @@ class DuckFE(DuckLinearModel):
         inside each probe sweep.
     drop_constant_variables : bool
         *(Iterative demean only)* Skip constant residual columns during demeaning.
-    fe_types : Dict[str, str], optional
-        *(Mundlak only)* Override automatic FE classification:
-        ``{fe_col: 'fixed' | 'asymptotic'}``.
-    cardinality_threshold : int
-        *(Mundlak only)* Max cardinality for automatic *fixed* classification.
-    singleton_threshold : float
-        *(Mundlak only)* Max singleton share for *asymptotic* classification.
-    max_fixed_fe_levels : int
-        *(Mundlak only)* Level limit for fixed FEs (prevents column explosion).
-    auto_fe_kwargs : dict, optional
-        *(auto_fe only)* Extra keyword arguments forwarded to
-        :class:`~duckreg.core.transformers.AutoFETransformer` (e.g.
-        ``cardinality_ratio``, ``sample_size``, ``mundlak_kwargs``,
-        ``map_kwargs``).
     **kwargs
         Keyword arguments forwarded to :class:`DuckLinearModel`.  Includes
         ``compression`` / legacy ``round_strata`` from :func:`duckreg`:
@@ -109,17 +81,10 @@ class DuckFE(DuckLinearModel):
             **kwargs,
         )
 
-        if method == "auto_fe":
-            raise NotImplementedError(
-                "'auto_fe' is experimental and has been temporarily disabled. "
-                "Use method='iterative_demean' instead."
-            )
-        if method == "mundlak":
-            raise NotImplementedError(MUNDLAK_DISABLED_MESSAGE)
-        if method not in ("iterative_demean", "mundlak"):
+        if method != "iterative_demean":
             raise ValueError(
                 f"Unknown method {method!r}. "
-                "Choose 'iterative_demean' or 'mundlak'."
+                "Only 'iterative_demean' is supported."
             )
         if not self.fe_cols:
             raise ValueError("DuckFE requires at least one fixed effect.")
@@ -202,14 +167,10 @@ class DuckFE(DuckLinearModel):
     # -------------------------------------------------------------------------
 
     def prepare_data(self):
-        """Build the transformed data table via the selected transformer.
+        """Build the transformed data table via the demeaning transformer.
 
-        For ``'mundlak'``, a staging table is first created using the formula's
-        SQL helpers (handles boolean casting, interactions, cluster aliasing)
-        before handing off to :class:`MundlakTransformer`.
-
-        For ``'iterative_demean'``, the transformer operates directly on the
-        source table with the WHERE clause.
+        The transformer operates on the staged/source table with the WHERE
+        clause.
         """
         # Upgrade merged FE expressions to the numeric (BIGINT) merge path when
         # all component columns are integer types and no overflow risk exists.
@@ -288,13 +249,10 @@ class DuckFE(DuckLinearModel):
     def compress_data(self):
         """Create a compressed view for the estimation step.
 
-        Both methods group by unique covariate strata and aggregate outcomes
-        as weighted sums.  For **mundlak** this typically yields large
-        compression ratios on repeated covariate patterns.  For **iterative
-        demean**, demeaned floating-point variables rarely produce exact
-        duplicate rows; set ``compression`` to round covariate columns
-        before grouping to improve deduplication at the cost of a small
-        approximation.
+        Groups by unique covariate strata and aggregates outcomes as weighted
+        sums.  Demeaned floating-point variables rarely produce exact duplicate
+        rows; set ``compression`` to round covariate columns before grouping to
+        improve deduplication at the cost of a small approximation.
         """
         outcome_sql = [v.sql_name for v in self.formula.outcomes]
         cov_sql = self._get_rhs_cov_sql_names()

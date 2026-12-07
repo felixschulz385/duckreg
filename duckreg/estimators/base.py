@@ -652,7 +652,7 @@ class DuckEstimator(ABC):
         This may include:
         - Creating design matrices
         - Running first-stage regressions (for IV)
-        - Computing Mundlak means (for Mundlak approach)
+        - Absorbing fixed effects (via demeaning)
         """
         pass
 

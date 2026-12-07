@@ -12,7 +12,6 @@ from .core.vcov import VcovSpec
 from .estimators.base import SEMethod
 from .utils.api import (
     FEMethod,
-    MUNDLAK_DISABLED_MESSAGE,
     _resolve_data_source,
     _DUCKDB_VIEW_NAME,
 )
@@ -59,7 +58,7 @@ def duckreg(
     Orchestrates the entire regression workflow:
     1. Parse the formula to extract outcomes, covariates, FE, IV, and clusters
     2. Resolve data source and database paths
-    3. Select appropriate estimator based on model type (OLS, IV, or Mundlak)
+    3. Select appropriate estimator based on model type (OLS, FE, IV, or mediation)
     4. Fit the model and compute standard errors
 
     Args:
@@ -81,10 +80,9 @@ def duckreg(
 
                 se_method = {"CRV1": "state"}          # one-way clustering
 
-        fe_method: Method for handling fixed effects (``'demean'`` or
-            ``'mundlak'``).  ``'demean'`` (iterative alternating projections) is
-            the default for OLS; ``'mundlak'`` is the default for IV.  Mundlak
-            is not recommended for unbalanced panels.
+        fe_method: Method for handling fixed effects (``'auto'`` or ``'demean'``).
+            When fixed effects are present, ``'auto'`` selects ``'demean'``
+            (iterative alternating projections / exact FE solver).
         remove_singletons: Remove observations from singleton FE groups
             (default ``True``).
         subset: SQL ``WHERE`` clause to filter data before estimation.
@@ -254,13 +252,12 @@ def duckreg(
     # ------------------------------------------------------------------
     resolved_fe_method = fe_method
     if fe_method == FEMethod.AUTO:
-        resolved_fe_method = (
-            FEMethod.DEMEAN if has_iv and fe_cols
-            else (FEMethod.DEMEAN if fe_cols else None)
+        resolved_fe_method = FEMethod.DEMEAN if fe_cols else None
+    elif fe_cols and fe_method != FEMethod.DEMEAN:
+        raise ValueError(
+            f"With fixed effects, fe_method must be '{FEMethod.DEMEAN}' or "
+            f"'{FEMethod.AUTO}', got {fe_method!r}."
         )
-
-    if fe_cols and resolved_fe_method == FEMethod.MUNDLAK:
-        raise NotImplementedError(MUNDLAK_DISABLED_MESSAGE)
 
     # ------------------------------------------------------------------
     # 6. Build VcovSpec (once at the API boundary)
@@ -317,10 +314,7 @@ def duckreg(
         if vcov_spec is not None and vcov_spec.is_clustered and vcov_spec.cluster_vars:
             _cluster_col = vcov_spec.cluster_vars[0]
 
-        # Mediation currently supports only the demean FE path.
-        _med_fe_method = resolved_fe_method or "demean"
-        if _med_fe_method not in ("demean", "mundlak"):
-            _med_fe_method = "demean"
+        _med_fe_method = resolved_fe_method if fe_cols else None
 
         estimator = DuckMediation(
             db_name=resolved_db,
@@ -367,11 +361,6 @@ def duckreg(
     elif fe_cols:
         if resolved_fe_method == FEMethod.DEMEAN:
             fe_method_str = "iterative_demean"
-        elif resolved_fe_method == FEMethod.AUTO_FE:
-            raise NotImplementedError(
-                "fe_method='auto_fe' is experimental and has been temporarily disabled. "
-                "Use fe_method='demean' (iterative demeaning) instead."
-            )
         else:
             raise ValueError(
                 f"With fixed effects, fe_method must be '{FEMethod.DEMEAN}', "

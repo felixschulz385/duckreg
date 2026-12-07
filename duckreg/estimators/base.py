@@ -263,6 +263,9 @@ class DuckEstimator(ABC):
     def _init_connection(self):
         """Initialize DuckDB connection."""
         self.conn = duckdb.connect(self.db_name)
+        # Row order is never relied on (fetches use ORDER BY / explicit codes); lets staging and window
+        # operators stream instead of buffering to keep insertion order. User config below may override.
+        self.conn.execute("SET preserve_insertion_order = false")
         self._apply_duckdb_config(self.duckdb_kwargs)
 
     def _apply_duckdb_config(self, config: Optional[Dict[str, Any]]):

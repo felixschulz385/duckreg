@@ -452,11 +452,20 @@ def validate_result_record(value: dict[str, Any], *, scenario_id: str | None = N
             raise ValueError("Successful comparison result is missing data_digest")
 
 
+def only_packages(packages: list[str]) -> list[str]:
+    """Restrict to DUCKREG_BENCH_PACKAGES (comma-separated) when set; used to rerun one package."""
+    wanted = os.environ.get("DUCKREG_BENCH_PACKAGES")
+    return [p for p in packages if p in wanted.split(",")] if wanted else packages
+
+
 def pending_scenarios(run_id: str) -> list[dict[str, Any]]:
     pending = []
-    for scenario in read_manifest(run_id):
+    wanted = os.environ.get("DUCKREG_BENCH_INDEXES")  # manifest indices (= Slurm array task ids), comma-separated
+    for index, scenario in enumerate(read_manifest(run_id)):
+        if wanted and str(index) not in wanted.split(","):
+            continue
         if any(not result_succeeded(result_path(run_id, scenario["scenario_id"], package))
-               for package in scenario["packages"]):
+               for package in only_packages(scenario["packages"])):
             pending.append(scenario)
     return pending
 
@@ -926,6 +935,8 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
     scratch_root = scratch or Path(tempfile.mkdtemp(prefix=f"duckreg-bench-{scenario_id}-"))
     scratch_root.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(scratch_root)
+    # DuckDB spills to ./.tmp: a private cwd keeps concurrent workers off one shared spill dir.
+    os.chdir(scratch_root)
     if scratch is not None and len(scratch_root.parents) >= 2:
         cache_root = scratch_root.parents[1] / "_cache" / package
     else:
@@ -1031,14 +1042,15 @@ def worker_command(run_id: str, scenario_id: str, package: str, scratch: Path | 
 
 def execute_scenario(run_id: str, scenario: dict[str, Any], use_srun: bool = False) -> int:
     failures = 0
-    packages = list(scenario["packages"])
+    packages = only_packages(list(scenario["packages"]))
     if int(scenario["scenario_id"], 16) % 2:
         packages.reverse()
     for package in packages:
         path = result_path(run_id, scenario["scenario_id"], package)
         if result_succeeded(path):
             continue
-        scratch_base = Path(os.environ.get("SLURM_TMPDIR", tempfile.gettempdir()))
+        # DUCKREG_BENCH_SCRATCH: a project-drive dir, since node-local scratch is too small for 100M spills.
+        scratch_base = Path(os.environ.get("DUCKREG_BENCH_SCRATCH") or os.environ.get("SLURM_TMPDIR", tempfile.gettempdir()))
         scratch = scratch_base / run_id / scenario["scenario_id"] / package
         command = worker_command(run_id, scenario["scenario_id"], package, scratch)
         if use_srun and shutil.which("srun"):

@@ -244,7 +244,7 @@ class DuckEstimator(ABC):
             getattr(self, "_DEMEANED_STAGING", None),
             getattr(self, "_DEMEAN_VIEW", None),
             getattr(self, "_FIT_VIEW", None),
-            "_fs_view", "_fs_demean_view", "_fs_first_stage_norm",
+            "_fs_view", "_fs_demean_view", "_fs_first_stage_norm", "_fs_collin_view",
             "demeaned_data", "design_matrix", "_numpy_demeaned_data",
             "_iv_staging", "_duckfe_staging", "_demeaned_staging",
             "_demeaned_staging_fit", "_mediation_demeaned", "_mediation_fit",

@@ -297,6 +297,23 @@ def test_redundant_instrument_drops_with_warning_in_2sls(fitter):
 
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+def test_2sls_custom_collin_tol_consistent_across_stages(fitter):
+    rng = np.random.default_rng(19)
+    n = 1000
+    z = rng.normal(size=n)
+    # Almost collinear (noise ~ 1e-7 -> variance ~ 1e-14): kept at tol=1e-16, dropped at tol=1e-12
+    z_near = z + 1e-7 * rng.normal(size=n)
+    x = z + rng.normal(size=n)
+    df = pd.DataFrame({"y": x + rng.normal(size=n), "x": x, "z": z, "z_near": z_near, "w": rng.normal(size=n)})
+    m = duckreg("y ~ w | | (x ~ z + z_near)", data=df, fitter=fitter, collin_tol=1e-16)
+    assert m.results.dropped_collinear == []
+    assert "z_near" in m.first_stage["x"].coef_names
+    with pytest.warns(UserWarning, match="z_near"):
+        m_drop = duckreg("y ~ w | | (x ~ z + z_near)", data=df, fitter=fitter, collin_tol=1e-10)
+    assert m_drop.results.dropped_collinear == ["z_near"]
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
 def test_2sls_underidentified_or_absorbed_endog_raises(fitter):
     rng = np.random.default_rng(11)
     n = 1000
@@ -342,10 +359,21 @@ def test_mediation_drops_collinear_control_and_rejects_collinear_exposure(fitter
     np.testing.assert_allclose(med.mediation_results.effects.direct, ref.mediation_results.effects.direct, rtol=1e-10)
     np.testing.assert_allclose(med.mediation_results.effects.total_indirect, ref.mediation_results.effects.total_indirect, rtol=1e-10)
     np.testing.assert_allclose(med.mediation_results.effects.total_indirect_se, ref.mediation_results.effects.total_indirect_se, rtol=1e-10)
+    assert med.as_dict()["model_spec"]["dropped_collinear"] == ["c2"]
+    assert "Dropped  : c2 (collinear)" in med.summary()
 
-    df_bad = pd.DataFrame({"y": y, "x": x, "x_dup": 2.0 * x, "m": m})
-    with pytest.raises(ValueError, match="collinear|absorbed"):
-        duckreg("y ~ x + x_dup + via(m)", data=df_bad, fitter=fitter, se_method="HC1")
+    df_bad = pd.DataFrame({"y": y, "x": x, "x_dup": 2.0 * x, "m": m, "c1": c1})
+    med_bad = DuckMediation(
+        db_name=":memory:", table_name="bad", outcome="y", exposures=["x", "x_dup"],
+        mediators=["m"], controls=["c1"], fitter=fitter, seed=1,
+    )
+    med_bad.conn.register("bad", df_bad)
+    import warnings
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        with pytest.raises(ValueError, match="collinear|absorbed"):
+            med_bad.fit(se_method="HC1")
+    assert [w for w in caught if issubclass(w.category, UserWarning)] == []
 
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])

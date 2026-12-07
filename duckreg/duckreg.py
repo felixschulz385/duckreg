@@ -370,14 +370,7 @@ def duckreg(
             **_demean_extra,
         )
     elif fe_cols:
-        if resolved_fe_method == FEMethod.DEMEAN:
-            fe_method_str = "iterative_demean"
-        else:
-            raise ValueError(
-                f"With fixed effects, fe_method must be '{FEMethod.DEMEAN}', "
-                f"got '{resolved_fe_method}'"
-            )
-        estimator = DuckFE(**_common, method=fe_method_str, **_demean_extra)
+        estimator = DuckFE(**_common, method="iterative_demean", **_demean_extra)
     else:
         estimator = DuckRegression(**_common)
 

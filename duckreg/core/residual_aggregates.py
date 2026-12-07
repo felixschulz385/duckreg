@@ -173,7 +173,7 @@ def compute_residual_aggregates_numpy(
         if cluster_ids is None:
             raise ValueError("cluster_ids required for compute_cluster_scores")
         # Import here to avoid circular dependency
-        from .vcov import compute_cluster_scores as _compute_cluster_scores
+        from .vcov import compute_cluster_scores as _compute_cluster_scores, _cluster_pair_ids
         if isinstance(cluster_ids, (list, tuple)) and len(cluster_ids) == 2:
             ids1, ids2 = cluster_ids
             twoway = True
@@ -186,13 +186,7 @@ def compute_residual_aggregates_numpy(
         if twoway:
             cs1, g1 = _compute_cluster_scores(scores, ids1)
             cs2, g2 = _compute_cluster_scores(scores, ids2)
-            # Re-compact observed pairs inside _compute_cluster_scores so bincount
-            # allocates O(G12 <= n) rather than O(G1 * G2).
-            _, code1 = np.unique(np.asarray(ids1).reshape(-1), return_inverse=True)
-            _, code2 = np.unique(np.asarray(ids2).reshape(-1), return_inverse=True)
-            g2_stride = int(code2.max()) + 1 if len(code2) else 0
-            pair_ids = code1.astype(np.int64) * g2_stride + code2.astype(np.int64)
-            cs12, g12 = _compute_cluster_scores(scores, pair_ids)
+            cs12, g12 = _compute_cluster_scores(scores, _cluster_pair_ids(ids1, ids2))
             result['cluster_scores_twoway'] = [(cs1, g1), (cs2, g2), (cs12, g12)]
             result['n_clusters'] = min(g1, g2)
         else:

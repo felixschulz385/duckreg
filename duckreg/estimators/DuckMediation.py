@@ -544,17 +544,21 @@ class DuckMediation(DuckEstimator):
                 fitter = DuckDBFitter(
                     conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
                 )
-                raw = fitter.fit(
-                    table_name=self._FIT_VIEW,
-                    x_cols=spec.regressors,
-                    y_col=spec.dependent,
-                    weight_col=self._weight_col,
-                    add_intercept=spec.has_intercept,
-                    cluster_col=self._cluster_fitter_arg(),
-                    coef_names=spec.coef_names,
-                    allow_collinear_drop=bool(self.controls_sql),
-                )
+                with warnings.catch_warnings(record=True) as caught_warns:
+                    warnings.simplefilter("always", UserWarning)
+                    raw = fitter.fit(
+                        table_name=self._FIT_VIEW,
+                        x_cols=spec.regressors,
+                        y_col=spec.dependent,
+                        weight_col=self._weight_col,
+                        add_intercept=spec.has_intercept,
+                        cluster_col=self._cluster_fitter_arg(),
+                        coef_names=spec.coef_names,
+                        allow_collinear_drop=bool(self.controls_sql),
+                    )
                 self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
+                for w_msg in caught_warns:
+                    warnings.warn(w_msg.message, w_msg.category, stacklevel=2)
                 if shared_xtx_inv is None and raw.XtX is not None:
                     shared_xtx_inv = safe_inv(raw.XtX, use_pinv=True)
                 raw.XtX_inv = shared_xtx_inv
@@ -566,17 +570,21 @@ class DuckMediation(DuckEstimator):
                 fitter = DuckDBFitter(
                     conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
                 )
-                raw = fitter.fit(
-                    table_name=self._FIT_VIEW,
-                    x_cols=spec.regressors,
-                    y_col=spec.dependent,
-                    weight_col=self._weight_col,
-                    add_intercept=spec.has_intercept,
-                    cluster_col=self._cluster_fitter_arg(),
-                    coef_names=spec.coef_names,
-                    allow_collinear_drop=bool(self.controls_sql),
-                )
+                with warnings.catch_warnings(record=True) as caught_warns:
+                    warnings.simplefilter("always", UserWarning)
+                    raw = fitter.fit(
+                        table_name=self._FIT_VIEW,
+                        x_cols=spec.regressors,
+                        y_col=spec.dependent,
+                        weight_col=self._weight_col,
+                        add_intercept=spec.has_intercept,
+                        cluster_col=self._cluster_fitter_arg(),
+                        coef_names=spec.coef_names,
+                        allow_collinear_drop=bool(self.controls_sql),
+                    )
                 self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
+                for w_msg in caught_warns:
+                    warnings.warn(w_msg.message, w_msg.category, stacklevel=2)
                 raw.coef_names = spec.coef_names
                 self._eq_raw["__outcome__"] = (fitter, raw, eq)
         else:
@@ -624,17 +632,21 @@ class DuckMediation(DuckEstimator):
                 eq = self._eq_data["__outcome__"]
                 spec = eq["eq_spec"]
                 fitter = NumpyFitter(alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
-                raw = fitter.fit(
-                    X=eq["X"],
-                    y=eq["y"],
-                    weights=np.ones(len(eq["y"])),
-                    coef_names=spec.coef_names,
-                    allow_collinear_drop=bool(self.controls_sql),
-                )
+                with warnings.catch_warnings(record=True) as caught_warns:
+                    warnings.simplefilter("always", UserWarning)
+                    raw = fitter.fit(
+                        X=eq["X"],
+                        y=eq["y"],
+                        weights=np.ones(len(eq["y"])),
+                        coef_names=spec.coef_names,
+                        allow_collinear_drop=bool(self.controls_sql),
+                    )
                 if raw.dropped_collinear:
                     self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
                     eq["X"] = np.asarray(eq["X"], dtype=np.float64)[:, raw.kept_indices]
                     raw.kept_indices = list(range(len(raw.kept_indices)))
+                for w_msg in caught_warns:
+                    warnings.warn(w_msg.message, w_msg.category, stacklevel=2)
                 self._eq_raw["__outcome__"] = (fitter, raw, eq)
 
         # Populate point-estimate MediationResults so se_method="none" has full results.
@@ -1089,9 +1101,13 @@ class DuckMediation(DuckEstimator):
         def med_part_of(j: int) -> float:
             """Var(sum_k B_k * A[j,k]) over A, holding B fixed (delta method)."""
             if a_cov is not None and a_cov.shape == (ne, nm, nm):
-                cov = a_cov[j].copy()
+                cov = 0.5 * (a_cov[j] + a_cov[j].T)
                 np.fill_diagonal(cov, A_var[j])
-                return float(B @ cov @ B)
+                eigvals, eigvecs = np.linalg.eigh(cov)
+                if eigvals.size and float(np.min(eigvals)) < 0.0:
+                    cov = (eigvecs * np.maximum(eigvals, 0.0)) @ eigvecs.T
+                    cov = 0.5 * (cov + cov.T)
+                return float(max(0.0, B @ cov @ B))
             return float(np.sum(B ** 2 * A_var[j]))
 
         TIE_var = np.zeros(ne)
@@ -1229,14 +1245,11 @@ class DuckMediation(DuckEstimator):
                 Psi = E * (u * np.sqrt(s))[:, None]
                 meats.append(Psi.T @ Psi)
             elif isinstance(ids, (list, tuple)) and len(ids) == 2:
-                from ..core.vcov import compute_cluster_scores as _ccs
+                from ..core.vcov import compute_cluster_scores as _ccs, _cluster_pair_ids
                 Psi = E * u[:, None]
                 s1, _ = _ccs(Psi, ids[0])
                 s2, _ = _ccs(Psi, ids[1])
-                _, code1 = np.unique(np.asarray(ids[0]).reshape(-1), return_inverse=True)
-                _, code2 = np.unique(np.asarray(ids[1]).reshape(-1), return_inverse=True)
-                g2_stride = int(code2.max()) + 1 if len(code2) else 0
-                s12, _ = _ccs(Psi, code1.astype(np.int64) * g2_stride + code2.astype(np.int64))
+                s12, _ = _ccs(Psi, _cluster_pair_ids(ids[0], ids[1]))
                 w1, w2, w12 = ssc_terms if ssc_terms is not None else (1.0, 1.0, -1.0)
                 meats.append(w1 * (s1.T @ s1) + w2 * (s2.T @ s2) + w12 * (s12.T @ s12))
             else:
@@ -1370,6 +1383,9 @@ class DuckMediation(DuckEstimator):
 
         Returns the outcome-equation :class:`RegressionResults` or ``None``.
         """
+        if self.dropped_collinear:
+            out["model_spec"]["dropped_collinear"] = list(self.dropped_collinear)
+
         if self.mediation_results is not None:
             return self.mediation_results.outcome_result
         return None
@@ -1392,13 +1408,16 @@ class DuckMediation(DuckEstimator):
                 "controls": self.controls_sql,
                 "fe_cols": self.fe_cols,
                 "fe_method": self.fe_method,
-                "cluster_col": self._effective_cluster_col,
+                "cluster_col": " + ".join(self._effective_cluster_cols) or None,
             },
             "sample_info": {
                 "n_obs": self.n_obs,
                 "n_rows_dropped_singletons": self.n_rows_dropped_singletons,
             },
         }
+
+        if self.dropped_collinear:
+            out["model_spec"]["dropped_collinear"] = list(self.dropped_collinear)
 
         if self.mediation_results is not None:
             eq_section = {}
@@ -1442,6 +1461,8 @@ class DuckMediation(DuckEstimator):
             lines.append(f"FE       : {', '.join(spec['fe_cols'])} ({spec['fe_method']})")
         if spec['cluster_col']:
             lines.append(f"Cluster  : {spec['cluster_col']}")
+        if spec.get('dropped_collinear'):
+            lines.append(f"Dropped  : {', '.join(spec['dropped_collinear'])} (collinear)")
         lines.append(f"SE type  : {self.mediation_results.se_type or '?'}")
         n = self.n_obs or 0
         n_drop = self.n_rows_dropped_singletons or 0

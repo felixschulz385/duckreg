@@ -44,6 +44,7 @@ def collinear_columns(XtX: np.ndarray, tol: float = 1e-12) -> list:
     d = np.diag(XtX)
     if d.size == 0:
         return []
+    # shortcut: 1e-24 catches float noise on exact/direct FE solves, but 3+ FE iterative solves at tol=1e-8 can leave ~N*tol^2
     floor = max(1e-24 * max(float(d.max()), 0.0), 1e-24)
     kept, flagged = [], []
     for j in range(d.size):

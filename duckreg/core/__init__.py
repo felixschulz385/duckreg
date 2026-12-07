@@ -43,6 +43,7 @@ from .vcov import (
     compute_iid_vcov,
     compute_hetero_vcov,
     compute_cluster_vcov,
+    compute_twoway_cluster_vcov,
     compute_cluster_scores,
 )
 
@@ -82,6 +83,7 @@ __all__ = [
     'compute_iid_vcov',
     'compute_hetero_vcov',
     'compute_cluster_vcov',
+    'compute_twoway_cluster_vcov',
     # VCOV - Helpers
     'compute_cluster_scores',
 ]

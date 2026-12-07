@@ -929,7 +929,7 @@ class Duck2SLS(DuckEstimator):
         table: str,
         x_sql: List[str],
         y_sql: str,
-        cluster_col: Optional[str],
+        cluster_col: Any,
     ) -> Tuple[np.ndarray, np.ndarray, dict, int]:
         """Fit OLS via DuckDBFitter without an intercept (for pre-demeaned data)."""
         weight_col = self._weight_col
@@ -938,7 +938,9 @@ class Duck2SLS(DuckEstimator):
             f"CREATE OR REPLACE VIEW _fs_demean_view AS "
             f"SELECT *, 1 AS {q_weight} FROM {table}"
         )
-        fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
+        fitter = DuckDBFitter(
+            conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
+        )
         fit    = fitter.fit(
             table_name="_fs_demean_view",
             x_cols=x_sql,
@@ -946,6 +948,7 @@ class Duck2SLS(DuckEstimator):
             weight_col=weight_col,
             add_intercept=False,
             cluster_col=cluster_col,
+            allow_collinear_drop=False,
         )
         if getattr(self, "_no_vcov", False):
             vcov, meta = None, {}
@@ -1081,7 +1084,7 @@ class Duck2SLS(DuckEstimator):
         x_sql       = self._exog_sql + self._fitted_endog_sql
         residual_x  = self._exog_sql + self._actual_endog_sql
         y_col       = f"sum_{self._outcome_sql[0]}"
-        cluster_col = self._cluster_staging_col
+        cluster_col = self._cluster_fitter_arg()
 
         self.coef_names_     = self._build_second_stage_coef_names(include_intercept=True)
         duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
@@ -1200,7 +1203,7 @@ class Duck2SLS(DuckEstimator):
         table: str,
         x_sql: List[str],
         y_sql: str,
-        cluster_col: Optional[str],
+        cluster_col: Any,
     ) -> Tuple[np.ndarray, np.ndarray, dict, int]:
         """Fit OLS via DuckDBFitter on *table* using column lists."""
         weight_col = self._weight_col
@@ -1208,7 +1211,9 @@ class Duck2SLS(DuckEstimator):
         self.conn.execute(
             f"CREATE OR REPLACE VIEW _fs_view AS SELECT *, 1 AS {q_weight} FROM {table}"
         )
-        fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
+        fitter = DuckDBFitter(
+            conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
+        )
         fit    = fitter.fit(
             table_name="_fs_view",
             x_cols=x_sql,
@@ -1216,6 +1221,7 @@ class Duck2SLS(DuckEstimator):
             weight_col=weight_col,
             add_intercept=True,
             cluster_col=cluster_col,
+            allow_collinear_drop=False,
         )
         if getattr(self, "_no_vcov", False):
             vcov, meta = None, {}
@@ -1243,8 +1249,11 @@ class Duck2SLS(DuckEstimator):
         X   = np.c_[np.ones(n), df[x_sql].values]
         w   = np.ones(n)
         ids = self._extract_cluster_ids(df)
-        fitter = NumpyFitter(alpha=0.0, se_type="stata")
-        fit    = fitter.fit(X=X, y=y, weights=w, coef_names=["Intercept"] + x_sql)
+        fitter = NumpyFitter(alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
+        fit    = fitter.fit(
+            X=X, y=y, weights=w, coef_names=["Intercept"] + x_sql,
+            allow_collinear_drop=False,
+        )
         if getattr(self, "_no_vcov", False):
             vcov, meta = None, {}
         else:

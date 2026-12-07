@@ -322,6 +322,8 @@ class TestVcovParsing:
         ({"CRV1": "state + year"}, "CRV",   "CRV1",  True,  ["state", "year"]),
         ({"CRV1": "s+f"},          "CRV",   "CRV1",  True,  ["s", "f"]),
         ({"CRV1": "s + s"},        "CRV",   "CRV1",  True,  ["s"]),
+        ({"CRV1": "a^b + a_b"},    "CRV",   "CRV1",  True,  ["a_b"]),
+        ({"CRV1": "   "},          "CRV",   "CRV1",  True,  None),
     ])
     def test_valid_specs(self, spec, exp_type, exp_detail, exp_clust, exp_vars):
         vt, vd, ic, cv = parse_vcov_specification(spec)
@@ -883,6 +885,51 @@ class TestTwoWayCluster:
         assert fit.results.df_t == g_eff - 1
 
     @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+    def test_e2e_2sls_no_fe_twoway_cluster(self, fitter):
+        from duckreg import duckreg
+
+        rng = np.random.default_rng(304)
+        n = 800
+        c1 = rng.integers(0, 18, n)
+        c2 = rng.integers(0, 14, n)
+        z = rng.normal(size=n)
+        w = rng.normal(size=n)
+        u = rng.normal(size=n) + 0.3 * (c1 % 4) + 0.3 * (c2 % 3)
+        d = 0.8 * z + 0.4 * w + 0.5 * u + rng.normal(size=n) * 0.5
+        y = 1.0 + 1.5 * d - 0.6 * w + u
+        df = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "c1": c1, "c2": c2})
+
+        fit = duckreg("y ~ w | | (d ~ z)", data=df, se_method={"CRV1": "c1 + c2"}, fitter=fitter)
+        Z = np.column_stack([np.ones(n), w, z])
+        X = np.column_stack([np.ones(n), w, d])
+        P_Z_X = Z @ np.linalg.lstsq(Z, X, rcond=None)[0]
+        theta = np.linalg.lstsq(P_Z_X, y, rcond=None)[0]
+        resid = y - X @ theta
+        bread = np.linalg.inv(P_Z_X.T @ P_Z_X)
+        tXZ = P_Z_X.T @ Z
+        tZZinv = np.linalg.inv(Z.T @ Z)
+        scores_z = Z * resid.reshape(-1, 1)
+
+        def _zmeat(ids):
+            _, codes = np.unique(ids, return_inverse=True)
+            g = int(codes.max()) + 1
+            S = np.column_stack([np.bincount(codes, weights=scores_z[:, j], minlength=g) for j in range(3)])
+            return S.T @ S, g
+
+        _, code1 = np.unique(c1, return_inverse=True)
+        _, code2 = np.unique(c2, return_inverse=True)
+        m1, g1 = _zmeat(c1)
+        m2, g2 = _zmeat(c2)
+        m12, _ = _zmeat(code1.astype(np.int64) * (int(code2.max()) + 1) + code2.astype(np.int64))
+        g_eff = min(g1, g2)
+        ssc = ((n - 1) / (n - 3)) * (g_eff / (g_eff - 1))
+        V_oracle = ssc * bread @ tXZ @ tZZinv @ (m1 + m2 - m12) @ tZZinv @ tXZ.T @ bread
+        V_oracle = 0.5 * (V_oracle + V_oracle.T)
+        np.testing.assert_allclose(fit.coef().to_numpy(), theta, rtol=1e-9)
+        np.testing.assert_allclose(fit.vcov, V_oracle, rtol=1e-8)
+        assert fit.results.df_t == g_eff - 1
+
+    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
     def test_e2e_twoway_matches_pyfixest(self, fitter):
         pf = pytest.importorskip("pyfixest")
         from duckreg import duckreg
@@ -924,8 +971,7 @@ class TestTwoWayCluster:
         np.testing.assert_allclose(tw.se().to_numpy(), ow.se().to_numpy(), rtol=1e-10)
         assert tw.results.df_t == ow.results.df_t
 
-    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-    def test_mediation_twoway_cluster(self, fitter):
+    def test_mediation_twoway_cluster(self):
         from duckreg import duckreg
 
         rng = np.random.default_rng(505)
@@ -933,18 +979,81 @@ class TestTwoWayCluster:
         c1 = rng.integers(0, 16, n)
         c2 = rng.integers(0, 12, n)
         x = rng.normal(size=n)
-        m1 = 0.6 * x + rng.normal(size=n)
-        m2 = -0.4 * x + rng.normal(size=n)
-        y = 0.5 * x + 0.9 * m1 + 0.7 * m2 + rng.normal(size=n)
+        shared = rng.normal(size=n) + 0.25 * (c1 % 4) + 0.25 * (c2 % 3)
+        m1 = 0.6 * x + shared + rng.normal(0, 0.5, size=n)
+        m2 = -0.4 * x - 0.7 * shared + rng.normal(0, 0.5, size=n)
+        y = 0.5 * x + 0.9 * m1 + 0.7 * m2 + rng.normal(0, 0.5, size=n)
         df = pd.DataFrame({"y": y, "x": x, "m1": m1, "m2": m2, "c1": c1, "c2": c2})
 
-        med = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, fitter=fitter)
-        assert med.mediation_results.effects.total_indirect_se is not None
-        assert med.vcov.shape == (4, 4)
+        med_np = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, fitter="numpy")
+        med_db = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, fitter="duckdb")
+        assert med_np.as_dict()["model_spec"]["cluster_col"] == "c1 + c2"
+        assert "Cluster  : c1 + c2" in med_np.summary()
+        for attr in ("direct", "direct_se", "indirect", "indirect_se", "total_indirect", "total_indirect_se", "total", "total_se"):
+            np.testing.assert_allclose(
+                getattr(med_np.mediation_results.effects, attr),
+                getattr(med_db.mediation_results.effects, attr),
+                rtol=1e-9,
+            )
 
-        med_fe = duckreg("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, fitter=fitter)
-        assert med_fe.mediation_results.effects.total_indirect_se is not None
-        assert med_fe.results.df_t == 11
+        # Stacked CGM oracle for TIE SE
+        X = np.column_stack([np.ones(n), x])
+        bread = np.linalg.inv(X.T @ X)
+        Em, A = [], []
+        for m in (m1, m2):
+            th = bread @ X.T @ m
+            A.append(th[1])
+            Em.append(m - X @ th)
+        E = np.column_stack(Em)
+        Xo = np.column_stack([np.ones(n), x, m1, m2])
+        bo = np.linalg.inv(Xo.T @ Xo)
+        tho = bo @ Xo.T @ y
+        eo = y - Xo @ tho
+        B = tho[2:]
+        u = X @ bread[:, 1]
+        Psi = E * u[:, None]
+        Po = Xo * eo[:, None]
+        _, code1 = np.unique(c1, return_inverse=True)
+        _, code2 = np.unique(c2, return_inverse=True)
+        pair = code1.astype(np.int64) * 12 + code2.astype(np.int64)
+
+        def _cgm(M):
+            def _sum(ids):
+                _, c = np.unique(ids, return_inverse=True)
+                g = int(c.max()) + 1
+                S = np.column_stack([np.bincount(c, weights=M[:, j], minlength=g) for j in range(M.shape[1])])
+                return S.T @ S, g
+            s1, g1 = _sum(c1)
+            s2, g2 = _sum(c2)
+            s12, _ = _sum(pair)
+            return s1 + s2 - s12, min(g1, g2)
+
+        def _clamp(V):
+            V = 0.5 * (V + V.T)
+            vals, vecs = np.linalg.eigh(V)
+            if np.min(vals) < 0.0:
+                V = (vecs * np.maximum(vals, 0.0)) @ vecs.T
+                V = 0.5 * (V + V.T)
+            return V
+
+        m_a, g_eff = _cgm(Psi)
+        m_o, _ = _cgm(Po)
+        ssc_a = ((n - 1) / (n - 2)) * (g_eff / (g_eff - 1))
+        ssc_o = ((n - 1) / (n - 4)) * (g_eff / (g_eff - 1))
+        covA = _clamp(ssc_a * m_a)
+        covb = _clamp(ssc_o * (bo @ m_o @ bo))
+        A = np.array(A)
+        oracle_tie_se = float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A))
+        np.testing.assert_allclose(float(np.ravel(med_np.mediation_results.effects.total_indirect_se)[0]), oracle_tie_se, rtol=1e-8)
+
+        med_fe_np = duckreg("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, fitter="numpy")
+        med_fe_db = duckreg("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, fitter="duckdb")
+        np.testing.assert_allclose(
+            med_fe_np.mediation_results.effects.total_indirect_se,
+            med_fe_db.mediation_results.effects.total_indirect_se,
+            rtol=1e-9,
+        )
+        assert med_fe_np.results.df_t == 11
 
     @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
     def test_twoway_cluster_with_merged_fe(self, fitter):

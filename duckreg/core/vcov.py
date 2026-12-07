@@ -298,11 +298,16 @@ def parse_vcov_specification(
     elif vcov_type_detail == "CRV1":
         vcov_type = "CRV"
         is_clustered = True
-        clustervar = (
-            list(dict.fromkeys(v for v in deparse_vcov if v))
-            if deparse_vcov
-            else None
-        )
+        clustervar = [v for v in deparse_vcov if v] or None
+        if clustervar and any("^" in var for var in clustervar):
+            clustervar = [var.replace("^", "_") for var in clustervar]
+            warnings.warn(
+                f"The '^' character in cluster variable names has been replaced by '_'. "
+                f"Cluster variable(s): {list(dict.fromkeys(clustervar))}",
+                UserWarning
+            )
+        if clustervar:
+            clustervar = list(dict.fromkeys(clustervar)) or None
         if clustervar and len(clustervar) > 2:
             raise VcovTypeNotSupportedError(
                 f"Three-way or higher clustering is not supported: {clustervar}. "
@@ -319,15 +324,6 @@ def parse_vcov_specification(
         raise ValueError(
             f"Unknown vcov type '{vcov_type_detail}'. "
             f"Supported types: iid, hetero, HC1, HC2, HC3, CRV1"
-        )
-
-    # Handle caret replacement in cluster variable names
-    if clustervar and any("^" in var for var in clustervar):
-        clustervar = [var.replace("^", "_") for var in clustervar]
-        warnings.warn(
-            f"The '^' character in cluster variable names has been replaced by '_'. "
-            f"Cluster variable(s): {clustervar}",
-            UserWarning
         )
 
     return vcov_type, vcov_type_detail, is_clustered, clustervar
@@ -714,6 +710,14 @@ def compute_twoway_cluster_vcov(
 # ============================================================================
 # Helper: Aggregate scores by cluster
 # ============================================================================
+
+def _cluster_pair_ids(ids1, ids2) -> np.ndarray:
+    """Compact integer pair codes for two cluster vectors (avoids O(G1*G2) bincount)."""
+    _, code1 = np.unique(np.asarray(ids1).reshape(-1), return_inverse=True)
+    _, code2 = np.unique(np.asarray(ids2).reshape(-1), return_inverse=True)
+    g2_stride = int(code2.max()) + 1 if len(code2) else 0
+    return code1.astype(np.int64) * g2_stride + code2.astype(np.int64)
+
 
 def compute_cluster_scores(
     scores: np.ndarray,

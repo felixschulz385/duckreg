@@ -52,34 +52,17 @@ class DuckFE(DuckLinearModel):
     method : {'iterative_demean', 'mundlak', 'auto_fe'}
         FE absorption strategy.  Default is ``'iterative_demean'``.
     max_iterations : int
-        *(Iterative demean only)* Maximum MAP iterations.
+        *(Iterative demean only)* Maximum iteration budget for probe / PCG fallback.
     tolerance : float
         *(Iterative demean only)* Convergence criterion
-        (max absolute residual change).
-    check_interval : int
-        *(Iterative demean only)* Evaluate the convergence criterion every
-        ``check_interval`` MAP iterations.
-    convergence_sample : float
-        *(Iterative demean only)* Fraction of rows sampled for convergence
-        checks. Reduces convergence-check I/O on large jobs.
-    min_iterations_before_check : int
-        *(Iterative demean only)* Minimum number of MAP iterations before
-        non-final convergence checks are allowed.
-    check_interval_growth : bool
-        *(Iterative demean only)* Whether convergence checks become less
-        frequent after early iterations.
-    max_check_interval : int
-        *(Iterative demean only)* Upper bound for adaptive convergence-check
-        intervals.
+        (relative remaining group mean).
     singleton_pruning : {'iterative', 'one_pass'}
         *(Iterative demean only)* Singleton pruning strategy.
     fe_order : {'input', 'ascending_groups', 'descending_groups'}
         *(Iterative demean only)* Order in which FE dimensions are applied
-        inside each MAP sweep.
+        inside each probe sweep.
     drop_constant_variables : bool
-        *(Iterative demean only)* Skip constant residual columns during MAP.
-    residual_type : {'DOUBLE', 'FLOAT'}
-        *(Iterative demean only)* Storage type for residual columns.
+        *(Iterative demean only)* Skip constant residual columns during demeaning.
     fe_types : Dict[str, str], optional
         *(Mundlak only)* Override automatic FE classification:
         ``{fe_col: 'fixed' | 'asymptotic'}``.
@@ -111,30 +94,18 @@ class DuckFE(DuckLinearModel):
         method: str = "iterative_demean",
         max_iterations: int = 1000,
         tolerance: float = 1e-8,
-        check_interval: int = 2,
-        convergence_sample: float = 1.0,
-        min_iterations_before_check: int = 5,
-        check_interval_growth: bool = True,
-        max_check_interval: int = 25,
         singleton_pruning: str = "iterative",
         fe_order: str = "input",
         drop_constant_variables: bool = False,
-        residual_type: str = "DOUBLE",
         **kwargs,
     ):
         super().__init__(
             *args,
             max_iterations=max_iterations,
             tolerance=tolerance,
-            check_interval=check_interval,
-            convergence_sample=convergence_sample,
-            min_iterations_before_check=min_iterations_before_check,
-            check_interval_growth=check_interval_growth,
-            max_check_interval=max_check_interval,
             singleton_pruning=singleton_pruning,
             fe_order=fe_order,
             drop_constant_variables=drop_constant_variables,
-            residual_type=residual_type,
             **kwargs,
         )
 
@@ -156,15 +127,9 @@ class DuckFE(DuckLinearModel):
         self.method = method
         self.max_iterations = max_iterations
         self.tolerance = tolerance
-        self.check_interval = check_interval
-        self.convergence_sample = convergence_sample
-        self.min_iterations_before_check = min_iterations_before_check
-        self.check_interval_growth = check_interval_growth
-        self.max_check_interval = max_check_interval
         self.singleton_pruning = singleton_pruning
         self.fe_order = fe_order
         self.drop_constant_variables = drop_constant_variables
-        self.residual_type = residual_type
 
         self._transformer: Optional[object] = None
         self._result_table: Optional[str] = None
@@ -557,15 +522,9 @@ class DuckFE(DuckLinearModel):
                         self._transformer, "n_iterations", None
                     ),
                     "tolerance": self.tolerance,
-                    "check_interval": self.check_interval,
-                    "convergence_sample": self.convergence_sample,
-                    "min_iterations_before_check": self.min_iterations_before_check,
-                    "check_interval_growth": self.check_interval_growth,
-                    "max_check_interval": self.max_check_interval,
                     "singleton_pruning": self.singleton_pruning,
                     "fe_order": self.fe_order,
                     "drop_constant_variables": self.drop_constant_variables,
-                    "residual_type": self.residual_type,
                     "max_iterations": self.max_iterations,
                     "converged": getattr(self._transformer, "converged", None),
                     "demean_method": getattr(self._transformer, "demean_method", None),

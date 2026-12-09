@@ -49,15 +49,9 @@ def duckreg(
     seed: int = 42,
     max_iterations: int = 1000,
     tolerance: float = 1e-8,
-    check_interval: int = 2,
-    convergence_sample: float = 1.0,
-    min_iterations_before_check: int = 5,
-    check_interval_growth: bool = True,
-    max_check_interval: int = 25,
     singleton_pruning: str = "iterative",
     fe_order: str = "input",
     drop_constant_variables: bool = False,
-    residual_type: str = "DOUBLE",
     **kwargs,
 ) -> object:
     """High-level API for DuckReg regression with lfe/fixest-style formula.
@@ -105,31 +99,16 @@ def duckreg(
             continuous strata columns before grouping, and ``-1`` disables
             compression entirely.
         seed: Global random seed for reproducibility.
-        max_iterations: For FE demeaning, maximum MAP iterations.
-        tolerance: For FE demeaning, exact maximum absolute remaining
-            FE-group mean required for convergence.
-        check_interval: For FE demeaning, evaluate convergence every
-            ``check_interval`` MAP iterations. Higher values reduce
-            convergence-check overhead on large jobs.
-        convergence_sample: For FE demeaning, fraction of rows sampled when
-            checking MAP convergence. Lower values reduce convergence-check
-            I/O on large jobs.
-        min_iterations_before_check: For FE demeaning, minimum number of MAP
-            iterations before non-final convergence checks are allowed.
-        check_interval_growth: For FE demeaning, whether convergence checks
-            become less frequent after early iterations.
-        max_check_interval: For FE demeaning, upper bound for adaptive
-            convergence-check intervals.
+        max_iterations: For FE demeaning, iteration cap for probe / PCG fallback.
+        tolerance: For FE demeaning, relative remaining FE-group mean
+            tolerance.
         singleton_pruning: For FE demeaning, singleton pruning strategy:
             ``"iterative"`` for cascading pruning or ``"one_pass"`` for a
             single pruning pass.
-        fe_order: For FE demeaning, MAP sweep order: ``"input"``,
+        fe_order: For FE demeaning, probe sweep order: ``"input"``,
             ``"ascending_groups"``, or ``"descending_groups"``.
         drop_constant_variables: For FE demeaning, skip variables that are
             constant after filtering and set them to zero when FEs are present.
-        residual_type: For FE demeaning, storage type for residual columns:
-            ``"DOUBLE"`` or ``"FLOAT"``. ``"FLOAT"`` requires a relaxed
-            tolerance.
         **kwargs: DuckDB resource settings passed directly as keyword arguments:
 
             * ``threads`` (int) – number of DuckDB threads.
@@ -312,15 +291,9 @@ def duckreg(
     _demean_extra = {
         "max_iterations": max_iterations,
         "tolerance": tolerance,
-        "check_interval": check_interval,
-        "convergence_sample": convergence_sample,
-        "min_iterations_before_check": min_iterations_before_check,
-        "check_interval_growth": check_interval_growth,
-        "max_check_interval": max_check_interval,
         "singleton_pruning": singleton_pruning,
         "fe_order": fe_order,
         "drop_constant_variables": drop_constant_variables,
-        "residual_type": residual_type,
     }
 
     # ── Mediation model (via(...) syntax) ────────────────────────────

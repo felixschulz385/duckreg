@@ -3,7 +3,6 @@
  "description": "Full-MAP deletion benchmark: DuckReg auto vs duckreg-map (PROBE_SWEEPS=0) vs pyfixest vs fixest on hard FE graphs. Rule in notes/demean-benchmark-plan.md section 4.",
  "packages": [
   "duckreg",
-  "duckreg-map",
   "pyfixest",
   "fixest"
  ],
@@ -18,14 +17,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -56,14 +53,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -94,14 +89,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -132,14 +125,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -170,14 +161,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -208,14 +197,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -246,14 +233,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -284,14 +269,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -322,14 +305,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -360,14 +341,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -398,14 +377,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -436,14 +413,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -474,14 +449,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -513,14 +486,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -551,14 +522,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -589,14 +558,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -627,14 +594,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -665,14 +630,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -703,14 +666,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -741,14 +702,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -780,14 +739,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -818,14 +775,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -855,13 +810,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -891,13 +844,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -927,13 +878,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -963,13 +912,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -999,13 +946,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -1035,13 +980,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -1071,13 +1014,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -1107,13 +1048,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -1143,13 +1082,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -1179,13 +1116,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -1215,13 +1150,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -1251,13 +1184,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -1287,13 +1218,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 1,
     "repetitions": 5,
-    "time_minutes": 360,
-    "map_timeout_minutes": 90
+    "time_minutes": 360
    },
    "K": 5,
    "threads": 4,
@@ -1324,13 +1253,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1360,13 +1287,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1396,13 +1321,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1432,13 +1355,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1468,13 +1389,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1504,13 +1423,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1540,13 +1457,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1577,13 +1492,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1613,13 +1526,11 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
-     "duckreg-map"
+     "duckreg"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 300
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1650,14 +1561,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 360
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1689,14 +1598,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 360
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1728,14 +1635,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 360
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1767,14 +1672,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 360
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1806,14 +1709,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 360
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1845,14 +1746,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 360
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1884,14 +1783,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 360
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1923,14 +1820,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 360
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -1962,14 +1857,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 360
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,
@@ -2001,14 +1894,12 @@
     "input_mode": "parquet",
     "packages": [
      "duckreg",
-     "duckreg-map",
      "pyfixest",
      "fixest"
     ],
     "warmups": 0,
     "repetitions": 1,
-    "time_minutes": 720,
-    "map_timeout_minutes": 360
+    "time_minutes": 720
    },
    "K": 5,
    "threads": 4,

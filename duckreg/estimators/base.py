@@ -66,15 +66,9 @@ class DuckEstimator(ABC):
         demean_backend: str = "auto",
         max_iterations: int = 1000,
         tolerance: float = 1e-8,
-        check_interval: int = 2,
-        convergence_sample: float = 1.0,
-        min_iterations_before_check: int = 5,
-        check_interval_growth: bool = True,
-        max_check_interval: int = 25,
         singleton_pruning: str = "iterative",
         fe_order: str = "input",
         drop_constant_variables: bool = False,
-        residual_type: str = "DOUBLE",
         cleanup_db: bool = False,
     ):
         logger.debug(f"DuckEstimator.__init__: db={db_name}, table={table_name}")
@@ -112,22 +106,9 @@ class DuckEstimator(ABC):
         self.metadata: Dict[str, Any] = {}
         self.max_iterations = max_iterations
         self.tolerance = tolerance
-        self.check_interval = check_interval
-        self.convergence_sample = convergence_sample
-        self.min_iterations_before_check = min_iterations_before_check
-        self.check_interval_growth = check_interval_growth
-        self.max_check_interval = max_check_interval
         self.singleton_pruning = singleton_pruning
         self.fe_order = fe_order
         self.drop_constant_variables = drop_constant_variables
-        if residual_type == "FLOAT":
-            warnings.warn(
-                "residual_type='FLOAT' is deprecated and will be removed: on DuckDB it only "
-                "rounds the inputs to float32 and gains nothing.",
-                DeprecationWarning,
-                stacklevel=2,
-            )
-        self.residual_type = residual_type
         self._cleanup_db = bool(cleanup_db)
         self._closed = False
         
@@ -644,20 +625,12 @@ class DuckEstimator(ABC):
             singleton_pruning=self.singleton_pruning,
             fe_order=self.fe_order,
             drop_constant_variables=self.drop_constant_variables,
-            residual_type=self.residual_type,
         )
         if backend == "numpy":
             from ..core.transformers.numpy_demean import NumpyDemeanTransformer
             return NumpyDemeanTransformer(**common)
         from ..core.transformers import IterativeDemeanTransformer
-        return IterativeDemeanTransformer(
-            **common,
-            check_interval=self.check_interval,
-            convergence_sample=self.convergence_sample,
-            min_iterations_before_check=self.min_iterations_before_check,
-            check_interval_growth=self.check_interval_growth,
-            max_check_interval=self.max_check_interval,
-        )
+        return IterativeDemeanTransformer(**common)
 
     def _release_numpy_state(self):
         for name in ("_numpy_X", "_numpy_y", "_numpy_weights", "_numpy_cluster_ids",

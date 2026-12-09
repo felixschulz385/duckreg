@@ -281,12 +281,12 @@ def test_reference_beta_matches_duckreg(tmp_path, shape):
 def test_timeout_keeps_finished_fits(tmp_path, monkeypatch):
     import subprocess
     monkeypatch.setattr(benchlib, "RUNS_DIR", tmp_path)
-    case = _case(scenario_id="abc", map_timeout_minutes=1, packages=["duckreg-map"],
+    case = _case(scenario_id="abc", timeout_minutes=1, packages=["duckreg"],
                  resources={"memory_gb": 4, "time_minutes": 5, "cpus": 1})
-    path = benchlib.result_path("run", "abc", "duckreg-map")
+    path = benchlib.result_path("run", "abc", "duckreg")
 
     def fake_run(command, **kwargs):
-        record = _success_result(case, "duckreg-map")
+        record = _success_result(case, "duckreg")
         record["measurements"] = [{"phase": "cold", "iteration": i, "wall_seconds": 2.0 + i,
                                    "cpu_seconds": 1.0} for i in range(2)]
         benchlib.atomic_json(path, {**record, "status": "running"})

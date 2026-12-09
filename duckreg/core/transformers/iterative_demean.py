@@ -420,7 +420,13 @@ class IterativeDemeanTransformer(FETransformer):
             # Sweep a few times first (near-balanced panels converge in ~6, where the exact
             # solve costs more); if not converged, finish exactly from the partial result,
             # which is still x minus an FE-spanned part.
-            dense = len(order) == 2 and min(self._fe_level_counts[s["fe_col"]] for s in order) <= MAX_DENSE_LEVELS
+            limit_bytes = self._memory_limit_bytes()
+            fits_python = limit_bytes is None or self.n_obs * 64 <= int(0.45 * limit_bytes)
+            dense = (
+                len(order) == 2
+                and min(self._fe_level_counts[s["fe_col"]] for s in order) <= MAX_DENSE_LEVELS
+                and fits_python
+            )
             full_cap, self.max_iterations = self.max_iterations, min(PROBE_SWEEPS, self.max_iterations)
             try:
                 self._run_map(map_resid_cols)
@@ -953,21 +959,15 @@ class IterativeDemeanTransformer(FETransformer):
                 f"CREATE TABLE _pcg_cells AS SELECT d0.code AS ca, {lvl}, COUNT(*)::DOUBLE AS c "
                 f"FROM {res} src {joins} GROUP BY ALL ORDER BY ca"
             )
-            n_a = np.zeros(self._fe_level_counts[a_col])
-            # fetchnumpy, not fetchall: one Python tuple per level is ~110 B each (20M levels ~ 2 GB)
-            got = self.conn.execute("SELECT ca, SUM(c) AS n FROM _pcg_cells GROUP BY ca").fetchnumpy()
-            n_a[got["ca"]] = got["n"]
             n_l, diag = np.zeros(R), np.zeros(R)
-            na_tbl = pd.DataFrame({"ca": np.arange(len(n_a)), "n": n_a})
-            self.conn.register("_pcg_na_df", na_tbl)
             for i in range(m):
                 got = self.conn.execute(
+                    f"WITH na AS (SELECT ca, SUM(c) AS n FROM _pcg_cells GROUP BY ca) "
                     f"SELECT l{i} AS l, SUM(nla) AS n, SUM(nla * nla / n) AS d FROM ("
                     f"SELECT ca, l{i}, SUM(c) AS nla FROM _pcg_cells GROUP BY ca, l{i}) t "
-                    "JOIN _pcg_na_df USING (ca) GROUP BY l" + str(i)
+                    "JOIN na USING (ca) GROUP BY l" + str(i)
                 ).fetchnumpy()
                 n_l[got["l"]], diag[got["l"]] = got["n"], got["d"]
-            self.conn.unregister("_pcg_na_df")
             diag = n_l - diag  # Jacobi diagonal A_ll = n_l - sum_a N_la^2 / n_a
 
             # right-hand side: sum over level l of the a-demeaned values, without cancellation
@@ -977,10 +977,17 @@ class IterativeDemeanTransformer(FETransformer):
             )
             lv = ", ".join(f"d{i + 1}.code + {off[i]} AS l{i}" for i in range(m))
             outer = ", ".join(f"SUM(v{j}) AS s{j}" for j in range(k))
-            rows = self.conn.execute(
-                f"WITH t AS MATERIALIZED (SELECT {lv}, {inner} FROM {res} src {joins}) "
-                + " UNION ALL ".join(f"SELECT l{i} AS l, {outer} FROM t GROUP BY l{i}" for i in range(m))
-            ).fetchdf()
+            if m == 1:
+                rows = self.conn.execute(
+                    f"SELECT l0 AS l, {outer} FROM "
+                    f"(SELECT d1.code + {off[0]} AS l0, {inner} FROM {res} src {joins}) t "
+                    "GROUP BY l0"
+                ).fetchdf()
+            else:
+                rows = self.conn.execute(
+                    f"WITH t AS MATERIALIZED (SELECT {lv}, {inner} FROM {res} src {joins}) "
+                    + " UNION ALL ".join(f"SELECT l{i} AS l, {outer} FROM t GROUP BY l{i}" for i in range(m))
+                ).fetchdf()
             b = np.zeros((R, k))
             b[rows["l"].to_numpy(dtype=int)] = rows[[f"s{j}" for j in range(k)]].to_numpy(dtype=np.float64)
 
@@ -1050,7 +1057,23 @@ class IterativeDemeanTransformer(FETransformer):
         self.n_iterations = 1
         self.converged = True
         self.demean_method = "pcg-sql"
-        logger.debug("Applied SQL PCG (R=%d, %d eliminated-FE levels)", R, len(n_a))
+        logger.debug("Applied SQL PCG (R=%d, %d eliminated-FE levels)", R, self._fe_level_counts[a_col])
+
+    def _memory_limit_bytes(self) -> Optional[int]:
+        """Effective DuckDB memory_limit in bytes, or None if unreadable."""
+        try:
+            raw = self.conn.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+            units = {"B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "TB": 1000**4,
+                     "KIB": 1024, "MIB": 1024**2, "GIB": 1024**3, "TIB": 1024**4}
+            parts = str(raw).upper().replace(" ", "").rstrip("B")
+            import re
+            match = re.fullmatch(r"([0-9.]+)([KMGT]?I?)", parts)
+            if match:
+                suffix = (match.group(2) + "B") if match.group(2) else "B"
+                return int(float(match.group(1)) * units[suffix])
+        except Exception:
+            pass
+        return None
 
     def _run_oneway_exact(self, resid_cols: List[str]) -> None:
         """Demean exactly in one pass for a single FE dimension."""

@@ -1,12 +1,27 @@
 """Base estimator class for all DuckDB-based estimators"""
 import logging
-import sys
-import warnings
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any, List
 
-import duckdb
 import numpy as np
+
+from ..core.session import (
+    build_where_clause_sql,
+    cleanup_internal_objects,
+    close_estimator_resources,
+    duckdb_memory_budget,
+    get_column_names_by_type,
+    log_memory_state,
+    open_connection,
+    release_post_fit_state,
+    resolve_auto_compression,
+)
+from ..core.transformers.fe_prep import (
+    build_demean_transformer,
+    compute_fe_nesting_for_table,
+    remove_singleton_observations,
+    resolve_demean_backend,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -202,89 +217,50 @@ class DuckEstimator(ABC):
         self.close()
         return False
 
-    def close(self):
-        """Release DuckDB resources. Safe to call more than once."""
-        if self._closed:
-            return
-        conn = self.conn
-        if conn is not None:
-            try:
-                self._cleanup_internal_objects()
-            finally:
-                try:
-                    conn.close()
-                finally:
-                    self.conn = None
-                    self._closed = True
-        if (
-            self._cleanup_db
-            and not self.keep_connection_open
-            and self.db_name
-            and self.db_name != ":memory:"
-        ):
-            from pathlib import Path
-            for suffix in ("", ".wal"):
-                try:
-                    Path(f"{self.db_name}{suffix}").unlink(missing_ok=True)
-                except OSError:
-                    pass
-            import shutil
-            shutil.rmtree(f"{self.db_name}.tmp", ignore_errors=True)  # spill directory of a file-backed db
-        if getattr(self, "_cleanup_temp_dir", None) and not self.keep_connection_open:
-            import shutil
-            shutil.rmtree(self._cleanup_temp_dir, ignore_errors=True)
-
-    def _cleanup_internal_objects(self):
-        """Drop scratch objects created by an estimator before closing."""
-        if self.conn is None:
-            return
-        names = {
+    def _scratch_object_names(self) -> List[Optional[str]]:
+        return [
             getattr(self, "_COMPRESSED_VIEW", None),
             getattr(self, "_STAGING_TABLE", None),
             getattr(self, "_DEMEANED_STAGING", None),
             getattr(self, "_DEMEAN_VIEW", None),
             getattr(self, "_FIT_VIEW", None),
-            "_fs_view", "_fs_demean_view", "_fs_first_stage_norm", "_fs_collin_view",
-            "demeaned_data", "design_matrix", "_numpy_demeaned_data",
-            "_iv_staging", "_duckfe_staging", "_demeaned_staging",
-            "_demeaned_staging_fit", "_mediation_demeaned", "_mediation_fit",
-            "iv_compressed", "_resid_store", "_singleton_work",
-            "_singleton_next", "_numpy_iv_demeaned",
-        }
-        for name in filter(None, names):
-            for kind in ("VIEW", "TABLE"):
-                try:
-                    self.conn.execute(f'DROP {kind} IF EXISTS "{name}"')
-                except Exception:
-                    pass
+        ]
+
+    def close(self):
+        """Release DuckDB resources. Safe to call more than once."""
+        if self._closed:
+            return
+        try:
+            close_estimator_resources(
+                conn=self.conn,
+                db_name=self.db_name,
+                cleanup_db=self._cleanup_db,
+                keep_connection_open=self.keep_connection_open,
+                cleanup_temp_dir=getattr(self, "_cleanup_temp_dir", None),
+                extra_names=self._scratch_object_names(),
+            )
+        finally:
+            if self.conn is not None:
+                self.conn = None
+                self._closed = True
+
+    def _cleanup_internal_objects(self):
+        """Drop scratch objects created by an estimator before closing."""
+        cleanup_internal_objects(self.conn, extra_names=self._scratch_object_names())
 
     def _init_connection(self):
         """Initialize DuckDB connection."""
-        self.conn = duckdb.connect(self.db_name)
-        # Row order is never relied on (fetches use ORDER BY / explicit codes); lets staging and window
-        # operators stream instead of buffering to keep insertion order. User config below may override.
-        self.conn.execute("SET preserve_insertion_order = false")
-        self._apply_duckdb_config(self.duckdb_kwargs)
+        self.conn = open_connection(self.db_name, self.duckdb_kwargs)
 
     def _apply_duckdb_config(self, config: Optional[Dict[str, Any]]):
-        """Apply DuckDB configuration settings"""
-        if config:
+        """Apply DuckDB configuration settings."""
+        if config and self.conn is not None:
             for key, value in config.items():
                 self.conn.execute(f"SET {key} = '{value}'")
 
     def _log_state(self, tag: str) -> None:
         """DEBUG-only: process RSS plus DuckDB memory and spill size at a pipeline stage."""
-        if not logger.isEnabledFor(logging.DEBUG):
-            return
-        try:
-            import resource
-            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**20 if sys.platform == "darwin" else 1024)
-            mem = self.conn.execute("SELECT coalesce(sum(memory_usage_bytes),0) FROM duckdb_memory()").fetchone()[0]
-            tmp = self.conn.execute("SELECT coalesce(sum(size),0) FROM duckdb_temporary_files()").fetchone()[0]
-            logger.debug("state[%s]: peak_rss=%.0fMB duckdb_mem=%.0fMB spill=%.0fMB",
-                         tag, rss, mem / 2**20, tmp / 2**20)
-        except Exception as exc:
-            logger.debug("state[%s]: unavailable (%s)", tag, exc)
+        log_memory_state(self.conn, tag, logger)
 
     def fit(self, se_method: str = SEMethod.IID):
         """Main fitting method - orchestrates the estimation pipeline.
@@ -371,43 +347,7 @@ class DuckEstimator(ABC):
                 "compression_ratio": self.compression_ratio,
                 "map_iterations": self.map_iterations,
             })
-            for setting in ("threads", "memory_limit", "max_temp_directory_size"):
-                try:
-                    self.metadata[setting] = self.conn.execute(
-                        f"SELECT current_setting('{setting}')"
-                    ).fetchone()[0]
-                except Exception:
-                    pass
-            if self.retain_compressed:
-                try:
-                    if hasattr(self, "_ensure_data_fetched"):
-                        try:
-                            self._ensure_data_fetched(force=True)
-                        except TypeError:
-                            self._ensure_data_fetched()
-                    elif hasattr(type(self), "df_compressed"):
-                        _ = self.df_compressed
-                except Exception as exc:
-                    logger.debug("No materialized compressed relation to retain: %s", exc)
-            elif hasattr(self, "_df_compressed"):
-                self._df_compressed = None
-                self._data_fetched = False
-            if transformer is not None and hasattr(transformer, "_frame"):
-                transformer._frame = None
-            eq_data = getattr(self, "_eq_data", None)
-            if isinstance(eq_data, dict):
-                for eq in eq_data.values():
-                    if isinstance(eq, dict):
-                        eq["X"] = None
-                        eq["y"] = None
-                        eq["cluster_ids"] = None
-            if not self.retain_compressed:
-                self._release_numpy_state()
-            # IV and mediation keep observation-sized working arrays only until
-            # all requested covariance calculations have finished.
-            for name in ("_y", "_X_fitted", "_X_actual", "_Z", "_weights", "_cluster_ids"):
-                if hasattr(self, name):
-                    setattr(self, name, None)
+            release_post_fit_state(self, transformer, logger)
         finally:
             if not self.keep_connection_open:
                 self.close()
@@ -463,88 +403,11 @@ class DuckEstimator(ABC):
 
     def _resolve_compression_if_needed(self):
         """Resolve automatic compression from a bounded deterministic sample."""
-        if self.compression != "auto":
-            self.resolved_compression = self.compression
-            return
-        if not getattr(self, "_supports_compression", True):
-            self.compression = self.resolved_compression = -1
-            self.round_strata = None
-            return
-        formula = getattr(self, "formula", None) or getattr(self, "_formula", None)
-        result_table = getattr(self, "_result_table", None)
-        transformer = getattr(self, "_transformer", None)
-        eff_clusters = getattr(self, "_effective_cluster_cols", []) or []
-
-        if result_table is not None and transformer is not None and formula is not None:
-            # Sample the post-demeaning table so discrete raw covariates that
-            # become continuous after FE absorption do not trigger a futile GROUP BY.
-            rhs_sql = [
-                v.sql_name for v in formula.covariates if not v.is_intercept()
-            ] + [i.sql_name for i in formula.interactions]
-            keys = [transformer.residual_column_name(c) for c in rhs_sql]
-            keys.extend(getattr(transformer, "extra_regressors", []) or [])
-            for idx, c in enumerate(eff_clusters):
-                keys.append(getattr(transformer, "cluster_col", c) if idx == 0 else c)
-            sample_source = result_table
-            where = ""
-        else:
-            keys = []
-            if formula is not None:
-                keys.extend(
-                    v.sql_name for v in formula.covariates if not v.is_intercept()
-                )
-            keys.extend(eff_clusters)
-            sample_source = self.table_name
-            where = self._build_where_clause(getattr(self, "subset", None))
-
-        # Intercept-only specifications have a single exact stratum.
-        if not keys:
-            resolved = None
-            ratio = 0.0
-        else:
-            from ..utils.formula_parser import quote_identifier
-            aliases = [f"__k{i}" for i in range(len(keys))]
-            projection = ", ".join(
-                f"{quote_identifier(key)} AS {alias}" for key, alias in zip(keys, aliases)
-            )
-            distinct = ", ".join(aliases)
-            query = f"""
-                WITH sampled AS (
-                    SELECT {projection} FROM {sample_source}
-                    {where}
-                    USING SAMPLE reservoir(100000 ROWS) REPEATABLE ({int(self.seed)})
-                )
-                SELECT
-                    (SELECT COUNT(*) FROM (SELECT DISTINCT {distinct} FROM sampled)),
-                    (SELECT COUNT(*) FROM sampled)
-            """
-            try:
-                distinct_n, sample_n = self.conn.execute(query).fetchone()
-                ratio = float(distinct_n) / sample_n if sample_n else 0.0
-            except Exception:
-                # Expression-heavy formulas are resolved against transformed
-                # columns later; disabling grouping remains exact and safe.
-                ratio = 1.0
-            resolved = None if ratio <= 0.75 else -1
-        self.compression = self.resolved_compression = resolved
-        self.round_strata = None
-        self.metadata["compression_sample_ratio"] = ratio
+        resolve_auto_compression(self)
 
     def _duckdb_memory_budget(self) -> int:
         """Return forty percent of DuckDB's effective memory limit."""
-        try:
-            raw = self.conn.execute("SELECT current_setting('memory_limit')").fetchone()[0]
-            units = {"B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "TB": 1000**4,
-                     "KIB": 1024, "MIB": 1024**2, "GIB": 1024**3, "TIB": 1024**4}
-            parts = str(raw).upper().replace(" ", "").rstrip("B")
-            import re
-            match = re.fullmatch(r"([0-9.]+)([KMGT]?I?)", parts)
-            if match:
-                suffix = (match.group(2) + "B") if match.group(2) else "B"
-                return int(float(match.group(1)) * units[suffix] * 0.4)
-        except Exception:
-            pass
-        return 2 * 1024**3
+        return duckdb_memory_budget(self.conn)
 
     def _resolve_demean_backend(
         self,
@@ -555,48 +418,17 @@ class DuckEstimator(ABC):
         n_rows: Optional[int] = None,
     ) -> str:
         """Choose 'numpy' or 'duckdb' demean backend based on projected memory."""
-        backend = self.demean_backend
-        if backend != "auto":
-            self.resolved_demean_backend = backend
-            return backend
-
-        if n_rows is None:
-            try:
-                n_rows = int(
-                    self.conn.execute(
-                        f"SELECT COUNT(*) FROM {source_table} {where_clause}"
-                    ).fetchone()[0]
-                )
-            except Exception:
-                self.resolved_demean_backend = "duckdb"
-                return "duckdb"
-
-        # Budget string/JSON FE columns at ~64 B/row instead of 8 B/row.
-        fe_bytes = 8 * len(fe_sql_names)
-        if fe_sql_names:
-            try:
-                col_types = {
-                    row[0]: str(row[1]).upper()
-                    for row in self.conn.execute(
-                        f"SELECT column_name, column_type FROM (DESCRIBE SELECT * FROM {source_table})"
-                    ).fetchall()
-                }
-                fe_bytes = sum(
-                    64
-                    if any(
-                        t in col_types.get(fe, "")
-                        for t in ("VARCHAR", "CHAR", "TEXT", "STRING", "JSON", "BLOB")
-                    )
-                    else 8
-                    for fe in fe_sql_names
-                )
-            except Exception:
-                fe_bytes = 64 * len(fe_sql_names)
-
-        row_bytes = max(8, 8 * n_var_cols + fe_bytes)
-        projected = 3 * int(n_rows) * row_bytes
-        backend = "numpy" if projected < min(2 * 1024**3, self._duckdb_memory_budget()) else "duckdb"
-        self.estimated_memory = projected
+        backend, projected = resolve_demean_backend(
+            conn=self.conn,
+            source_table=source_table,
+            fe_sql_names=fe_sql_names,
+            n_var_cols=n_var_cols,
+            demean_backend=self.demean_backend,
+            where_clause=where_clause,
+            n_rows=n_rows,
+        )
+        if projected is not None:
+            self.estimated_memory = projected
         self.resolved_demean_backend = backend
         return backend
 
@@ -614,33 +446,29 @@ class DuckEstimator(ABC):
         n_rows: Optional[int] = None,
     ):
         """Resolve demean backend and instantiate the matching FE transformer."""
-        backend = self._resolve_demean_backend(
+        transformer, backend, projected = build_demean_transformer(
+            conn=self.conn,
             source_table=source_table,
             fe_sql_names=fe_sql_names,
             n_var_cols=n_var_cols,
-            where_clause=where_clause,
-            n_rows=n_rows,
-        )
-        common = dict(
-            conn=self.conn,
-            table_name=source_table,
-            fe_cols=fe_sql_names,
+            demean_backend=self.demean_backend,
             cluster_col=cluster_col,
             remove_singletons=remove_singletons,
             fe_nesting=fe_nesting,
             carry_cols=carry_cols,
-            merged_fe_component_map=merged_fe_component_map or {},
+            merged_fe_component_map=merged_fe_component_map,
+            where_clause=where_clause,
+            n_rows=n_rows,
             max_iterations=self.max_iterations,
             tolerance=self.tolerance,
             singleton_pruning=self.singleton_pruning,
             fe_order=self.fe_order,
             drop_constant_variables=self.drop_constant_variables,
         )
-        if backend == "numpy":
-            from ..core.transformers.numpy_demean import NumpyDemeanTransformer
-            return NumpyDemeanTransformer(**common)
-        from ..core.transformers import IterativeDemeanTransformer
-        return IterativeDemeanTransformer(**common)
+        if projected is not None:
+            self.estimated_memory = projected
+        self.resolved_demean_backend = backend
+        return transformer
 
     def _release_numpy_state(self):
         for name in ("_numpy_X", "_numpy_y", "_numpy_weights", "_numpy_cluster_ids",
@@ -694,38 +522,24 @@ class DuckEstimator(ABC):
 
     def _get_boolean_columns(self) -> set:
         """Get boolean columns from source table (cached)."""
-        if hasattr(self, '_boolean_cols') and self._boolean_cols is not None:
-            return self._boolean_cols
-        
-        all_cols = set(self.formula.get_source_columns_for_null_check())
-        cols_sql = ', '.join(f"'{c}'" for c in all_cols)
-        query = f"""
-        SELECT column_name FROM (DESCRIBE SELECT * FROM {self.table_name})
-        WHERE column_name IN ({cols_sql}) AND column_type = 'BOOLEAN'
-        """
-        self._boolean_cols = set(self.conn.execute(query).fetchdf()['column_name'].tolist())
+        if getattr(self, "_boolean_cols", None) is None:
+            self._boolean_cols = get_column_names_by_type(
+                self.conn, self.table_name,
+                self.formula.get_source_columns_for_null_check(), ("BOOLEAN",),
+            )
         return self._boolean_cols
 
     def _get_float_columns(self) -> set:
-        """Floating-point model columns of the source table (cached).
-
-        A float NaN is not NULL, so ``IS NOT NULL`` keeps it and it would poison the
-        stratum sums; these columns also get an ``isfinite`` filter.
-        """
-        if getattr(self, '_float_cols', None) is not None:
+        """Floating-point model columns of the source table (cached)."""
+        if getattr(self, "_float_cols", None) is not None:
             return self._float_cols
         formula = getattr(self, "formula", None) or getattr(self, "_formula", None)
         table = getattr(self, "table_name", None)
         if formula is None or table is None or self.conn is None:
             return set()
-        cols_sql = ', '.join(f"'{c}'" for c in formula.get_source_columns_for_null_check())
-        if not cols_sql:
-            return set()
-        rows = self.conn.execute(
-            f"SELECT column_name FROM (DESCRIBE SELECT * FROM {table}) "
-            f"WHERE column_name IN ({cols_sql}) AND column_type IN ('DOUBLE', 'FLOAT')"
-        ).fetchall()
-        self._float_cols = {r[0] for r in rows}
+        self._float_cols = get_column_names_by_type(
+            self.conn, table, formula.get_source_columns_for_null_check(), ("DOUBLE", "FLOAT"),
+        )
         return self._float_cols
 
     def _get_table_columns(self, table_name: str) -> set:
@@ -759,33 +573,13 @@ class DuckEstimator(ABC):
 
     def _build_where_clause(self, user_subset: Optional[str] = None) -> str:
         """Build WHERE clause with NULL checks (including external cluster) and optional subset."""
-        from ..utils.formula_parser import quote_identifier
-
         formula = getattr(self, "formula", None) or getattr(self, "_formula", None)
-        if formula is not None:
-            where = formula.get_where_clause_sql(user_subset)
-        else:
-            where = f"WHERE ({user_subset})" if user_subset else ""
-
-        # isfinite, not NOT isnan: DuckDB 2.0.1 folds isnan() to false on parquet scans
-        # (column statistics exclude NaN); isfinite also drops +-inf, which poisons sums too.
-        nan_checks = [f"isfinite({quote_identifier(c)})" for c in sorted(self._get_float_columns())]
-        if nan_checks and where:
-            where = f"{where} AND {' AND '.join(nan_checks)}"
-
-        eff_clusters = getattr(self, "_effective_cluster_cols", []) or []
-        merged_names = (
-            {mfe.sql_name for mfe in formula.merged_fes}
-            | {mfe.name for mfe in formula.merged_fes}
-            if formula is not None
-            else set()
+        return build_where_clause_sql(
+            formula=formula,
+            user_subset=user_subset,
+            float_cols=self._get_float_columns(),
+            eff_clusters=getattr(self, "_effective_cluster_cols", []) or [],
         )
-        # Merged FE components are already null-checked via get_source_columns_for_null_check().
-        for eff_cluster in eff_clusters:
-            if eff_cluster and eff_cluster not in merged_names:
-                cluster_check = f"{quote_identifier(eff_cluster)} IS NOT NULL"
-                where = f"{where} AND {cluster_check}" if where else f"WHERE {cluster_check}"
-        return where
 
     def _compute_fe_nesting_for_table(
         self,
@@ -793,117 +587,25 @@ class DuckEstimator(ABC):
         fe_cols: List[str],
         cluster_col: Any = None,
     ) -> tuple:
-        """Detect redundant FE dimensions (coarser parent spanned by a finer FE, or FE nested in cluster)."""
-        from ..utils.formula_parser import quote_identifier
-
-        if not fe_cols or self.conn is None:
-            return 0, 0
-
-        k_fe_nested = 0
-        n_fe_fully_nested = 0
-        already_nested = set()
-        # Level counts are known for free after iterative demeaning; they prune scans.
+        """Detect redundant FE dimensions (coarser parent spanned by finer FE, or FE nested in cluster)."""
         levels = getattr(getattr(self, "_transformer", None), "_fe_level_counts", None) or {}
-
-        # (A) FE-to-FE nesting: if every fe_b maps to one fe_a, the coarser
-        # parent fe_a (index j) is spanned by fe_b and is the redundant FE.
-        if len(fe_cols) >= 2:
-            for i, fe_b in enumerate(fe_cols):
-                if i in already_nested:
-                    continue
-                fe_b_sql = quote_identifier(fe_b)
-                for j, fe_a in enumerate(fe_cols):
-                    if i == j or j in already_nested:
-                        continue
-                    # fe_b can only nest in fe_a if fe_a has no more levels than fe_b
-                    if levels.get(fe_a, 0) > levels.get(fe_b, float("inf")):
-                        continue
-                    fe_a_sql = quote_identifier(fe_a)
-                    row = self.conn.execute(f"""
-                        SELECT MAX(cnt) AS max_a_per_b,
-                               COUNT(DISTINCT a_val) AS n_levels_a
-                        FROM (
-                            SELECT {fe_b_sql},
-                                   COUNT(DISTINCT {fe_a_sql}) AS cnt,
-                                   MIN({fe_a_sql}) AS a_val
-                            FROM {table_name}
-                            GROUP BY {fe_b_sql}
-                        ) t
-                    """).fetchone()
-                    if row is not None and row[0] == 1:
-                        already_nested.add(j)
-                        n_fe_fully_nested += 1
-                        k_fe_nested += int(row[1]) if row[1] is not None else 0
-
-        # (B) FE-to-cluster nesting: fe_b nested in any CRV cluster column.
-        cluster_cols = (
-            [cluster_col] if isinstance(cluster_col, str)
-            else list(cluster_col or [])
+        return compute_fe_nesting_for_table(
+            conn=self.conn,
+            table_name=table_name,
+            fe_cols=fe_cols,
+            cluster_col=cluster_col,
+            level_counts=levels,
         )
-        if cluster_cols:
-            for i, fe_b in enumerate(fe_cols):
-                if i in already_nested:
-                    continue
-                fe_b_sql = quote_identifier(fe_b)
-                for c_col in cluster_cols:
-                    cluster_sql = quote_identifier(c_col)
-                    row = self.conn.execute(f"""
-                        SELECT MAX(cnt) AS max_c_per_b,
-                               COUNT(DISTINCT {fe_b_sql}) AS n_levels_b
-                        FROM (
-                            SELECT {fe_b_sql}, COUNT(DISTINCT {cluster_sql}) AS cnt
-                            FROM {table_name}
-                            GROUP BY {fe_b_sql}
-                        ) t
-                    """).fetchone()
-                    if row is not None and row[0] == 1:
-                        already_nested.add(i)
-                        n_fe_fully_nested += 1
-                        k_fe_nested += int(row[1]) if row[1] is not None else 0
-                        break
-
-        return k_fe_nested, n_fe_fully_nested
 
     def _remove_singleton_observations(self, table_name: str, fe_col_sql_names: List[str]):
         """Iteratively remove observations from singleton FE groups."""
         if not self.remove_singletons or not fe_col_sql_names:
             return
-
-        from ..utils.formula_parser import quote_identifier
-
-        logger.debug(f"Removing singleton FE observations from {len(fe_col_sql_names)} FE groups")
-        rows_before = self.conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
-        prev_rows = rows_before
-
-        while prev_rows > 0:
-            for fe_sql in fe_col_sql_names:
-                q_fe = quote_identifier(fe_sql)
-                self.conn.execute(f"""
-                CREATE OR REPLACE TABLE {table_name} AS
-                SELECT *
-                FROM {table_name}
-                ANTI JOIN (
-                    SELECT {q_fe}
-                    FROM {table_name}
-                    GROUP BY {q_fe}
-                    HAVING COUNT(*) < 2
-                ) singletons
-                USING ({q_fe})
-                """)
-            curr_rows = self.conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
-            if (
-                curr_rows == prev_rows
-                or len(fe_col_sql_names) == 1
-                or getattr(self, "singleton_pruning", "iterative") == "one_pass"
-            ):
-                prev_rows = curr_rows
-                break
-            prev_rows = curr_rows
-
-        self.n_rows_dropped_singletons = rows_before - prev_rows
-        logger.debug(
-            f"After singleton removal: {prev_rows} observations "
-            f"({self.n_rows_dropped_singletons} rows removed)"
+        self.n_rows_dropped_singletons = remove_singleton_observations(
+            conn=self.conn,
+            table_name=table_name,
+            fe_col_sql_names=fe_col_sql_names,
+            singleton_pruning=getattr(self, "singleton_pruning", "iterative"),
         )
 
     def _require_results(self):

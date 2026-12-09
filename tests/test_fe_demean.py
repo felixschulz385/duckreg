@@ -601,11 +601,13 @@ class TestDuckDBMemoryBehavior:
         m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="none", fe_method="demean", fitter="duckdb",
                     demean_backend="duckdb",
-                    max_iterations=123,
-                    tolerance=1e-5,
-                    singleton_pruning="one_pass",
-                    fe_order="ascending_groups",
-                    drop_constant_variables=True)
+                    demean_kwargs=dict(
+                        max_iterations=123,
+                        tolerance=1e-5,
+                        singleton_pruning="one_pass",
+                        fe_order="ascending_groups",
+                        drop_constant_variables=True,
+                    ))
         assert m._transformer.max_iterations == 123
         assert m._transformer.tolerance == pytest.approx(1e-5)
         assert m._transformer.singleton_pruning == "one_pass"

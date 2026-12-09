@@ -412,6 +412,21 @@ class TestDuckregBadInputs:
         with pytest.raises(TypeError):
             duckreg("y ~ x1", data=42)
 
+    def test_duckreg_signature_is_slim_and_demean_kwargs_work(self, small_df):
+        import inspect
+        assert len(inspect.signature(duckreg).parameters) <= 16
+        m = duckreg(
+            "y ~ x1 | fe1 + fe2", data=small_df, se_method="none",
+            demean_kwargs={"tolerance": 1e-6, "max_iterations": 200},
+        )
+        assert m._transformer.tolerance == 1e-6
+        assert m._transformer.max_iterations == 200
+        with pytest.raises(TypeError, match="unexpected demean_kwargs"):
+            duckreg("y ~ x1 | fe1", data=small_df, demean_kwargs={"bad_key": 1})
+        with pytest.warns(DeprecationWarning, match="demean_kwargs"):
+            m_dep = duckreg("y ~ x1 | fe1", data=small_df, se_method="none", tolerance=1e-6)
+            assert m_dep._transformer.tolerance == 1e-6
+
 
 # ============================================================================
 # D. Summary generation

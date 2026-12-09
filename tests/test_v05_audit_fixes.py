@@ -645,7 +645,7 @@ def test_mediation_cluster_on_covariate_forwards_fe_args_and_unified_api():
     for formula in ("y ~ x + c + via(m1, m2)", "y ~ x + c + via(m1, m2) | fe"):
         med = duckreg(
             formula, data=df, se_method={"CRV1": "c"},
-            max_iterations=250, tolerance=1e-7,
+            demean_kwargs=dict(max_iterations=250, tolerance=1e-7),
         )
         assert med.max_iterations == 250
         assert med.tolerance == 1e-7
@@ -747,7 +747,7 @@ def test_numpy_demean_converged_flag():
 
     m = duckreg(
         "y ~ x | fe", data=df, demean_backend="numpy",
-        max_iterations=1, se_method="HC1",
+        demean_kwargs=dict(max_iterations=1), se_method="HC1",
     )
     assert m.as_dict()["estimation_info"]["converged"] is True
 
@@ -985,8 +985,10 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path):
 
     m_med = duckreg(
         "y ~ x + via(m1) | fe", data=df, demean_backend="duckdb",
-        singleton_pruning="one_pass", fe_order="descending_groups",
-        drop_constant_variables=True, tolerance=1e-6, max_iterations=45,
+        demean_kwargs=dict(
+            singleton_pruning="one_pass", fe_order="descending_groups",
+            drop_constant_variables=True, tolerance=1e-6, max_iterations=45,
+        ),
     )
     assert m_med._eq_data["m1"]["X"] is None
     assert m_med._eq_data["m1"]["y"] is None
@@ -1000,8 +1002,10 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path):
     # FE params forwarded to Duck2SLS as well
     m_iv = duckreg(
         "y ~ x | fe | (endog ~ z)", data=df, demean_backend="duckdb",
-        singleton_pruning="one_pass", fe_order="ascending_groups",
-        drop_constant_variables=True, tolerance=1e-6, max_iterations=40,
+        demean_kwargs=dict(
+            singleton_pruning="one_pass", fe_order="ascending_groups",
+            drop_constant_variables=True, tolerance=1e-6, max_iterations=40,
+        ),
     )
     assert m_iv._demean_transformer.max_iterations == 40
     assert m_iv._demean_transformer.tolerance == 1e-6

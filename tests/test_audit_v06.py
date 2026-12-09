@@ -433,7 +433,10 @@ def test_collinearity_matches_pyfixest(fitter, se_method):
             fit = duckreg(formula, data=df, se_method=se_method, fitter=fitter)
         np.testing.assert_allclose(fit.coef().to_numpy(), np.asarray(ref.coef()), rtol=1e-7)
         np.testing.assert_allclose(fit.se().to_numpy(), np.asarray(ref.se()), rtol=1e-7)
-        assert fit.results.df_t == ref._N - ref._df_k if not isinstance(se_method, dict) else fit.results.df_t == ref._G - 1
+        np.testing.assert_allclose(fit.confint().to_numpy(), np.asarray(ref.confint()), rtol=1e-7)
+        if isinstance(se_method, dict):
+            g = ref._G[0] if isinstance(ref._G, list) else ref._G
+            assert fit.results.df_t == g - 1
 
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])

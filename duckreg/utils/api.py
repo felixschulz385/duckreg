@@ -9,6 +9,7 @@ import uuid
 class FEMethod:
     """Fixed effects handling methods."""
     DEMEAN = "demean"
+    MUNDLAK = "mundlak"
     AUTO = "auto"
 
 

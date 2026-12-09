@@ -9,7 +9,7 @@ from typing import List, Sequence, Tuple, Optional, Dict, Any, Union
 
 import duckdb
 
-from ..linalg import safe_solve, safe_inv, select_full_rank_columns
+from ..linalg import safe_solve, safe_inv
 from ..vcov import (
     VcovContext,
     VcovSpec,
@@ -27,6 +27,7 @@ from .base import (
     DEFAULT_ALPHA,
     BaseFitter,
     FitterResult,
+    _drop_collinear_columns,
     _resolve_vcov_spec,
 )
 from .numpy_fitter import NumpyFitter
@@ -101,6 +102,7 @@ class DuckDBFitter(BaseFitter):
         residual_x_cols: Optional[List[str]] = None,
         coef_names: Optional[List[str]] = None,
         allow_collinear_drop: bool = True,
+        nuisance_prefix_len: int = 0,
     ) -> FitterResult:
         """Fit WLS model using DuckDB sufficient statistics."""
         XtX, Xty, n_obs, sum_y, sum_y_sq, ss_coef_names = compute_sufficient_stats_sql(
@@ -113,22 +115,10 @@ class DuckDBFitter(BaseFitter):
         kept_indices = list(range(XtX.shape[0]))
         dropped_collinear: List[str] = []
         if coefficients is None and not self.alpha:
-            kept_indices, dropped_collinear = select_full_rank_columns(
-                XtX, effective_names, tol=self.collin_tol
+            XtX, Xty, effective_names, kept_indices, dropped_collinear = _drop_collinear_columns(
+                XtX, Xty, effective_names, self.collin_tol, allow_collinear_drop,
+                nuisance_prefix_len=nuisance_prefix_len,
             )
-            if dropped_collinear:
-                if not allow_collinear_drop:
-                    raise ValueError(
-                        f"Perfectly collinear regressors: {dropped_collinear}."
-                    )
-                warnings.warn(
-                    f"The following collinear variable(s) have been dropped: {dropped_collinear}",
-                    UserWarning,
-                    stacklevel=2,
-                )
-                XtX = XtX[np.ix_(kept_indices, kept_indices)]
-                Xty = Xty[kept_indices]
-                effective_names = [effective_names[i] for i in kept_indices]
 
         offset = 1 if add_intercept else 0
         kept_add_intercept = (0 in kept_indices) if add_intercept else False
@@ -203,13 +193,15 @@ class DuckDBFitter(BaseFitter):
         is_iv: bool = False,
         vcov_type: Optional[str] = None,
         ssc_config: Optional[Dict[str, Any]] = None,
+        k_reg: Optional[int] = None,
+        vcov_slice: Optional[List[int]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
         """Compute variance-covariance matrix using DuckDB SQL."""
         vcov_spec = _resolve_vcov_spec(vcov_spec, vcov_type, ssc_config, bool(cluster_col))
 
         result = existing_result or self._last_result
 
-        if result is not None and result.kept_indices is not None and result.dropped_collinear:
+        if result is not None and result.kept_indices is not None:
             kept = result.kept_indices
             offset = 1 if add_intercept else 0
             full_len = len(x_cols) + offset
@@ -238,6 +230,7 @@ class DuckDBFitter(BaseFitter):
             )
 
         n_features = XtX.shape[0]
+        k_eff = n_features if k_reg is None else k_reg
 
         theta = (coefficients.flatten() if coefficients is not None
                  else result.coefficients.flatten() if result and result.coefficients is not None
@@ -275,7 +268,7 @@ class DuckDBFitter(BaseFitter):
                 z_cols=z_cols, is_iv=is_iv,
             )
             context = VcovContext(
-                N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
+                N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
                 k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
             )
             if 'meat_twoway' in agg:
@@ -285,6 +278,7 @@ class DuckDBFitter(BaseFitter):
                     meat_1=m1, G1=g1, meat_2=m2, G2=g2, meat_12=m12, G12=g12,
                     ssc_config=vcov_spec.ssc,
                     is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                    slice_indices=vcov_slice,
                 )
             else:
                 vcov, vcov_meta = compute_cluster_vcov(
@@ -322,7 +316,7 @@ class DuckDBFitter(BaseFitter):
                     is_iv=is_iv, within_ss_col=within_col, sum_y_sq_col=sq_col,
                 )['rss']
             context = VcovContext(
-                N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
+                N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
                 k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
             )
             vcov, vcov_meta = compute_iid_vcov(
@@ -352,12 +346,15 @@ class DuckDBFitter(BaseFitter):
                 bread=XtX_inv, meat=agg['meat'],
                 vcov_type_detail=vcov_spec.vcov_detail,
                 ssc_config=vcov_spec.ssc,
-                N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
+                N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
                 k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
                 is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
             )
             aggregates['meat'] = agg['meat']
 
+        if vcov_slice is not None and vcov.shape[0] != len(vcov_slice):
+            idx = np.asarray(vcov_slice, dtype=int)
+            vcov = vcov[np.ix_(idx, idx)]
         return vcov, vcov_meta, aggregates
 
 

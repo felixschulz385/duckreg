@@ -16,10 +16,12 @@ NumpyDemeanTransformer
 
 from .base import FETransformer
 from .iterative_demean import IterativeDemeanTransformer
+from .mundlak import MundlakTransformer
 from .numpy_demean import NumpyDemeanTransformer
 
 __all__ = [
     "FETransformer",
     "IterativeDemeanTransformer",
+    "MundlakTransformer",
     "NumpyDemeanTransformer",
 ]

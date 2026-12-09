@@ -81,10 +81,10 @@ class DuckFE(DuckLinearModel):
             **kwargs,
         )
 
-        if method != "iterative_demean":
+        if method not in ("iterative_demean", "mundlak"):
             raise ValueError(
                 f"Unknown method {method!r}. "
-                "Only 'iterative_demean' is supported."
+                "Only 'iterative_demean' and 'mundlak' are supported."
             )
         if not self.fe_cols:
             raise ValueError("DuckFE requires at least one fixed effect.")
@@ -154,6 +154,17 @@ class DuckFE(DuckLinearModel):
         where_clause: str = "",
     ):
         """Instantiate the appropriate :class:`FETransformer`."""
+        if self.method == "mundlak":
+            from ..core.transformers.mundlak import MundlakTransformer
+            return MundlakTransformer(
+                conn=self.conn,
+                table_name=source_table,
+                fe_cols=fe_sql_names,
+                cluster_col=cluster_col,
+                remove_singletons=self.remove_singletons,
+                covariate_cols=cov_sql_names,
+                carry_cols=self._get_transformer_carry_cols(),
+            )
         return self._build_demean_transformer(
             source_table=source_table,
             fe_sql_names=fe_sql_names,
@@ -262,10 +273,9 @@ class DuckFE(DuckLinearModel):
         cov_sql = self._get_rhs_cov_sql_names()
         all_variables = outcome_sql + cov_sql
         extra = self._transformer.extra_regressors
-
         transformed_select = self._transformer.transform_query(all_variables + extra)
         eff_clusters = self._effective_cluster_cols
-        rhs_cols = cov_sql + extra
+        rhs_cols = (extra + cov_sql) if self.method == "mundlak" else (cov_sql + extra)
         weight_col = self._weight_col
         q_weight = quote_identifier(weight_col)
         # If a cluster column is also a demeaned regressor/outcome, preserve
@@ -414,7 +424,9 @@ class DuckFE(DuckLinearModel):
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Extract *y*, *X*, and weights from the compressed data frame."""
         outcome_sql = [v.sql_name for v in self.formula.outcomes]
-        rhs_cols = self._get_rhs_cov_sql_names() + self._transformer.extra_regressors
+        cov_sql = self._get_rhs_cov_sql_names()
+        extra = self._transformer.extra_regressors
+        rhs_cols = (extra + cov_sql) if self.method == "mundlak" else (cov_sql + extra)
         y_cols = [f"sum_{v}" for v in outcome_sql]
         n = data[self._weight_col].values
         y = data[y_cols].values / n.reshape(-1, 1)
@@ -464,7 +476,64 @@ class DuckFE(DuckLinearModel):
         return f"sum_{main_outcome}"
 
     def _get_x_cols_for_duckdb(self) -> List[str]:
-        return self._get_rhs_cov_sql_names() + self._transformer.extra_regressors
+        cov_sql = self._get_rhs_cov_sql_names()
+        extra = self._transformer.extra_regressors
+        return (extra + cov_sql) if self.method == "mundlak" else (cov_sql + extra)
+
+    def _get_nuisance_prefix_len(self) -> int:
+        if self.method == "mundlak" and self._transformer is not None:
+            return 1 + len(self._transformer.extra_regressors)
+        return 0
+
+    def _get_k_reg_for_vcov(self) -> Optional[int]:
+        if self.method == "mundlak" and hasattr(self, "_mundlak_struct_pos"):
+            return len(self._mundlak_struct_pos)
+        return None
+
+    def _get_vcov_slice(self) -> Optional[List[int]]:
+        if self.method == "mundlak" and hasattr(self, "_mundlak_struct_pos"):
+            return list(self._mundlak_struct_pos)
+        return None
+
+    def _build_coef_names_from_formula(self) -> List[str]:
+        if self.method != "mundlak" or self._transformer is None:
+            return super()._build_coef_names_from_formula()
+        from ..utils.name_utils import build_coef_name_lists
+        display_names, sql_names = build_coef_name_lists(
+            formula=self.formula,
+            fe_method="demean",
+            include_intercept=False,
+            fe_cols=None,
+            is_iv=False,
+        )
+        self._coef_sql_names = list(sql_names)
+        return ["Intercept"] + list(self._transformer.extra_regressors) + list(display_names)
+
+    def estimate(self) -> np.ndarray:
+        theta = super().estimate()
+        if self.method != "mundlak":
+            return theta
+        kept = self._fitter_result.kept_indices
+        prefix = self._get_nuisance_prefix_len()
+        self._mundlak_struct_pos = [pos for pos, orig in enumerate(kept) if orig >= prefix]
+        self._mundlak_full_theta = theta
+        self._mundlak_full_names = list(self.coef_names_)
+        self.coef_names_ = [self._mundlak_full_names[p] for p in self._mundlak_struct_pos]
+        return theta[self._mundlak_struct_pos]
+
+    def fit_vcov(self, se_method: str = None):
+        if self.method != "mundlak":
+            return super().fit_vcov(se_method)
+        pos = self._mundlak_struct_pos
+        full_theta = self._mundlak_full_theta
+        full_names = self._mundlak_full_names
+        self.point_estimate = full_theta
+        self.coef_names_ = full_names
+        try:
+            super().fit_vcov(se_method)
+        finally:
+            self.point_estimate = full_theta[pos]
+            self.coef_names_ = [full_names[p] for p in pos]
 
     def _get_cluster_cols_for_vcov(self) -> List[str]:
         if getattr(self, "_cluster_compressed_cols", None):

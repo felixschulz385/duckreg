@@ -482,6 +482,7 @@ class DuckEstimator(ABC):
                 v.sql_name for v in formula.covariates if not v.is_intercept()
             ] + [i.sql_name for i in formula.interactions]
             keys = [transformer.residual_column_name(c) for c in rhs_sql]
+            keys.extend(getattr(transformer, "extra_regressors", []) or [])
             for idx, c in enumerate(eff_clusters):
                 keys.append(getattr(transformer, "cluster_col", c) if idx == 0 else c)
             sample_source = result_table

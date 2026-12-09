@@ -484,5 +484,14 @@ HC2/HC3 on the direct path; SQL-PCG beyond RAM; PCG on a graph with many cluster
    expected iteration counts (loose bounds).
 
 ## 11. Build status
-- Step 4 (SQL-PCG, `_run_sql_pcg`, `demean_method="pcg-sql"`) landed uncommitted: the CG loop is the shared `two_way_solve.pcg`; the matvec is two scans of a cell table clustered by the eliminated FE. 3M-row staggered panel + 50-level crop FE: 6.8 s in-memory DuckDB (NumPy PCG 34 s, MAP ~690 s). Not run at 30-100M cells, so the out-of-core claim is still unmeasured.
-- Step 5 (delete row-space MAP) not done: MAP stays as the `PROBE_SWEEPS` probe and the escape hatch.
+- Step 4 (SQL-PCG, `_run_sql_pcg`, `demean_method="pcg-sql"`) landed: the CG loop is the shared `two_way_solve.pcg`; the matvec is two scans of a cell table clustered by the eliminated FE.
+- Step 5 (delete full MAP, nested-component decomposition **D2**, and `residual_type="FLOAT"`) executed after R1–R3 passed below.
+
+## 12. sciCORE Benchmark Verdict (R1–R3, 2026-12-09)
+
+Evaluated on `configs/demean.json` (`demean-night`, 54 scenarios across `crossover`, `shapes`, `models`, `ooc_demean`) and `configs/ooc.json` (`ooc-20261209`, 100M rows across `192..2 GB`):
+
+- **R1 (no regression):** **PASS.** On `random_missing` (1M/10M rows, 15%/40%, `duckdb`/`numpy`), `duckreg / duckreg-map` = `0.971x–1.009x`. On `crossover` (`staggered`, `T=40`): `0.60x–0.65x` at `W=20`, `0.13x–0.15x` at `W=10`, `0.027x–0.035x` at `W=5`; `duckreg` succeeds in `2.7–3.8 s` at `W=3,2` where `duckreg-map` fails convergence. At `W=40` (balanced), both arms hit the exact balanced Cartesian 1-pass shortcut (`0.997x` DuckDB, `1.109x` NumPy with overlapping IQRs `[1.52..1.57]` vs `[1.36..1.57]`).
+- **R2 (no new failures):** **PASS.** `duckreg` succeeded on 100% of scenarios (`184/184` fit records, all validated pairs `valid` to `1e-6`), while `duckreg-map` failed convergence on `W=2,3`, `workfirm` (`m=3,30,300`), and `ooc_demean workfirm 192 GB`.
+- **R3 (out of core):** **PASS.** On `ooc_demean` (`N=100M`, `192/32/16/8/4 GB`), `duckreg` succeeded on all 10/10 cells (`staggered` 8 GB and 4 GB via `pcg-sql` in `1095.2 s` / `5.39 GB` RSS and `1304.2 s` / `2.82 GB` RSS, `valid`), while `duckreg-map` finished only `staggered 192/32 GB` (`13,112 s`, `11,448 s`) and timed out or failed on the remaining 8 cells.
+- **Calibration (`resources.py`):** 100M-row `ooc-20261209` vs `ooc-cal-mem` runs established `C_MAP = 4.0`, `C_POOLED = 1.5`, and `MEM_FRACTION = 0.55` (`ooc_low_fe` `pooled`/`fe`/`iv` and `ooc_high_fe` `fe` all succeeded down to `2 GB`, RSS `1.13–1.41 GB`).

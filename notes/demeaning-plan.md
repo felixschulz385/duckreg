@@ -1,5 +1,7 @@
 # Fixed-effects demeaning: review findings and implementation plan
 
+> Active tracker moved to [roadmap.md](roadmap.md); this document is kept as the design and experiment archive.
+
 Status: **final plan, nothing implemented.** Decisions made 2026-12-04: see section 9, which supersedes
 sections 5 and 6 where they differ (all three algorithm options via one runtime dispatcher; raise on
 non-convergence; drop FLOAT; general-purpose package, so both staggered and near-balanced panels are

@@ -1383,9 +1383,6 @@ class DuckMediation(DuckEstimator):
 
         Returns the outcome-equation :class:`RegressionResults` or ``None``.
         """
-        if self.dropped_collinear:
-            out["model_spec"]["dropped_collinear"] = list(self.dropped_collinear)
-
         if self.mediation_results is not None:
             return self.mediation_results.outcome_result
         return None

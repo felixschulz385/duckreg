@@ -361,6 +361,9 @@ def test_mediation_drops_collinear_control_and_rejects_collinear_exposure(fitter
     np.testing.assert_allclose(med.mediation_results.effects.total_indirect_se, ref.mediation_results.effects.total_indirect_se, rtol=1e-10)
     assert med.as_dict()["model_spec"]["dropped_collinear"] == ["c2"]
     assert "Dropped  : c2 (collinear)" in med.summary()
+    assert med.results is med.mediation_results.outcome_result
+    np.testing.assert_allclose(med.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
+    assert med.results.dropped_collinear == ["c2"]
 
     df_bad = pd.DataFrame({"y": y, "x": x, "x_dup": 2.0 * x, "m": m, "c1": c1})
     med_bad = DuckMediation(

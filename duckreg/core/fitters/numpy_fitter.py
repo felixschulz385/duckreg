@@ -7,7 +7,7 @@ import logging
 import warnings
 from typing import List, Tuple, Optional, Dict, Any
 
-from ..linalg import safe_solve, safe_inv, select_full_rank_columns
+from ..linalg import safe_solve, safe_inv
 from ..vcov import VcovSpec
 from .. import compute_sufficient_stats_numpy, compute_residual_aggregates_numpy
 from ..suffstats import SuffStats
@@ -18,6 +18,7 @@ from .base import (
     FitterResult,
     _validate_and_prepare_data,
     _compute_weighted_matrices,
+    _drop_collinear_columns,
     compute_vcov_dispatch,
     _resolve_vcov_spec,
 )
@@ -50,6 +51,7 @@ class NumpyFitter(BaseFitter):
         sum_y_sq: Optional[np.ndarray] = None,
         within_ss: Optional[np.ndarray] = None,
         allow_collinear_drop: bool = True,
+        nuisance_prefix_len: int = 0,
     ) -> FitterResult:
         """Fit WLS model using numpy."""
         X, y, weights, n_rows, n_obs = _validate_and_prepare_data(X, y, weights)
@@ -65,22 +67,10 @@ class NumpyFitter(BaseFitter):
         kept_indices = list(range(XtX.shape[0]))
         dropped_collinear: List[str] = []
         if coefficients is None and not self.alpha:
-            kept_indices, dropped_collinear = select_full_rank_columns(
-                XtX, coef_names, tol=self.collin_tol
+            XtX, Xty, coef_names, kept_indices, dropped_collinear = _drop_collinear_columns(
+                XtX, Xty, coef_names, self.collin_tol, allow_collinear_drop,
+                nuisance_prefix_len=nuisance_prefix_len,
             )
-            if dropped_collinear:
-                if not allow_collinear_drop:
-                    raise ValueError(
-                        f"Perfectly collinear regressors: {dropped_collinear}."
-                    )
-                warnings.warn(
-                    f"The following collinear variable(s) have been dropped: {dropped_collinear}",
-                    UserWarning,
-                    stacklevel=2,
-                )
-                XtX = XtX[np.ix_(kept_indices, kept_indices)]
-                Xty = Xty[kept_indices]
-                coef_names = [coef_names[i] for i in kept_indices]
 
         theta = (np.asarray(coefficients) if coefficients is not None
                  else safe_solve(XtX, Xty, self.alpha))
@@ -91,7 +81,7 @@ class NumpyFitter(BaseFitter):
         # rss and tss from per-stratum residuals: the sum(y^2) - theta'X'y shortcut
         # cancels catastrophically when mean(y) >> sd(y). Columns of y are outcomes.
         Xf, yf, wf = (np.asarray(a, dtype=np.float64) for a in (X, y, weights))
-        X_kept = Xf[:, kept_indices] if dropped_collinear else Xf
+        X_kept = Xf[:, kept_indices] if len(kept_indices) < Xf.shape[1] else Xf
         w_col = wf.reshape(-1, 1)
         within = stratum_within_ss(yf[:, 0], wf, within_ss, sum_y_sq) if yf.shape[1] == 1 else None
         within_total = 0.0 if within is None else float(within.sum())
@@ -147,6 +137,8 @@ class NumpyFitter(BaseFitter):
         ssc_config: Optional[Dict[str, Any]] = None,
         sum_y_sq: Optional[np.ndarray] = None,
         within_ss: Optional[np.ndarray] = None,
+        k_reg: Optional[int] = None,
+        vcov_slice: Optional[List[int]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
         """Compute variance-covariance matrix."""
         vcov_spec = _resolve_vcov_spec(vcov_spec, vcov_type, ssc_config, cluster_ids is not None)
@@ -156,7 +148,7 @@ class NumpyFitter(BaseFitter):
 
         # Slice X (and residual_X if passed) to kept columns when collinearity dropped columns.
         # Note: Z in 2SLS has its own column set and is NOT sliced by kept_indices.
-        if result is not None and result.kept_indices is not None and result.dropped_collinear:
+        if result is not None and result.kept_indices is not None:
             kept = result.kept_indices
             if X.shape[1] > len(kept):
                 X = X[:, kept]
@@ -194,7 +186,7 @@ class NumpyFitter(BaseFitter):
             k_fe=k_fe, n_fe=n_fe,
             k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
             Z=Z, is_iv=is_iv, alpha=self.alpha, sum_y_sq=sum_y_sq,
-            within_ss=within_ss,
+            within_ss=within_ss, k_reg=k_reg, vcov_slice=vcov_slice,
         )
 
 

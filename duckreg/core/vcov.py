@@ -645,6 +645,7 @@ def compute_twoway_cluster_vcov(
     tXZ: Optional[np.ndarray] = None,
     tZZinv: Optional[np.ndarray] = None,
     tZX: Optional[np.ndarray] = None,
+    slice_indices: Optional[List[int]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Compute two-way CRV1 variance via Cameron-Gelbach-Miller (2011):
 
@@ -677,6 +678,9 @@ def compute_twoway_cluster_vcov(
 
     vcov = bread @ meat @ bread
     vcov = 0.5 * (vcov + vcov.T)
+    if slice_indices is not None:
+        idx = np.asarray(slice_indices, dtype=int)
+        vcov = vcov[np.ix_(idx, idx)]
 
     eigvals, eigvecs = np.linalg.eigh(vcov)
     scale = max(1.0, float(np.max(np.abs(eigvals)))) if eigvals.size else 1.0

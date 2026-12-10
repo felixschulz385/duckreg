@@ -82,9 +82,10 @@ def duckreg(
                 se_method = {"CRV1": "state"}          # one-way clustering
                 se_method = {"CRV1": "state + year"}   # two-way clustering
 
-        fe_method: Method for handling fixed effects (``'auto'`` or ``'demean'``).
-            When fixed effects are present, ``'auto'`` selects ``'demean'``
-            (iterative alternating projections / exact FE solver).
+        fe_method: Method for handling fixed effects (``'auto'``, ``'demean'``, or
+            ``'mundlak'``).  When fixed effects are present, ``'auto'`` selects
+            ``'demean'`` (iterative alternating projections / exact FE solver).
+            ``'mundlak'`` supports 1-way and 2-way verified balanced panels.
         remove_singletons: Remove observations from singleton FE groups
             (default ``True``).
         subset: SQL ``WHERE`` clause to filter data before estimation.
@@ -257,10 +258,15 @@ def duckreg(
     resolved_fe_method = fe_method
     if fe_method == FEMethod.AUTO:
         resolved_fe_method = FEMethod.DEMEAN if fe_cols else None
-    elif fe_cols and fe_method != FEMethod.DEMEAN:
+    elif fe_cols and fe_method not in (FEMethod.DEMEAN, FEMethod.MUNDLAK):
         raise ValueError(
-            f"With fixed effects, fe_method must be '{FEMethod.DEMEAN}' or "
-            f"'{FEMethod.AUTO}', got {fe_method!r}."
+            f"With fixed effects, fe_method must be '{FEMethod.DEMEAN}', "
+            f"'{FEMethod.MUNDLAK}', or '{FEMethod.AUTO}', got {fe_method!r}."
+        )
+    if resolved_fe_method == FEMethod.MUNDLAK and (has_iv or parsed_formula.has_mediators()):
+        raise ValueError(
+            "fe_method='mundlak' is supported only for fixed-effects OLS; "
+            "use fe_method='demean'."
         )
 
     # ------------------------------------------------------------------
@@ -370,7 +376,8 @@ def duckreg(
             **_demean_extra,
         )
     elif fe_cols:
-        estimator = DuckFE(**_common, method="iterative_demean", **_demean_extra)
+        fe_method_str = "mundlak" if resolved_fe_method == FEMethod.MUNDLAK else "iterative_demean"
+        estimator = DuckFE(**_common, method=fe_method_str, **_demean_extra)
     else:
         estimator = DuckRegression(**_common)
 

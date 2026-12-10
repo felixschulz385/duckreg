@@ -270,6 +270,15 @@ class DuckLinearModel(DuckEstimator):
             return self._estimate_duckdb()
         return self._estimate_numpy()
     
+    def _get_nuisance_prefix_len(self) -> int:
+        return 0
+
+    def _get_k_reg_for_vcov(self) -> Optional[int]:
+        return None
+
+    def _get_vcov_slice(self) -> Optional[List[int]]:
+        return None
+
     def _estimate_numpy(self) -> np.ndarray:
         """Estimate using in-memory numpy WLS"""
         self._ensure_data_fetched()
@@ -290,6 +299,7 @@ class DuckLinearModel(DuckEstimator):
             cluster_ids=cluster_ids,
             sum_y_sq=sum_y_sq,
             within_ss=within_ss,
+            nuisance_prefix_len=self._get_nuisance_prefix_len(),
         )
 
         self._apply_fitter_collinearity(self._fitter_result)
@@ -314,6 +324,7 @@ class DuckLinearModel(DuckEstimator):
             add_intercept=self._needs_intercept_for_duckdb(),
             cluster_col=cluster_col if cluster_col in view_cols else None,
             coef_names=getattr(self, 'coef_names_', None),
+            nuisance_prefix_len=self._get_nuisance_prefix_len(),
         )
 
         self._apply_fitter_collinearity(self._fitter_result)
@@ -322,12 +333,14 @@ class DuckLinearModel(DuckEstimator):
     def _apply_fitter_collinearity(self, fitter_result: FitterResult) -> None:
         """Sync coef_names_, _coef_sql_names, and dropped_collinear after fitting."""
         self.dropped_collinear = list(getattr(fitter_result, "dropped_collinear", []) or [])
-        if fitter_result.dropped_collinear:
+        prefix = self._get_nuisance_prefix_len()
+        if fitter_result.dropped_collinear or (fitter_result.kept_indices is not None and prefix > 0):
             self.coef_names_ = list(fitter_result.coef_names)
             kept = fitter_result.kept_indices
             if kept is not None and getattr(self, "_coef_sql_names", None):
-                if len(self._coef_sql_names) >= len(kept):
-                    self._coef_sql_names = [self._coef_sql_names[i] for i in kept]
+                struct_kept = [i - prefix for i in kept if i >= prefix]
+                if len(self._coef_sql_names) >= len(struct_kept):
+                    self._coef_sql_names = [self._coef_sql_names[i] for i in struct_kept]
     
     def _get_y_col_for_duckdb(self) -> str:
         """Get the unquoted y column name for DuckDB fitter."""
@@ -452,6 +465,8 @@ class DuckLinearModel(DuckEstimator):
             existing_result=self._fitter_result,
             sum_y_sq=sum_y_sq,
             within_ss=within_ss,
+            k_reg=self._get_k_reg_for_vcov(),
+            vcov_slice=self._get_vcov_slice(),
         )
 
         self.vcov = vcov
@@ -497,6 +512,8 @@ class DuckLinearModel(DuckEstimator):
             k_fe_nested=k_fe_nested,
             n_fe_fully_nested=n_fe_fully_nested,
             existing_result=self._fitter_result,
+            k_reg=self._get_k_reg_for_vcov(),
+            vcov_slice=self._get_vcov_slice(),
         )
 
         self.vcov = vcov

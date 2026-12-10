@@ -12,11 +12,12 @@ Contains:
 
 import numpy as np
 import logging
+import warnings
 from abc import ABC, abstractmethod
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Sequence, Tuple, Optional, Dict, Any
 from dataclasses import dataclass, field
 
-from ..linalg import DEFAULT_ALPHA, safe_solve, safe_inv
+from ..linalg import DEFAULT_ALPHA, collinear_columns, safe_solve, safe_inv
 from ..vcov import (
     VcovContext,
     VcovSpec,
@@ -64,6 +65,39 @@ def _resolve_vcov_spec(
             ssc=_base.ssc,
         )
     return VcovSpec.build(_vtype, ssc_config)
+
+
+def _drop_collinear_columns(
+    XtX: np.ndarray,
+    Xty: np.ndarray,
+    coef_names: Sequence[str],
+    tol: float,
+    allow_collinear_drop: bool,
+    nuisance_prefix_len: int = 0,
+) -> Tuple[np.ndarray, np.ndarray, List[str], List[int], List[str]]:
+    """Drop rank-deficient columns left-to-right, ignoring leading nuisance columns in warnings."""
+    n_cols = int(XtX.shape[0])
+    bad = set(collinear_columns(XtX, tol=tol))
+    kept = [i for i in range(n_cols) if i not in bad]
+    if not kept or (n_cols > nuisance_prefix_len and not any(i >= nuisance_prefix_len for i in kept)):
+        struct_names = [coef_names[i] for i in range(nuisance_prefix_len, n_cols)]
+        raise ValueError(
+            f"All regressors are perfectly collinear or absorbed by fixed effects: {struct_names or list(coef_names)}."
+        )
+    dropped_user = [coef_names[i] for i in sorted(bad) if i >= nuisance_prefix_len]
+    if dropped_user:
+        if not allow_collinear_drop:
+            raise ValueError(f"Perfectly collinear regressors: {dropped_user}.")
+        warnings.warn(
+            f"The following collinear variable(s) have been dropped: {dropped_user}",
+            UserWarning,
+            stacklevel=3,
+        )
+    if bad:
+        XtX = XtX[np.ix_(kept, kept)]
+        Xty = Xty[kept]
+        coef_names = [coef_names[i] for i in kept]
+    return XtX, Xty, list(coef_names), kept, dropped_user
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +243,8 @@ def compute_vcov_dispatch(
     ssc_config: Optional[Dict[str, Any]] = None,
     sum_y_sq: Optional[np.ndarray] = None,
     within_ss: Optional[np.ndarray] = None,
+    k_reg: Optional[int] = None,
+    vcov_slice: Optional[List[int]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
     """Unified variance-covariance computation dispatcher.
 
@@ -239,6 +275,7 @@ def compute_vcov_dispatch(
     weights = np.asarray(weights, dtype=np.float64)
 
     n_rows, n_features = X.shape
+    k_eff = n_features if k_reg is None else k_reg
     n_obs = int(weights.sum())
     theta = coefficients.flatten()
 
@@ -270,7 +307,7 @@ def compute_vcov_dispatch(
             Z=Z, is_iv=is_iv,
         )
         context = VcovContext(
-            N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
+            N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
             k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
         )
         if 'cluster_scores_twoway' in agg:
@@ -282,6 +319,7 @@ def compute_vcov_dispatch(
                 meat_12=cs12.T @ cs12, G12=g12,
                 ssc_config=vcov_spec.ssc,
                 is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                slice_indices=vcov_slice,
             )
         else:
             vcov, vcov_meta = compute_cluster_vcov(
@@ -298,7 +336,7 @@ def compute_vcov_dispatch(
             compute_rss=True, Z=Z, is_iv=is_iv, sum_y_sq=sum_y_sq, within_ss=within_ss,
         )
         context = VcovContext(
-            N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
+            N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
             k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
         )
         vcov, vcov_meta = compute_iid_vcov(
@@ -320,12 +358,15 @@ def compute_vcov_dispatch(
             bread=XtX_inv, meat=agg['meat'],
             vcov_type_detail=vcov_spec.vcov_detail,
             ssc_config=vcov_spec.ssc,
-            N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
+            N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
             k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
             is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
         )
         aggregates['meat'] = agg['meat']
 
+    if vcov_slice is not None and vcov.shape[0] != len(vcov_slice):
+        idx = np.asarray(vcov_slice, dtype=int)
+        vcov = vcov[np.ix_(idx, idx)]
     return vcov, vcov_meta, aggregates
 
 

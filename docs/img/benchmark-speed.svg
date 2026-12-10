@@ -1,0 +1,169 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 384" width="880" height="384" role="img" aria-labelledby="title desc">
+  <title id="title">duckreg v0.6 benchmarks</title>
+  <desc id="desc">Comparison of duckreg, R fixest, and pyfixest on 100M-row memory-cap survival down to 2 GB and peak memory usage on 10M-100M Parquet datasets.</desc>
+  <style>
+    :root {
+      --ink: #1d1d1f;
+      --secondary: #6e6e73;
+      --tertiary: #86868b;
+      --hairline: rgba(0, 0, 0, 0.08);
+      --track-empty: rgba(0, 0, 0, 0.11);
+      --ooc-tint: rgba(0, 122, 255, 0.055);
+      --dr: #007aff;
+      --fx: #636366;
+      --pf: #b4b4ba;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #f5f5f7;
+        --secondary: #a1a1a6;
+        --tertiary: #6e6e73;
+        --hairline: rgba(255, 255, 255, 0.09);
+        --track-empty: rgba(255, 255, 255, 0.16);
+        --ooc-tint: rgba(10, 132, 255, 0.09);
+        --dr: #0a84ff;
+        --fx: #98989d;
+        --pf: #5c5c63;
+      }
+    }
+    text {
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      fill: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }
+    .h1 { font-size: 16px; font-weight: 600; letter-spacing: -0.022em; }
+    .sub { font-size: 11.5px; font-weight: 400; fill: var(--secondary); letter-spacing: -0.005em; }
+    .row-lbl { font-size: 12px; font-weight: 500; letter-spacing: -0.01em; }
+    .tick { font-size: 10px; font-weight: 500; fill: var(--tertiary); letter-spacing: 0.01em; }
+    .cap-hdr { font-size: 10.5px; font-weight: 500; fill: var(--secondary); }
+    .val-dr { font-size: 11px; font-weight: 600; fill: var(--dr); letter-spacing: -0.01em; }
+    .val { font-size: 11px; font-weight: 500; fill: var(--secondary); letter-spacing: -0.01em; }
+    .val-t { font-size: 10.5px; font-weight: 400; fill: var(--tertiary); }
+    .legend { font-size: 11.5px; font-weight: 500; fill: var(--secondary); }
+    .legend-dr { font-size: 11.5px; font-weight: 600; fill: var(--ink); }
+    .note { font-size: 10px; font-weight: 400; fill: var(--tertiary); }
+  </style>
+
+  <!-- Shared Legend (flush right) -->
+  <g transform="translate(652, 16)">
+    <circle cx="5" cy="5" r="4.5" fill="var(--dr)"/>
+    <text x="15" y="9" class="legend-dr">duckreg</text>
+    <circle cx="84" cy="5" r="4.5" fill="var(--fx)"/>
+    <text x="94" y="9" class="legend">fixest</text>
+    <circle cx="148" cy="5" r="4.5" fill="var(--pf)"/>
+    <text x="158" y="9" class="legend">pyfixest</text>
+  </g>
+
+  <text x="16" y="26" class="h1">Runs below RAM</text>
+  <text x="16" y="44" class="sub">100M rows (7.5 GiB Parquet) · memory cap</text>
+  <rect x="279.4" y="60" width="130.6" height="286" rx="8" fill="var(--ooc-tint)"/>
+  <text x="96.0" y="76" text-anchor="middle" class="cap-hdr">192 GB</text>
+  <line x1="96.0" y1="86" x2="96.0" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="148.4" y="76" text-anchor="middle" class="cap-hdr">32</text>
+  <line x1="148.4" y1="86" x2="148.4" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="200.8" y="76" text-anchor="middle" class="cap-hdr">16</text>
+  <line x1="200.8" y1="86" x2="200.8" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="253.2" y="76" text-anchor="middle" class="cap-hdr">8</text>
+  <line x1="253.2" y1="86" x2="253.2" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="305.6" y="76" text-anchor="middle" class="cap-hdr" style="fill:var(--dr);font-weight:600">4</text>
+  <line x1="305.6" y1="86" x2="305.6" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="358.0" y="76" text-anchor="middle" class="cap-hdr" style="fill:var(--dr);font-weight:600">2 GB</text>
+  <line x1="358.0" y1="86" x2="358.0" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="16" y="132" class="row-lbl">Pooled</text>
+  <rect x="92.0" y="106.0" width="270.0" height="8.0" rx="4.0" fill="var(--dr)"/>
+  <text x="370.0" y="113.8" class="val-dr">41s</text>
+  <circle cx="200.8" cy="128.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="253.2" cy="128.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="305.6" cy="128.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="358.0" cy="128.0" r="1.9" fill="var(--track-empty)"/>
+  <rect x="92.4" y="124.4" width="59.6" height="7.2" rx="3.6" fill="var(--fx)"/>
+  <circle cx="148.4" cy="146.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="200.8" cy="146.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="253.2" cy="146.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="305.6" cy="146.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="358.0" cy="146.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="96.0" cy="146.0" r="4.0" fill="var(--pf)"/>
+  <line x1="16" y1="170" x2="410.0" y2="170" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="16" y="214" class="row-lbl">2-FE</text>
+  <rect x="92.0" y="188.0" width="270.0" height="8.0" rx="4.0" fill="var(--dr)"/>
+  <text x="370.0" y="195.8" class="val-dr">15m</text>
+  <circle cx="200.8" cy="210.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="253.2" cy="210.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="305.6" cy="210.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="358.0" cy="210.0" r="1.9" fill="var(--track-empty)"/>
+  <rect x="92.4" y="206.4" width="59.6" height="7.2" rx="3.6" fill="var(--fx)"/>
+  <circle cx="148.4" cy="228.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="200.8" cy="228.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="253.2" cy="228.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="305.6" cy="228.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="358.0" cy="228.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="96.0" cy="228.0" r="4.0" fill="var(--pf)"/>
+  <line x1="16" y1="252" x2="410.0" y2="252" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="16" y="296" class="row-lbl">2SLS</text>
+  <rect x="92.0" y="270.0" width="270.0" height="8.0" rx="4.0" fill="var(--dr)"/>
+  <text x="370.0" y="277.8" class="val-dr">10m</text>
+  <circle cx="148.4" cy="292.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="200.8" cy="292.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="253.2" cy="292.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="305.6" cy="292.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="358.0" cy="292.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="96.0" cy="292.0" r="4.0" fill="var(--fx)"/>
+  <circle cx="148.4" cy="310.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="200.8" cy="310.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="253.2" cy="310.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="305.6" cy="310.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="358.0" cy="310.0" r="1.9" fill="var(--track-empty)"/>
+  <circle cx="96.0" cy="310.0" r="4.0" fill="var(--pf)"/>
+  <text x="344.7" y="360" text-anchor="middle" class="note" style="fill:var(--dr)">&lt; data size</text>
+  <circle cx="19" cy="356.5" r="1.9" fill="var(--track-empty)"/>  <text x="26" y="360" class="note">OOM</text>
+  <line x1="436" y1="62" x2="436" y2="346" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="462" y="26" class="h1">Peak memory</text>
+  <text x="462" y="44" class="sub">Parquet · GiB and wall time</text>
+  <line x1="556.0" y1="76.0" x2="556.0" y2="129.0" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="556.0" y="142.0" text-anchor="middle" class="tick">0</text>
+  <line x1="629.3" y1="76.0" x2="629.3" y2="129.0" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="629.3" y="142.0" text-anchor="middle" class="tick">20</text>
+  <line x1="702.7" y1="76.0" x2="702.7" y2="129.0" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="702.7" y="142.0" text-anchor="middle" class="tick">40</text>
+  <line x1="776.0" y1="76.0" x2="776.0" y2="129.0" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="776.0" y="142.0" text-anchor="middle" class="tick">60 GiB</text>
+  <text x="544.0" y="103.0" text-anchor="end" class="row-lbl">100M Pooled</text>
+  <rect x="556.0" y="82.0" width="32.1" height="9.0" rx="4.5" fill="var(--dr)"/>
+  <text x="595.1" y="90.0" class="val-dr">8.7 GiB<tspan class="val-t">  19s</tspan></text>
+  <rect x="556.0" y="97.0" width="95.8" height="9.0" rx="4.5" fill="var(--fx)"/>
+  <text x="658.8" y="105.0" class="val">26.1<tspan class="val-t">  26s</tspan></text>
+  <rect x="556.0" y="112.0" width="190.3" height="9.0" rx="4.5" fill="var(--pf)"/>
+  <text x="753.3" y="120.0" class="val">51.9<tspan class="val-t">  20s</tspan></text>
+  <line x1="462" y1="155.0" x2="864" y2="155.0" stroke="var(--hairline)" stroke-width="1"/>
+  <line x1="556.0" y1="169.0" x2="556.0" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="556.0" y="352" text-anchor="middle" class="tick">0</text>
+  <line x1="611.0" y1="169.0" x2="611.0" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="611.0" y="352" text-anchor="middle" class="tick">5</text>
+  <line x1="666.0" y1="169.0" x2="666.0" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="666.0" y="352" text-anchor="middle" class="tick">10</text>
+  <line x1="721.0" y1="169.0" x2="721.0" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="721.0" y="352" text-anchor="middle" class="tick">15</text>
+  <line x1="776.0" y1="169.0" x2="776.0" y2="338" stroke="var(--hairline)" stroke-width="1"/>
+  <text x="776.0" y="352" text-anchor="middle" class="tick">20 GiB</text>
+  <text x="544.0" y="199.0" text-anchor="end" class="row-lbl">10M Pooled</text>
+  <rect x="556.0" y="177.0" width="11.1" height="9.0" rx="4.5" fill="var(--dr)"/>
+  <text x="574.1" y="185.0" class="val-dr">1.0 GiB<tspan class="val-t">  5.5s</tspan></text>
+  <rect x="556.0" y="192.0" width="38.8" height="9.0" rx="4.5" fill="var(--fx)"/>
+  <text x="601.8" y="200.0" class="val">3.5<tspan class="val-t">  6.5s</tspan></text>
+  <rect x="556.0" y="207.0" width="92.6" height="9.0" rx="4.5" fill="var(--pf)"/>
+  <text x="655.6" y="215.0" class="val">8.4<tspan class="val-t">  3.4s</tspan></text>
+  <text x="544.0" y="254.0" text-anchor="end" class="row-lbl">10M 2-FE</text>
+  <rect x="556.0" y="232.0" width="47.8" height="9.0" rx="4.5" fill="var(--dr)"/>
+  <text x="610.8" y="240.0" class="val-dr">4.3 GiB<tspan class="val-t">  57s</tspan></text>
+  <rect x="556.0" y="247.0" width="43.4" height="9.0" rx="4.5" fill="var(--fx)"/>
+  <text x="606.4" y="255.0" class="val">3.9<tspan class="val-t">  20s</tspan></text>
+  <rect x="556.0" y="262.0" width="117.7" height="9.0" rx="4.5" fill="var(--pf)"/>
+  <text x="680.7" y="270.0" class="val">10.7<tspan class="val-t">  10s</tspan></text>
+  <text x="544.0" y="309.0" text-anchor="end" class="row-lbl">10M 2SLS</text>
+  <rect x="556.0" y="287.0" width="56.1" height="9.0" rx="4.5" fill="var(--dr)"/>
+  <text x="619.1" y="295.0" class="val-dr">5.1 GiB<tspan class="val-t">  70s</tspan></text>
+  <rect x="556.0" y="302.0" width="82.7" height="9.0" rx="4.5" fill="var(--fx)"/>
+  <text x="645.7" y="310.0" class="val">7.5<tspan class="val-t">  33s</tspan></text>
+  <rect x="556.0" y="317.0" width="189.4" height="9.0" rx="4.5" fill="var(--pf)"/>
+  <text x="752.4" y="325.0" class="val">17.2<tspan class="val-t">  26s</tspan></text>
+</svg>

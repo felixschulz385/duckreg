@@ -2,7 +2,19 @@
 
 `duckreg` is a Python package for linear regression on large datasets using DuckDB-backed preprocessing and sufficient-statistics compression.
 
-The project is based on [`py-econometrics/duckreg`](https://github.com/py-econometrics/duckreg) and extends it with a higher-level formula API, out-of-core fitting options, fixed-effects support via iterative demeaning, instrumental-variables estimation, and mediation tooling.
+The project is based on [`py-econometrics/duckreg`](https://github.com/py-econometrics/duckreg) and extends it with a `fixest`-style formula API, out-of-core DuckDB fitting and resource planning, general multi-way fixed-effects solvers (exact two-way Cholesky + NumPy/SQL Jacobi-PCG), a balanced-panel Mundlak estimator, 2SLS/IV and mediation models, collinearity drop-with-warning, and analytical `iid`/`HC1`–`HC3`/one-way & two-way `CRV1` standard errors.
+
+## Benchmarks
+
+![duckreg v0.6.0 benchmarks](docs/img/benchmark-speed.svg)
+
+Reproducible sciCORE HPC benchmarks comparing `duckreg` against R `fixest` and `pyfixest` (all validated fits match reference coefficients within `< 1.8e-6` and SEs within `< 8.1e-6`):
+
+- **Out-of-core 100M-row Parquet (`ooc-20261209`, 2–192 GB SLURM caps):** `duckreg` completes **30/30** workloads down to a **2 GB cap** (peak RSS `1.11–1.46 GiB`), including 100M pooled `HC1` in `41.4 s` at `2 GB` (`18.9 s` / `8.75 GiB` at `192 GB` vs `26.0 s` `fixest` and `19.6 s` / `51.9 GiB` `pyfixest` — `5.9×` less RAM). `fixest` OOMs on `22/30` (every cap `≤ 16 GB`, plus `32 GB` IV) and `pyfixest` fails on `25/30` (every cap `≤ 32 GB`).
+- **Hard 10M-row fixed-effect graphs (`demean-night`, validated `duckdb` backend):** On staggered panels (`W=5`), `duckreg` solves via exact two-way Cholesky in `30.1 s` (`5.8×` faster than `pyfixest` at `175.5 s`, `42×` faster than old MAP `1258 s`; `25.4 s` on `numpy` backend). On worker–firm mobility graphs (`m=3, 30, 300`), `duckreg` succeeds on `6/6` (`36.0–44.6 s` at 10M) while `pyfixest` raises on `5/6`. On 3-way staggered FE, `duckreg` finishes in `74.8 s` / `4.54 GiB` (`53.0 s` on `numpy` backend) vs `85.6 s` / `7.93 GiB` for `pyfixest`.
+- **In-memory Parquet (`std-parquet-v06`, 28 scenarios, 504/504 valid):** `duckreg` uses `1.4×–8.4×` less peak RAM than `pyfixest` across all 28 scenarios (`2.5×–8.4×` at 10M rows) and beats R `fixest` on 10M pooled OLS (`5.52 s` vs `6.52 s`) and wide `K=20` regressions (`2.40–10.04 s` vs `4.16–13.46 s`), while C++/Numba in-memory `fixest`/`pyfixest` remain faster when unconstrained RAM holds high-cardinality continuous FE panels.
+
+See [`benchmarks/README.md`](benchmarks/README.md) for reproduction instructions and [`notes/py-econometrics-pitch.md`](notes/py-econometrics-pitch.md) for the upstream `v0.4.1` comparison.
 
 ## What the package does
 
@@ -20,13 +32,14 @@ This design is useful when the original dataset is larger than comfortable in-me
 
 The repository currently exposes:
 
-- pooled OLS,
-- fixed-effects regression via iterative demeaning,
-- 2SLS / instrumental-variables regression,
-- mediation models,
-- DuckDB-backed and NumPy-backed fitting paths,
-- analytical inference utilities,
-- notebooks, tests, generated API docs, and benchmark scripts.
+- pooled OLS with sufficient-statistics compression,
+- general multi-way fixed-effects absorption (`fe_method="demean"`: exact two-way Cholesky, NumPy/SQL Jacobi-PCG, singleton removal, nested-FE pruning, strict convergence checks),
+- balanced-panel Mundlak regression (`fe_method="mundlak"` for verified 1-way and 2-way balanced panels with analytic `CRV1`, raising `ValueError` on unbalanced panels),
+- 2SLS / instrumental-variables regression and mediation models (`via(...)`),
+- automatic DuckDB memory/scratch resource planning (`resources="auto"`) alongside explicit `numpy` and out-of-core `duckdb` fitters,
+- collinearity and FE-absorbed regressor dropping with `UserWarning` (parity with `fixest`/`pyfixest`),
+- analytical `iid`, `HC1`, `HC2`, `HC3`, one-way `CRV1`, and two-way Cameron–Gelbach–Miller `CRV1` standard errors,
+- notebooks, tests, generated API docs, and reproducible benchmark suites.
 
 ## Installation
 
@@ -42,8 +55,7 @@ For development:
 python -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
-pip install -e .
-pip install pytest
+pip install -e ".[test]"
 ```
 
 The project targets Python 3.10 through 3.13 in CI.
@@ -127,42 +139,34 @@ Supported formula features in the parser include:
 
 ## Standard errors
 
-The main standard error options are:
+Supported `se_method` values:
 
 - `"iid"` for homoskedastic standard errors,
-- `"HC1"` for heteroskedasticity-robust standard errors,
-- `{"CRV1": "cluster_var"}` for cluster-robust standard errors,
+- `"HC1"` (default), `"HC2"`, `"HC3"` for heteroskedasticity-robust standard errors,
+- `{"CRV1": "cluster_var"}` for one-way cluster-robust standard errors,
+- `{"CRV1": "cluster_1 + cluster_2"}` for two-way Cameron–Gelbach–Miller cluster-robust standard errors,
 - `"none"` to skip variance estimation.
 
 ## Main options
 
-The `duckreg()` API includes the following commonly used parameters:
+`duckreg()` exposes a concise top-level signature:
 
 - `formula`: model specification string.
 - `data`: file path, directory, or supported in-memory table object.
-- `se_method`: inference specification.
-- `fe_method`: `"auto"` (default) or `"demean"`.
-- `remove_singletons`: drop singleton FE groups before estimation.
+- `se_method`: inference specification (default `"HC1"`).
+- `fe_method`: `"auto"` (default, selects `"demean"`), `"demean"` (general multi-way FE), or `"mundlak"` (strictly validated 1-way/2-way balanced panels only).
+- `remove_singletons`: drop singleton FE groups before estimation (default `True`).
 - `subset`: SQL `WHERE` filter applied before estimation.
 - `cache_dir`: location for DuckDB cache files for file-backed inputs.
 - `db_name`: explicit DuckDB database path.
 - `fitter`: `"auto"` (default), `"numpy"`, or `"duckdb"`.
-- `compression`: controls row compression before fitting.
-- `seed`: random seed.
-- `threads`: DuckDB thread count.
-- `memory_limit`: DuckDB memory limit such as `"8GB"`.
-- `max_temp_directory_size`: DuckDB temporary storage limit.
-
-For fixed-effects estimation, the API also exposes demeaning controls such as:
-
-- `max_iterations`,
-- `tolerance`,
-- `check_interval`,
-- `convergence_sample`,
-- `singleton_pruning`,
-- `fe_order`,
-- `drop_constant_variables`,
-- `residual_type`.
+- `compression`: `"auto"` (default), `None`, rounding digits `int >= 0`, or `-1`.
+- `demean_backend`: `"auto"` (default), `"numpy"`, or `"duckdb"`.
+- `retain_compressed`: keep compressed intermediate DataFrame on `model.df_compressed` (default `False`).
+- `resources`: `"auto"` (default, sizes DuckDB memory and scratch spill limits from dataset size and available RAM) or `"off"`.
+- `collin_tol`: relative variance tolerance for dropping collinear or FE-absorbed regressors with a `UserWarning` (default `1e-12`; dropped names are recorded on `model.results.dropped_collinear`).
+- `demean_kwargs`: optional dict of low-level FE solver knobs (`max_iterations`, `tolerance`, `singleton_pruning`, `fe_order`, `drop_constant_variables`).
+- DuckDB session `**kwargs`: `threads`, `memory_limit`, `max_temp_directory_size`, `seed`.
 
 ## Compression behavior
 
@@ -237,13 +241,24 @@ model = duckreg(
 )
 ```
 
-Cluster-robust specification:
+Cluster-robust specification (one-way or two-way):
 
 ```python
 model = duckreg(
     "y ~ x1 + x2 | firm_id + year",
     data=df,
-    se_method={"CRV1": "firm_id"},
+    se_method={"CRV1": "firm_id + year"},
+)
+```
+
+Balanced-panel Mundlak estimator with analytic `CRV1`:
+
+```python
+model = duckreg(
+    "y ~ x1 + x2 | unit + year",
+    data="balanced_panel.parquet",
+    fe_method="mundlak",
+    se_method={"CRV1": "unit"},
 )
 ```
 
@@ -298,7 +313,7 @@ The GitHub Actions configuration currently:
 Package versions are derived automatically from Git tags (`vX.Y.Z`) via `setuptools-scm` in [`pyproject.toml`](pyproject.toml). To cut a release from the main branch:
 
 ```bash
-git tag -a v0.5.1 -m "v0.5.1"
+git tag -a v0.6.0 -m "v0.6.0"
 git push origin master --tags
 ```
 

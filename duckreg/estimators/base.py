@@ -1,5 +1,6 @@
 """Base estimator class for all DuckDB-based estimators"""
 import logging
+import sys
 import warnings
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any, List
@@ -140,6 +141,7 @@ class DuckEstimator(ABC):
         self.n_obs: Optional[int] = None
         self.n_compression_base_rows: Optional[int] = None
         self.n_rows_dropped_singletons: int = 0
+        self._cleanup_temp_dir: Optional[str] = None
         
         self._init_connection()
 
@@ -235,6 +237,11 @@ class DuckEstimator(ABC):
                     Path(f"{self.db_name}{suffix}").unlink(missing_ok=True)
                 except OSError:
                     pass
+            import shutil
+            shutil.rmtree(f"{self.db_name}.tmp", ignore_errors=True)  # spill directory of a file-backed db
+        if getattr(self, "_cleanup_temp_dir", None) and not self.keep_connection_open:
+            import shutil
+            shutil.rmtree(self._cleanup_temp_dir, ignore_errors=True)
 
     def _cleanup_internal_objects(self):
         """Drop scratch objects created by an estimator before closing."""
@@ -274,6 +281,20 @@ class DuckEstimator(ABC):
             for key, value in config.items():
                 self.conn.execute(f"SET {key} = '{value}'")
 
+    def _log_state(self, tag: str) -> None:
+        """DEBUG-only: process RSS plus DuckDB memory and spill size at a pipeline stage."""
+        if not logger.isEnabledFor(logging.DEBUG):
+            return
+        try:
+            import resource
+            rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (2**20 if sys.platform == "darwin" else 1024)
+            mem = self.conn.execute("SELECT coalesce(sum(memory_usage_bytes),0) FROM duckdb_memory()").fetchone()[0]
+            tmp = self.conn.execute("SELECT coalesce(sum(size),0) FROM duckdb_temporary_files()").fetchone()[0]
+            logger.debug("state[%s]: peak_rss=%.0fMB duckdb_mem=%.0fMB spill=%.0fMB",
+                         tag, rss, mem / 2**20, tmp / 2**20)
+        except Exception as exc:
+            logger.debug("state[%s]: unavailable (%s)", tag, exc)
+
     def fit(self, se_method: str = SEMethod.IID):
         """Main fitting method - orchestrates the estimation pipeline.
         
@@ -307,6 +328,7 @@ class DuckEstimator(ABC):
                 self.demean_backend = self.resolved_demean_backend = "duckdb"
                 self.metadata["numpy_demean_memory_fallback"] = True
                 self.prepare_data()
+            self._log_state('prepare_data')
             if self.n_obs is not None:
                 self._raise_if_no_observations()
             self._resolve_compression_if_needed()
@@ -329,6 +351,7 @@ class DuckEstimator(ABC):
                     self.compress_data()
                 else:
                     raise
+            self._log_state('compress_data')
             self._raise_if_no_observations()
             self._resolve_fitter_if_needed()
             try:
@@ -341,7 +364,9 @@ class DuckEstimator(ABC):
                 self.metadata["numpy_memory_fallback"] = True
                 self._prepare_duckdb_fallback()
                 self.point_estimate = self.estimate()
+            self._log_state('estimate')
             self._compute_standard_errors(se_method)
+            self._log_state('standard_errors')
             transformer = getattr(self, "_transformer", None) or getattr(self, "_demean_transformer", None)
             self.map_iterations = getattr(transformer, "n_iterations", None)
             if self.n_obs:

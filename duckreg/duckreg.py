@@ -5,6 +5,7 @@ with support for fixed effects, instrumental variables, and various standard err
 It handles formula parsing, data source resolution, and estimator selection.
 """
 import logging
+import os
 from typing import Any, Dict, Optional, Union
 
 from .core.vcov import VcovSpec
@@ -44,6 +45,7 @@ def duckreg(
     threads: Optional[int] = None,
     memory_limit: Optional[str] = None,
     max_temp_directory_size: Optional[str] = None,
+    resources: str = "auto",
     seed: int = 42,
     max_iterations: int = 1000,
     tolerance: float = 1e-8,
@@ -242,6 +244,32 @@ def duckreg(
     )
     _cleanup_db = bool(db_name is None and cache_dir is not None and resolved_db != ":memory:")
 
+    # Memory/disk plan: only large fits change (file-backed db, scratch dir, limits); user settings always win.
+    resource_plan = None
+    if resources not in ("auto", "off"):
+        raise ValueError("resources must be 'auto' or 'off'")
+    if resources == "auto":
+        from .utils.resources import plan_resources
+        n_rows = _count_rows(data, table_name)
+        if n_rows:
+            n_model_cols = (
+                len(parsed_formula.get_outcome_names())
+                + len(parsed_formula.get_covariate_names())
+                + (
+                    len(parsed_formula.get_endogenous_names()) + len(parsed_formula.get_instrument_names())
+                    if has_iv
+                    else 0
+                )
+            )
+            resource_plan = plan_resources(
+                n_rows, len(fe_cols), n_model_cols,
+                user_memory_limit=memory_limit, user_threads=threads, user_max_temp=max_temp_dir_size,
+                has_user_db=db_name is not None or cache_dir is not None)
+            for key, value in resource_plan.duckdb_kwargs().items():
+                duckdb_kwargs.setdefault(key, value)
+            if resource_plan.db_name:
+                resolved_db, _cleanup_db = resource_plan.db_name, True
+
     # ------------------------------------------------------------------
     # 5. Resolve FE method
     # ------------------------------------------------------------------
@@ -343,10 +371,17 @@ def duckreg(
             **_demean_extra,
         )
 
-        if obj_to_register is not None:
-            estimator.conn.register(_DUCKDB_VIEW_NAME, obj_to_register)
+        try:
+            if obj_to_register is not None:
+                estimator.conn.register(_DUCKDB_VIEW_NAME, obj_to_register)
 
-        estimator.fit(se_method=se_method)
+            if resource_plan is not None:
+                estimator.metadata["resource_plan"] = resource_plan.reason
+                estimator._cleanup_temp_dir = resource_plan.temp_directory
+            estimator.fit(se_method=se_method)
+        except Exception:
+            estimator.close()
+            raise
         logger.debug("=== duckreg END (mediation) ===")
         return estimator
 
@@ -373,12 +408,41 @@ def duckreg(
     else:
         estimator = DuckRegression(**_common)
 
-    # For in-memory data sources, register the object as a DuckDB view.
-    if obj_to_register is not None:
-        estimator.conn.register(_DUCKDB_VIEW_NAME, obj_to_register)
+    # For in-memory data sources, register the object as a DuckDB view, then fit.
+    try:
+        if obj_to_register is not None:
+            estimator.conn.register(_DUCKDB_VIEW_NAME, obj_to_register)
 
-    # Fit the model
-    estimator.fit(se_method=se_method)
+        if resource_plan is not None:
+            estimator.metadata["resource_plan"] = resource_plan.reason
+            estimator._cleanup_temp_dir = resource_plan.temp_directory
+        estimator.fit(se_method=se_method)
+    except Exception:
+        estimator.close()
+        raise
 
     logger.debug("=== duckreg END ===")
     return estimator
+
+
+def _count_rows(data: Any, table_name: str) -> Optional[int]:
+    """Row count for sizing: len() for frames, parquet metadata or short-lived DuckDB for files."""
+    try:
+        if not isinstance(data, (str, os.PathLike)):
+            if hasattr(data, "__len__"):
+                return len(data)
+            if hasattr(data, "count"):
+                return int(data.count("*").fetchone()[0])
+            return None
+        path_str = os.fspath(data)
+        if path_str.lower().endswith(".parquet") and os.path.isfile(path_str):
+            try:
+                import pyarrow.parquet as pq
+                return int(pq.ParquetFile(path_str).metadata.num_rows)
+            except Exception:
+                pass
+        import duckdb
+        with duckdb.connect(":memory:", config={"threads": 1, "memory_limit": "256MB"}) as con:
+            return int(con.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0])
+    except Exception:
+        return None

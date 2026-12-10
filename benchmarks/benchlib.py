@@ -38,7 +38,9 @@ CONFIG_DIR = BENCH_DIR / "configs"
 SCHEMA_VERSION = 1
 # duckreg-map is duckreg with the 8-sweep probe off (full MAP); it exists only to settle
 # whether full MAP can be deleted, and is not a baseline.
-PACKAGES = ("duckreg", "duckreg-map", "pyfixest", "fixest")
+# duckreg: automatic memory/disk plan (large fits may use a file-backed db, "disk-assisted");
+# duckreg-memory: forced :memory: with explicit limits, the like-for-like RAM arm.
+PACKAGES = ("duckreg", "duckreg-map", "duckreg-memory", "pyfixest", "fixest")
 BASELINES = ("pyfixest", "fixest")
 IDENTITY_FIELDS = (
     "track", "model", "N", "K", "nFE1", "nFE2", "fe_structure",
@@ -808,6 +810,67 @@ def _peak_rss_mb(who: int = resource.RUSAGE_SELF) -> float:
     return value / (1024 * 1024 if sys.platform == "darwin" else 1024)
 
 
+def _proc_mb(pid: str, field: str = "VmRSS") -> float:
+    try:
+        for line in Path(f"/proc/{pid}/status").read_text().splitlines():
+            if line.startswith(field + ":"):
+                return int(line.split()[1]) / 1024
+    except OSError:
+        pass
+    return float("nan")
+
+
+def _cgroup_mb(name: str) -> float:
+    try:
+        return int(Path("/sys/fs/cgroup", name).read_text().split()[0]) / 2**20
+    except (OSError, ValueError, IndexError):
+        return float("nan")
+
+
+def _dir_mb(path: Path) -> float:
+    total = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total / 2**20
+
+
+def start_heartbeat(scratch_root: Path, record: dict[str, Any], output: Path, every: float = 30.0):
+    """Worker-only debugging: DEBUG library logs and a 30 s resource line on stderr.
+
+    The record is written up front as a failure carrying the last heartbeat, so an
+    OOM kill (which skips the finally block) still leaves the last known state.
+    """
+    import logging
+    import threading
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
+    lib = logging.getLogger("duckreg")
+    lib.addHandler(handler)
+    lib.setLevel(logging.DEBUG)
+    start = time.time()
+    stop = threading.Event()
+
+    def beat() -> None:
+        while not stop.is_set():
+            line = (f"HEARTBEAT t={time.time() - start:.0f}s rss={_proc_mb('self'):.0f}MB "
+                    f"cgroup={_cgroup_mb('memory.current'):.0f}MB cgroup_peak={_cgroup_mb('memory.peak'):.0f}MB "
+                    f"spill={_dir_mb(scratch_root / '.tmp'):.0f}MB scratch={_dir_mb(scratch_root):.0f}MB")
+            print(line, file=sys.stderr, flush=True)
+            try:
+                atomic_json(output, {**record, "status": "process_failure",
+                                     "error": f"worker killed before writing a final record (OOM or time limit); last heartbeat: {line}"})
+            except Exception:  # record is mutated by the main thread; skip this beat
+                pass
+            stop.wait(every)
+
+    threading.Thread(target=beat, daemon=True).start()
+    return stop
+
+
 def _normalise_series(values: pd.Series) -> dict[str, float]:
     result = {}
     for name, value in values.items():
@@ -840,6 +903,7 @@ def _extract_result(package: str, model: Any) -> tuple[dict[str, float], dict[st
             "demean_method": getattr(
                 getattr(model, "_transformer", None) or getattr(model, "_demean_transformer", None),
                 "demean_method", None),
+            "resource_plan": (getattr(model, "metadata", None) or {}).get("resource_plan"),
         }
     else:
         tidy = model.tidy()
@@ -867,12 +931,13 @@ def prepare_fit(package: str, case: dict[str, Any]):
         job_gb = int(case["resources"]["memory_gb"])
         # DuckDB gets 60% of the job cap; the rest covers Python, numpy and pyarrow.
         memory_mb = int(job_gb * 0.6 * 1024)
+        # the auto arm lets duckreg size memory and scratch from the Slurm cap; the others pin them (threads are always the case's)
+        limits = {} if package == "duckreg" else dict(
+            resources="off", memory_limit=f"{memory_mb}MB", max_temp_directory_size=f"{max(job_gb, 100)}GB")
         def fit(data: Any):
             return duckreg(
                 duck_formula, data, se_method=se_method, fe_method="demean",
-                fitter="duckdb", threads=int(case["threads"]), **backend,
-                memory_limit=f"{memory_mb}MB",
-                max_temp_directory_size=f"{max(job_gb, 100)}GB",
+                fitter="duckdb", threads=int(case["threads"]), **backend, **limits,
             )
         return fit
 
@@ -935,6 +1000,7 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
     scratch_root = scratch or Path(tempfile.mkdtemp(prefix=f"duckreg-bench-{scenario_id}-"))
     scratch_root.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(scratch_root)
+    os.environ["DUCKREG_SCRATCH"] = str(scratch_root)
     # DuckDB spills to ./.tmp: a private cwd keeps concurrent workers off one shared spill dir.
     os.chdir(scratch_root)
     if scratch is not None and len(scratch_root.parents) >= 2:
@@ -964,6 +1030,8 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
         "error": None,
     }
     exit_code = 0
+    debug_heartbeat = os.environ.get("DUCKREG_BENCH_HEARTBEAT") == "1"
+    heartbeat_stop = start_heartbeat(scratch_root, record, output) if debug_heartbeat else None
     try:
         if case["input_mode"] == "parquet":
             source, meta = ensure_dataset(run_id, case)
@@ -998,7 +1066,11 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
                     gc.collect()
                     cpu_start = time.process_time()
                     wall_start = time.perf_counter()
+                    if debug_heartbeat:
+                        print(f"FIT {iteration} start", file=sys.stderr, flush=True)
                     last_model = fit(data)
+                    if debug_heartbeat:
+                        print(f"FIT {iteration} done", file=sys.stderr, flush=True)
                     wall = time.perf_counter() - wall_start
                     cpu = time.process_time() - cpu_start
                     phase = "cold" if iteration < int(case["warmups"]) else "steady"
@@ -1022,6 +1094,8 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
         record["error"] = f"{type(exc).__name__}: {exc}"
         exit_code = 1
     finally:
+        if heartbeat_stop is not None:
+            heartbeat_stop.set()  # a late beat must not overwrite the final record
         # fixest runs in a child Rscript, so its peak memory is the children's.
         record["peak_rss_mb"] = _peak_rss_mb(
             resource.RUSAGE_CHILDREN if package == "fixest" else resource.RUSAGE_SELF)
@@ -1168,7 +1242,7 @@ RESULT_FIELDS = [
     "run_id", "scenario_id", "package", *IDENTITY_FIELDS, "memory_gb", "diagnostic",
     "phase", "iteration", "status", "validation_status", "validation_reason",
     "wall_seconds", "cpu_seconds", "peak_rss_mb", "data_generation_seconds",
-    "nobs", "demean_method", "max_coef_relative_error", "max_se_relative_error", "job_id",
+    "nobs", "demean_method", "db_mode", "resource_plan", "max_coef_relative_error", "max_se_relative_error", "job_id",
     "node", "slurm_state", "slurm_max_rss", "error",
 ]
 
@@ -1276,6 +1350,8 @@ def collect_results(run_id: str) -> pd.DataFrame:
                     validation_reason="; ".join(
                         x for x in (validation_reason, path_note) if x) or None,
                     demean_method=method,
+                    resource_plan=(value.get("extra") or {}).get("resource_plan"),
+                    db_mode=((value.get("extra") or {}).get("resource_plan") or "").rsplit("-> ", 1)[-1] or None,
                     wall_seconds=measurement.get("wall_seconds"),
                     cpu_seconds=measurement.get("cpu_seconds"),
                     peak_rss_mb=value.get("peak_rss_mb"),
@@ -1549,7 +1625,7 @@ def slurm_array_command(run_id: str, scenarios: list[dict[str, Any]], max_concur
         "sbatch", "--parsable", f"--job-name=dr-{run_id[:20]}",
         f"--partition={partition}", f"--array={indices}%{max_concurrent}",
         f"--cpus-per-task={resource['cpus']}", f"--mem={resource['memory_gb']}G",
-        f"--time={resource['time_minutes']}",
+        f"--time={os.environ.get('DUCKREG_BENCH_TIME_MINUTES') or resource['time_minutes']}",  # shorter limit to fit a gap
         f"--output={run_dir(run_id) / 'logs'}/%A_%a.log",
         f"--error={run_dir(run_id) / 'logs'}/%A_%a.err",
         f"--wrap={wrap}",

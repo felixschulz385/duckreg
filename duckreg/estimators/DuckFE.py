@@ -13,6 +13,9 @@ Supported methods
     exact direct / PCG solvers.  Correct for any panel structure including
     unbalanced multi-way FE.  No intercept; robust DOF correction via
     :attr:`df_correction`.
+``'mundlak'``
+    Absorbs 1-way or 2-way fixed effects via balanced-panel Mundlak means
+    (strictly validated in SQL; raises ``ValueError`` on unbalanced panels).
 """
 
 import logging
@@ -35,7 +38,7 @@ class DuckFE(DuckLinearModel):
     ----------
     *args
         Positional arguments forwarded to :class:`DuckLinearModel`.
-    method : {'iterative_demean'}
+    method : {'iterative_demean', 'mundlak'}
         FE absorption strategy.  Default is ``'iterative_demean'``.
     max_iterations : int
         *(Iterative demean only)* Maximum iteration budget for probe / PCG fallback.

@@ -98,12 +98,18 @@ def duckreg(
             ``memory_limit`` and ``max_temp_directory_size`` as top-level
             keyword arguments.
         db_name: Full path to a persistent DuckDB database file.
-        fitter: Estimation backend – ``'numpy'`` (default, in-memory) or
+        fitter: Estimation backend – ``'auto'`` (default; selects ``'numpy'`` when
+            it fits the memory budget and falls back to ``'duckdb'``),
+            ``'numpy'`` (in-memory), or ``'duckdb'`` (out-of-core).
+        compression: Compression setting for grouping duplicate strata:
+            ``'auto'`` (default; samples up to 100k rows and chooses exact
+            grouping vs no grouping without rounding), ``None`` (exact
+            compression), non-negative integers (round continuous strata columns
+            before grouping), or ``-1`` (disable compression entirely).
+        demean_backend: Fixed-effects demeaning backend – ``'auto'`` (default;
+            selects ``'numpy'`` when projected working memory fits within the
+            budget and ``'duckdb'`` otherwise), ``'numpy'`` (in-memory), or
             ``'duckdb'`` (out-of-core).
-        compression: Compression setting for grouping duplicate strata.
-            ``None`` means exact compression, non-negative integers round
-            continuous strata columns before grouping, and ``-1`` disables
-            compression entirely.
         retain_compressed: Retain compressed intermediate frame on the returned
             estimator (``df_compressed``).
         resources: Automatic DuckDB memory and temporary spill directory planning

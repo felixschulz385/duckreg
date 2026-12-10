@@ -36,11 +36,9 @@ REPO_ROOT = BENCH_DIR.parent
 RUNS_DIR = BENCH_DIR / "runs"
 CONFIG_DIR = BENCH_DIR / "configs"
 SCHEMA_VERSION = 1
-# duckreg-map is duckreg with the 8-sweep probe off (full MAP); it exists only to settle
-# whether full MAP can be deleted, and is not a baseline.
 # duckreg: automatic memory/disk plan (large fits may use a file-backed db, "disk-assisted");
 # duckreg-memory: forced :memory: with explicit limits, the like-for-like RAM arm.
-PACKAGES = ("duckreg", "duckreg-map", "duckreg-memory", "pyfixest", "fixest")
+PACKAGES = ("duckreg", "duckreg-memory", "pyfixest", "fixest")
 BASELINES = ("pyfixest", "fixest")
 IDENTITY_FIELDS = (
     "track", "model", "N", "K", "nFE1", "nFE2", "fe_structure",
@@ -266,7 +264,7 @@ def _expand_track(item: dict[str, Any], profile: dict[str, Any]) -> list[dict[st
                         nFE3=item.get("nFE3") if structure == "staggered_3fe" else None,
                         threads=int(item.get("threads", base["threads"])),
                         K=int(item.get("K", base["K"])))
-            for key in ("memory_gb", "time_minutes", "map_timeout_minutes"):
+            for key in ("memory_gb", "time_minutes", "timeout_minutes"):
                 if key in item:
                     case[key] = int(item[key])
             case["N"] = panel_rows(case)
@@ -919,10 +917,6 @@ def prepare_fit(package: str, case: dict[str, Any]):
     duck_formula, fixest_formula = formulas(case)
     if package.startswith("duckreg"):
         from duckreg import duckreg
-        if package == "duckreg-map":
-            # Set on the importing modules: they bind PROBE_SWEEPS at import (as the tests do).
-            from duckreg.core.transformers import iterative_demean, numpy_demean
-            iterative_demean.PROBE_SWEEPS = numpy_demean.PROBE_SWEEPS = 0
         backend = {"demean_backend": case["demean_backend"]} if case.get("demean_backend") else {}
 
         se_method: str | dict[str, str] = case["vcov"]
@@ -1131,7 +1125,7 @@ def execute_scenario(run_id: str, scenario: dict[str, Any], use_srun: bool = Fal
             # --mem=0: each step may use the whole job cap, which is the budget under test.
             command = ["srun", "--exclusive", "--nodes=1", "--ntasks=1", "--mem=0",
                        f"--cpus-per-task={scenario['threads']}", *command]
-        limit = scenario.get("map_timeout_minutes") if package == "duckreg-map" else None
+        limit = scenario.get("timeout_minutes")
         if limit:
             path.unlink(missing_ok=True)  # a stale record must not pass as this run's partial
         try:
@@ -1148,7 +1142,7 @@ def execute_scenario(run_id: str, scenario: dict[str, Any], use_srun: bool = Fal
                 # finished fits are real times; with none, the limit bounds the first fit from below
                 "measurements": done or [{"phase": "cold", "iteration": 0,
                                           "wall_seconds": limit * 60.0, "cpu_seconds": None}],
-                "error": f"Censored at map_timeout_minutes={limit}; {len(done)} fits finished",
+                "error": f"Censored at timeout_minutes={limit}; {len(done)} fits finished",
             })
             failures += 1
             continue
@@ -1292,9 +1286,6 @@ def collect_results(run_id: str) -> pd.DataFrame:
                 other = loaded.get((scenario_id, package), {})
                 if other.get("status") == "success":
                     checks[package] = _comparison(duck, other)
-            mapped = loaded.get((scenario_id, "duckreg-map"), {})
-            if mapped.get("status") == "success":
-                checks["duckreg-map"] = _comparison(duck, mapped)
             if case.get("memory_gb") is not None:
                 twin = unconstrained[stable_id({f: case.get(f) for f in IDENTITY_FIELDS})]
                 unconstrained_duck = loaded.get((twin["scenario_id"], "duckreg"), {})
@@ -1311,12 +1302,6 @@ def collect_results(run_id: str) -> pd.DataFrame:
                     (package == "duckreg" and name in {*BASELINES, "duckreg_unconstrained"})}
             method = (value.get("extra") or {}).get("demean_method")
             path_note = None
-            if status == "success" and package == "duckreg-map" and method != "map":
-                status, path_note = "path_error", "duckreg-map did not end in map"
-            elif (status == "success" and package == "duckreg" and method == "map" and
-                  case["fe_structure"] in PANEL_STRUCTURES and case["fe_structure"] != "random_missing" and
-                  case.get("window") != case["nFE2"]):  # window == periods is a balanced panel
-                path_note = "auto ended in map on a hard shape (tests nothing new)"
             validation = None
             validation_status = "not_applicable"
             validation_reason = None

@@ -733,8 +733,8 @@ def test_2sls_no_none_column_and_merged_fe_cluster_and_xtx_reuse():
         m.close()
 
 
-def test_numpy_demean_float_validation_and_converged_flag():
-    """Finding 13: NumpyDemeanTransformer validates FLOAT tolerance and reports converged accurately."""
+def test_numpy_demean_converged_flag():
+    """Finding 13: NumpyDemeanTransformer reports converged accurately."""
     rng = np.random.default_rng(151)
     n = 100
     df = pd.DataFrame({
@@ -743,9 +743,6 @@ def test_numpy_demean_float_validation_and_converged_flag():
         "const_x": np.full(n, 5.0),
         "fe": np.repeat(np.arange(10), 10),
     })
-
-    with pytest.raises(ValueError, match="tolerance >= 1e-7"):
-        duckreg("y ~ x | fe", data=df, demean_backend="numpy", residual_type="FLOAT", tolerance=1e-8)
 
     m = duckreg(
         "y ~ x | fe", data=df, demean_backend="numpy",
@@ -987,40 +984,28 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path):
 
     m_med = duckreg(
         "y ~ x + via(m1) | fe", data=df, demean_backend="duckdb",
-        check_interval=7, convergence_sample=0.8, min_iterations_before_check=2,
-        check_interval_growth=False, max_check_interval=15,
         singleton_pruning="one_pass", fe_order="descending_groups",
-        drop_constant_variables=True, residual_type="FLOAT", tolerance=1e-6,
+        drop_constant_variables=True, tolerance=1e-6, max_iterations=45,
     )
     assert m_med._eq_data["m1"]["X"] is None
     assert m_med._eq_data["m1"]["y"] is None
     assert m_med._eq_data["m1"]["eq_spec"] is not None
-    assert m_med._demean_transformer.check_interval == 7
-    assert m_med._demean_transformer.convergence_sample == 0.8
-    assert m_med._demean_transformer.min_iterations_before_check == 2
-    assert m_med._demean_transformer.check_interval_growth is False
-    assert m_med._demean_transformer.max_check_interval == 15
+    assert m_med._demean_transformer.max_iterations == 45
+    assert m_med._demean_transformer.tolerance == 1e-6
     assert m_med._demean_transformer.singleton_pruning == "one_pass"
     assert m_med._demean_transformer.fe_order == "descending_groups"
     assert m_med._demean_transformer.drop_constant_variables is True
-    assert m_med._demean_transformer.residual_type == "FLOAT"
 
     # FE params forwarded to Duck2SLS as well
     m_iv = duckreg(
         "y ~ x | fe | (endog ~ z)", data=df, demean_backend="duckdb",
-        check_interval=6, convergence_sample=0.9, min_iterations_before_check=3,
-        check_interval_growth=False, max_check_interval=12,
         singleton_pruning="one_pass", fe_order="ascending_groups",
-        drop_constant_variables=True, residual_type="FLOAT", tolerance=1e-6,
+        drop_constant_variables=True, tolerance=1e-6, max_iterations=40,
     )
-    assert m_iv._demean_transformer.check_interval == 6
-    assert m_iv._demean_transformer.convergence_sample == 0.9
-    assert m_iv._demean_transformer.min_iterations_before_check == 3
-    assert m_iv._demean_transformer.check_interval_growth is False
-    assert m_iv._demean_transformer.max_check_interval == 12
+    assert m_iv._demean_transformer.max_iterations == 40
+    assert m_iv._demean_transformer.tolerance == 1e-6
     assert m_iv._demean_transformer.singleton_pruning == "one_pass"
     assert m_iv._demean_transformer.fe_order == "ascending_groups"
     assert m_iv._demean_transformer.drop_constant_variables is True
-    assert m_iv._demean_transformer.residual_type == "FLOAT"
 
 

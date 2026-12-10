@@ -31,7 +31,6 @@ class NumpyDemeanTransformer(FETransformer):
         singleton_pruning: str = "iterative",
         fe_order: str = "input",
         drop_constant_variables: bool = False,
-        residual_type: str = "DOUBLE",
         **kwargs,
     ):
         super().__init__(*args, **kwargs)
@@ -44,15 +43,6 @@ class NumpyDemeanTransformer(FETransformer):
                 "fe_order must be 'input', 'ascending_groups', or 'descending_groups'; "
                 f"got {fe_order!r}"
             )
-        if residual_type not in {"DOUBLE", "FLOAT"}:
-            raise ValueError(
-                f"residual_type must be 'DOUBLE' or 'FLOAT'; got {residual_type!r}"
-            )
-        if residual_type == "FLOAT" and tolerance < 1e-7:
-            raise ValueError(
-                "residual_type='FLOAT' requires tolerance >= 1e-7; "
-                f"got {tolerance:.2e}"
-            )
         self.fe_nesting = list(fe_nesting or [])
         self.carry_cols = list(carry_cols or [])
         self.max_iterations = max_iterations
@@ -60,10 +50,9 @@ class NumpyDemeanTransformer(FETransformer):
         self.singleton_pruning = singleton_pruning
         self.fe_order = fe_order
         self.drop_constant_variables = drop_constant_variables
-        self.residual_type = residual_type
         self.n_iterations = 0
         self.converged: Optional[bool] = None
-        self.demean_method = "map"
+        self.demean_method = "probe"
         self._resid_name_map = {}
         self._fe_total_levels = 0
         self._frame = None
@@ -125,8 +114,7 @@ class NumpyDemeanTransformer(FETransformer):
             counts.append(np.bincount(code, minlength=len(levels)).astype(np.float64))
         self._fe_total_levels = sum(len(c) for c in counts)
 
-        dtype = np.float32 if self.residual_type == "FLOAT" else np.float64
-        values = frame[variables].to_numpy(dtype=dtype, copy=True)
+        values = frame[variables].to_numpy(dtype=np.float64, copy=True)
         active_indices = list(range(values.shape[1]))
         if self.drop_constant_variables and len(frame) and codes:
             kept = []
@@ -155,9 +143,9 @@ class NumpyDemeanTransformer(FETransformer):
                         dropped.add(p)
             ordered_pairs = [(codes[i], counts[i]) for i in order if i not in dropped]
 
-            # Two FEs: sweep a few times first (near-balanced panels converge in ~6, where the
-            # exact solve would cost more); if not converged, finish exactly from there.
-            probe = PROBE_SWEEPS > 0 and len(ordered_pairs) >= 2
+            # Two+ FEs: sweep up to PROBE_SWEEPS times first (near-balanced panels converge
+            # in ~6, where the exact solve costs more); if not converged, finish via direct
+            # two-way solve or Jacobi-PCG.
             if len(ordered_pairs) == 1:
                 code, count = ordered_pairs[0]
                 for j in active_indices:
@@ -167,17 +155,20 @@ class NumpyDemeanTransformer(FETransformer):
                 self.converged = True
             else:
                 self.converged = False
-                last_max_mean = float("inf")
+                probe_sweeps = (
+                    min(PROBE_SWEEPS, self.max_iterations)
+                    if PROBE_SWEEPS > 0 and self.max_iterations > 0
+                    else 0
+                )
                 # Within-scale per variable, set after the first sweep (relative tolerance).
                 inv_scale = np.ones(values.shape[1])
-                for iteration in range(PROBE_SWEEPS if probe else self.max_iterations):
+                for iteration in range(probe_sweeps):
                     max_sweep_mean = 0.0
                     for code, count in ordered_pairs:
                         for j in active_indices:
                             sums = np.bincount(code, weights=values[:, j], minlength=len(count))
                             means = sums / count
-                            step_max = float(np.max(np.abs(means)))
-                            step_max *= inv_scale[j]
+                            step_max = float(np.max(np.abs(means))) * inv_scale[j]
                             if step_max > max_sweep_mean:
                                 max_sweep_mean = step_max
                             values[:, j] -= means[code]
@@ -186,7 +177,6 @@ class NumpyDemeanTransformer(FETransformer):
                             sd = float(np.std(values[:, j]))
                             inv_scale[j] = 1.0 / sd if np.isfinite(sd) and sd > 0 else 1.0
                     self.n_iterations = iteration + 1
-                    last_max_mean = max_sweep_mean
                     if max_sweep_mean <= self.tolerance:
                         # Exact verification pass across all dimensions before stopping.
                         max_mean = 0.0
@@ -197,12 +187,10 @@ class NumpyDemeanTransformer(FETransformer):
                                     max_mean,
                                     float(np.max(np.abs(sums / count))) * inv_scale[j],
                                 )
-                        last_max_mean = max_mean
                         if max_mean <= self.tolerance:
                             self.converged = True
                             break
-                if not self.converged and probe:
-                    # partially demeaned values are still x minus an FE-spanned part: exact
+                if not self.converged:
                     cur = values[:, active_indices].astype(np.float64)
                     if len(ordered_pairs) == 2 and min(len(c) for _, c in ordered_pairs) <= MAX_DENSE_LEVELS:
                         values[:, active_indices] = demean_two_way(
@@ -210,18 +198,13 @@ class NumpyDemeanTransformer(FETransformer):
                         )
                         self.demean_method = "direct"
                     else:
+                        pcg_max = None if self.max_iterations == 1000 else self.max_iterations
                         values[:, active_indices] = demean_pcg(
-                            [c for c, _ in ordered_pairs], cur, self.tolerance
+                            [c for c, _ in ordered_pairs], cur, self.tolerance, max_iter=pcg_max
                         )
                         self.demean_method = "pcg-memory"
+                    self.n_iterations = probe_sweeps + 1
                     self.converged = True
-                elif not self.converged:
-                    raise RuntimeError(
-                        f"NumPy MAP did not converge after {self.max_iterations} iterations "
-                        f"(max relative group mean={last_max_mean:.2e}, "
-                        f"tolerance={self.tolerance:.2e}). Raise max_iterations or tolerance; "
-                        "weakly connected fixed-effect graphs converge slowly."
-                    )
         else:
             self.n_iterations = 0
             self.converged = True

@@ -74,12 +74,12 @@ def test_regressor_absorbed_by_two_way_fe_raises(backend):
 
 
 def _run_both_ways(monkeypatch, fit):
-    """Run ``fit()`` on the direct path and with the solve disabled (MAP); return both."""
+    """Run ``fit()`` on the direct path and on PCG (`MAX_DENSE_LEVELS=0`); return both."""
     import duckreg.core.transformers.iterative_demean as idm
     import duckreg.core.transformers.numpy_demean as nd
 
     out = {}
-    for name, limit in (("direct", 10_000), ("map", 0)):
+    for name, limit in (("direct", 10_000), ("pcg", 0)):
         monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", limit)
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", limit)
         monkeypatch.setattr(nd, "PROBE_SWEEPS", 8 if limit else 0)
@@ -87,7 +87,7 @@ def _run_both_ways(monkeypatch, fit):
     return out
 
 
-def test_2sls_two_way_fe_direct_matches_map(monkeypatch):
+def test_2sls_two_way_fe_direct_matches_pcg(monkeypatch):
     from duckreg import duckreg
 
     df = _staggered_df()
@@ -103,12 +103,12 @@ def test_2sls_two_way_fe_direct_matches_map(monkeypatch):
         return np.asarray(m.point_estimate), np.sqrt(np.diag(m.vcov))
 
     r = _run_both_ways(monkeypatch, fit)
-    assert methods == ["direct", "map"]
-    for a, b in zip(r["direct"], r["map"]):
+    assert methods == ["direct", "pcg-memory"]
+    for a, b in zip(r["direct"], r["pcg"]):
         np.testing.assert_allclose(a, b, rtol=1e-6)
 
 
-def test_mediation_two_way_fe_direct_matches_map(monkeypatch):
+def test_mediation_two_way_fe_direct_matches_pcg(monkeypatch):
     from duckreg import DuckMediation
 
     df = _staggered_df()
@@ -130,9 +130,9 @@ def test_mediation_two_way_fe_direct_matches_map(monkeypatch):
         return np.ravel(e.total_indirect), np.ravel(e.total_indirect_se)
 
     r = _run_both_ways(monkeypatch, fit)
-    for a, b in zip(r["direct"], r["map"]):
+    for a, b in zip(r["direct"], r["pcg"]):
         np.testing.assert_allclose(a, b, rtol=1e-6)
-    assert methods == ["direct", "map"]
+    assert methods == ["direct", "pcg-memory"]
 
 
 def _dummy_resid_multi(codes, X):

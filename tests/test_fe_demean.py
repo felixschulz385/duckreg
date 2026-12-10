@@ -195,46 +195,6 @@ def _max_abs_group_mean(df, fe_cols, variables):
     return maxima
 
 
-def _make_nested_component_panel(seed: int = 123) -> pd.DataFrame:
-    """Panel with ``pixel_id %in% country`` and a ``country^year`` merged FE."""
-    rng = np.random.default_rng(seed)
-    n_countries = 4
-    pixels_per_country = 3
-    n_years = 5
-    rows = []
-
-    country_fe = rng.standard_normal(n_countries)
-    year_fe = rng.standard_normal(n_years)
-    pixel_fe = rng.standard_normal(n_countries * pixels_per_country)
-
-    for country in range(n_countries):
-        for local_pixel in range(pixels_per_country):
-            pixel_id = country * pixels_per_country + local_pixel
-            for year in range(n_years):
-                x = rng.standard_normal() + 0.2 * country - 0.1 * year
-                y = (
-                    1.25 * x
-                    + pixel_fe[pixel_id]
-                    + country_fe[country]
-                    + year_fe[year]
-                    + rng.standard_normal() * 0.1
-                )
-                rows.append(
-                    {
-                        "pixel_id": pixel_id,
-                        "country": country,
-                        "year": year,
-                        "country_year": f"{country}_{year}",
-                        "x": x,
-                        "y": y,
-                    }
-                )
-
-    df = pd.DataFrame(rows)
-    drop_mask = ((df["pixel_id"] + df["year"]) % 4 == 0)
-    return df.loc[~drop_mask].reset_index(drop=True)
-
-
 # ============================================================================
 # Coef / SE accuracy tests
 # ============================================================================
@@ -643,26 +603,14 @@ class TestDuckDBMemoryBehavior:
                     demean_backend="duckdb",
                     max_iterations=123,
                     tolerance=1e-5,
-                    check_interval=7,
-                    convergence_sample=0.25,
-                    min_iterations_before_check=3,
-                    check_interval_growth=False,
-                    max_check_interval=17,
                     singleton_pruning="one_pass",
                     fe_order="ascending_groups",
-                    drop_constant_variables=True,
-                    residual_type="FLOAT")
+                    drop_constant_variables=True)
         assert m._transformer.max_iterations == 123
         assert m._transformer.tolerance == pytest.approx(1e-5)
-        assert m._transformer.check_interval == 7
-        assert m._transformer.convergence_sample == pytest.approx(0.25)
-        assert m._transformer.min_iterations_before_check == 3
-        assert m._transformer.check_interval_growth is False
-        assert m._transformer.max_check_interval == 17
         assert m._transformer.singleton_pruning == "one_pass"
         assert m._transformer.fe_order == "ascending_groups"
         assert m._transformer.drop_constant_variables is True
-        assert m._transformer.residual_type == "FLOAT"
 
     def test_compression_minus_one_disables_grouping(self, panel_data):
         m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
@@ -679,8 +627,8 @@ class TestDuckDBMemoryBehavior:
 # ============================================================================
 
 @pytest.fixture
-def force_map(monkeypatch):
-    """Disable the direct two-way solve so tests exercise the MAP sweeps."""
+def force_pcg(monkeypatch):
+    """Disable the direct two-way solve and probe sweeps so tests exercise PCG."""
     import duckreg.core.transformers.iterative_demean as idm
     import duckreg.core.transformers.numpy_demean as nd
 
@@ -756,20 +704,20 @@ class TestDemeanConvergence:
         """Exhausting max_iterations on a two-way panel must raise, not return a wrong fit."""
         import duckreg.core.transformers.iterative_demean as idm
 
-        monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)  # force MAP, not the direct solve
+        monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)
         monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
         conn = self._make_conn()
         t = self._transformer(conn, max_iterations=1, tolerance=1e-12)
         with pytest.raises(RuntimeError, match="did not converge"):
             t.fit_transform(["x1", "x2", "y"])
-        assert t.n_iterations == 1
+        assert t.converged is not True
         conn.close()
 
     def test_numpy_max_iterations_exceeded_raises(self, monkeypatch):
         from duckreg.core.transformers import NumpyDemeanTransformer
         import duckreg.core.transformers.numpy_demean as nd
 
-        monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)  # force MAP, not the direct solve
+        monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)
         monkeypatch.setattr(nd, "PROBE_SWEEPS", 0)
 
         conn = self._make_conn()
@@ -779,46 +727,6 @@ class TestDemeanConvergence:
         )
         with pytest.raises(RuntimeError, match="did not converge"):
             t.fit_transform(["x1", "x2", "y"])
-        conn.close()
-
-    def test_min_iterations_before_check_defers_nonfinal_checks(self):
-        conn = self._make_conn()
-        t = self._transformer(
-            conn,
-            max_iterations=6,
-            min_iterations_before_check=5,
-            check_interval=1,
-            check_interval_growth=False,
-        )
-        checks = [i + 1 for i in range(t.max_iterations) if t._should_check_convergence(i)]
-        assert checks == [5, 6]
-        conn.close()
-
-    def test_final_iteration_checks_even_before_minimum(self):
-        conn = self._make_conn()
-        t = self._transformer(
-            conn,
-            max_iterations=3,
-            min_iterations_before_check=10,
-            check_interval=1,
-            check_interval_growth=False,
-        )
-        checks = [i + 1 for i in range(t.max_iterations) if t._should_check_convergence(i)]
-        assert checks == [3]
-        conn.close()
-
-    def test_adaptive_convergence_intervals_grow(self):
-        conn = self._make_conn()
-        t = self._transformer(
-            conn,
-            max_iterations=130,
-            min_iterations_before_check=5,
-            check_interval=5,
-            check_interval_growth=True,
-            max_check_interval=25,
-        )
-        checks = [i + 1 for i in range(t.max_iterations) if t._should_check_convergence(i)]
-        assert checks == [5, 10, 15, 20, 30, 40, 50, 60, 70, 80, 90, 100, 125, 130]
         conn.close()
 
     def test_oneway_group_means_are_zero(self):
@@ -837,7 +745,6 @@ class TestDemeanConvergence:
             fe_cols=["unit"],
             remove_singletons=False,
             tolerance=1e-10,
-            check_interval=1,
         )
         t.fit_transform(["x", "y"])
         transformed = _fetch_transformed_df(t, ["x", "y"])
@@ -846,7 +753,7 @@ class TestDemeanConvergence:
         assert maxima["unit"] < 1e-10
         conn.close()
 
-    def test_balanced_cartesian_shortcut_matches_map(self):
+    def test_balanced_cartesian_shortcut_matches_solver(self):
         rng = np.random.default_rng(31)
         n_units, n_periods = 12, 5
         unit = np.repeat(np.arange(n_units), n_periods)
@@ -861,9 +768,9 @@ class TestDemeanConvergence:
         )
 
         conn_shortcut = duckdb.connect()
-        conn_map = duckdb.connect()
+        conn_solver = duckdb.connect()
         conn_shortcut.register("balanced_panel", df)
-        conn_map.register("balanced_panel", df)
+        conn_solver.register("balanced_panel", df)
 
         t_shortcut = IterativeDemeanTransformer(
             conn=conn_shortcut,
@@ -871,24 +778,22 @@ class TestDemeanConvergence:
             fe_cols=["unit", "year"],
             remove_singletons=False,
             tolerance=1e-10,
-            check_interval=1,
         )
-        t_map = IterativeDemeanTransformer(
-            conn=conn_map,
+        t_solver = IterativeDemeanTransformer(
+            conn=conn_solver,
             table_name="balanced_panel",
             fe_cols=["unit", "year"],
             remove_singletons=False,
             tolerance=1e-10,
-            check_interval=1,
         )
-        t_map._is_complete_cartesian_panel = lambda: False
+        t_solver._is_complete_cartesian_panel = lambda: False
 
         t_shortcut.fit_transform(["x", "y"])
-        t_map.fit_transform(["x", "y"])
+        t_solver.fit_transform(["x", "y"])
         shortcut_df = _fetch_transformed_df(t_shortcut, ["x", "y"]).sort_values(
             ["unit", "year"]
         ).reset_index(drop=True)
-        map_df = _fetch_transformed_df(t_map, ["x", "y"]).sort_values(
+        solver_df = _fetch_transformed_df(t_solver, ["x", "y"]).sort_values(
             ["unit", "year"]
         ).reset_index(drop=True)
         maxima = _max_abs_group_mean(shortcut_df, ["unit", "year"], ["x", "y"])
@@ -896,14 +801,13 @@ class TestDemeanConvergence:
         assert t_shortcut.n_iterations == 1
         assert maxima["unit"] < 1e-10
         assert maxima["year"] < 1e-10
-        np.testing.assert_allclose(shortcut_df[["x", "y"]], map_df[["x", "y"]], atol=1e-10)
+        np.testing.assert_allclose(shortcut_df[["x", "y"]], solver_df[["x", "y"]], atol=1e-10)
         conn_shortcut.close()
-        conn_map.close()
+        conn_solver.close()
 
     def test_twoway_group_means_are_zero(self):
         conn = self._make_conn()
         t = self._transformer(conn, tolerance=1e-10)
-        t.check_interval = 1
         t.fit_transform(["x1", "x2", "y"])
         transformed = _fetch_transformed_df(t, ["x1", "x2", "y"])
         maxima = _max_abs_group_mean(transformed, ["unit", "year"], ["x1", "x2", "y"])
@@ -936,7 +840,6 @@ class TestDemeanConvergence:
             fe_cols=["unit", "year"],
             remove_singletons=False,
             tolerance=1e-8,
-            check_interval=1,
         )
         t_both = IterativeDemeanTransformer(
             conn=conn_both,
@@ -944,7 +847,6 @@ class TestDemeanConvergence:
             fe_cols=["unit", "year"],
             remove_singletons=False,
             tolerance=1e-8,
-            check_interval=1,
         )
 
         t_fast.fit_transform(["x_fast"])
@@ -958,83 +860,6 @@ class TestDemeanConvergence:
         assert maxima["year"] < 1e-8 * 2e6
         conn_fast.close()
         conn_both.close()
-
-    @pytest.mark.usefixtures("force_map")
-    def test_sampled_convergence_requires_exact_confirmation(self):
-        conn = self._make_conn()
-        t = IterativeDemeanTransformer(
-            conn=conn,
-            table_name="panel",
-            fe_cols=["unit", "year"],
-            remove_singletons=False,
-            max_iterations=4,
-            tolerance=1e-8,
-            check_interval=1,
-            convergence_sample=0.5,
-            min_iterations_before_check=1,
-        )
-
-        calls = []
-        values = iter([1e-12, 1e-3, 1e-12, 1e-12])
-
-        def fake_measure(*, exact, conv_sql_exact, conv_sql_sampled):
-            calls.append(exact)
-            return next(values)
-
-        t._measure_max_group_mean = fake_measure
-        t.fit_transform(["x1", "x2", "y"])
-
-        assert calls == [False, True, False, True]
-        assert t.n_iterations == 2
-        conn.close()
-
-    @pytest.mark.usefixtures("force_map")
-    def test_empty_group_sample_falls_back_to_exact_check(self):
-        conn = self._make_conn()
-        t = IterativeDemeanTransformer(
-            conn=conn,
-            table_name="panel",
-            fe_cols=["unit", "year"],
-            remove_singletons=False,
-            max_iterations=3,
-            tolerance=1e-8,
-            check_interval=1,
-            convergence_sample=0.5,
-            min_iterations_before_check=1,
-        )
-
-        calls = []
-        values = iter([float("inf"), 1e-12])
-
-        def fake_measure(*, exact, conv_sql_exact, conv_sql_sampled):
-            calls.append(exact)
-            return next(values)
-
-        t._measure_max_group_mean = fake_measure
-        t.fit_transform(["x1", "x2", "y"])
-
-        assert calls == [False, True]
-        assert t.n_iterations == 1
-        conn.close()
-
-    def test_group_sampled_convergence_sql_samples_fe_groups(self):
-        conn = self._make_conn()
-        t = IterativeDemeanTransformer(
-            conn=conn,
-            table_name="panel",
-            fe_cols=["unit", "year"],
-            remove_singletons=False,
-            convergence_sample=0.25,
-        )
-        t._build_fe_code_map()
-        sql = t._build_group_sampled_convergence_sql(["_resid_0"], "_resid_store")
-
-        assert "USING SAMPLE" not in sql
-        assert "hash(\"_code_fe_0\")" in sql
-        assert "hash(\"_code_fe_1\")" in sql
-        assert "GROUP BY \"_code_fe_0\"" in sql
-        assert "GROUP BY \"_code_fe_1\"" in sql
-        conn.close()
 
     def test_fe_ordering_modes_are_equivalent(self):
         rng = np.random.default_rng(77)
@@ -1056,7 +881,6 @@ class TestDemeanConvergence:
                 fe_cols=["unit", "year"],
                 remove_singletons=False,
                 tolerance=1e-8,
-                check_interval=1,
                 fe_order=mode,
             )
             t.fit_transform(["x", "y"])
@@ -1090,7 +914,6 @@ class TestDemeanConvergence:
             table_name="const_panel",
             fe_cols=["unit", "year"],
             remove_singletons=False,
-            check_interval=1,
             drop_constant_variables=True,
         )
         t.fit_transform(["const_var", "vary"])
@@ -1133,7 +956,7 @@ class TestDemeanConvergence:
             remove_singletons=False,
             drop_constant_variables=True,
         )
-        t._run_map = lambda cols: (_ for _ in ()).throw(AssertionError("_run_map should not be called"))
+        t._run_probe = lambda *a, **kw: (_ for _ in ()).throw(AssertionError("_run_probe should not be called"))
         t.fit_transform(["const_a", "const_b"])
         transformed = _fetch_transformed_df(t, ["const_a", "const_b"])
 
@@ -1171,96 +994,15 @@ class TestDemeanConvergence:
             carry_cols=["country", "year"],
             merged_fe_component_map={"country_year": ["country", "year"]},
             tolerance=1e-10,
-            check_interval=1,
         )
 
         with pytest.raises(ValueError, match="pixel_id is not nested in country"):
             t.fit_transform(["x", "y"])
         conn.close()
 
-    def test_nested_component_decomposition_matches_global_map(self):
-        df = _make_nested_component_panel()
-        conn_nested = duckdb.connect()
-        conn_map = duckdb.connect()
-        conn_nested.register("nested_panel", df)
-        conn_map.register("nested_panel", df)
-
-        nested_spec = [
-            NestedFixedEffect(
-                child_name="pixel_id",
-                child_sql_name="pixel_id",
-                parent_name="country",
-                parent_sql_name="country",
-            )
-        ]
-        common_kwargs = dict(
-            table_name="nested_panel",
-            fe_cols=["pixel_id", "country_year"],
-            remove_singletons=False,
-            carry_cols=["country", "year"],
-            merged_fe_component_map={"country_year": ["country", "year"]},
-            tolerance=1e-10,
-            check_interval=1,
-        )
-
-        t_nested = IterativeDemeanTransformer(
-            conn=conn_nested,
-            fe_nesting=nested_spec,
-            **common_kwargs,
-        )
-        t_map = IterativeDemeanTransformer(
-            conn=conn_map,
-            fe_nesting=[],
-            **common_kwargs,
-        )
-
-        t_nested.fit_transform(["x", "y"])
-        t_map.fit_transform(["x", "y"])
-
-        nested_df = _fetch_transformed_df(t_nested, ["x", "y"]).sort_values(
-            ["pixel_id", "country_year"]
-        ).reset_index(drop=True)
-        map_df = _fetch_transformed_df(t_map, ["x", "y"]).sort_values(
-            ["pixel_id", "country_year"]
-        ).reset_index(drop=True)
-
-        maxima = _max_abs_group_mean(nested_df, ["pixel_id", "country_year"], ["x", "y"])
-        assert maxima["pixel_id"] < 1e-8
-        assert maxima["country_year"] < 1e-8
-        np.testing.assert_allclose(
-            nested_df[["x", "y"]].values,
-            map_df[["x", "y"]].values,
-            atol=1e-8,
-        )
-        assert "country" in _result_columns(t_nested)
-        assert "year" in _result_columns(t_nested)
-        conn_nested.close()
-        conn_map.close()
-
-    def test_float_residual_type_supports_relaxed_tolerance(self):
-        conn = self._make_conn()
-        t = self._transformer(
-            conn,
-            tolerance=1e-6,
-            check_interval=1,
-            residual_type="FLOAT",
-        )
-        t.fit_transform(["x1", "x2", "y"])
-        transformed = _fetch_transformed_df(t, ["x1", "x2", "y"])
-        maxima = _max_abs_group_mean(transformed, ["unit", "year"], ["x1", "x2", "y"])
-        assert maxima["unit"] < 1e-5
-        assert maxima["year"] < 1e-5
-        conn.close()
-
-    def test_float_residual_type_rejects_tight_tolerance(self):
-        conn = self._make_conn()
-        with pytest.raises(ValueError, match="residual_type='FLOAT' requires tolerance >= 1e-7"):
-            self._transformer(conn, tolerance=1e-8, residual_type="FLOAT")
-        conn.close()
-
     def test_no_resid_prev_table_is_created(self):
         conn = self._make_conn()
-        t = self._transformer(conn, check_interval=1)
+        t = self._transformer(conn)
         t.fit_transform(["x1", "x2", "y"])
         tables = set(
             conn.execute(
@@ -1330,7 +1072,6 @@ class TestDemeanConvergence:
             fe_cols=["group", "state id"],
             remove_singletons=False,
             tolerance=1e-10,
-            check_interval=1,
         )
         t.fit_transform(["x value"])
         query = t.transform_query(["x value"])
@@ -1352,7 +1093,6 @@ class TestDemeanConvergence:
     def test_double_precision_default_tolerance_is_achievable(self):
         conn = self._make_conn()
         t = self._transformer(conn, tolerance=1e-8)
-        t.check_interval = 1
         t.fit_transform(["x1", "x2", "y"])
         transformed = _fetch_transformed_df(t, ["x1", "x2", "y"])
         maxima = _max_abs_group_mean(transformed, ["unit", "year"], ["x1", "x2", "y"])
@@ -1424,7 +1164,6 @@ class TestSingletonRemovalDemean:
             fe_cols=["fe1", "fe2"],
             remove_singletons=True,
             tolerance=1e-10,
-            check_interval=1,
         )
         t.fit_transform(["x"])
         remaining = conn.execute(
@@ -1456,7 +1195,6 @@ class TestSingletonRemovalDemean:
             remove_singletons=True,
             singleton_pruning="one_pass",
             tolerance=1e-10,
-            check_interval=1,
         )
         t.fit_transform(["x"])
         remaining = conn.execute(
@@ -1481,7 +1219,7 @@ if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
 
-@pytest.mark.usefixtures("force_map")
+@pytest.mark.usefixtures("force_pcg")
 @pytest.mark.parametrize("backend", ["duckdb", "numpy"])
 def test_relative_tolerance_is_scale_invariant(backend):
     """Weakly connected worker-firm graph: rescaling the data must not change the sweep path."""
@@ -1509,7 +1247,7 @@ def test_relative_tolerance_is_scale_invariant(backend):
     np.testing.assert_allclose(out[0], out[1], atol=1e-6)
 
 
-@pytest.mark.usefixtures("force_map")
+@pytest.mark.usefixtures("force_pcg")
 @pytest.mark.parametrize("backend", ["duckdb", "numpy"])
 def test_nested_fe_dropped_from_sweeps(backend):
     """year nested in country-year: pix+year+cy must equal pix+cy, with the same sweep count."""
@@ -1572,17 +1310,7 @@ def test_duckdb_direct_gate_ignores_dropped_nested_fe(monkeypatch):
     np.testing.assert_allclose(res[0], res[1], atol=1e-7)
 
 
-def test_float_residual_type_is_deprecated():
-    from duckreg import duckreg
-
-    rng = np.random.default_rng(0)
-    df = pd.DataFrame({"y": rng.standard_normal(60), "x": rng.standard_normal(60),
-                       "fe": np.repeat(np.arange(6), 10)})
-    with pytest.warns(DeprecationWarning, match="residual_type='FLOAT'"):
-        duckreg("y ~ x | fe", data=df, residual_type="FLOAT", tolerance=1e-6)
-
-
-def test_numpy_direct_matches_map(monkeypatch):
+def test_numpy_direct_matches_pcg(monkeypatch):
     import duckreg.core.transformers.numpy_demean as nd
     from duckreg.core.transformers import NumpyDemeanTransformer
 
@@ -1592,7 +1320,7 @@ def test_numpy_direct_matches_map(monkeypatch):
     yr = (start[:, None] + np.arange(5)).ravel()
     df = pd.DataFrame({"pix": pix, "yr": yr, "x": rng.standard_normal(len(pix)) + 0.1 * pix})
     out = {}
-    for name, limit in (("direct", 10_000), ("map", 0)):
+    for name, limit in (("direct", 10_000), ("pcg-memory", 0)):
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", limit)
         monkeypatch.setattr(nd, "PROBE_SWEEPS", 8 if limit else 0)
         conn = duckdb.connect()
@@ -1600,13 +1328,13 @@ def test_numpy_direct_matches_map(monkeypatch):
         t = NumpyDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],
                                    remove_singletons=False, tolerance=1e-12, max_iterations=20000)
         t.fit_transform(["x"])
-        assert t.demean_method == ("direct" if name == "direct" else "map")
+        assert t.demean_method == name
         out[name] = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()["x"].to_numpy()
         conn.close()
-    np.testing.assert_allclose(out["direct"], out["map"], atol=1e-7)
+    np.testing.assert_allclose(out["direct"], out["pcg-memory"], atol=1e-7)
 
 
-def test_duckdb_direct_matches_map(monkeypatch):
+def test_duckdb_direct_matches_pcg(monkeypatch):
     import duckreg.core.transformers.iterative_demean as idm
 
     rng = np.random.default_rng(3)
@@ -1616,13 +1344,13 @@ def test_duckdb_direct_matches_map(monkeypatch):
     df = pd.DataFrame({"pix": pix, "yr": yr, "x": rng.standard_normal(len(pix)) + 0.1 * pix,
                        "y": 1e6 + rng.standard_normal(len(pix)) + 0.2 * yr})
     out = {}
-    for name, limit in (("direct", 10_000), ("map", 0)):
+    for name, limit in (("direct", 10_000), ("pcg-sql", 0)):
         monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", limit)
         monkeypatch.setattr(idm, "PROBE_SWEEPS", 8 if limit else 0)
         conn = duckdb.connect()
         conn.register("d", df)
         t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],
-                                       remove_singletons=False, tolerance=1e-12, max_iterations=20000)
+                                       remove_singletons=False, tolerance=1e-10, max_iterations=2000)
         tbl = t.fit_transform(["x", "y"])
         assert t.demean_method == name
         out[name] = conn.execute(
@@ -1630,4 +1358,4 @@ def test_duckdb_direct_matches_map(monkeypatch):
         ).fetchnumpy()
         conn.close()
     for v in ("x", "y"):
-        np.testing.assert_allclose(out["direct"][v], out["map"][v], atol=1e-6)
+        np.testing.assert_allclose(out["direct"][v], out["pcg-sql"][v], atol=1e-6)

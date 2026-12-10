@@ -44,54 +44,24 @@ class IterativeDemeanTransformer(FETransformer):
     remove_singletons : bool
         Drop singleton FE groups before demeaning.
     max_iterations : int
-        Maximum MAP iterations before issuing a convergence warning.
+        Maximum iteration budget for the probe / PCG fallback.
     tolerance : float
-        Stop once the exact maximum absolute remaining FE-group mean falls
-        below this threshold. Residuals are stored as DOUBLE, so the default
-        ``1e-8`` tolerance is intentionally supported.
-    check_interval : int
-        Evaluate the convergence criterion every ``check_interval`` iterations
-        and always on the final iteration.
-    convergence_sample : float
-        Fraction of rows used for a cheap sampled convergence screen
-        ``(0 < convergence_sample <= 1.0)``. Sampled checks never stop the
-        algorithm on their own; when a sampled check passes, an exact full-data
-        check is run immediately and only the exact check can terminate MAP.
-    min_iterations_before_check : int
-        Minimum number of MAP iterations before a non-final convergence check
-        is allowed.
-    check_interval_growth : bool
-        If ``True``, convergence checks become less frequent as iterations
-        accumulate.
-    max_check_interval : int
-        Upper bound for the adaptive convergence-check interval.
+        Stop once the exact relative remaining FE-group mean falls
+        below this threshold.
     singleton_pruning : {"iterative", "one_pass"}
         Singleton pruning strategy. ``"iterative"`` removes cascading
         singletons; ``"one_pass"`` removes only groups detected in the first
         pass.
     fe_order : {"input", "ascending_groups", "descending_groups"}
-        Order in which FE dimensions are applied inside each MAP sweep.
+        Order in which FE dimensions are applied inside each probe sweep.
     drop_constant_variables : bool
         If ``True``, residual columns that are constant after filtering are
-        skipped during MAP. With at least one FE dimension, those columns are
-        set to zero.
-    residual_type : {"DOUBLE", "FLOAT"}
-        Storage type used for residual columns. ``DOUBLE`` supports the default
-        ``1e-8`` tolerance; ``FLOAT`` reduces I/O but should be paired with
-        a relaxed tolerance such as ``1e-6``.
+        skipped during demeaning. With at least one FE dimension, those columns
+        are set to zero.
     duckdb_memory_limit : str, optional
         If provided, forwarded to ``SET memory_limit``.
     duckdb_threads : int, optional
         If provided, forwarded to ``SET threads``.
-
-    Notes
-    -----
-    For very large problems, practical settings are often
-    ``convergence_sample=1.0``, ``check_interval=10``,
-    ``min_iterations_before_check=5``, ``check_interval_growth=True``,
-    ``singleton_pruning="one_pass"`` only when upstream pruning is trusted,
-    and ``residual_type="FLOAT"`` only with a relaxed tolerance such as
-    ``1e-6``.
     """
 
     _RESULT_TABLE = "demeaned_data"
@@ -108,15 +78,9 @@ class IterativeDemeanTransformer(FETransformer):
         carry_cols: Optional[List[str]] = None,
         max_iterations: int = 1000,
         tolerance: float = 1e-8,
-        check_interval: int = 2,
-        convergence_sample: float = 1.0,
-        min_iterations_before_check: int = 5,
-        check_interval_growth: bool = True,
-        max_check_interval: int = 25,
         singleton_pruning: Literal["iterative", "one_pass"] = "iterative",
         fe_order: Literal["input", "ascending_groups", "descending_groups"] = "input",
         drop_constant_variables: bool = False,
-        residual_type: Literal["DOUBLE", "FLOAT"] = "DOUBLE",
         duckdb_memory_limit: Optional[str] = None,
         duckdb_threads: Optional[int] = None,
         **kwargs,
@@ -129,10 +93,6 @@ class IterativeDemeanTransformer(FETransformer):
             remove_singletons=remove_singletons,
             **kwargs,
         )
-        if not (0 < convergence_sample <= 1.0):
-            raise ValueError(
-                f"convergence_sample must be in (0, 1.0]; got {convergence_sample!r}"
-            )
         if singleton_pruning not in {"iterative", "one_pass"}:
             raise ValueError(
                 "singleton_pruning must be 'iterative' or 'one_pass'; "
@@ -143,37 +103,18 @@ class IterativeDemeanTransformer(FETransformer):
                 "fe_order must be 'input', 'ascending_groups', or "
                 f"'descending_groups'; got {fe_order!r}"
             )
-        if residual_type not in {"DOUBLE", "FLOAT"}:
-            raise ValueError(
-                f"residual_type must be 'DOUBLE' or 'FLOAT'; got {residual_type!r}"
-            )
-        if residual_type == "FLOAT" and tolerance < 1e-7:
-            raise ValueError(
-                "residual_type='FLOAT' requires tolerance >= 1e-7; "
-                f"got {tolerance:.2e}"
-            )
-        if min_iterations_before_check < 1:
-            raise ValueError("min_iterations_before_check must be >= 1")
-        if max_check_interval < 1:
-            raise ValueError("max_check_interval must be >= 1")
         if duckdb_threads is not None and duckdb_threads < 1:
             raise ValueError("duckdb_threads must be >= 1")
         self.max_iterations = max_iterations
         self.tolerance = tolerance
-        self.check_interval = check_interval
-        self.convergence_sample = convergence_sample
-        self.min_iterations_before_check = min_iterations_before_check
-        self.check_interval_growth = check_interval_growth
-        self.max_check_interval = max_check_interval
         self.singleton_pruning = singleton_pruning
         self.fe_order = fe_order
         self.drop_constant_variables = drop_constant_variables
-        self.residual_type = residual_type
         self.duckdb_memory_limit = duckdb_memory_limit
         self.duckdb_threads = duckdb_threads
         self.n_iterations: Optional[int] = None
         self.converged: Optional[bool] = None
-        self.demean_method = "map"
+        self.demean_method = "probe"
         self._fe_total_levels: int = 0
         self._fe_level_counts: Dict[str, int] = {}
         self._resid_name_map: Dict[str, str] = {}
@@ -268,33 +209,8 @@ class IterativeDemeanTransformer(FETransformer):
     def _resid_cols(self, variables: List[str]) -> List[str]:
         return [self._resid_name_map[var] for var in variables]
 
-    def _active_check_interval(self, iteration: int) -> int:
-        """Return the active convergence-check interval for *iteration*."""
-        if not self.check_interval_growth:
-            return self.check_interval
-
-        iter_num = iteration + 1
-        if iter_num <= 20:
-            return self.check_interval
-        if iter_num <= 100:
-            return min(self.max_check_interval, max(self.check_interval, 10))
-        return self.max_check_interval
-
-    def _should_check_convergence(self, iteration: int) -> bool:
-        """Return whether convergence should be checked at *iteration*."""
-        iter_num = iteration + 1
-        if iteration == self.max_iterations - 1:
-            return True
-        if iter_num < self.min_iterations_before_check:
-            return False
-        return iter_num % self._active_check_interval(iteration) == 0
-
-    # -------------------------------------------------------------------------
-    # FETransformer interface
-    # -------------------------------------------------------------------------
-
     def fit_transform(self, variables: List[str], where_clause: str = "") -> str:
-        """Demean *variables* via MAP and store the result in ``demeaned_data``."""
+        """Demean *variables* via exact FE solver, probe, or SQL-PCG."""
         self._resid_name_map = {
             variable: f"_resid_{idx}" for idx, variable in enumerate(variables)
         }
@@ -303,17 +219,14 @@ class IterativeDemeanTransformer(FETransformer):
         self.converged = None
 
         logger.debug(
-            "Starting iterative demeaning for table=%s with %d variable(s), %d FE(s), "
-            "remove_singletons=%s, tolerance=%.2e, max_iterations=%d, "
-            "check_interval=%d, convergence_sample=%.3f",
+            "Starting FE demeaning for table=%s with %d variable(s), %d FE(s), "
+            "remove_singletons=%s, tolerance=%.2e, max_iterations=%d",
             self.table_name,
             len(variables),
             len(self.fe_cols),
             self.remove_singletons,
             self.tolerance,
             self.max_iterations,
-            self.check_interval,
-            self.convergence_sample,
         )
 
         self._init_demeaned_table(variables, where_clause)
@@ -375,26 +288,13 @@ class IterativeDemeanTransformer(FETransformer):
             )
             return self._RESULT_TABLE
 
-        nested_pattern = self._detect_nested_component_pattern()
-        if nested_pattern is not None:
-            self._run_nested_component_decomposition(nested_pattern, map_resid_cols)
-            self._compute_fe_levels()
-            self._fitted = True
-            logger.debug(
-                "Finished iterative demeaning via nested component decomposition: "
-                "result_table=%s, n_obs=%d, iterations=%s",
-                self._RESULT_TABLE,
-                self.n_obs,
-                self.n_iterations,
-            )
-            return self._RESULT_TABLE
-
-        if len(self.fe_cols) == 1:
+        order = self._map_fe_code_order  # remaining FEs only: a nested FE may have been dropped
+        if len(order) == 1:
             self._run_oneway_exact(map_resid_cols)
             self._compute_fe_levels()
             self._fitted = True
             logger.debug(
-                "Finished iterative demeaning via one-way shortcut: "
+                "Finished demeaning via one-way shortcut: "
                 "result_table=%s, n_obs=%d, iterations=%d",
                 self._RESULT_TABLE,
                 self.n_obs,
@@ -407,7 +307,7 @@ class IterativeDemeanTransformer(FETransformer):
             self._compute_fe_levels()
             self._fitted = True
             logger.debug(
-                "Finished iterative demeaning via balanced Cartesian shortcut: "
+                "Finished demeaning via balanced Cartesian shortcut: "
                 "result_table=%s, n_obs=%d, iterations=%d",
                 self._RESULT_TABLE,
                 self.n_obs,
@@ -415,11 +315,11 @@ class IterativeDemeanTransformer(FETransformer):
             )
             return self._RESULT_TABLE
 
-        order = self._map_fe_code_order  # remaining FEs only: a nested FE may have been dropped
-        if PROBE_SWEEPS > 0 and len(order) >= 2:
-            # Sweep a few times first (near-balanced panels converge in ~6, where the exact
-            # solve costs more); if not converged, finish exactly from the partial result,
-            # which is still x minus an FE-spanned part.
+        # Sweep up to PROBE_SWEEPS times first (near-balanced panels converge in ~6, where
+        # the exact solve costs more); if not converged, finish via direct two-way or SQL-PCG.
+        probe_sweeps = min(PROBE_SWEEPS, self.max_iterations) if PROBE_SWEEPS > 0 and self.max_iterations > 0 else 0
+        swept = self._run_probe(map_resid_cols, probe_sweeps) if probe_sweeps > 0 else 0
+        if not self.converged:
             limit_bytes = self._memory_limit_bytes()
             fits_python = limit_bytes is None or self.n_obs * 64 <= int(0.45 * limit_bytes)
             dense = (
@@ -427,17 +327,8 @@ class IterativeDemeanTransformer(FETransformer):
                 and min(self._fe_level_counts[s["fe_col"]] for s in order) <= MAX_DENSE_LEVELS
                 and fits_python
             )
-            full_cap, self.max_iterations = self.max_iterations, min(PROBE_SWEEPS, self.max_iterations)
-            try:
-                self._run_map(map_resid_cols)
-            except RuntimeError:
-                swept = self.max_iterations
-                (self._run_direct_two_way if dense else self._run_sql_pcg)(map_resid_cols)
-                self.n_iterations += swept
-            finally:
-                self.max_iterations = full_cap
-        else:
-            self._run_map(map_resid_cols)
+            (self._run_direct_two_way if dense else self._run_sql_pcg)(map_resid_cols)
+            self.n_iterations += swept
         self._compute_fe_levels()
         self._fitted = True
         logger.debug(
@@ -513,7 +404,7 @@ class IterativeDemeanTransformer(FETransformer):
         select_parts.extend(self.qident(col) for col in self._non_resid_columns())
         for variable in variables:
             select_parts.append(
-                f"CAST({self.qident(variable)} AS {self.residual_type}) AS "
+                f"CAST({self.qident(variable)} AS DOUBLE) AS "
                 f"{self.qident(self._resid_name_map[variable])}"
             )
 
@@ -1025,7 +916,8 @@ class IterativeDemeanTransformer(FETransformer):
                     out[got["l"].to_numpy(dtype=int)] = got.iloc[:, 1:].to_numpy(dtype=np.float64)
                 return out
 
-            g = pcg(matvec, b, free, inv_m, n_l, 0.1 * self.tolerance * sd, max(200, 2 * R))
+            pcg_max = max(200, 2 * R) if self.max_iterations == 1000 else self.max_iterations
+            g = pcg(matvec, b, free, inv_m, n_l, 0.1 * self.tolerance * sd, pcg_max)
             store(g)
 
             select_parts = self._build_passthrough_projection("src")
@@ -1076,8 +968,9 @@ class IterativeDemeanTransformer(FETransformer):
         return None
 
     def _run_oneway_exact(self, resid_cols: List[str]) -> None:
-        """Demean exactly in one pass for a single FE dimension."""
-        fe_sql = self.qident(self.fe_cols[0])
+        """Demean exactly in one pass for a single remaining FE dimension."""
+        fe_col = self._map_fe_code_order[0]["fe_col"] if self._map_fe_code_order else self.fe_cols[0]
+        fe_sql = self.qident(fe_col)
         active_resid_cols = set(resid_cols)
         select_parts = self._build_passthrough_projection("src")
         for resid_col in self._resid_name_map.values():
@@ -1152,70 +1045,9 @@ class IterativeDemeanTransformer(FETransformer):
             ") _means"
         )
 
-    def _build_group_sampled_convergence_sql(
-        self,
-        resid_cols: List[str],
-        source_relation: str,
-        scales: Optional[List[float]] = None,
-    ) -> str:
-        """Build convergence SQL using complete deterministic FE-group samples."""
-        scales = scales or [1.0] * len(resid_cols)
-        modulo = 1_000_000
-        threshold = max(1, min(modulo, int(self.convergence_sample * modulo)))
-        ctes = []
-        union_parts = []
-        count_parts = []
-
-        for dim_idx, spec in enumerate(self._fe_code_map):
-            code_sql = self.qident(spec["code_col"])
-            avg_aliases = [f"_avg_{idx}" for idx, _ in enumerate(resid_cols)]
-            cte_name = f"_sample_dim_{dim_idx}"
-            ctes.append(
-                f"{cte_name} AS ("
-                f"SELECT {code_sql}, "
-                + ", ".join(
-                    f"AVG({self.qident(resid_col)}) AS {self.qident(avg_aliases[idx])}"
-                    for idx, resid_col in enumerate(resid_cols)
-                )
-                + f" FROM {source_relation} "
-                f"WHERE hash({code_sql}) % {modulo} < {threshold} "
-                f"GROUP BY {code_sql})"
-            )
-            union_parts.append(
-                "SELECT UNNEST(["
-                + ", ".join(
-                    f"{self.qident(alias)} / {scales[idx]!r}"
-                    for idx, alias in enumerate(avg_aliases)
-                )
-                + f"]) AS avg_val FROM {cte_name}"
-            )
-            count_parts.append(f"SELECT COUNT(*) AS n_groups FROM {cte_name}")
-
-        return (
-            f"WITH {', '.join(ctes)}, "
-            "_sample_counts AS ("
-            f"SELECT MIN(n_groups) AS min_groups FROM ({' UNION ALL '.join(count_parts)}) _counts"
-            ") "
-            "SELECT CASE "
-            "WHEN (SELECT min_groups FROM _sample_counts) = 0 THEN NULL "
-            "ELSE ("
-            "SELECT MAX(ABS(avg_val)) "
-            f"FROM ({' UNION ALL '.join(union_parts)}) _sample_avgs"
-            ") END AS max_group_mean"
-        )
-
-    def _measure_max_group_mean(
-        self,
-        exact: bool,
-        conv_sql_exact: str,
-        conv_sql_sampled: Optional[str],
-    ) -> float:
-        """Execute the requested convergence query and return ``inf`` on NULL."""
-        sql = conv_sql_exact if exact else conv_sql_sampled
-        if sql is None:
-            raise ValueError("Sampled convergence SQL was requested but not built.")
-
-        result = self.conn.execute(sql).fetchone()
+    def _measure_max_group_mean(self, conv_sql_exact: str) -> float:
+        """Execute the exact convergence query and return ``inf`` on NULL."""
+        result = self.conn.execute(conv_sql_exact).fetchone()
         if result is None or result[0] is None:
             return float("inf")
         return float(result[0])
@@ -1261,23 +1093,17 @@ class IterativeDemeanTransformer(FETransformer):
             self._ROW_ID_COL,
         )
 
-    def _run_map(self, resid_cols: List[str]) -> None:
-        """Execute MAP until the exact FE-group-mean criterion converges."""
+    def _run_probe(self, resid_cols: List[str], max_sweeps: int) -> int:
+        """Run up to *max_sweeps* MAP sweeps; return sweeps run and set ``self.converged``."""
         result_table_sql = self.qident(self._RESULT_TABLE)
         row_id_sql = self.qident(self._ROW_ID_COL)
         fe_store_sql = self.qident("_fe_store")
         resid_store_sql = self.qident("_resid_store")
         resid_new_sql = self.qident("_resid_new")
 
-        logger.debug(
-            "Preparing MAP scratch tables for %d FE dimension(s) and %d residual column(s)",
-            len(self.fe_cols),
-            len(resid_cols),
-        )
-
         self._drop_tables_if_exist(self._known_tables())
-
-        max_group_mean = float("inf")
+        self.converged = False
+        sweeps_done = 0
 
         try:
             fe_select_parts = [row_id_sql]
@@ -1291,17 +1117,11 @@ class IterativeDemeanTransformer(FETransformer):
                 FROM {result_table_sql}
                 """
             )
-            logger.debug("Created scratch table _fe_store")
 
             for spec in self._fe_code_map:
                 fe_sql = self.qident(spec["fe_col"])
                 dict_table_sql = self.qident(spec["dict_table"])
                 code_sql = self.qident(spec["code_col"])
-                logger.debug(
-                    "Encoding FE dimension %s into compact integer codes using %s",
-                    spec["fe_col"],
-                    spec["dict_table"],
-                )
                 self.conn.execute(
                     f"""
                     CREATE OR REPLACE TABLE {dict_table_sql} AS
@@ -1332,21 +1152,6 @@ class IterativeDemeanTransformer(FETransformer):
                 {code_joins}
                 """
             )
-            logger.debug("Created residual scratch table _resid_store")
-
-            conv_sql_exact = self._build_convergence_sql(resid_cols, "_resid_store")
-            conv_sql_sampled = None
-            if self.convergence_sample < 1.0:
-                conv_sql_sampled = self._build_group_sampled_convergence_sql(
-                    resid_cols, "_resid_store"
-                )
-                logger.debug(
-                    "Prepared FE-group sampled and exact convergence queries "
-                    "(sample=%.3f)",
-                    self.convergence_sample,
-                )
-            else:
-                logger.debug("Prepared exact convergence query")
 
             avg_exprs = ", ".join(
                 f"AVG({self.qident(resid_col)}) AS {self.qident(f'_avg_{idx}')}"
@@ -1355,18 +1160,10 @@ class IterativeDemeanTransformer(FETransformer):
             carry_code_select = ", ".join(
                 f"r.{self.qident(spec['code_col'])}" for spec in self._fe_code_map
             )
+            conv_sql_exact = self._build_convergence_sql(resid_cols, "_resid_store")
+            min_check = min(5, max_sweeps)
 
-            for iteration in range(self.max_iterations):
-                should_check = self._should_check_convergence(iteration)
-                active_interval = self._active_check_interval(iteration)
-                if should_check or (iteration + 1) % 10 == 0:
-                    logger.debug(
-                        "MAP iteration %d: should_check=%s, active_check_interval=%d",
-                        iteration + 1,
-                        should_check,
-                        active_interval,
-                    )
-
+            for iteration in range(max_sweeps):
                 for spec in self._map_fe_code_order:
                     code_sql = self.qident(spec["code_col"])
                     sub_exprs = ", ".join(
@@ -1386,16 +1183,14 @@ class IterativeDemeanTransformer(FETransformer):
                         ) m USING ({code_sql})
                         """
                     )
-
                     self.conn.execute(f"DROP TABLE {resid_store_sql}")
                     self.conn.execute(
                         f"ALTER TABLE {resid_new_sql} RENAME TO "
                         f"{self.qident('_resid_store')}"
                     )
 
+                sweeps_done = iteration + 1
                 if iteration == 0:
-                    # Within-scale: SD after one sweep, so tolerance is relative to each
-                    # variable's own scale (absolute means misjudge mixed-scale data).
                     sds = self.conn.execute(
                         "SELECT "
                         + ", ".join(f"STDDEV_POP({self.qident(c)})" for c in resid_cols)
@@ -1405,83 +1200,28 @@ class IterativeDemeanTransformer(FETransformer):
                     conv_sql_exact = self._build_convergence_sql(
                         resid_cols, "_resid_store", scales
                     )
-                    if self.convergence_sample < 1.0:
-                        conv_sql_sampled = self._build_group_sampled_convergence_sql(
-                            resid_cols, "_resid_store", scales
-                        )
 
-                if not should_check:
+                if sweeps_done < min_check and sweeps_done < max_sweeps:
                     continue
 
-                logger.debug("Iteration %d: running convergence check", iteration + 1)
-                if self.convergence_sample < 1.0:
-                    sampled_group_mean = self._measure_max_group_mean(
-                        exact=False,
-                        conv_sql_exact=conv_sql_exact,
-                        conv_sql_sampled=conv_sql_sampled,
-                    )
-                    logger.debug(
-                        "Iteration %d: sampled max_group_mean=%s",
-                        iteration + 1,
-                        (
-                            f"{sampled_group_mean:.2e}"
-                            if sampled_group_mean != float("inf")
-                            else "inf"
-                        ),
-                    )
-
-                    if (
-                        sampled_group_mean != float("inf")
-                        and sampled_group_mean >= self.tolerance
-                    ):
-                        max_group_mean = sampled_group_mean
-                        continue
-
-                    if sampled_group_mean == float("inf"):
-                        logger.debug(
-                            "Iteration %d: sampled screen was empty; running exact "
-                            "convergence check",
-                            iteration + 1,
-                        )
-                    else:
-                        logger.debug(
-                            "Iteration %d: sampled screen passed; running exact "
-                            "convergence check",
-                            iteration + 1,
-                        )
-
-                max_group_mean = self._measure_max_group_mean(
-                    exact=True,
-                    conv_sql_exact=conv_sql_exact,
-                    conv_sql_sampled=conv_sql_sampled,
-                )
+                max_group_mean = self._measure_max_group_mean(conv_sql_exact)
                 logger.debug(
-                    "Iteration %d: exact max_group_mean=%.2e",
-                    iteration + 1,
+                    "Probe iteration %d: exact max_group_mean=%.2e",
+                    sweeps_done,
                     max_group_mean,
                 )
                 if max_group_mean < self.tolerance:
-                    self.n_iterations = iteration + 1
+                    self.n_iterations = sweeps_done
                     self.converged = True
+                    self.demean_method = "probe"
                     logger.debug(
-                        "MAP converged after %d iteration(s) with exact max_group_mean=%.2e",
-                        self.n_iterations,
+                        "Probe converged after %d sweep(s) with exact max_group_mean=%.2e",
+                        sweeps_done,
                         max_group_mean,
                     )
                     break
-            else:
-                self.n_iterations = self.max_iterations
-                self.converged = False
-                raise RuntimeError(
-                    f"MAP did not converge after {self.max_iterations} iterations "
-                    f"(max relative group mean={max_group_mean:.2e}, "
-                    f"tolerance={self.tolerance:.2e}). Raise max_iterations or tolerance; "
-                    "weakly connected fixed-effect graphs converge slowly."
-                )
         finally:
-            logger.debug("MAP cleanup starting")
             if self._table_exists("_fe_store") and self._table_exists("_resid_store"):
-                logger.debug("Reconstructing %s from MAP scratch tables", self._RESULT_TABLE)
                 output_exprs = ", ".join(
                     f"f.{self.qident(col)}" for col in self._non_resid_columns()
                 )
@@ -1525,7 +1265,7 @@ class IterativeDemeanTransformer(FETransformer):
                 ["_fe_store", "_resid_store", "_resid_new"]
                 + [spec["dict_table"] for spec in self._fe_code_map]
             )
-            logger.debug("MAP cleanup finished")
+        return sweeps_done
 
     def _compute_fe_levels(self) -> None:
         """Count distinct levels across all FE dimensions in one query."""
@@ -1575,153 +1315,3 @@ class IterativeDemeanTransformer(FETransformer):
                     f"{nesting.child_name} is not nested in {nesting.parent_name}. "
                     f"Some {nesting.child_name} values map to multiple {nesting.parent_name} values."
                 )
-
-    def _detect_nested_component_pattern(self) -> Optional[Dict[str, str]]:
-        """Detect the single supported nested decomposition pattern."""
-        if len(self.fe_nesting) != 1 or len(self.fe_cols) != 2:
-            return None
-        if not self._merged_fe_component_map:
-            return None
-
-        nesting = self.fe_nesting[0]
-        child_sql = nesting.child_sql_name
-        parent_sql = nesting.parent_sql_name
-        merged_candidates = [fe_col for fe_col in self.fe_cols if fe_col != child_sql]
-        if len(merged_candidates) != 1:
-            return None
-
-        merged_sql = merged_candidates[0]
-        components = list(self._merged_fe_component_map.get(merged_sql, []))
-        if len(components) != 2 or parent_sql not in components:
-            return None
-
-        other_sql = components[1] if components[0] == parent_sql else components[0]
-        required_cols = {parent_sql, merged_sql, other_sql}
-        if not required_cols.issubset(set(self._non_resid_columns())):
-            return None
-
-        # Per-parent decomposition runs one scan per parent; skip when parent
-        # cardinality is large so O(P * N) I/O cannot degrade below plain MAP.
-        parent_count = self.conn.execute(
-            f"SELECT COUNT(DISTINCT {self.qident(parent_sql)}) "
-            f"FROM {self.qident(self._RESULT_TABLE)}"
-        ).fetchone()[0]
-        if not parent_count or int(parent_count) > 20:
-            return None
-
-        return {
-            "child_sql": child_sql,
-            "parent_sql": parent_sql,
-            "merged_sql": merged_sql,
-            "other_sql": other_sql,
-        }
-
-    def _run_nested_component_decomposition(
-        self,
-        pattern: Dict[str, str],
-        resid_cols: List[str],
-    ) -> None:
-        """Apply local FE absorption within each parent component."""
-        result_table_sql = self.qident(self._RESULT_TABLE)
-        accumulator_name = "_nested_accumulator"
-        accumulator_sql = self.qident(accumulator_name)
-        parent_sql = self.qident(pattern["parent_sql"])
-        projection_cols = self._non_resid_columns()
-        projection_sql = ", ".join(
-            self.qident(col) for col in projection_cols + list(self._resid_name_map.values())
-        )
-        parent_rows = self.conn.execute(
-            f"SELECT DISTINCT {parent_sql} FROM {result_table_sql} ORDER BY {parent_sql}"
-        ).fetchall()
-
-        total_iterations = 0
-        all_converged = True
-        self.conn.execute(f"DROP TABLE IF EXISTS {accumulator_sql}")
-        temp_tables: List[str] = [accumulator_name]
-
-        try:
-            for idx, (parent_value,) in enumerate(parent_rows):
-                component_table = f"_nested_component_{idx}"
-                component_result = f"_nested_component_result_{idx}"
-                component_table_sql = self.qident(component_table)
-                component_result_sql = self.qident(component_result)
-                temp_tables.extend([component_table, component_result])
-
-                self.conn.execute(
-                    f"""
-                    CREATE OR REPLACE TABLE {component_table_sql} AS
-                    SELECT *
-                    FROM {result_table_sql}
-                    WHERE {parent_sql} = ?
-                    """,
-                    [parent_value],
-                )
-
-                local_transformer = IterativeDemeanTransformer(
-                    conn=self.conn,
-                    table_name=component_table,
-                    fe_cols=[pattern["child_sql"], pattern["other_sql"]],
-                    cluster_col=self.cluster_col,
-                    remove_singletons=False,
-                    carry_cols=self._dedupe_cols(
-                        self._non_resid_columns(),
-                        exclude=[pattern["child_sql"], pattern["other_sql"], self.cluster_col]
-                        if self.cluster_col
-                        else [pattern["child_sql"], pattern["other_sql"]],
-                    ),
-                    max_iterations=self.max_iterations,
-                    tolerance=self.tolerance,
-                    check_interval=self.check_interval,
-                    convergence_sample=self.convergence_sample,
-                    min_iterations_before_check=self.min_iterations_before_check,
-                    check_interval_growth=self.check_interval_growth,
-                    max_check_interval=self.max_check_interval,
-                    singleton_pruning=self.singleton_pruning,
-                    fe_order=self.fe_order,
-                    drop_constant_variables=self.drop_constant_variables,
-                    residual_type=self.residual_type,
-                )
-                local_transformer._RESULT_TABLE = component_result
-                # The component table already stores the outer residual columns,
-                # not the original variable names, so the local transformer must
-                # operate on those residual columns directly.
-                local_transformer.fit_transform(
-                    list(self._resid_name_map.values()),
-                    where_clause="",
-                )
-                total_iterations += int(local_transformer.n_iterations or 0)
-                if local_transformer.converged is False:
-                    all_converged = False
-
-                if idx == 0:
-                    self.conn.execute(
-                        f"""
-                        CREATE OR REPLACE TABLE {accumulator_sql} AS
-                        SELECT {projection_sql}
-                        FROM {component_result_sql}
-                        """
-                    )
-                else:
-                    self.conn.execute(
-                        f"""
-                        INSERT INTO {accumulator_sql}
-                        SELECT {projection_sql}
-                        FROM {component_result_sql}
-                        """
-                    )
-
-                self.conn.execute(f"DROP TABLE IF EXISTS {component_result_sql}")
-                self.conn.execute(f"DROP TABLE IF EXISTS {component_table_sql}")
-
-            self.conn.execute(f"DROP TABLE {result_table_sql}")
-            self.conn.execute(
-                f"ALTER TABLE {accumulator_sql} RENAME TO {self.qident(self._RESULT_TABLE)}"
-            )
-            self.n_iterations = total_iterations
-            self.converged = all_converged
-        finally:
-            self._drop_tables_if_exist(temp_tables)
-        logger.debug(
-            "Applied nested component decomposition across %d parent component(s)",
-            len(parent_rows),
-        )

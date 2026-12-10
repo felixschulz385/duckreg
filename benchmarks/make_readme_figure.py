@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """Generate docs/img/benchmark-speed.svg directly from saved sciCORE benchmark CSVs.
 
-Produces a self-contained, GitHub light/dark-safe 3-panel SVG figure:
-  Panel A: 100M-row out-of-core survival matrix & wall time across 2-192 GB RAM caps (ooc-20261209)
-  Panel B: Hard 10M-row fixed-effect graphs, log-scale wall time (demean-night)
-  Panel C: Parquet peak RAM & wall time at 1M-10M rows (std-parquet-v06)
+Produces a minimal, transparent-canvas, GitHub light/dark-safe 2-panel SVG:
+  Left:  100M-row memory-cap survival tracks (192 -> 2 GB) for duckreg, fixest, pyfixest
+  Right: Peak RAM (GiB) & wall time on 100M and 10M Parquet workloads
 """
 
 from __future__ import annotations
@@ -21,78 +20,37 @@ DEFAULT_RUNS_DIR = REPO_ROOT / "benchmarks/runs"
 DEFAULT_OUT = REPO_ROOT / "docs/img/benchmark-speed.svg"
 
 
-def _fmt_sec(val: float) -> str:
-    if val >= 3600:
-        return f"{val / 3600:.1f}h"
-    if val >= 100:
-        return f"{val:.0f}s"
-    if val >= 10:
-        return f"{val:.1f}s"
-    return f"{val:.2f}s"
-
-
-def _fmt_gb(mb: float) -> str:
-    gb = mb / 1024.0
-    return f"{gb:.1f} GB" if gb >= 1.0 else f"{mb:.0f} MB"
+def _fmt_time(sec: float) -> str:
+    if sec >= 300:
+        return f"{sec / 60:.0f}m"
+    if sec >= 10:
+        return f"{sec:.0f}s"
+    return f"{sec:.1f}s"
 
 
 def build_svg(runs_dir: Path) -> str:
     std = pd.read_csv(runs_dir / "std_parquet_v06_results.csv")
     ooc = pd.read_csv(runs_dir / "ooc_results.csv")
-    dem = pd.read_csv(runs_dir / "demean_results.csv")
 
-    # --- Panel A data: 100M OOC survival & runtime ---
     caps = [192, 32, 16, 8, 4, 2]
-    ooc_specs = [
-        ("ooc_low_fe", "pooled", "Pooled HC1 (100M)"),
-        ("ooc_low_fe", "fe", "2-FE Low CRV1 (100M)"),
-        ("ooc_low_fe", "iv", "2SLS Low CRV1 (100M)"),
-        ("ooc_high_fe", "fe", "2-FE High 1M×200k"),
-        ("ooc_high_fe", "iv", "2SLS High 1M×200k"),
-    ]
     ooc_lookup: dict[tuple[str, str, int, str], tuple[str, float, float]] = {}
     for (tr, mod, cap, pkg), grp in ooc.groupby(["track", "model", "memory_gb", "package"]):
         ooc_lookup[(str(tr), str(mod), int(cap), str(pkg))] = (
             str(grp["status"].iloc[0]),
             float(grp["wall_seconds"].median()) if grp["wall_seconds"].notna().any() else math.nan,
-            float(grp["peak_rss_mb"].median()) if grp["peak_rss_mb"].notna().any() else math.nan,
+            float(grp["peak_rss_mb"].median()) / 1024.0 if grp["peak_rss_mb"].notna().any() else math.nan,
         )
 
-    # --- Panel B data: 10M hard FE shapes (validated duckdb backend; 10M uses single cold run) ---
-    shapes_df = dem[
-        (dem["track"] == "shapes")
-        & (dem["N"] >= 9_000_000)
-        & (dem["demean_backend"] == "duckdb")
+    dr_ooc = ooc[ooc["package"] == "duckreg"]
+    if len(dr_ooc) != 30 or (dr_ooc["status"] != "success").any():
+        raise ValueError(f"Expected 30/30 successful duckreg OOC runs, got {dr_ooc['status'].value_counts().to_dict()}")
+
+    ooc_models = [
+        ("Pooled", "ooc_low_fe", "pooled"),
+        ("2-FE", "ooc_low_fe", "fe"),
+        ("2SLS", "ooc_low_fe", "iv"),
     ]
 
-    def _shape_row(fe_struct: str, col: str | None, val: float | None) -> dict[str, tuple[str, float]]:
-        sub = shapes_df[shapes_df["fe_structure"] == fe_struct]
-        if col is not None and val is not None:
-            sub = sub[sub[col] == val]
-        if "steady" in sub["phase"].values:
-            sub = sub[sub["phase"] == "steady"]
-        out: dict[str, tuple[str, float]] = {}
-        for pkg in ("duckreg", "fixest", "pyfixest", "duckreg-map"):
-            p = sub[sub["package"] == pkg]
-            if p.empty:
-                continue
-            st = str(p["status"].iloc[0])
-            ws = float(p["wall_seconds"].median()) if p["wall_seconds"].notna().any() else math.nan
-            out[pkg] = (st, ws)
-        return out
-
-    panel_b_rows = [
-        ("Staggered (W=5, 10M)", _shape_row("staggered", "window", 5.0)),
-        ("Worker–Firm (m=30)", _shape_row("workfirm", "movers", 30.0)),
-        ("3-Way Staggered", _shape_row("staggered_3fe", "window", 8.0)),
-        ("Random Missing 15%", _shape_row("random_missing", "missing", 0.15)),
-    ]
-    for label, row_data in panel_b_rows:
-        st, ws = row_data.get("duckreg", ("missing", math.nan))
-        if st != "success" or math.isnan(ws):
-            raise ValueError(f"Panel B missing valid duckreg result for {label}: {row_data}")
-
-    # --- Panel C data: std-parquet-v06 peak RSS (GB) + wall time ---
     std_m = std[std["phase"] == "steady"]
 
     def _std_slice(track: str, model: str, n: int, k: int, vcov: str, threads: int) -> dict[str, tuple[float, float]]:
@@ -107,240 +65,247 @@ def build_svg(runs_dir: Path) -> str:
         out: dict[str, tuple[float, float]] = {}
         for pkg in ("duckreg", "fixest", "pyfixest"):
             p = sub[sub["package"] == pkg]
-            if not p.empty:
-                out[pkg] = (
-                    float(p["peak_rss_mb"].median()) / 1024.0,
-                    float(p["wall_seconds"].median()),
-                )
+            if p.empty:
+                raise ValueError(f"Missing std-parquet slice for {pkg}: {(track, model, n, k, vcov, threads)}")
+            out[pkg] = (
+                float(p["peak_rss_mb"].median()) / 1024.0,
+                float(p["wall_seconds"].median()),
+            )
         return out
 
-    panel_c_rows = [
-        ("10M Pooled (HC1)", _std_slice("scaling", "pooled", 10_000_000, 5, "HC1", 1)),
-        ("10M 2-FE (CRV1, 4T)", _std_slice("threading", "fe", 10_000_000, 5, "CRV1", 4)),
-        ("10M 2SLS (CRV1, 4T)", _std_slice("threading", "iv", 10_000_000, 5, "CRV1", 4)),
-        ("1M Wide K=20 FE", _std_slice("width", "fe", 1_000_000, 20, "HC1", 1)),
+    row_100m: dict[str, tuple[float, float]] = {}
+    for pkg in ("duckreg", "fixest", "pyfixest"):
+        st, ws, rss = ooc_lookup[("ooc_low_fe", "pooled", 192, pkg)]
+        if st != "success" or math.isnan(ws) or math.isnan(rss):
+            raise ValueError(f"Missing 100M pooled 192 GB entry for {pkg}")
+        row_100m[pkg] = (rss, ws)
+
+    rows_10m = [
+        ("10M Pooled", _std_slice("scaling", "pooled", 10_000_000, 5, "HC1", 1)),
+        ("10M 2-FE", _std_slice("threading", "fe", 10_000_000, 5, "CRV1", 4)),
+        ("10M 2SLS", _std_slice("threading", "iv", 10_000_000, 5, "CRV1", 4)),
     ]
 
-    # Canvas geometry
-    W, H = 980, 690
+    # -------------------------------------------------------------------------
+    # Geometry & Apple-inspired typography / color hierarchy
+    # Transparent canvas adapts cleanly to GitHub light, dark, and dimmed themes
+    # -------------------------------------------------------------------------
+    W, H = 880, 384
+    pkgs = [("duckreg", "var(--dr)"), ("fixest", "var(--fx)"), ("pyfixest", "var(--pf)")]
+
     parts: list[str] = []
     parts.append(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="title desc">
-  <title id="title">duckreg v0.6.0 Benchmark Overview (sciCORE HPC)</title>
-  <desc id="desc">Three-panel comparison of duckreg v0.6.0 against R fixest and pyfixest across 100M-row out-of-core memory caps, 10M-row hard fixed-effect graphs, and parquet peak memory usage.</desc>
+  <title id="title">duckreg v0.6 benchmarks</title>
+  <desc id="desc">Comparison of duckreg, R fixest, and pyfixest on 100M-row memory-cap survival down to 2 GB and peak memory usage on 10M-100M Parquet datasets.</desc>
   <style>
     :root {{
-      --bg: #ffffff;
-      --panel-bg: #f6f8fa;
-      --border: #d0d7de;
-      --ink: #1f2328;
-      --muted: #57606a;
-      --grid: #e1e4e8;
-      --dr: #2563eb;
-      --fx: #059669;
-      --pf: #d97706;
-      --map: #8b949e;
-      --fail-bg: #ffebe9;
-      --fail-fg: #cf222e;
-      --ok-dr-bg: #dbeafe;
-      --ok-dr-fg: #1d4ed8;
-      --ok-fx-bg: #d1fae5;
-      --ok-fx-fg: #047857;
-      --ok-pf-bg: #fef3c7;
-      --ok-pf-fg: #b45309;
+      --ink: #1d1d1f;
+      --secondary: #6e6e73;
+      --tertiary: #86868b;
+      --hairline: rgba(0, 0, 0, 0.08);
+      --track-empty: rgba(0, 0, 0, 0.11);
+      --ooc-tint: rgba(0, 122, 255, 0.055);
+      --dr: #007aff;
+      --fx: #636366;
+      --pf: #b4b4ba;
     }}
     @media (prefers-color-scheme: dark) {{
       :root {{
-        --bg: #0d1117;
-        --panel-bg: #161b22;
-        --border: #30363d;
-        --ink: #e6edf3;
-        --muted: #8b949e;
-        --grid: #21262d;
-        --dr: #58a6ff;
-        --fx: #3fb950;
-        --pf: #f0883e;
-        --map: #6e7681;
-        --fail-bg: #3c1e20;
-        --fail-fg: #ff7b72;
-        --ok-dr-bg: #162a45;
-        --ok-dr-fg: #79c0ff;
-        --ok-fx-bg: #122d1e;
-        --ok-fx-fg: #56d364;
-        --ok-pf-bg: #352310;
-        --ok-pf-fg: #ffa657;
+        --ink: #f5f5f7;
+        --secondary: #a1a1a6;
+        --tertiary: #6e6e73;
+        --hairline: rgba(255, 255, 255, 0.09);
+        --track-empty: rgba(255, 255, 255, 0.16);
+        --ooc-tint: rgba(10, 132, 255, 0.09);
+        --dr: #0a84ff;
+        --fx: #98989d;
+        --pf: #5c5c63;
       }}
     }}
-    text {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: var(--ink); }}
-    .title {{ font-size: 16px; font-weight: 700; }}
-    .subtitle {{ font-size: 11.5px; fill: var(--muted); }}
-    .panel-title {{ font-size: 13px; font-weight: 700; }}
-    .panel-sub {{ font-size: 10.5px; fill: var(--muted); }}
-    .label {{ font-size: 11px; font-weight: 600; }}
-    .small {{ font-size: 10px; fill: var(--muted); }}
-    .val {{ font-size: 10px; font-weight: 600; }}
-    .cell-ok-dr {{ fill: var(--ok-dr-bg); }}
-    .cell-ok-dr-t {{ fill: var(--ok-dr-fg); font-size: 9.5px; font-weight: 600; }}
-    .cell-ok-fx {{ fill: var(--ok-fx-bg); }}
-    .cell-ok-fx-t {{ fill: var(--ok-fx-fg); font-size: 9.5px; font-weight: 600; }}
-    .cell-ok-pf {{ fill: var(--ok-pf-bg); }}
-    .cell-ok-pf-t {{ fill: var(--ok-pf-fg); font-size: 9.5px; font-weight: 600; }}
-    .cell-fail {{ fill: var(--fail-bg); }}
-    .cell-fail-t {{ fill: var(--fail-fg); font-size: 9.5px; font-weight: 600; }}
-    .footer {{ font-size: 10px; fill: var(--muted); }}
+    text {{
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Helvetica Neue", Helvetica, Arial, sans-serif;
+      fill: var(--ink);
+      font-variant-numeric: tabular-nums;
+    }}
+    .h1 {{ font-size: 16px; font-weight: 600; letter-spacing: -0.022em; }}
+    .sub {{ font-size: 11.5px; font-weight: 400; fill: var(--secondary); letter-spacing: -0.005em; }}
+    .row-lbl {{ font-size: 12px; font-weight: 500; letter-spacing: -0.01em; }}
+    .tick {{ font-size: 10px; font-weight: 500; fill: var(--tertiary); letter-spacing: 0.01em; }}
+    .cap-hdr {{ font-size: 10.5px; font-weight: 500; fill: var(--secondary); }}
+    .val-dr {{ font-size: 11px; font-weight: 600; fill: var(--dr); letter-spacing: -0.01em; }}
+    .val {{ font-size: 11px; font-weight: 500; fill: var(--secondary); letter-spacing: -0.01em; }}
+    .val-t {{ font-size: 10.5px; font-weight: 400; fill: var(--tertiary); }}
+    .legend {{ font-size: 11.5px; font-weight: 500; fill: var(--secondary); }}
+    .legend-dr {{ font-size: 11.5px; font-weight: 600; fill: var(--ink); }}
+    .note {{ font-size: 10px; font-weight: 400; fill: var(--tertiary); }}
   </style>
 
-  <!-- Outer GitHub-safe card -->
-  <rect x="1" y="1" width="{W - 2}" height="{H - 2}" rx="10" fill="var(--bg)" stroke="var(--border)" stroke-width="1"/>
-
-  <!-- Header -->
-  <text x="24" y="30" class="title">duckreg v0.6.0 — Out-of-Core Survival, Hard Fixed Effects, and Memory Footprint</text>
-  <text x="24" y="47" class="subtitle">Reproducible sciCORE HPC benchmarks vs R fixest and pyfixest · all validated fits match reference β (&lt;1.8e-6) and SE (&lt;8.1e-6)</text>
-
-  <!-- Legend -->
-  <g transform="translate(650, 20)">
-    <rect x="0" y="0" width="10" height="10" rx="2" fill="var(--dr)"/><text x="15" y="9" class="small">duckreg v0.6</text>
-    <rect x="92" y="0" width="10" height="10" rx="2" fill="var(--fx)"/><text x="107" y="9" class="small">fixest (R)</text>
-    <rect x="168" y="0" width="10" height="10" rx="2" fill="var(--pf)"/><text x="183" y="9" class="small">pyfixest</text>
-    <rect x="236" y="0" width="10" height="10" rx="2" fill="var(--map)"/><text x="251" y="9" class="small">old MAP</text>
+  <!-- Shared Legend (flush right) -->
+  <g transform="translate(652, 16)">
+    <circle cx="5" cy="5" r="4.5" fill="var(--dr)"/>
+    <text x="15" y="9" class="legend-dr">duckreg</text>
+    <circle cx="84" cy="5" r="4.5" fill="var(--fx)"/>
+    <text x="94" y="9" class="legend">fixest</text>
+    <circle cx="148" cy="5" r="4.5" fill="var(--pf)"/>
+    <text x="158" y="9" class="legend">pyfixest</text>
   </g>
 ''')
 
     # =========================================================================
-    # PANEL A: 100M Out-of-Core Memory Cap Survival Matrix (top full width)
+    # LEFT: 100M rows — Memory-cap survival tracks (192 -> 2 GB)
     # =========================================================================
-    ax, ay, aw, ah = 24, 64, 932, 232
-    parts.append(f'  <rect x="{ax}" y="{ay}" width="{aw}" height="{ah}" rx="8" fill="var(--panel-bg)" stroke="var(--border)" stroke-width="1"/>')
-    parts.append(f'  <text x="{ax + 14}" y="{ay + 22}" class="panel-title">A. 100M-Row Out-of-Core Parquet (ooc-20261209) — Survival &amp; Wall Time by Memory Cap</text>')
-    parts.append(f'  <text x="{ax + 14}" y="{ay + 37}" class="panel-sub">duckreg succeeds 30/30 down to 2 GiB cap (peak RSS 1.11–1.46 GiB); fixest OOMs 22/30 (≤16 GiB); pyfixest fails 25/30 (≤32 GiB)</text>')
+    lx0 = 16
+    parts.append(f'  <text x="{lx0}" y="26" class="h1">Runs below RAM</text>')
+    parts.append(f'  <text x="{lx0}" y="44" class="sub">100M rows (7.5 GiB Parquet) · memory cap</text>')
 
-    # Columns: 6 memory caps; inside each cap show 3 compact stacked pills (dr / fx / pf)
-    left_w = 166
-    col_x0 = ax + left_w
-    col_w = (aw - left_w - 14) / len(caps)
-    hdr_y = ay + 58
+    # 6 cap columns cleanly spaced
+    cap_x0, cap_x1 = 96.0, 358.0
+    cap_xs = {cap: cap_x0 + i * (cap_x1 - cap_x0) / (len(caps) - 1) for i, cap in enumerate(caps)}
+    ooc_split_x = 0.5 * (cap_xs[8] + cap_xs[4])
 
-    parts.append(f'  <text x="{ax + 14}" y="{hdr_y}" class="label">100M Workload</text>')
-    for ci, cap in enumerate(caps):
-        cx = col_x0 + ci * col_w + col_w / 2
-        parts.append(f'  <text x="{cx:.1f}" y="{hdr_y}" text-anchor="middle" class="label">{cap} GB cap</text>')
+    hdr_y = 76
+    top_y = 92
+    bot_y = 338
 
-    row_y0 = ay + 68
-    row_h = 31
-    pkg_defs = [
-        ("duckreg", "DR", "cell-ok-dr", "cell-ok-dr-t"),
-        ("fixest", "FX", "cell-ok-fx", "cell-ok-fx-t"),
-        ("pyfixest", "PF", "cell-ok-pf", "cell-ok-pf-t"),
-    ]
-    for ri, (tr, mod, label) in enumerate(ooc_specs):
-        ry = row_y0 + ri * row_h
-        if ri > 0:
-            parts.append(f'  <line x1="{ax + 12}" y1="{ry - 3}" x2="{ax + aw - 12}" y2="{ry - 3}" stroke="var(--grid)" stroke-width="1"/>')
-        parts.append(f'  <text x="{ax + 14}" y="{ry + 17}" class="label">{html.escape(label)}</text>')
-        for ci, cap in enumerate(caps):
-            bx = col_x0 + ci * col_w + 4
-            bw = col_w - 8
-            sub_w = (bw - 4) / 3.0
-            for pi, (pkg, short, ok_cls, ok_t_cls) in enumerate(pkg_defs):
-                px = bx + pi * (sub_w + 2)
-                st, ws, _rss = ooc_lookup.get((tr, mod, cap, pkg), ("missing", math.nan, math.nan))
-                if st == "success" and not math.isnan(ws):
-                    txt = _fmt_sec(ws)
-                    parts.append(f'  <rect x="{px:.1f}" y="{ry + 2}" width="{sub_w:.1f}" height="22" rx="4" class="{ok_cls}"/>')
-                    parts.append(f'  <text x="{px + sub_w / 2:.1f}" y="{ry + 16}" text-anchor="middle" class="{ok_t_cls}">{txt}</text>')
-                else:
-                    lbl = "OOM" if st == "oom" else "FAIL"
-                    parts.append(f'  <rect x="{px:.1f}" y="{ry + 2}" width="{sub_w:.1f}" height="22" rx="4" class="cell-fail"/>')
-                    parts.append(f'  <text x="{px + sub_w / 2:.1f}" y="{ry + 16}" text-anchor="middle" class="cell-fail-t">{lbl}</text>')
-
-    parts.append(f'  <text x="{ax + 14}" y="{ay + ah - 8}" class="small">Each cap shows 3 cells left-to-right: duckreg (blue) · fixest (green) · pyfixest (amber). Red = OOM / process failure.</text>')
-
-    # =========================================================================
-    # PANEL B: Hard 10M Fixed-Effect Graphs (bottom-left)
-    # =========================================================================
-    bx, by, bw, bh = 24, 312, 466, 336
-    parts.append(f'  <rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="8" fill="var(--panel-bg)" stroke="var(--border)" stroke-width="1"/>')
-    parts.append(f'  <text x="{bx + 14}" y="{by + 22}" class="panel-title">B. Hard 10M-Row Fixed Effects (log₁₀ seconds)</text>')
-    parts.append(f'  <text x="{bx + 14}" y="{by + 37}" class="panel-sub">Exact Cholesky / SQL-PCG vs fixest, pyfixest, old MAP (lower = faster)</text>')
-
-    # Log axis: 1s to 2000s -> log10(1)=0 .. log10(2000)=3.301
-    b_left = bx + 146
-    b_right = bx + bw - 54
-    b_span = b_right - b_left
-    log_min, log_max = 0.0, math.log10(2500.0)
-
-    def _log_x(sec: float) -> float:
-        s = max(sec, 1.0)
-        frac = (math.log10(s) - log_min) / (log_max - log_min)
-        return b_left + max(0.0, min(1.0, frac)) * b_span
-
-    # Grid lines at 1, 10, 100, 1000s
-    grid_top = by + 54
-    grid_bot = by + bh - 34
-    for tick in (1, 10, 100, 1000):
-        tx = _log_x(tick)
-        parts.append(f'  <line x1="{tx:.1f}" y1="{grid_top}" x2="{tx:.1f}" y2="{grid_bot}" stroke="var(--grid)" stroke-width="1" stroke-dasharray="2,2"/>')
-        parts.append(f'  <text x="{tx:.1f}" y="{grid_bot + 14}" text-anchor="middle" class="small">{tick}s</text>')
-
-    group_h = (grid_bot - grid_top - 8) / len(panel_b_rows)
-    bar_h = 11
-    b_pkgs = [("duckreg", "var(--dr)"), ("fixest", "var(--fx)"), ("pyfixest", "var(--pf)"), ("duckreg-map", "var(--map)")]
-
-    for gi, (label, data) in enumerate(panel_b_rows):
-        gy = grid_top + 4 + gi * group_h
-        parts.append(f'  <text x="{b_left - 8}" y="{gy + 28}" text-anchor="end" class="label">{html.escape(label)}</text>')
-        for pi, (pkg, color) in enumerate(b_pkgs):
-            py = gy + pi * (bar_h + 2)
-            st, ws = data.get(pkg, ("missing", math.nan))
-            if st == "success" and not math.isnan(ws):
-                x_end = _log_x(ws)
-                parts.append(f'  <rect x="{b_left}" y="{py:.1f}" width="{max(2.0, x_end - b_left):.1f}" height="{bar_h}" rx="2" fill="{color}"/>')
-                parts.append(f'  <text x="{x_end + 4:.1f}" y="{py + 9.2:.1f}" class="val">{_fmt_sec(ws)}</text>')
-            else:
-                tag = "FAIL (exc)" if pkg == "pyfixest" else "FAIL (no conv)"
-                parts.append(f'  <rect x="{b_left}" y="{py:.1f}" width="66" height="{bar_h}" rx="2" class="cell-fail"/>')
-                parts.append(f'  <text x="{b_left + 4}" y="{py + 9.0:.1f}" class="cell-fail-t">{tag}</text>')
-
-    # =========================================================================
-    # PANEL C: Parquet Peak Memory (GB) & Wall Time (bottom-right)
-    # =========================================================================
-    cx, cy, cw, ch = 504, 312, 452, 336
-    parts.append(f'  <rect x="{cx}" y="{cy}" width="{cw}" height="{ch}" rx="8" fill="var(--panel-bg)" stroke="var(--border)" stroke-width="1"/>')
-    parts.append(f'  <text x="{cx + 14}" y="{cy + 22}" class="panel-title">C. Parquet Peak Memory &amp; Runtime (std-parquet-v06)</text>')
-    parts.append(f'  <text x="{cx + 14}" y="{cy + 37}" class="panel-sub">1.6×–8.4× less RAM than pyfixest · labels: GiB (wall time)</text>')
-
-    c_left = cx + 136
-    c_right = cx + cw - 102
-    c_span = c_right - c_left
-    max_gb = 20.0
-
-    def _lin_x(gb: float) -> float:
-        return c_left + max(0.0, min(1.0, gb / max_gb)) * c_span
-
-    c_top = cy + 54
-    c_bot = cy + ch - 34
-    for tick in (0, 5, 10, 15, 20):
-        tx = _lin_x(tick)
-        parts.append(f'  <line x1="{tx:.1f}" y1="{c_top}" x2="{tx:.1f}" y2="{c_bot}" stroke="var(--grid)" stroke-width="1" stroke-dasharray="2,2"/>')
-        parts.append(f'  <text x="{tx:.1f}" y="{c_bot + 14}" text-anchor="middle" class="small">{tick} GiB</text>')
-
-    c_group_h = (c_bot - c_top - 8) / len(panel_c_rows)
-    c_bar_h = 13
-    c_pkgs = [("duckreg", "var(--dr)"), ("fixest", "var(--fx)"), ("pyfixest", "var(--pf)")]
-
-    for gi, (label, data) in enumerate(panel_c_rows):
-        gy = c_top + 6 + gi * c_group_h
-        parts.append(f'  <text x="{c_left - 8}" y="{gy + 25}" text-anchor="end" class="label">{html.escape(label)}</text>')
-        for pi, (pkg, color) in enumerate(c_pkgs):
-            py = gy + pi * (c_bar_h + 3)
-            gb, ws = data[pkg]
-            x_end = _lin_x(gb)
-            parts.append(f'  <rect x="{c_left}" y="{py:.1f}" width="{max(2.0, x_end - c_left):.1f}" height="{c_bar_h}" rx="2" fill="{color}"/>')
-            parts.append(f'  <text x="{x_end + 4:.1f}" y="{py + 10.2:.1f}" class="val">{gb:.1f} GiB ({_fmt_sec(ws)})</text>')
-
-    # Footer
+    # Subtle blue-tinted region where cap < 7.5 GiB data size (4 GB & 2 GB)
     parts.append(
-        f'  <text x="24" y="{H - 16}" class="footer">sciCORE HPC runs: std-parquet-v06 (28 scenarios, 504/504 valid), ooc-20261209 (100M, 2–192 GB), demean-night (hard FE). Script: benchmarks/make_readme_figure.py</text>'
+        f'  <rect x="{ooc_split_x:.1f}" y="{hdr_y - 16}" width="{cap_x1 + 52 - ooc_split_x:.1f}" '
+        f'height="{bot_y - (hdr_y - 16) + 8}" rx="8" fill="var(--ooc-tint)"/>'
     )
+
+    # Cap column headers & whisper-thin vertical hairlines
+    for cap in caps:
+        cx = cap_xs[cap]
+        lbl = f"{cap} GB" if cap in (192, 2) else str(cap)
+        cls = "cap-hdr" if cap > 4 else "cap-hdr"
+        extra_style = ' style="fill:var(--dr);font-weight:600"' if cap <= 4 else ""
+        parts.append(f'  <text x="{cx:.1f}" y="{hdr_y}" text-anchor="middle" class="{cls}"{extra_style}>{lbl}</text>')
+        parts.append(
+            f'  <line x1="{cx:.1f}" y1="{hdr_y + 10}" x2="{cx:.1f}" y2="{bot_y}" '
+            f'stroke="var(--hairline)" stroke-width="1"/>'
+        )
+
+    # 3 model groups (Pooled, 2-FE, 2SLS)
+    grp_step = 82
+    track_gap = 18
+    for gi, (label, track, model) in enumerate(ooc_models):
+        gy = top_y + 18 + gi * grp_step
+        if gi > 0:
+            parts.append(
+                f'  <line x1="{lx0}" y1="{gy - 22}" x2="{cap_x1 + 52:.1f}" y2="{gy - 22}" '
+                f'stroke="var(--hairline)" stroke-width="1"/>'
+            )
+        # Centered group label on left
+        parts.append(f'  <text x="{lx0}" y="{gy + track_gap + 4}" class="row-lbl">{html.escape(label)}</text>')
+
+        for pi, (pkg, color) in enumerate(pkgs):
+            py = gy + pi * track_gap
+            ok_caps = [
+                cap for cap in caps
+                if ooc_lookup[(track, model, cap, pkg)][0] == "success"
+            ]
+            # Background empty cap pinpricks (communicate OOM quietly)
+            for cap in caps:
+                if cap not in ok_caps:
+                    parts.append(f'  <circle cx="{cap_xs[cap]:.1f}" cy="{py:.1f}" r="1.9" fill="var(--track-empty)"/>')
+
+            if ok_caps:
+                x_start = cap_xs[ok_caps[0]]
+                x_end = cap_xs[ok_caps[-1]]
+                bar_h = 8.0 if pkg == "duckreg" else 7.2
+                r = bar_h / 2.0
+                if len(ok_caps) > 1:
+                    parts.append(
+                        f'  <rect x="{x_start - r:.1f}" y="{py - r:.1f}" '
+                        f'width="{(x_end - x_start) + bar_h:.1f}" height="{bar_h:.1f}" '
+                        f'rx="{r:.1f}" fill="{color}"/>'
+                    )
+                else:
+                    parts.append(f'  <circle cx="{x_start:.1f}" cy="{py:.1f}" r="{r + 0.4:.1f}" fill="{color}"/>')
+
+                # Quiet time label only on duckreg at 2 GB
+                if pkg == "duckreg":
+                    ws = ooc_lookup[(track, model, ok_caps[-1], pkg)][1]
+                    parts.append(
+                        f'  <text x="{x_end + 12:.1f}" y="{py + 3.8:.1f}" class="val-dr">{_fmt_time(ws)}</text>'
+                    )
+
+    zone_cx = 0.5 * (ooc_split_x + (cap_x1 + 52))
+    parts.append(f'  <text x="{zone_cx:.1f}" y="{bot_y + 22}" text-anchor="middle" class="note" style="fill:var(--dr)">&lt; data size</text>')
+    parts.append(
+        f'  <circle cx="{lx0 + 3}" cy="{bot_y + 18.5}" r="1.9" fill="var(--track-empty)"/>'
+        f'  <text x="{lx0 + 10}" y="{bot_y + 22}" class="note">OOM</text>'
+    )
+
+    # Quiet vertical hairline separating left & right
+    parts.append(f'  <line x1="436" y1="62" x2="436" y2="346" stroke="var(--hairline)" stroke-width="1"/>')
+
+    # =========================================================================
+    # RIGHT: Peak memory (GiB) & wall time
+    # =========================================================================
+    rx0 = 462
+    parts.append(f'  <text x="{rx0}" y="26" class="h1">Peak memory</text>')
+    parts.append(f'  <text x="{rx0}" y="44" class="sub">Parquet · GiB and wall time</text>')
+
+    b_left = 556.0
+    b_right = 776.0
+    b_span = b_right - b_left
+    bar_h = 9.0
+    bar_gap = 6.0
+
+    # --- 100M Pooled (0..60 GiB) ---
+    s1_top = 80.0
+    s1_bot = s1_top + 3 * bar_h + 2 * bar_gap + 10
+    max_100 = 60.0
+    for tick in (0, 20, 40, 60):
+        tx = b_left + (tick / max_100) * b_span
+        parts.append(f'  <line x1="{tx:.1f}" y1="{s1_top - 4}" x2="{tx:.1f}" y2="{s1_bot}" stroke="var(--hairline)" stroke-width="1"/>')
+        lbl = f"{tick} GiB" if tick == 60 else str(tick)
+        parts.append(f'  <text x="{tx:.1f}" y="{s1_bot + 13}" text-anchor="middle" class="tick">{lbl}</text>')
+
+    parts.append(f'  <text x="{b_left - 12:.1f}" y="{s1_top + 23:.1f}" text-anchor="end" class="row-lbl">100M Pooled</text>')
+    for pi, (pkg, color) in enumerate(pkgs):
+        py = s1_top + 2 + pi * (bar_h + bar_gap)
+        gb, ws = row_100m[pkg]
+        w_bar = max(4.0, (gb / max_100) * b_span)
+        parts.append(f'  <rect x="{b_left:.1f}" y="{py:.1f}" width="{w_bar:.1f}" height="{bar_h:.1f}" rx="{bar_h / 2:.1f}" fill="{color}"/>')
+        vcls = "val-dr" if pkg == "duckreg" else "val"
+        gb_txt = f"{gb:.1f} GiB" if pkg == "duckreg" else f"{gb:.1f}"
+        parts.append(
+            f'  <text x="{b_left + w_bar + 7:.1f}" y="{py + 8.0:.1f}" class="{vcls}">{gb_txt}'
+            f'<tspan class="val-t">  {_fmt_time(ws)}</tspan></text>'
+        )
+
+    # Hairline between 100M and 10M scales
+    div_y = s1_bot + 26
+    parts.append(f'  <line x1="{rx0}" y1="{div_y:.1f}" x2="{W - 16}" y2="{div_y:.1f}" stroke="var(--hairline)" stroke-width="1"/>')
+
+    # --- 10M suite (0..20 GiB) ---
+    s2_top = div_y + 18
+    s2_bot = bot_y
+    max_10 = 20.0
+    for tick in (0, 5, 10, 15, 20):
+        tx = b_left + (tick / max_10) * b_span
+        parts.append(f'  <line x1="{tx:.1f}" y1="{s2_top - 4}" x2="{tx:.1f}" y2="{s2_bot}" stroke="var(--hairline)" stroke-width="1"/>')
+        lbl = f"{tick} GiB" if tick == 20 else str(tick)
+        parts.append(f'  <text x="{tx:.1f}" y="{s2_bot + 14}" text-anchor="middle" class="tick">{lbl}</text>')
+
+    grp_h_10 = (s2_bot - s2_top) / len(rows_10m)
+    for gi, (label, data) in enumerate(rows_10m):
+        gy = s2_top + 4 + gi * grp_h_10
+        parts.append(f'  <text x="{b_left - 12:.1f}" y="{gy + 22:.1f}" text-anchor="end" class="row-lbl">{html.escape(label)}</text>')
+        for pi, (pkg, color) in enumerate(pkgs):
+            py = gy + pi * (bar_h + bar_gap)
+            gb, ws = data[pkg]
+            w_bar = max(4.0, (gb / max_10) * b_span)
+            parts.append(f'  <rect x="{b_left:.1f}" y="{py:.1f}" width="{w_bar:.1f}" height="{bar_h:.1f}" rx="{bar_h / 2:.1f}" fill="{color}"/>')
+            vcls = "val-dr" if pkg == "duckreg" else "val"
+            gb_txt = f"{gb:.1f} GiB" if pkg == "duckreg" else f"{gb:.1f}"
+            parts.append(
+                f'  <text x="{b_left + w_bar + 7:.1f}" y="{py + 8.0:.1f}" class="{vcls}">{gb_txt}'
+                f'<tspan class="val-t">  {_fmt_time(ws)}</tspan></text>'
+            )
+
     parts.append("</svg>\n")
     return "\n".join(parts)
 

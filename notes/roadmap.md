@@ -11,7 +11,7 @@ Design details and historical specs live in:
 
 ## Current State (2026-12-10)
 
-All v0.6.0 implementation, calibration, benchmark, and documentation work (steps 1–7 below) is open in 7 stacked PRs targeting `master` (`#1` `feat/fe-solvers` → `#2` `feat/auto-resources` → `#3` `feat/delete-map` → `#4` `feat/session-integration` → `#5` `feat/mundlak` → `#6` `feat/api-and-base-split` → `#7` `feat/benchmarks-docs-v06`). Remaining work: finalize README SVG figure, review/merge PRs `#1`–`#7`, delete `.worktrees/session`, verify green CI on `master`, and tag `v0.6.0`.
+All v0.6.0 implementation, calibration, benchmark, and documentation work (steps 1–7 below) is open in 7 stacked PRs targeting `master` (`#1` `feat/fe-solvers` → `#2` `feat/auto-resources` → `#3` `feat/delete-map` → `#4` `feat/session-integration` → `#5` `feat/mundlak` → `#6` `feat/api-and-base-split` → `#7` `feat/benchmarks-docs-v06`). Remaining work: review/merge PRs `#1`–`#7`, delete `.worktrees/session`, verify green CI on `master`, and tag `v0.6.0`.
 
 **Workflow:** work via feature branches and pull requests targeting `master` (see [AGENTS.md](../AGENTS.md)).
 
@@ -40,12 +40,12 @@ All v0.6.0 implementation, calibration, benchmark, and documentation work (steps
 ### 6. API slim-down & `DuckEstimator` decomposition (`T3`, `T7`) — Done (PR #6)
 - Slimmed `duckreg()` to 16 top-level parameters (`demean_kwargs` for low-level solver options) and extracted `duckreg/core/session.py` and `duckreg/core/transformers/fe_prep.py` from `base.py`.
 
-### 7. Headline benchmarks, README speed figure & `py-econometrics` outreach (`T8`) — Done (PR #7; SVG revision pending)
-- Completed `std-parquet-v06`, `ooc-20261209`, and upstream `v0.4.1` comparison (`benchmarks/upstream_comparison.py`), updated `README.md`, wrote `notes/py-econometrics-pitch.md`, and generated initial `docs/img/benchmark-speed.svg`.
+### 7. Headline benchmarks, README speed figure & `py-econometrics` outreach (`T8`) — Done (PR #7)
+- Completed `std-parquet-v06`, `ooc-20261209`, and upstream `v0.4.1` comparison (`benchmarks/upstream_comparison.py`), updated `README.md`, wrote `notes/py-econometrics-pitch.md`, and generated `docs/img/benchmark-speed.svg`.
 
-### 8. Release `v0.6.0` — In Progress (PR #7)
+### 8. Release `v0.6.0` — Ready for Merge & Tag (PR #7)
 - Rebuilt `pdoc` API docs (`docs/`).
-- Remaining: revise `docs/img/benchmark-speed.svg` & rebuild `docs/`, merge PRs `#1`–`#7`, verify green CI on `master` (Python 3.10–3.13), delete `.worktrees/session`, and tag `v0.6.0`.
+- Remaining: merge PRs `#1`–`#7`, verify green CI on `master` (Python 3.10–3.13), delete `.worktrees/session`, and tag `v0.6.0`.
 
 ---
 

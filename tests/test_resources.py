@@ -64,6 +64,7 @@ def test_pooled_ols_and_duckreg_scratch(tmp_path, monkeypatch):
 
 
 def test_small_disk_keeps_positive_max_temp(tmp_path, monkeypatch):
+    monkeypatch.setattr(R, "_rss_now", lambda: 0)
     monkeypatch.setattr(R, "_free", lambda p: 900 * MB)
     plan = R.plan_resources(1_500_000, 2, 6, cap=1 * GB, env={}, candidates=[tmp_path])
     assert plan.mode == "file"

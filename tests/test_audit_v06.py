@@ -1,8 +1,6 @@
 """Regression tests for the v0.6 econometrics/SQL audit (numerics, collinearity, NaN)."""
 import numpy as np
 import pandas as pd
-import pyarrow as pa
-import pyarrow.parquet as pq
 import pytest
 
 from duckreg import duckreg
@@ -100,6 +98,8 @@ def test_hc23_compressed_equals_raw_without_warning(fitter, se_method, caplog):
 
 # --------------------------------------------------------------- finding 10
 def test_float_nan_rows_dropped_identically_by_both_fitters(tmp_path):
+    pa = pytest.importorskip("pyarrow")
+    pq = pytest.importorskip("pyarrow.parquet")
     rng = np.random.default_rng(10)
     n = 2000
     x = rng.integers(0, 4, size=n).astype(float)

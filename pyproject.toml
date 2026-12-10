@@ -32,7 +32,7 @@ dependencies = [
 
 [project.optional-dependencies]
 docs = ["pdoc"]
-test = ["pytest", "pyfixest"]
+test = ["pytest", "pyarrow", "pyfixest"]
 
 [project.urls]
 Homepage = "https://github.com/felixschulz385/duckreg"

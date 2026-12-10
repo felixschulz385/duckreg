@@ -145,7 +145,8 @@ def sample_distinct_ratio(
     """Return distinct-key ratio on a deterministic 100k-row reservoir sample."""
     from ..utils.formula_parser import quote_identifier
 
-    aliases = [f"__k{i}" for i in range(len(list(keys)))]
+    keys = list(keys)
+    aliases = [f"__k{i}" for i in range(len(keys))]
     projection = ", ".join(
         f"{quote_identifier(key)} AS {alias}" for key, alias in zip(keys, aliases)
     )

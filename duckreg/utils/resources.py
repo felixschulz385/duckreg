@@ -136,7 +136,9 @@ def plan_resources(
         else:
             temp = str(directory / f"duckreg_{socket.gethostname()}_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp")
         if user_max_temp is None:
-            room = _free(directory) - min(work, _free(directory) // 4) - 1 * GB
+            free_dir = _free(directory)
+            safety_reserve = min(1 * GB, free_dir // 10)
+            room = free_dir - min(work, free_dir // 4) - safety_reserve
             max_temp = f"{max(room, 0) // MB}MB"
     threads = None
     if user_threads is None:

@@ -61,3 +61,11 @@ def test_pooled_ols_and_duckreg_scratch(tmp_path, monkeypatch):
     # DUCKREG_SCRATCH takes priority over SLURM_TMPDIR.
     cands = R.scratch_candidates({"DUCKREG_SCRATCH": "/a", "SLURM_TMPDIR": "/b", "TMPDIR": "/c"})
     assert [str(p) for p in cands[:3]] == ["/a", "/b", "/c"]
+
+
+def test_small_disk_keeps_positive_max_temp(tmp_path, monkeypatch):
+    monkeypatch.setattr(R, "_free", lambda p: 900 * MB)
+    plan = R.plan_resources(1_500_000, 2, 6, cap=1 * GB, env={}, candidates=[tmp_path])
+    assert plan.mode == "file"
+    assert plan.max_temp_directory_size != "0MB"
+    assert int(plan.max_temp_directory_size[:-2]) > 0

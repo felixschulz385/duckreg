@@ -28,11 +28,6 @@ The repository currently exposes:
 - analytical inference utilities,
 - notebooks, tests, generated API docs, and benchmark scripts.
 
-Some code paths are present but intentionally disabled in the current branch:
-
-- `fe_method="mundlak"` raises `NotImplementedError`,
-- `fe_method="auto_fe"` is marked experimental and disabled.
-
 ## Installation
 
 Install from the repository root:
@@ -51,7 +46,7 @@ pip install -e .
 pip install pytest
 ```
 
-The project metadata currently targets Python 3.9 through 3.12 in CI.
+The project targets Python 3.10 through 3.13 in CI.
 
 ## Dependencies
 
@@ -146,7 +141,7 @@ The `duckreg()` API includes the following commonly used parameters:
 - `formula`: model specification string.
 - `data`: file path, directory, or supported in-memory table object.
 - `se_method`: inference specification.
-- `fe_method`: currently `None`, `"auto"`, or `"demean"` in practical use. `mundlak` is currently disabled.
+- `fe_method`: `"auto"` (default) or `"demean"`.
 - `remove_singletons`: drop singleton FE groups before estimation.
 - `subset`: SQL `WHERE` filter applied before estimation.
 - `cache_dir`: location for DuckDB cache files for file-backed inputs.
@@ -295,7 +290,7 @@ pdoc duckreg -o docs/ --math
 
 The GitHub Actions configuration currently:
 
-- runs tests on Python 3.9, 3.10, 3.11, and 3.12 on `master`/`main` and `v*` tags,
+- runs tests on Python 3.10, 3.11, 3.12, and 3.13 on `master`/`main` and `v*` tags,
 - builds and deploys `pdoc` documentation on `master`/`main` and `v*` tags.
 
 ### Versioning and releases
@@ -321,8 +316,6 @@ See [`benchmarks/README.md`](benchmarks/README.md) for the benchmark workflow.
 ## Limitations and practical notes
 
 - The current codebase is focused on linear-model workflows.
-- Mundlak fixed-effects absorption is present in code history but disabled in this branch.
-- `auto_fe` is also disabled.
 - Some advanced features, especially compression tuning and out-of-core operation, are best validated against the specific data-generating setting rather than treated as drop-in defaults.
 - Cluster-robust inference can be materially more expensive than plain HC1 inference.
 

@@ -1,8 +1,8 @@
 """
 Base class for linear model estimators.
 
-This module provides the shared functionality for OLS estimators that use
-either demeaning or Mundlak device for fixed effects.
+This module provides the shared functionality for single-stage linear OLS
+estimators (pooled OLS and demeaned fixed-effects models).
 
 Architecture:
 - DuckLinearModel extends DuckEstimator
@@ -35,7 +35,7 @@ logger = logging.getLogger(__name__)
 # ============================================================================
 
 class DuckLinearModel(DuckEstimator):
-    """Base class for single-stage linear models (OLS, Mundlak).
+    """Base class for single-stage linear models (pooled OLS, demeaned FE).
     
     This class handles:
     - Formula-based model specification
@@ -139,9 +139,14 @@ class DuckLinearModel(DuckEstimator):
         self._df_compressed = value
         self._data_fetched = value is not None
 
+    def _get_cluster_cols_for_vcov(self) -> List[str]:
+        """Get cluster column names for vcov computation."""
+        return self._effective_cluster_cols
+
     def _get_cluster_col_for_vcov(self) -> Optional[str]:
-        """Get cluster column name for vcov computation."""
-        return self._effective_cluster_col
+        """Get primary cluster column name for vcov computation."""
+        cols = self._get_cluster_cols_for_vcov()
+        return cols[0] if cols else None
 
     def _get_vcov_fe_params(self) -> Tuple[int, int, int, int]:
         """Return (k_fe, n_fe, k_fe_nested, n_fe_fully_nested) for VcovContext.
@@ -163,9 +168,6 @@ class DuckLinearModel(DuckEstimator):
         Default ``(0, 0, 0, 0)`` is correct for:
 
         * :class:`DuckRegression` – no fixed effects at all.
-        * :class:`DuckFE` (Mundlak method) – FE parameters appear as explicit
-          regressors and are already counted in ``k``; no additional DOF
-          adjustment is needed.
 
         Must be overridden for :class:`DuckFE` (iterative demean method), where
         fixed effects are absorbed via demeaning and are *not* present in ``X``.
@@ -280,8 +282,8 @@ class DuckLinearModel(DuckEstimator):
         self._numpy_weights, self._numpy_cluster_ids = n, cluster_ids
         self._numpy_sum_y_sq, self._numpy_within_ss = sum_y_sq, within_ss
         
-        self._update_coef_names()  # so a collinearity error names the real columns
-        numpy_fitter = NumpyFitter(alpha=0.0, se_type="stata")
+        self._update_coef_names()  # so collinearity checks name the display columns
+        numpy_fitter = NumpyFitter(alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
         self._fitter_result = numpy_fitter.fit(
             X=X, y=y, weights=n,
             coef_names=getattr(self, 'coef_names_', None),
@@ -289,8 +291,8 @@ class DuckLinearModel(DuckEstimator):
             sum_y_sq=sum_y_sq,
             within_ss=within_ss,
         )
-        
-        self._update_coef_names()
+
+        self._apply_fitter_collinearity(self._fitter_result)
         return self._fitter_result.coefficients
     
     def _estimate_duckdb(self) -> np.ndarray:
@@ -299,20 +301,33 @@ class DuckLinearModel(DuckEstimator):
         y_col = self._get_y_col_for_duckdb()
         cluster_col = self._get_cluster_col_for_vcov()
         view_cols = self._get_view_columns()
-        
-        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
+
+        self._update_coef_names()
+        duckdb_fitter = DuckDBFitter(
+            conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
+        )
         self._fitter_result = duckdb_fitter.fit(
             table_name=self._COMPRESSED_VIEW,
             x_cols=x_cols,
             y_col=y_col,
             weight_col=self._weight_col,
             add_intercept=self._needs_intercept_for_duckdb(),
-            cluster_col=cluster_col if cluster_col in view_cols else None
+            cluster_col=cluster_col if cluster_col in view_cols else None,
+            coef_names=getattr(self, 'coef_names_', None),
         )
-        
-        self._update_coef_names()
 
+        self._apply_fitter_collinearity(self._fitter_result)
         return self._fitter_result.coefficients
+
+    def _apply_fitter_collinearity(self, fitter_result: FitterResult) -> None:
+        """Sync coef_names_, _coef_sql_names, and dropped_collinear after fitting."""
+        self.dropped_collinear = list(getattr(fitter_result, "dropped_collinear", []) or [])
+        if fitter_result.dropped_collinear:
+            self.coef_names_ = list(fitter_result.coef_names)
+            kept = fitter_result.kept_indices
+            if kept is not None and getattr(self, "_coef_sql_names", None):
+                if len(self._coef_sql_names) >= len(kept):
+                    self._coef_sql_names = [self._coef_sql_names[i] for i in kept]
     
     def _get_y_col_for_duckdb(self) -> str:
         """Get the unquoted y column name for DuckDB fitter."""
@@ -329,12 +344,17 @@ class DuckLinearModel(DuckEstimator):
         """Determine if DuckDBFitter should add an intercept."""
         return not self.fe_cols
 
-    def _get_cluster_ids_from_df(self) -> Optional[np.ndarray]:
-        """Get cluster IDs from compressed dataframe"""
-        cluster_col = self._get_cluster_col_for_vcov()
-        if cluster_col and self.df_compressed is not None and cluster_col in self.df_compressed.columns:
-            return self.df_compressed[cluster_col].values
-        return None
+    def _get_cluster_ids_from_df(self):
+        """Get cluster IDs from compressed dataframe (1D array or [c1, c2])."""
+        cluster_cols = self._get_cluster_cols_for_vcov()
+        if not cluster_cols or self.df_compressed is None:
+            return None
+        missing = [c for c in cluster_cols if c not in self.df_compressed.columns]
+        if missing:
+            raise ValueError(f"Cluster column(s) {missing} missing from compressed data.")
+        if len(cluster_cols) == 1:
+            return self.df_compressed[cluster_cols[0]].values
+        return [self.df_compressed[c].values for c in cluster_cols]
 
     def _get_stratum_col_from_df(self, suffix: str) -> Optional[np.ndarray]:
         """Per-stratum outcome column ``sum_<y><suffix>`` from the compressed frame, if present."""
@@ -378,7 +398,7 @@ class DuckLinearModel(DuckEstimator):
             formula=self.formula,
             fe_method='demean',  # DuckLinearModel uses demeaning by default
             include_intercept=include_intercept,
-            fe_cols=None,  # No Mundlak means in base class
+            fe_cols=None,
             is_iv=False
         )
         # Store sql_names for potential use in SQL column selection
@@ -415,7 +435,7 @@ class DuckLinearModel(DuckEstimator):
         vcov_spec = self.vcov_spec if self.vcov_spec is not None else VcovSpec.build('HC1', None)
 
         # Use NumpyFitter for vcov computation
-        fitter = NumpyFitter(alpha=0.0, se_type="stata")
+        fitter = NumpyFitter(alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
         
         vcov, vcov_meta, _ = fitter.fit_vcov(
             X=X,
@@ -452,10 +472,17 @@ class DuckLinearModel(DuckEstimator):
         # Compute using DuckDB fitter
         x_cols = self._get_x_cols_for_duckdb()
         y_col = self._get_y_col_for_duckdb()
-        cluster_col = self._get_cluster_col_for_vcov()
-        view_cols = self._get_view_columns()
-        
-        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata")
+        cluster_cols = self._get_cluster_cols_for_vcov()
+        view_cols = set(self._get_view_columns())
+        if cluster_cols:
+            missing = [c for c in cluster_cols if c not in view_cols]
+            if missing:
+                raise ValueError(f"Cluster column(s) {missing} missing from compressed view.")
+            cluster_arg = cluster_cols[0] if len(cluster_cols) == 1 else cluster_cols
+        else:
+            cluster_arg = None
+
+        duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
         vcov, vcov_meta, _ = duckdb_fitter.fit_vcov(
             table_name=self._COMPRESSED_VIEW,
             x_cols=x_cols,
@@ -463,7 +490,7 @@ class DuckLinearModel(DuckEstimator):
             weight_col=self._weight_col,
             add_intercept=self._needs_intercept_for_duckdb(),
             coefficients=self.point_estimate,
-            cluster_col=cluster_col if cluster_col in view_cols else None,
+            cluster_col=cluster_arg,
             vcov_spec=vcov_spec,
             k_fe=k_fe,
             n_fe=n_fe,

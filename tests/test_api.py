@@ -352,9 +352,15 @@ class TestDuckregFE:
         assert model.n_obs == len(df)
         assert model.point_estimate is not None
 
-    def test_mundlak_fe_method(self, small_df):
-        with pytest.raises(NotImplementedError, match="temporarily disabled"):
-            duckreg("y ~ x1 | fe1", data=small_df, fe_method="mundlak", se_method="none")
+    @pytest.mark.parametrize("bad_method", ["mundlak", "auto_fe", "unknown"])
+    def test_invalid_fe_method_raises(self, small_df, bad_method):
+        with pytest.raises(ValueError, match="fe_method"):
+            duckreg("y ~ x1 | fe1", data=small_df, fe_method=bad_method, se_method="none")
+        with pytest.raises(ValueError, match="fe_method"):
+            duckreg("y ~ x1 | fe1 | (x2 ~ z)", data=small_df.assign(z=small_df["x1"] + 0.1),
+                    fe_method=bad_method, se_method="none")
+        with pytest.raises(ValueError, match="fe_method"):
+            duckreg("y ~ x1 + via(x2) | fe1", data=small_df, fe_method=bad_method, se_method="none")
 
 
 class TestDuckregClusterSE:

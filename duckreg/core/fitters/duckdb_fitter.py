@@ -4,12 +4,20 @@ Out-of-core OLS estimation using DuckDB sufficient statistics.
 
 import numpy as np
 import logging
-from typing import List, Tuple, Optional, Dict, Any
+import warnings
+from typing import List, Sequence, Tuple, Optional, Dict, Any, Union
 
 import duckdb
 
-from ..linalg import safe_solve, safe_inv, raise_if_collinear
-from ..vcov import VcovContext, VcovSpec, compute_iid_vcov, compute_hetero_vcov, compute_cluster_vcov
+from ..linalg import safe_solve, safe_inv, select_full_rank_columns
+from ..vcov import (
+    VcovContext,
+    VcovSpec,
+    compute_iid_vcov,
+    compute_hetero_vcov,
+    compute_cluster_vcov,
+    compute_twoway_cluster_vcov,
+)
 from .. import (
     compute_sufficient_stats_sql,
     compute_residual_aggregates_sql,
@@ -34,8 +42,9 @@ class DuckDBFitter(BaseFitter):
         conn: duckdb.DuckDBPyConnection,
         alpha: float = DEFAULT_ALPHA,
         se_type: str = "stata",
+        collin_tol: float = 1e-12,
     ):
-        super().__init__(alpha=alpha, se_type=se_type)
+        super().__init__(alpha=alpha, se_type=se_type, collin_tol=collin_tol)
         self.conn = conn
         self._last_result: Optional[FitterResult] = None
         self._ss_cols_cache: Dict[Tuple[str, str, str], Tuple[Optional[str], Optional[str]]] = {}
@@ -90,16 +99,41 @@ class DuckDBFitter(BaseFitter):
         cluster_col: Optional[str] = None,
         coefficients: Optional[np.ndarray] = None,
         residual_x_cols: Optional[List[str]] = None,
+        coef_names: Optional[List[str]] = None,
+        allow_collinear_drop: bool = True,
     ) -> FitterResult:
         """Fit WLS model using DuckDB sufficient statistics."""
-        XtX, Xty, n_obs, sum_y, sum_y_sq, coef_names = compute_sufficient_stats_sql(
+        XtX, Xty, n_obs, sum_y, sum_y_sq, ss_coef_names = compute_sufficient_stats_sql(
             conn=self.conn, table_name=table_name, x_cols=x_cols,
             y_col=y_col, weight_col=weight_col, add_intercept=add_intercept,
             alpha=self.alpha, sum_y_sq_col=f"{y_col}_sq",
         )
+        effective_names = list(coef_names) if coef_names is not None else ss_coef_names
 
+        kept_indices = list(range(XtX.shape[0]))
+        dropped_collinear: List[str] = []
         if coefficients is None and not self.alpha:
-            raise_if_collinear(XtX, coef_names)
+            kept_indices, dropped_collinear = select_full_rank_columns(
+                XtX, effective_names, tol=self.collin_tol
+            )
+            if dropped_collinear:
+                if not allow_collinear_drop:
+                    raise ValueError(
+                        f"Perfectly collinear regressors: {dropped_collinear}."
+                    )
+                warnings.warn(
+                    f"The following collinear variable(s) have been dropped: {dropped_collinear}",
+                    UserWarning,
+                    stacklevel=2,
+                )
+                XtX = XtX[np.ix_(kept_indices, kept_indices)]
+                Xty = Xty[kept_indices]
+                effective_names = [effective_names[i] for i in kept_indices]
+
+        offset = 1 if add_intercept else 0
+        kept_add_intercept = (0 in kept_indices) if add_intercept else False
+        kept_x_cols = [x_cols[i - offset] for i in kept_indices if not (add_intercept and i == 0)]
+
         theta = (coefficients.flatten() if coefficients is not None
                  else safe_solve(XtX, Xty, self.alpha))
 
@@ -115,11 +149,11 @@ class DuckDBFitter(BaseFitter):
             ss_kw = dict(sum_y_col=y_col, sum_y_sq_col=sq_col, weight_col=weight_col,
                          within_ss_col=within_col)
             rss_expr = build_exact_stratum_ss_expr(
-                theta=theta, x_cols=x_cols, add_intercept=add_intercept, **ss_kw)
+                theta=theta, x_cols=kept_x_cols, add_intercept=kept_add_intercept, **ss_kw)
             tss_expr = build_exact_stratum_ss_expr(
                 theta=np.array([mean_y]), x_cols=[], add_intercept=True, **ss_kw)
         else:  # observation-level table: no within-stratum variance
-            all_x = ["1"] + list(x_cols) if add_intercept else list(x_cols)
+            all_x = ["1"] + list(kept_x_cols) if kept_add_intercept else list(kept_x_cols)
             rss_expr = f"POW({build_residual_expr(theta, all_x, y_col, weight_col)}, 2) * {q_w}"
             tss_expr = f"POW({q_y} / {q_w} - ({mean_y:.17e}), 2) * {q_w}"
         rss, tss = (float(v) for v in self.conn.execute(
@@ -129,7 +163,7 @@ class DuckDBFitter(BaseFitter):
 
         result = FitterResult(
             coefficients=theta,
-            coef_names=coef_names,
+            coef_names=effective_names,
             n_obs=n_obs,
             vcov=None,
             se_type="none",
@@ -139,6 +173,8 @@ class DuckDBFitter(BaseFitter):
             Xty=Xty,
             n_clusters=None,
             vcov_meta={},
+            dropped_collinear=dropped_collinear,
+            kept_indices=kept_indices,
         )
         self._last_result = result
         return result
@@ -155,7 +191,7 @@ class DuckDBFitter(BaseFitter):
         weight_col: str = "count",
         add_intercept: bool = True,
         coefficients: Optional[np.ndarray] = None,
-        cluster_col: Optional[str] = None,
+        cluster_col: Union[str, Sequence[str], None] = None,
         vcov_spec: VcovSpec = None,
         residual_x_cols: Optional[List[str]] = None,
         k_fe: int = 0,
@@ -172,6 +208,21 @@ class DuckDBFitter(BaseFitter):
         vcov_spec = _resolve_vcov_spec(vcov_spec, vcov_type, ssc_config, bool(cluster_col))
 
         result = existing_result or self._last_result
+
+        if result is not None and result.kept_indices is not None and result.dropped_collinear:
+            kept = result.kept_indices
+            offset = 1 if add_intercept else 0
+            full_len = len(x_cols) + offset
+            if full_len > len(kept):
+                x_cols = [x_cols[i - offset] for i in kept if not (add_intercept and i == 0)]
+                if residual_x_cols is not None and len(residual_x_cols) + offset > len(kept):
+                    residual_x_cols = [
+                        residual_x_cols[i - offset]
+                        for i in kept
+                        if not (add_intercept and i == 0)
+                    ]
+                if add_intercept:
+                    add_intercept = 0 in kept
 
         if result and result.XtX is not None:
             XtX = result.XtX
@@ -227,16 +278,23 @@ class DuckDBFitter(BaseFitter):
                 N=n_obs, k=n_features, k_fe=k_fe, n_fe=n_fe,
                 k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
             )
-            vcov, vcov_meta = compute_cluster_vcov(
-                bread=XtX_inv, cluster_scores=None,
-                context=context, G=agg['n_clusters'], ssc_config=vcov_spec.ssc,
-                is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
-                meat=agg['meat'],
-            )
-            aggregates.update({
-                'meat': agg['meat'],
-                'n_clusters': agg['n_clusters'],
-            })
+            if 'meat_twoway' in agg:
+                (m1, g1), (m2, g2), (m12, g12) = agg['meat_twoway']
+                vcov, vcov_meta = compute_twoway_cluster_vcov(
+                    bread=XtX_inv, context=context,
+                    meat_1=m1, G1=g1, meat_2=m2, G2=g2, meat_12=m12, G12=g12,
+                    ssc_config=vcov_spec.ssc,
+                    is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                )
+            else:
+                vcov, vcov_meta = compute_cluster_vcov(
+                    bread=XtX_inv, cluster_scores=None,
+                    context=context, G=agg['n_clusters'], ssc_config=vcov_spec.ssc,
+                    is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                    meat=agg['meat'],
+                )
+                aggregates['meat'] = agg['meat']
+            aggregates['n_clusters'] = agg['n_clusters']
 
         elif vcov_spec.vcov_type == 'iid':
             # fit() already computed the exact rss for these coefficients.

@@ -23,7 +23,7 @@ data produce identical statistical results (within numerical precision).
 
 import numpy as np
 import logging
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Sequence, Tuple, Union
 import duckdb
 
 from .sql_builders import (
@@ -173,12 +173,59 @@ def compute_residual_aggregates_numpy(
         if cluster_ids is None:
             raise ValueError("cluster_ids required for compute_cluster_scores")
         # Import here to avoid circular dependency
-        from .vcov import compute_cluster_scores as _compute_cluster_scores
-        cluster_scores_arr, G = _compute_cluster_scores(scores, cluster_ids)
-        result['cluster_scores'] = cluster_scores_arr
-        result['n_clusters'] = G
+        from .vcov import compute_cluster_scores as _compute_cluster_scores, _cluster_pair_ids
+        if isinstance(cluster_ids, (list, tuple)) and len(cluster_ids) == 2:
+            ids1, ids2 = cluster_ids
+            twoway = True
+        elif isinstance(cluster_ids, np.ndarray) and cluster_ids.ndim == 2 and cluster_ids.shape[1] == 2:
+            ids1, ids2 = cluster_ids[:, 0], cluster_ids[:, 1]
+            twoway = True
+        else:
+            twoway = False
+
+        if twoway:
+            cs1, g1 = _compute_cluster_scores(scores, ids1)
+            cs2, g2 = _compute_cluster_scores(scores, ids2)
+            cs12, g12 = _compute_cluster_scores(scores, _cluster_pair_ids(ids1, ids2))
+            result['cluster_scores_twoway'] = [(cs1, g1), (cs2, g2), (cs12, g12)]
+            result['n_clusters'] = min(g1, g2)
+        else:
+            cluster_scores_arr, G = _compute_cluster_scores(scores, cluster_ids)
+            result['cluster_scores'] = cluster_scores_arr
+            result['n_clusters'] = G
     
     return result
+
+
+def _sql_cluster_meat_for_group(
+    conn: duckdb.DuckDBPyConnection,
+    table_name: str,
+    cols_for_scores: List[str],
+    residual_expr: str,
+    weight_col: str,
+    group_cols: Sequence[str],
+    where_clause: str,
+    add_intercept: bool,
+    k_scores: int,
+) -> Tuple[np.ndarray, int]:
+    """Compute one cluster meat matrix and cluster count via DuckDB SQL."""
+    cluster_scores_query = build_cluster_scores_query(
+        table_name, cols_for_scores, residual_expr, weight_col, list(group_cols), where_clause, add_intercept
+    )
+    meat_parts = [
+        f"SUM(score_{i} * score_{j}) AS meat_{i}_{j}"
+        for i in range(k_scores)
+        for j in range(i, k_scores)
+    ]
+    query = f"""
+    WITH scores AS ({cluster_scores_query})
+    SELECT COUNT(*) AS n_clusters, {', '.join(meat_parts)}
+    FROM scores
+    """
+    row = conn.execute(query).fetchone()
+    n_clusters = int(row[0]) if row and row[0] is not None else 0
+    meat = _unpack_symmetric_meat(row[1:], k_scores) if row else np.zeros((k_scores, k_scores))
+    return meat, n_clusters
 
 
 def compute_residual_aggregates_sql(
@@ -188,7 +235,7 @@ def compute_residual_aggregates_sql(
     x_cols: List[str],
     y_col: str,
     weight_col: str,
-    cluster_col: Optional[str] = None,
+    cluster_col: Union[str, Sequence[str], None] = None,
     add_intercept: bool = True,
     residual_x_cols: Optional[List[str]] = None,
     XtX_inv: Optional[np.ndarray] = None,
@@ -324,24 +371,35 @@ def compute_residual_aggregates_sql(
     if compute_cluster_meat:
         if cluster_col is None:
             raise ValueError("cluster_col required for compute_cluster_meat")
+        cluster_cols = [cluster_col] if isinstance(cluster_col, str) else list(cluster_col)
+        if not cluster_cols:
+            raise ValueError("cluster_col required for compute_cluster_meat")
+        if len(cluster_cols) > 2:
+            raise ValueError(f"At most 2 cluster columns are supported, got {cluster_cols}")
         cols_for_scores = z_cols if (is_iv and z_cols is not None) else x_cols
-        cluster_scores_query = build_cluster_scores_query(
-            table_name, cols_for_scores, residual_expr, weight_col, cluster_col, where_clause, add_intercept
-        )
-        meat_parts = [
-            f"SUM(score_{i} * score_{j}) AS meat_{i}_{j}"
-            for i in range(k_scores)
-            for j in range(i, k_scores)
-        ]
-        query = f"""
-        WITH scores AS ({cluster_scores_query})
-        SELECT COUNT(*) AS n_clusters, {', '.join(meat_parts)}
-        FROM scores
-        """
-        row = conn.execute(query).fetchone()
-        n_clusters = int(row[0]) if row and row[0] is not None else 0
-        result['meat'] = _unpack_symmetric_meat(row[1:], k_scores) if row else np.zeros((k_scores, k_scores))
-        result['n_clusters'] = n_clusters
+        if len(cluster_cols) == 1:
+            meat, n_clusters = _sql_cluster_meat_for_group(
+                conn, table_name, cols_for_scores, residual_expr, weight_col,
+                cluster_cols, where_clause, add_intercept, k_scores,
+            )
+            result['meat'] = meat
+            result['n_clusters'] = n_clusters
+        else:
+            c1, c2 = cluster_cols
+            m1, g1 = _sql_cluster_meat_for_group(
+                conn, table_name, cols_for_scores, residual_expr, weight_col,
+                [c1], where_clause, add_intercept, k_scores,
+            )
+            m2, g2 = _sql_cluster_meat_for_group(
+                conn, table_name, cols_for_scores, residual_expr, weight_col,
+                [c2], where_clause, add_intercept, k_scores,
+            )
+            m12, g12 = _sql_cluster_meat_for_group(
+                conn, table_name, cols_for_scores, residual_expr, weight_col,
+                [c1, c2], where_clause, add_intercept, k_scores,
+            )
+            result['meat_twoway'] = [(m1, g1), (m2, g2), (m12, g12)]
+            result['n_clusters'] = min(g1, g2)
 
     elif compute_meat:
         # Use z_cols for IV, x_cols for OLS

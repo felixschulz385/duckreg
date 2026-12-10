@@ -4,7 +4,7 @@ Tests for DuckMediation — generalized linear mediation estimator.
 Covers:
 1.  No FE, NumPy backend
 2.  No FE, DuckDB backend (falls back to numpy for equation OLS)
-3.  Mundlak FE path
+3.  Invalid FE method rejection
 4.  Demean FE path
 5.  Clustered SE path
 6.  Zero mediators (plain outcome regression)
@@ -171,22 +171,12 @@ class TestNoFEDuckDB:
 
 
 # ============================================================================
-# 3. Mundlak FE path
+# 3. Invalid FE method rejection
 # ============================================================================
 
-class TestMundlakFE:
-    def test_fit_runs(self, df_basic):
-        with pytest.raises(NotImplementedError, match="temporarily disabled"):
-            fit_mediation(df_basic, fe_cols=["unit"], fe_method="mundlak",
-                          mediators=["m1"])
-
-    def test_n_obs(self, df_basic):
-        with pytest.raises(NotImplementedError, match="temporarily disabled"):
-            fit_mediation(df_basic, fe_cols=["unit"], fe_method="mundlak",
-                          mediators=["m1"])
-
-    def test_effects_present(self, df_basic):
-        with pytest.raises(NotImplementedError, match="temporarily disabled"):
+class TestInvalidFEMethod:
+    def test_invalid_fe_method_raises(self, df_basic):
+        with pytest.raises(ValueError, match="fe_method"):
             fit_mediation(df_basic, fe_cols=["unit"], fe_method="mundlak",
                           mediators=["m1"])
 

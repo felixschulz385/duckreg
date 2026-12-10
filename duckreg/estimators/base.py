@@ -69,6 +69,7 @@ class DuckEstimator(ABC):
         singleton_pruning: str = "iterative",
         fe_order: str = "input",
         drop_constant_variables: bool = False,
+        collin_tol: float = 1e-12,
         cleanup_db: bool = False,
     ):
         logger.debug(f"DuckEstimator.__init__: db={db_name}, table={table_name}")
@@ -109,6 +110,10 @@ class DuckEstimator(ABC):
         self.singleton_pruning = singleton_pruning
         self.fe_order = fe_order
         self.drop_constant_variables = drop_constant_variables
+        if collin_tol < 0:
+            raise ValueError(f"collin_tol must be non-negative, got {collin_tol!r}")
+        self.collin_tol = float(collin_tol)
+        self.dropped_collinear: List[str] = []
         self._cleanup_db = bool(cleanup_db)
         self._closed = False
         
@@ -127,18 +132,24 @@ class DuckEstimator(ABC):
         self._init_connection()
 
     @property
-    def _effective_cluster_col(self) -> Optional[str]:
-        """Cluster column resolved from explicit cluster_col or vcov_spec.cluster_vars."""
-        if getattr(self, "cluster_col", None):
-            return self.cluster_col
+    def _effective_cluster_cols(self) -> List[str]:
+        """Cluster columns resolved from vcov_spec.cluster_vars or explicit cluster_col."""
         vcov_spec = getattr(self, "vcov_spec", None)
         if (
             vcov_spec is not None
             and vcov_spec.is_clustered
             and vcov_spec.cluster_vars
         ):
-            return vcov_spec.cluster_vars[0]
-        return None
+            return list(vcov_spec.cluster_vars)
+        if getattr(self, "cluster_col", None):
+            return [self.cluster_col]
+        return []
+
+    @property
+    def _effective_cluster_col(self) -> Optional[str]:
+        """Primary cluster column resolved from vcov_spec or explicit cluster_col."""
+        cols = self._effective_cluster_cols
+        return cols[0] if cols else None
 
     @property
     def results(self):
@@ -158,6 +169,7 @@ class DuckEstimator(ABC):
             n_compressed=getattr(self, "n_compressed_rows", None),
             se_type=getattr(self, "_se_type", None),
             df_t=int(df_t) if df_t is not None else None,
+            dropped_collinear=list(getattr(self, "dropped_collinear", []) or []),
         )
         return self._results
 
@@ -175,9 +187,7 @@ class DuckEstimator(ABC):
             reserved.update(v.sql_name for v in formula.mediators)
         reserved.update(getattr(self, "outcome_vars", []) or [])
         reserved.update(getattr(self, "covariates", []) or [])
-        eff_cluster = getattr(self, "_effective_cluster_col", None)
-        if eff_cluster:
-            reserved.add(eff_cluster)
+        reserved.update(getattr(self, "_effective_cluster_cols", []) or [])
         return "__duckreg_count__" if "count" in reserved else "count"
 
     @property
@@ -234,7 +244,7 @@ class DuckEstimator(ABC):
             getattr(self, "_DEMEANED_STAGING", None),
             getattr(self, "_DEMEAN_VIEW", None),
             getattr(self, "_FIT_VIEW", None),
-            "_fs_view", "_fs_demean_view", "_fs_first_stage_norm",
+            "_fs_view", "_fs_demean_view", "_fs_first_stage_norm", "_fs_collin_view",
             "demeaned_data", "design_matrix", "_numpy_demeaned_data",
             "_iv_staging", "_duckfe_staging", "_demeaned_staging",
             "_demeaned_staging_fit", "_mediation_demeaned", "_mediation_fit",
@@ -463,7 +473,7 @@ class DuckEstimator(ABC):
         formula = getattr(self, "formula", None) or getattr(self, "_formula", None)
         result_table = getattr(self, "_result_table", None)
         transformer = getattr(self, "_transformer", None)
-        cluster = getattr(self, "_effective_cluster_col", None)
+        eff_clusters = getattr(self, "_effective_cluster_cols", []) or []
 
         if result_table is not None and transformer is not None and formula is not None:
             # Sample the post-demeaning table so discrete raw covariates that
@@ -472,8 +482,8 @@ class DuckEstimator(ABC):
                 v.sql_name for v in formula.covariates if not v.is_intercept()
             ] + [i.sql_name for i in formula.interactions]
             keys = [transformer.residual_column_name(c) for c in rhs_sql]
-            if cluster:
-                keys.append(getattr(transformer, "cluster_col", cluster))
+            for idx, c in enumerate(eff_clusters):
+                keys.append(getattr(transformer, "cluster_col", c) if idx == 0 else c)
             sample_source = result_table
             where = ""
         else:
@@ -482,8 +492,7 @@ class DuckEstimator(ABC):
                 keys.extend(
                     v.sql_name for v in formula.covariates if not v.is_intercept()
                 )
-            if cluster:
-                keys.append(cluster)
+            keys.extend(eff_clusters)
             sample_source = self.table_name
             where = self._build_where_clause(getattr(self, "subset", None))
 
@@ -652,7 +661,7 @@ class DuckEstimator(ABC):
         This may include:
         - Creating design matrices
         - Running first-stage regressions (for IV)
-        - Computing Mundlak means (for Mundlak approach)
+        - Absorbing fixed effects (via demeaning)
         """
         pass
 
@@ -763,7 +772,7 @@ class DuckEstimator(ABC):
         if nan_checks and where:
             where = f"{where} AND {' AND '.join(nan_checks)}"
 
-        eff_cluster = getattr(self, "_effective_cluster_col", None)
+        eff_clusters = getattr(self, "_effective_cluster_cols", []) or []
         merged_names = (
             {mfe.sql_name for mfe in formula.merged_fes}
             | {mfe.name for mfe in formula.merged_fes}
@@ -771,16 +780,17 @@ class DuckEstimator(ABC):
             else set()
         )
         # Merged FE components are already null-checked via get_source_columns_for_null_check().
-        if eff_cluster and eff_cluster not in merged_names:
-            cluster_check = f"{quote_identifier(eff_cluster)} IS NOT NULL"
-            where = f"{where} AND {cluster_check}" if where else f"WHERE {cluster_check}"
+        for eff_cluster in eff_clusters:
+            if eff_cluster and eff_cluster not in merged_names:
+                cluster_check = f"{quote_identifier(eff_cluster)} IS NOT NULL"
+                where = f"{where} AND {cluster_check}" if where else f"WHERE {cluster_check}"
         return where
 
     def _compute_fe_nesting_for_table(
         self,
         table_name: str,
         fe_cols: List[str],
-        cluster_col: Optional[str] = None,
+        cluster_col: Any = None,
     ) -> tuple:
         """Detect redundant FE dimensions (coarser parent spanned by a finer FE, or FE nested in cluster)."""
         from ..utils.formula_parser import quote_identifier
@@ -824,26 +834,32 @@ class DuckEstimator(ABC):
                         n_fe_fully_nested += 1
                         k_fe_nested += int(row[1]) if row[1] is not None else 0
 
-        # (B) FE-to-cluster nesting: fe_b nested in the CRV cluster column.
-        if cluster_col:
-            cluster_sql = quote_identifier(cluster_col)
+        # (B) FE-to-cluster nesting: fe_b nested in any CRV cluster column.
+        cluster_cols = (
+            [cluster_col] if isinstance(cluster_col, str)
+            else list(cluster_col or [])
+        )
+        if cluster_cols:
             for i, fe_b in enumerate(fe_cols):
                 if i in already_nested:
                     continue
                 fe_b_sql = quote_identifier(fe_b)
-                row = self.conn.execute(f"""
-                    SELECT MAX(cnt) AS max_c_per_b,
-                           COUNT(DISTINCT {fe_b_sql}) AS n_levels_b
-                    FROM (
-                        SELECT {fe_b_sql}, COUNT(DISTINCT {cluster_sql}) AS cnt
-                        FROM {table_name}
-                        GROUP BY {fe_b_sql}
-                    ) t
-                """).fetchone()
-                if row is not None and row[0] == 1:
-                    already_nested.add(i)
-                    n_fe_fully_nested += 1
-                    k_fe_nested += int(row[1]) if row[1] is not None else 0
+                for c_col in cluster_cols:
+                    cluster_sql = quote_identifier(c_col)
+                    row = self.conn.execute(f"""
+                        SELECT MAX(cnt) AS max_c_per_b,
+                               COUNT(DISTINCT {fe_b_sql}) AS n_levels_b
+                        FROM (
+                            SELECT {fe_b_sql}, COUNT(DISTINCT {cluster_sql}) AS cnt
+                            FROM {table_name}
+                            GROUP BY {fe_b_sql}
+                        ) t
+                    """).fetchone()
+                    if row is not None and row[0] == 1:
+                        already_nested.add(i)
+                        n_fe_fully_nested += 1
+                        k_fe_nested += int(row[1]) if row[1] is not None else 0
+                        break
 
         return k_fe_nested, n_fe_fully_nested
 

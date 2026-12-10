@@ -214,6 +214,9 @@ def format_model_summary(
             )
             if has_se:
                 lines.append("Significance: *** p<0.001, ** p<0.01, * p<0.05, . p<0.10")
+            dropped = model_spec.get('dropped_collinear') or coefficients.get('dropped_collinear')
+            if dropped:
+                lines.append(f"Dropped (collinear): {', '.join(dropped)}")
     
     # First stage diagnostics for IV models
     first_stage = model_summary.get('first_stage')

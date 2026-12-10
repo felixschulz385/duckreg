@@ -96,10 +96,7 @@ class FETransformer(ABC):
         Returns
         -------
         str
-            Comma-separated SQL expressions.  Examples:
-
-            * Iterative demean: ``"resid_x AS x, resid_y AS y"``
-            * Mundlak (identity): ``"x, y"``
+            Comma-separated SQL expressions, e.g. ``"resid_x AS x, resid_y AS y"``.
         """
 
     @property
@@ -112,10 +109,8 @@ class FETransformer(ABC):
     def df_correction(self) -> int:
         """Degrees of freedom consumed by the transformation.
 
-        * **Iterative demean** — sum of distinct FE levels across all
-          dimensions (FEs are absorbed and not counted in ``k``).
-        * **Mundlak** — ``0`` (FE parameters appear as explicit regressors
-          in the design matrix and are already counted in ``k``).
+        For iterative demeaning, this is the sum of distinct FE levels across
+        all dimensions (FEs are absorbed and not counted in ``k``).
         """
 
     @property
@@ -123,12 +118,8 @@ class FETransformer(ABC):
     def extra_regressors(self) -> List[str]:
         """New SQL column names added to the design matrix by this transformation.
 
-        * **Iterative demean** — ``[]`` (variables are demeaned in-place;
-          no new columns created).
-        * **Mundlak** — Mundlak mean columns, fixed-FE dummy columns,
-          and unbalanced-panel correction columns.
-
-        The estimator adds these to the right-hand side of the regression.
+        For iterative demeaning, this is ``[]`` (variables are demeaned
+        in-place; no new columns created).
         """
 
     @property

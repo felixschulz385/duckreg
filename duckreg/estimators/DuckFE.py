@@ -9,23 +9,10 @@ chosen FE method.
 Supported methods
 -----------------
 ``'iterative_demean'``
-    Method of Alternating Projections (MAP).  Absorbs FEs by iterative
-    demeaning.  Correct for any panel structure including unbalanced multi-way
-    FE.  No intercept; robust DOF correction via :attr:`df_correction`.
-
-``'mundlak'``
-    Mundlak device.  Includes within-group means of covariates as explicit
-    regressors (and binary dummies for low-cardinality FEs).  Uses the
-    Wooldridge correction for unbalanced panels.  Keeps data in levels;
-    estimates both within- and between-group effects.  Not recommended for
-    unbalanced panels.
-
-``'auto_fe'``
-    Automatic routing: each FE dimension is independently routed based on a
-    cheap cardinality estimate on a random row sample.  Very low and very
-    high cardinality dimensions use Mundlak; intermediate cardinality
-    dimensions use MAP.  Hybrid cases apply Mundlak augmentation first, then
-    MAP demeaning on the augmented data.
+    Absorbs fixed effects via iterative alternating projections (MAP) and
+    exact direct / PCG solvers.  Correct for any panel structure including
+    unbalanced multi-way FE.  No intercept; robust DOF correction via
+    :attr:`df_correction`.
 """
 
 import logging
@@ -37,7 +24,6 @@ import pandas as pd
 from .DuckLinearModel import DuckLinearModel
 from ..core.transformers import IterativeDemeanTransformer
 from ..utils.formula_parser import TransformType, quote_identifier
-from ..utils.api import MUNDLAK_DISABLED_MESSAGE
 
 logger = logging.getLogger(__name__)
 
@@ -49,7 +35,7 @@ class DuckFE(DuckLinearModel):
     ----------
     *args
         Positional arguments forwarded to :class:`DuckLinearModel`.
-    method : {'iterative_demean', 'mundlak', 'auto_fe'}
+    method : {'iterative_demean'}
         FE absorption strategy.  Default is ``'iterative_demean'``.
     max_iterations : int
         *(Iterative demean only)* Maximum iteration budget for probe / PCG fallback.
@@ -63,20 +49,6 @@ class DuckFE(DuckLinearModel):
         inside each probe sweep.
     drop_constant_variables : bool
         *(Iterative demean only)* Skip constant residual columns during demeaning.
-    fe_types : Dict[str, str], optional
-        *(Mundlak only)* Override automatic FE classification:
-        ``{fe_col: 'fixed' | 'asymptotic'}``.
-    cardinality_threshold : int
-        *(Mundlak only)* Max cardinality for automatic *fixed* classification.
-    singleton_threshold : float
-        *(Mundlak only)* Max singleton share for *asymptotic* classification.
-    max_fixed_fe_levels : int
-        *(Mundlak only)* Level limit for fixed FEs (prevents column explosion).
-    auto_fe_kwargs : dict, optional
-        *(auto_fe only)* Extra keyword arguments forwarded to
-        :class:`~duckreg.core.transformers.AutoFETransformer` (e.g.
-        ``cardinality_ratio``, ``sample_size``, ``mundlak_kwargs``,
-        ``map_kwargs``).
     **kwargs
         Keyword arguments forwarded to :class:`DuckLinearModel`.  Includes
         ``compression`` / legacy ``round_strata`` from :func:`duckreg`:
@@ -109,17 +81,10 @@ class DuckFE(DuckLinearModel):
             **kwargs,
         )
 
-        if method == "auto_fe":
-            raise NotImplementedError(
-                "'auto_fe' is experimental and has been temporarily disabled. "
-                "Use method='iterative_demean' instead."
-            )
-        if method == "mundlak":
-            raise NotImplementedError(MUNDLAK_DISABLED_MESSAGE)
-        if method not in ("iterative_demean", "mundlak"):
+        if method != "iterative_demean":
             raise ValueError(
                 f"Unknown method {method!r}. "
-                "Choose 'iterative_demean' or 'mundlak'."
+                "Only 'iterative_demean' is supported."
             )
         if not self.fe_cols:
             raise ValueError("DuckFE requires at least one fixed effect.")
@@ -157,8 +122,12 @@ class DuckFE(DuckLinearModel):
         ] + [inter.sql_name for inter in self.formula.interactions]
 
     def _get_transformer_carry_cols(self) -> List[str]:
-        """Columns needed for FE nesting validation/decomposition."""
-        return self.formula.get_fe_dependency_sql_names()
+        """Columns needed for FE nesting validation/decomposition and extra cluster vars."""
+        cols = list(self.formula.get_fe_dependency_sql_names())
+        for extra_c in self._effective_cluster_cols[1:]:
+            if extra_c not in cols:
+                cols.append(extra_c)
+        return cols
 
     def _drop_staging_if_exists(self) -> None:
         """Drop _STAGING_TABLE unconditionally, regardless of whether it is a
@@ -202,14 +171,10 @@ class DuckFE(DuckLinearModel):
     # -------------------------------------------------------------------------
 
     def prepare_data(self):
-        """Build the transformed data table via the selected transformer.
+        """Build the transformed data table via the demeaning transformer.
 
-        For ``'mundlak'``, a staging table is first created using the formula's
-        SQL helpers (handles boolean casting, interactions, cluster aliasing)
-        before handing off to :class:`MundlakTransformer`.
-
-        For ``'iterative_demean'``, the transformer operates directly on the
-        source table with the WHERE clause.
+        The transformer operates on the staged/source table with the WHERE
+        clause.
         """
         # Upgrade merged FE expressions to the numeric (BIGINT) merge path when
         # all component columns are integer types and no overflow risk exists.
@@ -288,13 +253,10 @@ class DuckFE(DuckLinearModel):
     def compress_data(self):
         """Create a compressed view for the estimation step.
 
-        Both methods group by unique covariate strata and aggregate outcomes
-        as weighted sums.  For **mundlak** this typically yields large
-        compression ratios on repeated covariate patterns.  For **iterative
-        demean**, demeaned floating-point variables rarely produce exact
-        duplicate rows; set ``compression`` to round covariate columns
-        before grouping to improve deduplication at the cost of a small
-        approximation.
+        Groups by unique covariate strata and aggregates outcomes as weighted
+        sums.  Demeaned floating-point variables rarely produce exact duplicate
+        rows; set ``compression`` to round covariate columns before grouping to
+        improve deduplication at the cost of a small approximation.
         """
         outcome_sql = [v.sql_name for v in self.formula.outcomes]
         cov_sql = self._get_rhs_cov_sql_names()
@@ -302,22 +264,28 @@ class DuckFE(DuckLinearModel):
         extra = self._transformer.extra_regressors
 
         transformed_select = self._transformer.transform_query(all_variables + extra)
-        eff_cluster = self._effective_cluster_col
+        eff_clusters = self._effective_cluster_cols
         rhs_cols = cov_sql + extra
         weight_col = self._weight_col
         q_weight = quote_identifier(weight_col)
-        # If the cluster column is also a demeaned regressor/outcome, preserve
-        # the undemeaned cluster IDs under _CLUSTER_ALIAS to avoid duplicate names.
-        cluster_collides = bool(eff_cluster) and eff_cluster in set(all_variables + extra)
-        cluster_out_col = self._CLUSTER_ALIAS if cluster_collides else eff_cluster
-        self._cluster_compressed_col = cluster_out_col
-        if eff_cluster:
-            if cluster_collides:
-                cluster_part_select = f", {quote_identifier(eff_cluster)} AS {quote_identifier(cluster_out_col)}"
+        # If a cluster column is also a demeaned regressor/outcome, preserve
+        # the undemeaned cluster IDs under an alias to avoid duplicate names.
+        collide_set = set(all_variables + extra)
+        cluster_out_cols: List[str] = []
+        cluster_part_selects: List[str] = []
+        for idx, eff_c in enumerate(eff_clusters):
+            if eff_c in collide_set:
+                alias = self._CLUSTER_ALIAS if len(eff_clusters) == 1 else f"__cluster_{idx}__"
+                cluster_out_cols.append(alias)
+                cluster_part_selects.append(
+                    f", {quote_identifier(eff_c)} AS {quote_identifier(alias)}"
+                )
             else:
-                cluster_part_select = f", {quote_identifier(eff_cluster)}"
-        else:
-            cluster_part_select = ""
+                cluster_out_cols.append(eff_c)
+                cluster_part_selects.append(f", {quote_identifier(eff_c)}")
+        self._cluster_compressed_cols = list(cluster_out_cols)
+        self._cluster_compressed_col = cluster_out_cols[0] if cluster_out_cols else None
+        cluster_part_select = "".join(cluster_part_selects)
         self.strata_cols = list(rhs_cols)
         self._rhs_cols = list(rhs_cols)
 
@@ -331,8 +299,8 @@ class DuckFE(DuckLinearModel):
                 outcome_select.append(f"{q_v} * {q_v} AS {q_sum_sq}")
                 outcome_select.append(f"CAST(0 AS DOUBLE) AS {quote_identifier(f'sum_{v.sql_name}_wss')}")
             select_cols = [quote_identifier(c) for c in rhs_cols]
-            if cluster_out_col:
-                select_cols.append(quote_identifier(cluster_out_col))
+            for c_out in dict.fromkeys(cluster_out_cols):
+                select_cols.append(quote_identifier(c_out))
             leading_select = f"{', '.join(select_cols)}, " if select_cols else ""
             self.agg_query = f"""
             SELECT {leading_select}1 AS {q_weight},
@@ -349,8 +317,8 @@ class DuckFE(DuckLinearModel):
                 sel, grp = build_round_expr(quote_identifier(col), col, self.round_strata)
                 select_parts.append(sel)
                 group_parts.append(grp)
-            if cluster_out_col:
-                q_cluster = quote_identifier(cluster_out_col)
+            for c_out in dict.fromkeys(cluster_out_cols):
+                q_cluster = quote_identifier(c_out)
                 select_parts.append(q_cluster)
                 group_parts.append(q_cluster)
 
@@ -486,7 +454,7 @@ class DuckFE(DuckLinearModel):
         result = self._compute_fe_nesting_for_table(
             self._result_table,
             self._transformer.fe_cols,
-            self._effective_cluster_col,
+            self._effective_cluster_cols,
         )
         self._fe_nesting_cache = result
         return result
@@ -498,13 +466,18 @@ class DuckFE(DuckLinearModel):
     def _get_x_cols_for_duckdb(self) -> List[str]:
         return self._get_rhs_cov_sql_names() + self._transformer.extra_regressors
 
-    def _get_cluster_col_for_vcov(self) -> Optional[str]:
-        if getattr(self, "_cluster_compressed_col", None):
-            return self._cluster_compressed_col
-        eff = self._effective_cluster_col
+    def _get_cluster_cols_for_vcov(self) -> List[str]:
+        if getattr(self, "_cluster_compressed_cols", None):
+            return list(self._cluster_compressed_cols)
+        eff = self._effective_cluster_cols
         if eff:
-            return getattr(self._transformer, "cluster_col", eff)
-        return None
+            primary = getattr(self._transformer, "cluster_col", eff[0])
+            return [primary] + eff[1:]
+        return []
+
+    def _get_cluster_col_for_vcov(self) -> Optional[str]:
+        cols = self._get_cluster_cols_for_vcov()
+        return cols[0] if cols else None
 
     # -------------------------------------------------------------------------
     # Summary

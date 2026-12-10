@@ -108,13 +108,15 @@ class DuckRegression(DuckLinearModel):
                     else:
                         strata_sql_names.append(col_name)
 
-        eff_cluster = self._effective_cluster_col
-        append_cluster = bool(eff_cluster) and eff_cluster not in strata_sql_names
-        if append_cluster:
-            q_cluster = quote_identifier(eff_cluster)
-            cluster_expr = f"CAST({q_cluster} AS SMALLINT)" if eff_cluster in boolean_cols else q_cluster
-            select_parts.append(f"{cluster_expr} AS {q_cluster}")
-            group_by_parts.append(cluster_expr)
+        eff_clusters = self._effective_cluster_cols
+        appended_clusters = []
+        for eff_cluster in eff_clusters:
+            if eff_cluster not in strata_sql_names and eff_cluster not in appended_clusters:
+                q_cluster = quote_identifier(eff_cluster)
+                cluster_expr = f"CAST({q_cluster} AS SMALLINT)" if eff_cluster in boolean_cols else q_cluster
+                select_parts.append(f"{cluster_expr} AS {q_cluster}")
+                group_by_parts.append(cluster_expr)
+                appended_clusters.append(eff_cluster)
         
         agg_parts = self._build_agg_columns(self.formula.outcomes, boolean_cols)
 
@@ -150,7 +152,7 @@ class DuckRegression(DuckLinearModel):
         
         self._expected_cols = (
             strata_sql_names + 
-            ([eff_cluster] if append_cluster else []) +
+            appended_clusters +
             [weight_col] + 
             [f"sum_{v.sql_name}" for v in self.formula.outcomes] + 
             [f"sum_{v.sql_name}_sq" for v in self.formula.outcomes] +
@@ -209,10 +211,10 @@ class DuckRegression(DuckLinearModel):
 
         y = y.reshape(-1, 1) if y.ndim == 1 else y
 
-        # Set coefficient names (intercept + non-intercept covariates + interactions)
-        covariate_display_names = [
-            v.display_name for v in self.formula.covariates if not v.is_intercept()
-        ] + [i.name for i in self.formula.interactions]
-        self.coef_names_ = ['Intercept'] + covariate_display_names
+        if not getattr(self, "coef_names_", None):
+            covariate_display_names = [
+                v.display_name for v in self.formula.covariates if not v.is_intercept()
+            ] + [i.name for i in self.formula.interactions]
+            self.coef_names_ = ['Intercept'] + covariate_display_names
 
         return y, X, n

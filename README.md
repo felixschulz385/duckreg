@@ -55,8 +55,7 @@ For development:
 python -m venv .venv
 source .venv/bin/activate
 pip install --upgrade pip
-pip install -e .
-pip install pytest
+pip install -e ".[test]"
 ```
 
 The project targets Python 3.10 through 3.13 in CI.

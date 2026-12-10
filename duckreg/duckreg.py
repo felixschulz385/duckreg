@@ -6,6 +6,7 @@ It handles formula parsing, data source resolution, and estimator selection.
 """
 import logging
 import os
+import warnings
 from typing import Any, Dict, Optional, Union
 
 from .core.vcov import VcovSpec
@@ -23,35 +24,39 @@ logger = logging.getLogger(__name__)
 # High-level API
 # ============================================================================
 
+_ALLOWED_DEMEAN_KWARGS = (
+    "max_iterations",
+    "tolerance",
+    "singleton_pruning",
+    "fe_order",
+    "drop_constant_variables",
+)
+
+_DEMEAN_DEFAULTS = {
+    "max_iterations": 1000,
+    "tolerance": 1e-8,
+    "singleton_pruning": "iterative",
+    "fe_order": "input",
+    "drop_constant_variables": False,
+}
+
+
 def duckreg(
     formula: str,
     data: Any,
-    # ── SE settings ──────────────────────────────────────────────────────────
     se_method: Union[str, Dict] = SEMethod.HC1,
-    # ── Fixed-effects settings ───────────────────────────────────────────────
     fe_method: str = FEMethod.AUTO,
     remove_singletons: bool = True,
-    # ── Data filtering ────────────────────────────────────────────────────────
-    subset: str = None,
-    # ── Storage / cache settings ─────────────────────────────────────────────
-    cache_dir: str = None,
-    db_name: str = None,
-    # ── Engine settings ──────────────────────────────────────────────────────
+    subset: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    db_name: Optional[str] = None,
     fitter: str = "auto",
     compression: Union[str, int, None] = "auto",
     demean_backend: str = "auto",
     retain_compressed: bool = False,
-    threads: Optional[int] = None,
-    memory_limit: Optional[str] = None,
-    max_temp_directory_size: Optional[str] = None,
     resources: str = "auto",
-    seed: int = 42,
-    max_iterations: int = 1000,
-    tolerance: float = 1e-8,
-    singleton_pruning: str = "iterative",
-    fe_order: str = "input",
-    drop_constant_variables: bool = False,
     collin_tol: float = 1e-12,
+    demean_kwargs: Optional[Dict[str, Any]] = None,
     **kwargs,
 ) -> object:
     """High-level API for DuckReg regression with lfe/fixest-style formula.
@@ -99,24 +104,25 @@ def duckreg(
             ``None`` means exact compression, non-negative integers round
             continuous strata columns before grouping, and ``-1`` disables
             compression entirely.
-        seed: Global random seed for reproducibility.
-        max_iterations: For FE demeaning, iteration cap for probe / PCG fallback.
-        tolerance: For FE demeaning, relative remaining FE-group mean
-            tolerance.
-        singleton_pruning: For FE demeaning, singleton pruning strategy:
-            ``"iterative"`` for cascading pruning or ``"one_pass"`` for a
-            single pruning pass.
-        fe_order: For FE demeaning, probe sweep order: ``"input"``,
-            ``"ascending_groups"``, or ``"descending_groups"``.
-        drop_constant_variables: For FE demeaning, skip variables that are
-            constant after filtering and set them to zero when FEs are present.
+        retain_compressed: Retain compressed intermediate frame on the returned
+            estimator (``df_compressed``).
+        resources: Automatic DuckDB memory and temporary spill directory planning
+            (``'auto'`` sizes memory and out-of-core scratch from data size and
+            RAM limits; ``'off'`` leaves DuckDB defaults).
         collin_tol: Relative variance tolerance for dropping collinear or
             FE-absorbed regressors (default ``1e-12``).
-        **kwargs: DuckDB resource settings passed directly as keyword arguments:
+        demean_kwargs: Optional dict of low-level FE solver options forwarded to
+            the demean transformer: ``max_iterations`` (int, default ``1000``),
+            ``tolerance`` (float, default ``1e-8``), ``singleton_pruning``
+            (``"iterative"`` | ``"one_pass"``), ``fe_order``
+            (``"input"`` | ``"ascending_groups"`` | ``"descending_groups"``),
+            ``drop_constant_variables`` (bool, default ``False``).
+        **kwargs: DuckDB session and reproducibility settings:
 
             * ``threads`` (int) – number of DuckDB threads.
             * ``memory_limit`` (str) – e.g. ``"8GB"``.
             * ``max_temp_directory_size`` (str) – e.g. ``"20GB"``.
+            * ``seed`` (int) – global random seed (default ``42``).
 
     Returns:
         Fitted estimator object with results.
@@ -150,9 +156,12 @@ def duckreg(
         )
 
     # ------------------------------------------------------------------
-    # 1. Extract and validate DuckDB / resource kwargs
+    # 1. Extract and validate DuckDB / resource / demeaning kwargs
     # ------------------------------------------------------------------
-    max_temp_dir_size = max_temp_directory_size
+    threads = kwargs.pop("threads", None)
+    memory_limit = kwargs.pop("memory_limit", None)
+    max_temp_dir_size = kwargs.pop("max_temp_directory_size", None)
+    seed = kwargs.pop("seed", 42)
 
     removed_kwargs = []
     for name in ("bootstrap", "round_strata", "n_jobs", "duckdb_kwargs", "n_bootstraps"):
@@ -166,10 +175,35 @@ def duckreg(
             + ", ".join(sorted(removed_kwargs))
         )
 
+    legacy_demean = {
+        name: kwargs.pop(name)
+        for name in _ALLOWED_DEMEAN_KWARGS
+        if name in kwargs
+    }
+    if legacy_demean:
+        warnings.warn(
+            f"Passing {sorted(legacy_demean)} directly to duckreg() is deprecated; "
+            "pass them via demean_kwargs={...} instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+
     if kwargs:
         raise TypeError(
             f"duckreg() got unexpected keyword argument(s): {sorted(kwargs)}"
         )
+
+    resolved_demean = dict(_DEMEAN_DEFAULTS)
+    resolved_demean.update(legacy_demean)
+    if demean_kwargs is not None:
+        if not isinstance(demean_kwargs, dict):
+            raise TypeError("demean_kwargs must be a dict or None")
+        unknown_demean = set(demean_kwargs) - set(_ALLOWED_DEMEAN_KWARGS)
+        if unknown_demean:
+            raise TypeError(
+                f"duckreg() got unexpected demean_kwargs key(s): {sorted(unknown_demean)}"
+            )
+        resolved_demean.update(demean_kwargs)
 
     # Build DuckDB config dict from extracted resource kwargs
     duckdb_kwargs: Dict[str, Any] = {}
@@ -296,13 +330,7 @@ def duckreg(
         collin_tol=collin_tol,
         cleanup_db=_cleanup_db,
     )
-    _demean_extra = {
-        "max_iterations": max_iterations,
-        "tolerance": tolerance,
-        "singleton_pruning": singleton_pruning,
-        "fe_order": fe_order,
-        "drop_constant_variables": drop_constant_variables,
-    }
+    _demean_extra = resolved_demean
 
     # ── Mediation model (via(...) syntax) ────────────────────────────
     if parsed_formula.has_mediators():

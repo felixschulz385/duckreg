@@ -21,7 +21,6 @@ from .sql_builders import (
     build_cross_xtz_query,
     build_meat_query,
     build_cluster_scores_query,
-    build_leverage_query,
 )
 from .suffstats import (
     SuffStats,
@@ -41,8 +40,6 @@ from .vcov import (
     VcovTypeNotSupportedError,
     parse_vcov_specification,
     compute_ssc,
-    compute_bread,
-    sandwich_from_meat,
     compute_iid_vcov,
     compute_hetero_vcov,
     compute_cluster_vcov,
@@ -63,7 +60,6 @@ __all__ = [
     'build_cross_xtz_query',
     'build_meat_query',
     'build_cluster_scores_query',
-    'build_leverage_query',
     # SQL builders - execution helpers (real home: suffstats)
     'execute_to_matrix',
     'compute_cross_sufficient_stats_sql',
@@ -83,8 +79,6 @@ __all__ = [
     'parse_vcov_specification',
     # VCOV - Core functions
     'compute_ssc',
-    'compute_bread',
-    'sandwich_from_meat',
     'compute_iid_vcov',
     'compute_hetero_vcov',
     'compute_cluster_vcov',

@@ -46,7 +46,7 @@ import numpy as np
 import pandas as pd
 
 from .base import DuckEstimator
-from ..core.linalg import safe_solve
+from ..core.linalg import safe_solve, raise_if_collinear
 from ..core.transformers import IterativeDemeanTransformer
 from ..core.fitters.numpy_fitter import NumpyFitter
 from ..core.fitters.base import FitterResult
@@ -555,6 +555,7 @@ class Duck2SLS(DuckEstimator):
             )
             batch_Y = demeaned_df[endog_sql].to_numpy(dtype=np.float64)
             batch_XtX = batch_X.T @ batch_X
+            raise_if_collinear(batch_XtX, x_sql)  # redundant instruments/exogenous columns
             batch_coefs = safe_solve(batch_XtX, batch_X.T @ batch_Y)
             self.metadata["batched_first_stages"] = len(endog_sql)
 

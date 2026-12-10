@@ -564,7 +564,7 @@ class TestVcovVsPyfixest:
 
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'})
         vcov, _ = compute_hetero_vcov(
-            bread=XtXinv, scores=sc, vcov_type_detail='HC1',
+            bread=XtXinv, meat=sc.T @ sc, vcov_type_detail='HC1',
             ssc_config=cfg, N=n, k=k)
         our_se = np.sqrt(np.diag(vcov))[1:]
 

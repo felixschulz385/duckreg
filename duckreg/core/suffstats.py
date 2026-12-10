@@ -348,8 +348,8 @@ def compute_sufficient_stats_sql(
             f"Using approximate sum_y_sq for '{y_col}': "
             f"SUM(POW(sum_y/count, 2) * count). "
             "This is exact for uncompressed data but approximate for compressed "
-            "strata. For exact computation, use build_exact_sum_y_sq_sql() to "
-            "add sum_y_sq columns during compression."
+            "strata. For exact computation, compress with SUM(y*y) and "
+            "COUNT(*)*VAR_POP(y) alongside SUM(y) (columns <y>_sq and <y>_wss)."
         )
 
     return SuffStats(

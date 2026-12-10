@@ -678,6 +678,18 @@ class TestDuckDBMemoryBehavior:
 # TestDemeanConvergence — IterativeDemeanTransformer edge cases
 # ============================================================================
 
+@pytest.fixture
+def force_map(monkeypatch):
+    """Disable the direct two-way solve so tests exercise the MAP sweeps."""
+    import duckreg.core.transformers.iterative_demean as idm
+    import duckreg.core.transformers.numpy_demean as nd
+
+    monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)
+    monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
+    monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)
+    monkeypatch.setattr(nd, "PROBE_SWEEPS", 0)
+
+
 class TestDemeanConvergence:
     """Direct tests for IterativeDemeanTransformer convergence behaviour."""
 
@@ -740,16 +752,33 @@ class TestDemeanConvergence:
         conn_loose.close()
         conn_tight.close()
 
-    def test_max_iterations_exceeded_warns(self, caplog):
-        """Setting max_iterations=1 on a two-way panel must trigger a convergence warning."""
-        caplog.set_level(logging.WARNING)
+    def test_max_iterations_exceeded_raises(self, monkeypatch):
+        """Exhausting max_iterations on a two-way panel must raise, not return a wrong fit."""
+        import duckreg.core.transformers.iterative_demean as idm
+
+        monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)  # force MAP, not the direct solve
+        monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
         conn = self._make_conn()
         t = self._transformer(conn, max_iterations=1, tolerance=1e-12)
-        t.fit_transform(["x1", "x2", "y"])
-        assert any("MAP did not converge" in r.message for r in caplog.records), (
-            "Expected convergence warning when max_iterations is exhausted"
-        )
+        with pytest.raises(RuntimeError, match="did not converge"):
+            t.fit_transform(["x1", "x2", "y"])
         assert t.n_iterations == 1
+        conn.close()
+
+    def test_numpy_max_iterations_exceeded_raises(self, monkeypatch):
+        from duckreg.core.transformers import NumpyDemeanTransformer
+        import duckreg.core.transformers.numpy_demean as nd
+
+        monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)  # force MAP, not the direct solve
+        monkeypatch.setattr(nd, "PROBE_SWEEPS", 0)
+
+        conn = self._make_conn()
+        t = NumpyDemeanTransformer(
+            conn=conn, table_name="panel", fe_cols=["unit", "year"],
+            remove_singletons=False, max_iterations=1, tolerance=1e-12,
+        )
+        with pytest.raises(RuntimeError, match="did not converge"):
+            t.fit_transform(["x1", "x2", "y"])
         conn.close()
 
     def test_min_iterations_before_check_defers_nonfinal_checks(self):
@@ -924,11 +953,13 @@ class TestDemeanConvergence:
         maxima = _max_abs_group_mean(transformed, ["unit", "year"], ["x_fast", "x_slow"])
 
         assert t_both.n_iterations >= t_fast.n_iterations
-        assert maxima["unit"] < 1e-8
-        assert maxima["year"] < 1e-8
+        # tolerance is relative to each variable's within-SD (x_slow has SD ~1e6)
+        assert maxima["unit"] < 1e-8 * 2e6
+        assert maxima["year"] < 1e-8 * 2e6
         conn_fast.close()
         conn_both.close()
 
+    @pytest.mark.usefixtures("force_map")
     def test_sampled_convergence_requires_exact_confirmation(self):
         conn = self._make_conn()
         t = IterativeDemeanTransformer(
@@ -957,6 +988,7 @@ class TestDemeanConvergence:
         assert t.n_iterations == 2
         conn.close()
 
+    @pytest.mark.usefixtures("force_map")
     def test_empty_group_sample_falls_back_to_exact_check(self):
         conn = self._make_conn()
         t = IterativeDemeanTransformer(
@@ -1447,3 +1479,155 @@ class TestSingletonRemovalDemean:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+@pytest.mark.usefixtures("force_map")
+@pytest.mark.parametrize("backend", ["duckdb", "numpy"])
+def test_relative_tolerance_is_scale_invariant(backend):
+    """Weakly connected worker-firm graph: rescaling the data must not change the sweep path."""
+    from duckreg.core.transformers import NumpyDemeanTransformer
+
+    rng = np.random.default_rng(0)
+    n_w, n_f = 300, 30
+    w = np.repeat(np.arange(n_w), 5)
+    f = (w // (n_w // 2)) * (n_f // 2) + rng.integers(0, n_f // 2, len(w))
+    f[:30] = n_f - 1 - f[:30] % (n_f // 2)  # cross-block movers
+    x = rng.standard_normal(len(w)) + 0.5 * (w % 7) + 0.3 * (f % 5)
+    out, iters = [], []
+    for scale in (1.0, 1e-6):
+        conn = duckdb.connect()
+        conn.register("d", pd.DataFrame({"w": w, "f": f, "x": x * scale}))
+        cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
+        t = cls(conn=conn, table_name="d", fe_cols=["w", "f"], remove_singletons=False,
+                tolerance=1e-8, max_iterations=5000)
+        t.fit_transform(["x"])
+        res = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
+        out.append(np.sort(res["x"].to_numpy()) / scale)
+        iters.append(t.n_iterations)
+        conn.close()
+    assert iters[0] == iters[1]
+    np.testing.assert_allclose(out[0], out[1], atol=1e-6)
+
+
+@pytest.mark.usefixtures("force_map")
+@pytest.mark.parametrize("backend", ["duckdb", "numpy"])
+def test_nested_fe_dropped_from_sweeps(backend):
+    """year nested in country-year: pix+year+cy must equal pix+cy, with the same sweep count."""
+    from duckreg.core.transformers import NumpyDemeanTransformer
+
+    rng = np.random.default_rng(1)
+    pix = np.repeat(np.arange(200), 10)
+    t0 = np.tile(np.arange(10), 200)
+    t0 = (t0 + (pix % 3)) % 10  # staggered so MAP needs several sweeps
+    keep = rng.random(len(pix)) > 0.2
+    pix, t0 = pix[keep], t0[keep]
+    cy = (pix % 4) * 100 + t0  # cy is finer than yr, so yr is redundant
+    df = pd.DataFrame({"pix": pix, "yr": cy % 100, "cy": cy,
+                       "x": rng.standard_normal(len(pix)) + 0.1 * pix})
+    res, iters = [], []
+    for fes in (["pix", "yr", "cy"], ["pix", "cy"]):
+        conn = duckdb.connect()
+        conn.register("d", df)
+        cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
+        t = cls(conn=conn, table_name="d", fe_cols=fes, remove_singletons=False, tolerance=1e-10)
+        t.fit_transform(["x"])
+        r = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
+        res.append(np.sort(r["x"].to_numpy()))
+        iters.append(t.n_iterations)
+        if backend == "duckdb":
+            assert len(t._map_fe_code_order) == 2  # redundant yr is not swept
+        conn.close()
+    assert iters[0] == iters[1]
+    np.testing.assert_allclose(res[0], res[1], atol=1e-7)
+
+
+def test_duckdb_direct_gate_ignores_dropped_nested_fe(monkeypatch):
+    """pix+yr+cy with cy above the dense limit: the small, dropped yr must not open the
+    direct-solve gate (it used to reach solve_reduced and raise ValueError)."""
+    from duckreg.core.transformers import iterative_demean as idm
+    from duckreg.core.transformers import two_way_solve as tws
+
+    monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 100)  # yr = 30 levels, cy ~ 190
+    monkeypatch.setattr(tws, "MAX_DENSE_LEVELS", 100)
+    # staggered 6-year windows: the 8 probe sweeps do not converge, so the gate matters
+    rng = np.random.default_rng(1)
+    pix = np.repeat(np.arange(400), 6)
+    yr = (rng.integers(0, 24, 400)[:, None] + np.arange(6)).ravel()
+    cy = np.repeat(rng.integers(0, 8, 400), 6) * 100 + yr
+    df = pd.DataFrame({"pix": pix, "yr": yr, "cy": cy,
+                       "x": rng.standard_normal(len(pix)) + 0.1 * yr})
+    res = []
+    for fes in (["pix", "yr", "cy"], ["pix", "cy"]):
+        conn = duckdb.connect()
+        conn.register("d", df)
+        t = IterativeDemeanTransformer(
+            conn=conn, table_name="d", fe_cols=fes, remove_singletons=False,
+            tolerance=1e-8, max_iterations=20_000,
+        )
+        t.fit_transform(["x"])
+        assert t.demean_method == "pcg-sql"
+        r = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
+        res.append(np.sort(r["x"].to_numpy()))
+        conn.close()
+    np.testing.assert_allclose(res[0], res[1], atol=1e-7)
+
+
+def test_float_residual_type_is_deprecated():
+    from duckreg import duckreg
+
+    rng = np.random.default_rng(0)
+    df = pd.DataFrame({"y": rng.standard_normal(60), "x": rng.standard_normal(60),
+                       "fe": np.repeat(np.arange(6), 10)})
+    with pytest.warns(DeprecationWarning, match="residual_type='FLOAT'"):
+        duckreg("y ~ x | fe", data=df, residual_type="FLOAT", tolerance=1e-6)
+
+
+def test_numpy_direct_matches_map(monkeypatch):
+    import duckreg.core.transformers.numpy_demean as nd
+    from duckreg.core.transformers import NumpyDemeanTransformer
+
+    rng = np.random.default_rng(3)
+    start = rng.integers(0, 20, 150)
+    pix = np.repeat(np.arange(150), 5)
+    yr = (start[:, None] + np.arange(5)).ravel()
+    df = pd.DataFrame({"pix": pix, "yr": yr, "x": rng.standard_normal(len(pix)) + 0.1 * pix})
+    out = {}
+    for name, limit in (("direct", 10_000), ("map", 0)):
+        monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", limit)
+        monkeypatch.setattr(nd, "PROBE_SWEEPS", 8 if limit else 0)
+        conn = duckdb.connect()
+        conn.register("d", df)
+        t = NumpyDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],
+                                   remove_singletons=False, tolerance=1e-12, max_iterations=20000)
+        t.fit_transform(["x"])
+        assert t.demean_method == ("direct" if name == "direct" else "map")
+        out[name] = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()["x"].to_numpy()
+        conn.close()
+    np.testing.assert_allclose(out["direct"], out["map"], atol=1e-7)
+
+
+def test_duckdb_direct_matches_map(monkeypatch):
+    import duckreg.core.transformers.iterative_demean as idm
+
+    rng = np.random.default_rng(3)
+    start = rng.integers(0, 20, 150)
+    pix = np.repeat(np.arange(150), 5)
+    yr = (start[:, None] + np.arange(5)).ravel()
+    df = pd.DataFrame({"pix": pix, "yr": yr, "x": rng.standard_normal(len(pix)) + 0.1 * pix,
+                       "y": 1e6 + rng.standard_normal(len(pix)) + 0.2 * yr})
+    out = {}
+    for name, limit in (("direct", 10_000), ("map", 0)):
+        monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", limit)
+        monkeypatch.setattr(idm, "PROBE_SWEEPS", 8 if limit else 0)
+        conn = duckdb.connect()
+        conn.register("d", df)
+        t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],
+                                       remove_singletons=False, tolerance=1e-12, max_iterations=20000)
+        tbl = t.fit_transform(["x", "y"])
+        assert t.demean_method == name
+        out[name] = conn.execute(
+            f"SELECT {t.transform_query(['x', 'y'])} FROM {tbl} ORDER BY pix, yr"
+        ).fetchnumpy()
+        conn.close()
+    for v in ("x", "y"):
+        np.testing.assert_allclose(out["direct"][v], out["map"][v], atol=1e-6)

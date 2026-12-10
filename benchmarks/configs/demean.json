@@ -1,0 +1,2037 @@
+{
+ "schema_version": 1,
+ "description": "Full-MAP deletion benchmark: DuckReg auto vs duckreg-map (PROBE_SWEEPS=0) vs pyfixest vs fixest on hard FE graphs. Rule in notes/demean-benchmark-plan.md section 4.",
+ "packages": [
+  "duckreg",
+  "duckreg-map",
+  "pyfixest",
+  "fixest"
+ ],
+ "seed": 20260714,
+ "warmups": 0,
+ "repetitions": 1,
+ "tracks": [
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    25000
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    40
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    50000
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    20
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    100000
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    10
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    200000
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    5
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    333333
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    3
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    500000
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    2
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "random_missing"
+   ],
+   "missing": [
+    0.15
+   ],
+   "units": [
+    47059
+   ],
+   "periods": [
+    25
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "random_missing"
+   ],
+   "missing": [
+    0.4
+   ],
+   "units": [
+    66667
+   ],
+   "periods": [
+    25
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "window": [
+    5
+   ],
+   "units": [
+    200000
+   ],
+   "periods": [
+    40
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    3
+   ],
+   "units": [
+    200000
+   ],
+   "periods": [
+    2000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    30
+   ],
+   "units": [
+    200000
+   ],
+   "periods": [
+    2000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    300
+   ],
+   "units": [
+    200000
+   ],
+   "periods": [
+    2000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered_3fe"
+   ],
+   "window": [
+    8
+   ],
+   "nFE3": 50,
+   "units": [
+    125000
+   ],
+   "periods": [
+    40
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "random_missing"
+   ],
+   "missing": [
+    0.15
+   ],
+   "units": [
+    470588
+   ],
+   "periods": [
+    25
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "random_missing"
+   ],
+   "missing": [
+    0.4
+   ],
+   "units": [
+    666667
+   ],
+   "periods": [
+    25
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "window": [
+    5
+   ],
+   "units": [
+    2000000
+   ],
+   "periods": [
+    40
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    3
+   ],
+   "units": [
+    2000000
+   ],
+   "periods": [
+    20000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    30
+   ],
+   "units": [
+    2000000
+   ],
+   "periods": [
+    20000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    300
+   ],
+   "units": [
+    2000000
+   ],
+   "periods": [
+    20000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered_3fe"
+   ],
+   "window": [
+    8
+   ],
+   "nFE3": 50,
+   "units": [
+    1250000
+   ],
+   "periods": [
+    40
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "models",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    2000000
+   ],
+   "models": [
+    "iv"
+   ],
+   "window": [
+    5
+   ],
+   "periods": [
+    40
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "models",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "random_missing"
+   ],
+   "units": [
+    470588
+   ],
+   "models": [
+    "iv"
+   ],
+   "missing": [
+    0.15
+   ],
+   "periods": [
+    25
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    25000
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    40
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    50000
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    20
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    100000
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    10
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    200000
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    5
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    333333
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    3
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "crossover",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    500000
+   ],
+   "periods": [
+    40
+   ],
+   "window": [
+    2
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "random_missing"
+   ],
+   "missing": [
+    0.15
+   ],
+   "units": [
+    47059
+   ],
+   "periods": [
+    25
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "random_missing"
+   ],
+   "missing": [
+    0.4
+   ],
+   "units": [
+    66667
+   ],
+   "periods": [
+    25
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered"
+   ],
+   "window": [
+    5
+   ],
+   "units": [
+    200000
+   ],
+   "periods": [
+    40
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    3
+   ],
+   "units": [
+    200000
+   ],
+   "periods": [
+    2000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    30
+   ],
+   "units": [
+    200000
+   ],
+   "periods": [
+    2000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    300
+   ],
+   "units": [
+    200000
+   ],
+   "periods": [
+    2000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 1,
+    "repetitions": 5,
+    "time_minutes": 360,
+    "map_timeout_minutes": 90
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered_3fe"
+   ],
+   "window": [
+    8
+   ],
+   "nFE3": 50,
+   "units": [
+    125000
+   ],
+   "periods": [
+    40
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "random_missing"
+   ],
+   "missing": [
+    0.15
+   ],
+   "units": [
+    470588
+   ],
+   "periods": [
+    25
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "random_missing"
+   ],
+   "missing": [
+    0.4
+   ],
+   "units": [
+    666667
+   ],
+   "periods": [
+    25
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered"
+   ],
+   "window": [
+    5
+   ],
+   "units": [
+    2000000
+   ],
+   "periods": [
+    40
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    3
+   ],
+   "units": [
+    2000000
+   ],
+   "periods": [
+    20000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    30
+   ],
+   "units": [
+    2000000
+   ],
+   "periods": [
+    20000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "movers": [
+    300
+   ],
+   "units": [
+    2000000
+   ],
+   "periods": [
+    20000
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "shapes",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered_3fe"
+   ],
+   "window": [
+    8
+   ],
+   "nFE3": 50,
+   "units": [
+    1250000
+   ],
+   "periods": [
+    40
+   ],
+   "models": [
+    "fe"
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "models",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "staggered"
+   ],
+   "units": [
+    2000000
+   ],
+   "models": [
+    "iv"
+   ],
+   "window": [
+    5
+   ],
+   "periods": [
+    40
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "models",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 300
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "numpy",
+   "fe_structure": [
+    "random_missing"
+   ],
+   "units": [
+    470588
+   ],
+   "models": [
+    "iv"
+   ],
+   "missing": [
+    0.15
+   ],
+   "periods": [
+    25
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "ooc_demean",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 360
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "models": [
+    "fe"
+   ],
+   "memory_gb": 192,
+   "window": [
+    5
+   ],
+   "periods": [
+    40
+   ],
+   "units": [
+    20000000
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "ooc_demean",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 360
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "models": [
+    "fe"
+   ],
+   "memory_gb": 192,
+   "movers": [
+    300
+   ],
+   "periods": [
+    200000
+   ],
+   "units": [
+    20000000
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "ooc_demean",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 360
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "models": [
+    "fe"
+   ],
+   "memory_gb": 32,
+   "window": [
+    5
+   ],
+   "periods": [
+    40
+   ],
+   "units": [
+    20000000
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "ooc_demean",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 360
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "models": [
+    "fe"
+   ],
+   "memory_gb": 32,
+   "movers": [
+    300
+   ],
+   "periods": [
+    200000
+   ],
+   "units": [
+    20000000
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "ooc_demean",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 360
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "models": [
+    "fe"
+   ],
+   "memory_gb": 16,
+   "window": [
+    5
+   ],
+   "periods": [
+    40
+   ],
+   "units": [
+    20000000
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "ooc_demean",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 360
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "models": [
+    "fe"
+   ],
+   "memory_gb": 16,
+   "movers": [
+    300
+   ],
+   "periods": [
+    200000
+   ],
+   "units": [
+    20000000
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "ooc_demean",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 360
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "models": [
+    "fe"
+   ],
+   "memory_gb": 8,
+   "window": [
+    5
+   ],
+   "periods": [
+    40
+   ],
+   "units": [
+    20000000
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "ooc_demean",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 360
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "models": [
+    "fe"
+   ],
+   "memory_gb": 8,
+   "movers": [
+    300
+   ],
+   "periods": [
+    200000
+   ],
+   "units": [
+    20000000
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "ooc_demean",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 360
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "staggered"
+   ],
+   "models": [
+    "fe"
+   ],
+   "memory_gb": 4,
+   "window": [
+    5
+   ],
+   "periods": [
+    40
+   ],
+   "units": [
+    20000000
+   ]
+  },
+  {
+   "kind": "panel",
+   "name": "ooc_demean",
+   "base": {
+    "input_mode": "parquet",
+    "packages": [
+     "duckreg",
+     "duckreg-map",
+     "pyfixest",
+     "fixest"
+    ],
+    "warmups": 0,
+    "repetitions": 1,
+    "time_minutes": 720,
+    "map_timeout_minutes": 360
+   },
+   "K": 5,
+   "threads": 4,
+   "vcovs": [
+    "CRV1"
+   ],
+   "demean_backend": "duckdb",
+   "fe_structure": [
+    "workfirm"
+   ],
+   "models": [
+    "fe"
+   ],
+   "memory_gb": 4,
+   "movers": [
+    300
+   ],
+   "periods": [
+    200000
+   ],
+   "units": [
+    20000000
+   ]
+  }
+ ]
+}

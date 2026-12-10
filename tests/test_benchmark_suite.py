@@ -256,3 +256,44 @@ def test_collection_uses_sacct_to_classify_missing_oom(tmp_path, monkeypatch):
     frame = benchlib.collect_results("run")
     assert frame.loc[0, "status"] == "oom"
     assert frame.loc[0, "slurm_max_rss"] == "31G"
+
+
+@pytest.mark.parametrize("shape", [
+    {"fe_structure": ["staggered_3fe"], "units": [3000], "periods": [40], "window": [8], "nFE3": 50},
+    {"fe_structure": ["workfirm"], "units": [3000], "periods": [40], "movers": [0]},
+])
+def test_reference_beta_matches_duckreg(tmp_path, shape):
+    from duckreg import duckreg
+    profile = {"schema_version": 1, "seed": 7, "packages": ["duckreg"],
+               "tracks": [{"kind": "panel", "K": 2, "models": ["fe"], "vcovs": ["CRV1"],
+                           "base": {"input_mode": "parquet"}, **shape}]}
+    case = benchlib.expand_profile(profile)[0]
+    path = tmp_path / "d.parquet"
+    benchlib.generate_parquet(case, path)
+    reference = benchlib.reference_beta(path, case)["fe"]
+    model = duckreg(benchlib.formulas(case)[0], pd.read_parquet(path),
+                    se_method={"CRV1": "fe1"}, fe_method="demean")
+    coef = model.coef()
+    for name, value in reference.items():
+        assert coef[name] == pytest.approx(value, abs=1e-9)
+
+
+def test_timeout_keeps_finished_fits(tmp_path, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(benchlib, "RUNS_DIR", tmp_path)
+    case = _case(scenario_id="abc", map_timeout_minutes=1, packages=["duckreg-map"],
+                 resources={"memory_gb": 4, "time_minutes": 5, "cpus": 1})
+    path = benchlib.result_path("run", "abc", "duckreg-map")
+
+    def fake_run(command, **kwargs):
+        record = _success_result(case, "duckreg-map")
+        record["measurements"] = [{"phase": "cold", "iteration": i, "wall_seconds": 2.0 + i,
+                                   "cpu_seconds": 1.0} for i in range(2)]
+        benchlib.atomic_json(path, {**record, "status": "running"})
+        raise subprocess.TimeoutExpired(command, 60)
+
+    monkeypatch.setattr(benchlib.subprocess, "run", fake_run)
+    assert benchlib.execute_scenario("run", case) == 1
+    saved = benchlib.load_json(path)
+    assert saved["status"] == "timeout"
+    assert [m["wall_seconds"] for m in saved["measurements"]] == [2.0, 3.0]

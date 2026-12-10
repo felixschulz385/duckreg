@@ -338,13 +338,13 @@ class TestNumpyFitterFit:
         assert result.coefficients == pytest.approx([42.0])
 
     def test_coef_names_stored(self, fitter):
-        X = np.ones((5, 2))
+        X = np.column_stack([np.ones(5), np.arange(5.0)])
         result = fitter.fit(X=X, y=np.ones(5), weights=np.ones(5),
                             coef_names=["alpha", "beta"])
         assert result.coef_names == ["alpha", "beta"]
 
     def test_coef_names_default_generated(self, fitter):
-        X = np.ones((5, 2))
+        X = np.column_stack([np.ones(5), np.arange(5.0)])
         result = fitter.fit(X=X, y=np.ones(5), weights=np.ones(5))
         assert result.coef_names == ["x0", "x1"]
 
@@ -871,7 +871,7 @@ class TestWlsDuckdb:
     def table(self, conn):
         _seed_table(conn, "wls_t",
                     x1=[1.0, 2.0, 3.0, 4.0, 5.0],
-                    x2=[5.0, 4.0, 3.0, 2.0, 1.0],
+                    x2=[2.0, 1.0, 4.0, 3.0, 5.0],
                     y=[2.0, 4.0, 6.0, 8.0, 10.0])
         return "wls_t"
 

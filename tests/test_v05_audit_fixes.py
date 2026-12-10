@@ -80,32 +80,6 @@ def test_duckdb_fitter_hc2_hc3_match_numpy():
         conn.close()
 
 
-def test_compute_hetero_vcov_iv_scores_not_double_transformed():
-    """Finding 5: compute_hetero_vcov(scores=..., is_iv=True) must match meat=Omega."""
-    rng = np.random.default_rng(13)
-    n, k, m = 120, 2, 3  # overidentified: previously crashed on shape mismatch
-    X = rng.standard_normal((n, k))
-    Z = rng.standard_normal((n, m))
-    u = rng.standard_normal(n)
-    tXZ = X.T @ Z
-    tZZinv = np.linalg.inv(Z.T @ Z)
-    tZX = tXZ.T
-    bread = np.linalg.inv(tXZ @ tZZinv @ tZX)
-    scores = Z * u[:, None]
-    omega = scores.T @ scores
-    cfg = SSCConfig.default()
-
-    v_from_scores, _ = compute_hetero_vcov(
-        bread=bread, scores=scores, vcov_type_detail="HC1", ssc_config=cfg,
-        N=n, k=k, is_iv=True, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
-    )
-    v_from_meat, _ = compute_hetero_vcov(
-        bread=bread, meat=omega, vcov_type_detail="HC1", ssc_config=cfg,
-        N=n, k=k, is_iv=True, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
-    )
-    np.testing.assert_allclose(v_from_scores, v_from_meat, rtol=1e-12)
-
-
 def test_interactions_kept_in_fe_and_duckdb_fitter():
     """Finding 6: x1 * x2 must not be dropped in DuckFE or DuckDB fitter."""
     rng = np.random.default_rng(19)
@@ -892,7 +866,7 @@ def test_formula_parser_literals_scinotation_compound_collisions_and_merged_fe()
     f_col = FormulaParser().parse("y ~ I(x + 1) + I(x - 1) + I(x * 2) + I(x / 2)")
     sql_names = f_col.get_covariate_sql_names()
     assert len(sql_names) == len(set(sql_names)) == 4
-    m_col = duckreg("y ~ I(x + 1) + I(x - 1)", data=df)
+    m_col = duckreg("y ~ I(x + 1) + I(x * x)", data=df)
     assert len(m_col.coef()) == 3
 
     # Finding 8: ("new_york", "tech") and ("new", "york_tech") must remain 2 distinct FE groups

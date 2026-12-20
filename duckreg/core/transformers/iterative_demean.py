@@ -328,12 +328,13 @@ class IterativeDemeanTransformer(FETransformer):
         swept = self._run_probe(map_resid_cols, probe_sweeps) if probe_sweeps > 0 else 0
         if not self.converged:
             limit_bytes = self._memory_limit_bytes()
-            fits_python = limit_bytes is None or self.n_obs * 64 <= int(0.45 * limit_bytes)
-            dense = (
-                len(order) == 2
-                and min(self._fe_level_counts[s["fe_col"]] for s in order) <= MAX_DENSE_LEVELS
-                and fits_python
-            )
+            if len(order) == 2:
+                min_levels = min(self._fe_level_counts[s["fe_col"]] for s in order)
+                dense_bytes = self.n_obs * 64 + min_levels * min_levels * 16
+                fits_python = limit_bytes is None or dense_bytes <= int(0.45 * limit_bytes)
+                dense = min_levels <= MAX_DENSE_LEVELS and fits_python
+            else:
+                dense = False
             if dense:
                 self._run_direct_two_way(map_resid_cols, rtol=self.tolerance)
             else:

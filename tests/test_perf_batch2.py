@@ -1,0 +1,294 @@
+"""Regression tests for Performance Audit Batch 2 (S1-S5)."""
+
+import subprocess
+import sys
+
+import duckdb
+import numpy as np
+import pandas as pd
+import pytest
+
+from duckreg import duckreg
+from duckreg.core.fitters import DuckDBFitter
+from duckreg.core.session import sample_distinct_ratio
+from duckreg.core.transformers.two_way_solve import MAX_DENSE_LEVELS
+
+
+# --------------------------------------------------------------------------- S1
+def test_2sls_does_not_import_scipy_stats_when_debug_disabled():
+    code = """
+import sys
+import numpy as np
+import pandas as pd
+from duckreg import duckreg
+
+rng = np.random.default_rng(7)
+n = 300
+x = rng.normal(size=n)
+z = rng.normal(size=n)
+d = 0.7 * z + 0.3 * x + rng.normal(size=n)
+y = 1.0 + 1.5 * d + 0.5 * x + rng.normal(size=n)
+df = pd.DataFrame({"y": y, "x": x, "d": d, "z": z})
+
+m = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", fitter="duckdb")
+assert "scipy.stats" not in sys.modules, f"scipy.stats imported: {sys.modules.get('scipy.stats')}"
+fstat = m.first_stage["d"].f_statistic
+assert fstat is not None and fstat > 10.0
+assert "scipy.stats" in sys.modules
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stderr:\n{proc.stderr}\nstdout:\n{proc.stdout}"
+
+
+# --------------------------------------------------------------------------- S2
+def test_max_dense_levels_and_pcg_routing():
+    assert MAX_DENSE_LEVELS == 2_000
+
+    # Staggered 2-way panel with R = 2_050 > MAX_DENSE_LEVELS routes to PCG.
+    rng = np.random.default_rng(11)
+    n_u, n_t = 2_200, 2_050
+    rows = []
+    for u in range(n_u):
+        start = u % (n_t - 3)
+        for dt in range(3):
+            rows.append((u, start + dt))
+    df = pd.DataFrame(rows, columns=["u", "t"])
+    df["x"] = rng.normal(size=len(df))
+    df["y"] = 1.5 * df["x"] + 0.01 * df["u"] + 0.02 * df["t"] + rng.normal(0, 0.2, size=len(df))
+
+    m_duck = duckreg(
+        "y ~ x | u + t", data=df, se_method="HC1",
+        demean_backend="duckdb",
+    )
+    m_np = duckreg(
+        "y ~ x | u + t", data=df, se_method="HC1",
+        demean_backend="numpy",
+    )
+    assert m_duck._transformer.demean_method == "pcg-sql"
+    assert m_np._transformer.demean_method == "pcg-memory"
+    np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-7)
+    np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-6)
+
+
+def test_iterative_demean_memory_guard_accounts_for_dense_matrix():
+    # R = 1_500 <= 2_000, so R^2 * 16 = 36 MB; under memory_limit='64MB',
+    # 0.45 * 64MB (~28.8MB) < 36MB -> must fall back to pcg-sql instead of dense Cholesky.
+    rng = np.random.default_rng(12)
+    n_u, n_t = 1_600, 1_500
+    rows = []
+    for u in range(n_u):
+        start = u % (n_t - 3)
+        for dt in range(3):
+            rows.append((u, start + dt))
+    df = pd.DataFrame(rows, columns=["u", "t"])
+    df["x"] = rng.normal(size=len(df))
+    df["y"] = 2.0 * df["x"] + 0.01 * df["u"] + 0.02 * df["t"] + rng.normal(0, 0.2, size=len(df))
+
+    m = duckreg(
+        "y ~ x | u + t",
+        data=df,
+        se_method="HC1",
+        demean_backend="duckdb",
+        memory_limit="64MB",
+        resources="off",
+    )
+    assert m._transformer.demean_method == "pcg-sql"
+
+
+# --------------------------------------------------------------------------- S3
+def test_duckdb_fitter_compute_fit_stats_flag():
+    rng = np.random.default_rng(13)
+    n = 400
+    x = rng.normal(size=n)
+    y = 1.0 + 2.0 * x + rng.normal(0, 0.5, size=n)
+    df = pd.DataFrame({"x": x, "sum_y": y, "sum_y_sq": y**2, "count": np.ones(n)})
+
+    conn = duckdb.connect(":memory:")
+    conn.register("t", df)
+    fitter = DuckDBFitter(conn=conn)
+
+    res_no_stats = fitter.fit("t", ["x"], "sum_y", compute_fit_stats=False)
+    assert res_no_stats.rss is None
+    assert res_no_stats.r_squared is None
+
+    res_with_stats = fitter.fit("t", ["x"], "sum_y", compute_fit_stats=True)
+    assert res_with_stats.rss is not None and res_with_stats.rss > 0
+    assert res_with_stats.r_squared is not None and 0.0 < res_with_stats.r_squared < 1.0
+    np.testing.assert_allclose(res_no_stats.coefficients, res_with_stats.coefficients, rtol=1e-12)
+    conn.close()
+
+
+def test_non_iid_duckdb_skips_ss_scan_and_matches_numpy(monkeypatch):
+    calls = []
+    orig_resolve = DuckDBFitter._resolve_ss_cols
+
+    def spy_resolve(self, table_name, y_col, weight_col):
+        calls.append((table_name, y_col))
+        return orig_resolve(self, table_name, y_col, weight_col)
+
+    monkeypatch.setattr(DuckDBFitter, "_resolve_ss_cols", spy_resolve)
+
+    rng = np.random.default_rng(14)
+    n = 600
+    fe = np.repeat(np.arange(30), 20)
+    x = rng.normal(size=n)
+    y = 1.0 + 1.5 * x + 0.3 * (fe % 5) + rng.normal(0, 0.3, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "fe": fe})
+
+    for formula, se in (
+        ("y ~ x", "HC1"),
+        ("y ~ x", {"CRV1": "fe"}),
+        ("y ~ x | fe", "HC1"),
+        ("y ~ x | fe", {"CRV1": "fe"}),
+    ):
+        calls.clear()
+        m_duck = duckreg(formula, data=df, se_method=se, fitter="duckdb", compression=-1)
+        m_np = duckreg(formula, data=df, se_method=se, fitter="numpy", compression=-1)
+        assert m_duck._fitter_result.rss is None
+        assert m_duck._fitter_result.r_squared is None
+        # CRV1 never calls _resolve_ss_cols at all; HC1 calls it once in fit_vcov, zero times in fit()
+        expected_calls = 0 if isinstance(se, dict) else 1
+        assert len(calls) == expected_calls
+        np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-10)
+        np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-10)
+
+    # IID still populates rss / r_squared
+    calls.clear()
+    m_iid = duckreg("y ~ x", data=df, se_method="iid", fitter="duckdb", compression=-1)
+    assert m_iid._fitter_result.rss is not None
+    assert m_iid._fitter_result.r_squared is not None
+    assert len(calls) == 1
+
+
+def test_2sls_and_mediation_compute_fit_stats_wiring(monkeypatch):
+    fit_flags = []
+    orig_fit = DuckDBFitter.fit
+
+    def spy_fit(self, *args, **kwargs):
+        fit_flags.append(kwargs.get("compute_fit_stats", True))
+        return orig_fit(self, *args, **kwargs)
+
+    monkeypatch.setattr(DuckDBFitter, "fit", spy_fit)
+
+    rng = np.random.default_rng(17)
+    n = 300
+    x = rng.normal(size=n)
+    z = rng.normal(size=n)
+    d = 0.8 * z + 0.2 * x + rng.normal(0, 0.3, size=n)
+    m_var = 0.6 * x + rng.normal(0, 0.3, size=n)
+    y = 1.0 + 1.5 * d + 0.7 * m_var + 0.5 * x + rng.normal(0, 0.3, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "d": d, "z": z, "m": m_var})
+
+    # 2SLS HC1: first stage skips fit stats (False), second stage keeps them (True)
+    fit_flags.clear()
+    iv_hc1 = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", fitter="duckdb")
+    assert fit_flags == [False, True]
+    assert iv_hc1._fitter_result.rss is not None
+
+    # 2SLS iid: both stages compute fit stats
+    fit_flags.clear()
+    duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="iid", fitter="duckdb")
+    assert fit_flags == [True, True]
+
+    # Mediation HC1: skips fit stats; Mediation iid: computes fit stats
+    fit_flags.clear()
+    duckreg("y ~ x + via(m)", data=df, se_method="HC1", fitter="duckdb")
+    assert fit_flags == [False, False]
+
+    fit_flags.clear()
+    duckreg("y ~ x + via(m)", data=df, se_method="iid", fitter="duckdb")
+    assert fit_flags == [True, True]
+
+
+# --------------------------------------------------------------------------- S4
+def test_uncompressed_creates_view_and_retain_compressed(monkeypatch):
+    from duckreg.estimators.DuckLinearModel import DuckLinearModel
+
+    observed_types = []
+    orig_create = DuckLinearModel._create_compressed_view
+
+    def spy_create(self):
+        orig_create(self)
+        row = self.conn.execute(
+            "SELECT table_type FROM information_schema.tables "
+            "WHERE table_catalog = current_database() "
+            "AND table_schema = current_schema() "
+            f"AND table_name = '{self._COMPRESSED_VIEW}'"
+        ).fetchone()
+        observed_types.append((type(self).__name__, self.compression_disabled, row[0] if row else None))
+
+    monkeypatch.setattr(DuckLinearModel, "_create_compressed_view", spy_create)
+
+    rng = np.random.default_rng(15)
+    n = 400
+    fe = np.repeat(np.arange(20), 20)
+    x = rng.normal(size=n)
+    g = rng.integers(0, 4, size=n)
+    y = 1.0 + 2.0 * x + 0.5 * g + 0.2 * fe + rng.normal(0, 0.2, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "g": g, "fe": fe})
+
+    m_ols = duckreg("y ~ x", data=df, se_method="HC1", compression=-1, retain_compressed=True)
+    m_fe = duckreg("y ~ x | fe", data=df, se_method="HC1", compression=-1, retain_compressed=True)
+    m_cmp = duckreg("y ~ g", data=df, se_method="HC1", compression=None)
+
+    assert observed_types == [
+        ("DuckRegression", True, "VIEW"),
+        ("DuckFE", True, "VIEW"),
+        ("DuckRegression", False, "BASE TABLE"),
+    ]
+    assert len(m_ols.df_compressed) == n
+    assert len(m_fe.df_compressed) == n
+    assert m_ols.n_obs == m_ols.n_compressed_rows == n
+    assert m_fe.n_obs == m_fe.n_compressed_rows == n
+    assert m_ols.metadata["estimated_memory"] is not None
+
+
+def test_auto_fitter_routes_large_uncompressed_to_duckdb():
+    rng = np.random.default_rng(16)
+    n = 55_000
+    x = rng.normal(size=n)
+    g = rng.integers(0, 5, size=n)
+    y = 1.0 + 2.0 * x + 0.5 * g + rng.normal(0, 0.5, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "g": g})
+
+    m_uncomp = duckreg("y ~ x", data=df, se_method="HC1", fitter="auto", compression=-1)
+    assert m_uncomp.resolved_fitter == "duckdb"
+    assert m_uncomp.metadata["estimated_memory"] is not None
+
+    m_comp = duckreg("y ~ g", data=df, se_method="HC1", fitter="auto", compression=None)
+    assert m_comp.resolved_fitter == "numpy"
+
+    m_small = duckreg("y ~ x", data=df.iloc[:1_000], se_method="HC1", fitter="auto", compression=-1)
+    assert m_small.resolved_fitter == "numpy"
+
+
+# --------------------------------------------------------------------------- S5
+def test_sample_distinct_ratio_large_table_and_selective_where_fallback():
+    conn = duckdb.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE big AS "
+        "SELECT range AS id, (range % 50)::INTEGER AS disc, sin(range) AS cont "
+        "FROM range(250000)"
+    )
+
+    ratio_disc = sample_distinct_ratio(conn, "big", ["disc"], "", seed=42, n_rows=250_000)
+    ratio_cont = sample_distinct_ratio(conn, "big", ["cont"], "", seed=42, n_rows=250_000)
+    assert ratio_disc < 0.05
+    assert ratio_cont > 0.9
+
+    # Selective WHERE hits < 1000 rows (or 0 in system blocks) -> falls back to reservoir(20000 ROWS)
+    ratio_sel_disc = sample_distinct_ratio(
+        conn, "big", ["disc"], "WHERE id >= 249800", seed=42, n_rows=250_000
+    )
+    ratio_sel_cont = sample_distinct_ratio(
+        conn, "big", ["cont"], "WHERE id >= 249800", seed=42, n_rows=250_000
+    )
+    assert ratio_sel_disc <= 0.25
+    assert ratio_sel_cont == pytest.approx(1.0)
+    assert sample_distinct_ratio(conn, "big", ["disc"], "", seed=42, n_rows=0) == 0.0
+    conn.close()

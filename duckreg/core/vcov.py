@@ -390,10 +390,18 @@ def compute_ssc(
     # Compute base adjustment value
     adj_value = 1.0
     if ssc_config.kadj:
-        if vcov_type in ("hetero", "HC0"):
-            adj_value = context.N / max(1, context.N - dfk)
+        if context.N <= dfk:
+            warnings.warn(
+                f"No residual degrees of freedom (N={context.N} <= dfk={dfk}); "
+                "small-sample variance adjustment is undefined and set to NaN.",
+                UserWarning,
+                stacklevel=2,
+            )
+            adj_value = float("nan")
+        elif vcov_type in ("hetero", "HC0"):
+            adj_value = context.N / (context.N - dfk)
         else:
-            adj_value = (context.N - 1) / max(1, context.N - dfk)
+            adj_value = (context.N - 1) / (context.N - dfk)
     
     # Apply cluster adjustments for CRV/HAC
     G_adj_value = 1.0
@@ -599,6 +607,8 @@ def compute_cluster_vcov(
     Tuple[np.ndarray, Dict[str, Any]]
         (vcov matrix, metadata dict)
     """
+    if G < 2:
+        raise ValueError("Cluster-robust standard errors require at least 2 clusters.")
     if ssc_config is None:
         ssc_config = SSCConfig.default()
 
@@ -656,8 +666,16 @@ def compute_twoway_cluster_vcov(
     Negative eigenvalues beyond floating-point noise trigger a ``UserWarning``
     and are clamped to zero.
     """
+    if min(G1, G2) < 2:
+        raise ValueError(
+            "Two-way cluster-robust standard errors require at least 2 clusters in each dimension."
+        )
     if ssc_config is None:
         ssc_config = SSCConfig.default()
+    if ssc_config.Gdf != "min" and G12 < 2:
+        raise ValueError(
+            "Two-way cluster-robust standard errors require at least 2 intersection clusters."
+        )
 
     if ssc_config.Gdf == "min":
         g_eff = min(G1, G2)
@@ -682,20 +700,21 @@ def compute_twoway_cluster_vcov(
         idx = np.asarray(slice_indices, dtype=int)
         vcov = vcov[np.ix_(idx, idx)]
 
-    eigvals, eigvecs = np.linalg.eigh(vcov)
-    scale = max(1.0, float(np.max(np.abs(eigvals)))) if eigvals.size else 1.0
-    min_eig = float(np.min(eigvals)) if eigvals.size else 0.0
-    if min_eig < -1e-12 * scale:
-        warnings.warn(
-            "Two-way cluster variance-covariance matrix is not positive semi-definite; "
-            "negative eigenvalues have been clamped to zero.",
-            UserWarning,
-            stacklevel=2,
-        )
-    if min_eig < 0.0:
-        eigvals = np.maximum(eigvals, 0.0)
-        vcov = (eigvecs * eigvals) @ eigvecs.T
-        vcov = 0.5 * (vcov + vcov.T)
+    if np.all(np.isfinite(vcov)):
+        eigvals, eigvecs = np.linalg.eigh(vcov)
+        scale = max(1.0, float(np.max(np.abs(eigvals)))) if eigvals.size else 1.0
+        min_eig = float(np.min(eigvals)) if eigvals.size else 0.0
+        if min_eig < -1e-12 * scale:
+            warnings.warn(
+                "Two-way cluster variance-covariance matrix is not positive semi-definite; "
+                "negative eigenvalues have been clamped to zero.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if min_eig < 0.0:
+            eigvals = np.maximum(eigvals, 0.0)
+            vcov = (eigvecs * eigvals) @ eigvecs.T
+            vcov = 0.5 * (vcov + vcov.T)
 
     vcov_meta = {
         'ssc': ssc,

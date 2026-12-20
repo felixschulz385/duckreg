@@ -141,9 +141,13 @@ def sample_distinct_ratio(
     keys: Iterable[str],
     where: str,
     seed: int,
+    n_rows: Optional[int] = None,
 ) -> float:
-    """Return distinct-key ratio on a deterministic 100k-row reservoir sample."""
+    """Return distinct-key ratio on a deterministic sample (block-level above 200k rows)."""
     from ..utils.formula_parser import quote_identifier
+
+    if n_rows is not None and n_rows <= 0:
+        return 0.0
 
     keys = list(keys)
     aliases = [f"__k{i}" for i in range(len(keys))]
@@ -151,18 +155,46 @@ def sample_distinct_ratio(
         f"{quote_identifier(key)} AS {alias}" for key, alias in zip(keys, aliases)
     )
     distinct = ", ".join(aliases)
-    query = f"""
-        WITH sampled AS (
-            SELECT {projection} FROM {sample_source}
-            {where}
-            USING SAMPLE reservoir(100000 ROWS) REPEATABLE ({int(seed)})
-        )
-        SELECT
-            (SELECT COUNT(*) FROM (SELECT DISTINCT {distinct} FROM sampled)),
-            (SELECT COUNT(*) FROM sampled)
-    """
+
+    def _run_sample(proj_sql: str, from_sql: str, sample_clause: str):
+        query = f"""
+            SELECT COUNT(*) AS distinct_n, COALESCE(SUM(c), 0) AS sample_n
+            FROM (
+                SELECT COUNT(*) AS c
+                FROM (
+                    SELECT {proj_sql} FROM {from_sql}
+                    {sample_clause}
+                ) _s
+                GROUP BY {distinct}
+            ) _g
+        """
+        return conn.execute(query).fetchone()
+
     try:
-        distinct_n, sample_n = conn.execute(query).fetchone()
+        if n_rows is not None and n_rows > 200_000:
+            pct = min(100.0, max(0.001, 100.0 * 60_000.0 / float(n_rows)))
+            distinct_n, sample_n = _run_sample(
+                projection,
+                f"{sample_source} {where}",
+                f"USING SAMPLE system({pct:.6f} PERCENT) REPEATABLE ({int(seed)}) LIMIT 50000",
+            )
+            if sample_n < 1000:
+                if where:
+                    proj_f = ", ".join(aliases)
+                    from_f = f"(SELECT {projection} FROM {sample_source} {where}) _f"
+                else:
+                    proj_f, from_f = projection, sample_source
+                distinct_n, sample_n = _run_sample(
+                    proj_f,
+                    from_f,
+                    f"USING SAMPLE reservoir(20000 ROWS) REPEATABLE ({int(seed)})",
+                )
+        else:
+            distinct_n, sample_n = _run_sample(
+                projection,
+                f"{sample_source} {where}",
+                f"USING SAMPLE reservoir(100000 ROWS) REPEATABLE ({int(seed)})",
+            )
         return float(distinct_n) / sample_n if sample_n else 0.0
     except Exception:
         return 1.0
@@ -242,6 +274,8 @@ def resolve_auto_compression(estimator: Any) -> None:
         for idx, c in enumerate(eff_clusters):
             keys.append(getattr(transformer, "cluster_col", c) if idx == 0 else c)
         sample_source, where = result_table, ""
+        t_n_obs = getattr(transformer, "_n_obs", None)
+        n_rows = int(t_n_obs) if t_n_obs is not None else None
     else:
         keys = (
             [v.sql_name for v in formula.covariates if not v.is_intercept()]
@@ -251,11 +285,15 @@ def resolve_auto_compression(estimator: Any) -> None:
         keys.extend(eff_clusters)
         sample_source = estimator.table_name
         where = estimator._build_where_clause(getattr(estimator, "subset", None))
+        src_n_rows = getattr(estimator, "_source_n_rows", None)
+        n_rows = int(src_n_rows) if src_n_rows is not None else None
 
     if not keys:
         resolved, ratio = None, 0.0
     else:
-        ratio = sample_distinct_ratio(estimator.conn, sample_source, keys, where, int(estimator.seed))
+        ratio = sample_distinct_ratio(
+            estimator.conn, sample_source, keys, where, int(estimator.seed), n_rows=n_rows
+        )
         resolved = None if ratio <= 0.75 else -1
     estimator.compression = estimator.resolved_compression = resolved
     estimator.round_strata = None

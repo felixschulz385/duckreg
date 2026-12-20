@@ -546,6 +546,11 @@ class DuckMediation(DuckEstimator):
         mediator_names = [name for name in self._eq_data if name != "__outcome__"]
         if self.fitter == "duckdb":
             from ..core.fitters.duckdb_fitter import DuckDBFitter
+            need_fit_stats = (
+                not getattr(self, "_no_vcov", False)
+                and self.vcov_spec is not None
+                and self.vcov_spec.vcov_type == "iid"
+            )
             shared_xtx_inv = None
             for name in mediator_names:
                 eq = self._eq_data[name]
@@ -565,6 +570,7 @@ class DuckMediation(DuckEstimator):
                         coef_names=spec.coef_names,
                         allow_collinear_drop=bool(self.controls_sql),
                         pre_demean_ss=self._eq_pre_demean_ss(spec),
+                        compute_fit_stats=need_fit_stats,
                     )
                 self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
                 for w_msg in caught_warns:
@@ -592,6 +598,7 @@ class DuckMediation(DuckEstimator):
                         coef_names=spec.coef_names,
                         allow_collinear_drop=bool(self.controls_sql),
                         pre_demean_ss=self._eq_pre_demean_ss(spec),
+                        compute_fit_stats=need_fit_stats,
                     )
                 self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
                 for w_msg in caught_warns:

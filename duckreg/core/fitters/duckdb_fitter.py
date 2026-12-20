@@ -104,6 +104,7 @@ class DuckDBFitter(BaseFitter):
         allow_collinear_drop: bool = True,
         nuisance_prefix_len: int = 0,
         pre_demean_ss: Optional[Sequence[Optional[float]]] = None,
+        compute_fit_stats: bool = True,
     ) -> FitterResult:
         """Fit WLS model using DuckDB sufficient statistics."""
         XtX, Xty, n_obs, sum_y, sum_y_sq, ss_coef_names = compute_sufficient_stats_sql(
@@ -135,29 +136,32 @@ class DuckDBFitter(BaseFitter):
         theta = (coefficients.flatten() if coefficients is not None
                  else safe_solve(XtX, Xty, self.alpha))
 
-        # rss and tss from per-stratum residuals, not sum(y^2) - theta'X'y, which
-        # cancels catastrophically when mean(y) >> sd(y).
-        within_col, sq_col = self._resolve_ss_cols(table_name, y_col, weight_col)
-        # One scan for both: per-stratum SS around the fit (rss) and around ybar (tss).
-        from ..sql_builders import build_exact_stratum_ss_expr, build_residual_expr
-        from ...utils.formula_parser import quote_identifier
-        mean_y = sum_y / n_obs
-        q_y, q_w = quote_identifier(y_col), quote_identifier(weight_col)
-        if within_col or sq_col:
-            ss_kw = dict(sum_y_col=y_col, sum_y_sq_col=sq_col, weight_col=weight_col,
-                         within_ss_col=within_col)
-            rss_expr = build_exact_stratum_ss_expr(
-                theta=theta, x_cols=kept_rss_cols, add_intercept=kept_add_intercept, **ss_kw)
-            tss_expr = build_exact_stratum_ss_expr(
-                theta=np.array([mean_y]), x_cols=[], add_intercept=True, **ss_kw)
-        else:  # observation-level table: no within-stratum variance
-            all_x = ["1"] + list(kept_rss_cols) if kept_add_intercept else list(kept_rss_cols)
-            rss_expr = f"POW({build_residual_expr(theta, all_x, y_col, weight_col)}, 2) * {q_w}"
-            tss_expr = f"POW({q_y} / {q_w} - ({mean_y:.17e}), 2) * {q_w}"
-        rss, tss = (float(v) for v in self.conn.execute(
-            f"SELECT SUM({rss_expr}), SUM({tss_expr}) FROM {quote_identifier(table_name)}"
-        ).fetchone())
-        r_squared = max(0.0, 1.0 - rss / tss) if tss > 0 else 0.0
+        rss: Optional[float] = None
+        r_squared: Optional[float] = None
+        if compute_fit_stats:
+            # rss and tss from per-stratum residuals, not sum(y^2) - theta'X'y, which
+            # cancels catastrophically when mean(y) >> sd(y).
+            within_col, sq_col = self._resolve_ss_cols(table_name, y_col, weight_col)
+            # One scan for both: per-stratum SS around the fit (rss) and around ybar (tss).
+            from ..sql_builders import build_exact_stratum_ss_expr, build_residual_expr
+            from ...utils.formula_parser import quote_identifier
+            mean_y = sum_y / n_obs
+            q_y, q_w = quote_identifier(y_col), quote_identifier(weight_col)
+            if within_col or sq_col:
+                ss_kw = dict(sum_y_col=y_col, sum_y_sq_col=sq_col, weight_col=weight_col,
+                             within_ss_col=within_col)
+                rss_expr = build_exact_stratum_ss_expr(
+                    theta=theta, x_cols=kept_rss_cols, add_intercept=kept_add_intercept, **ss_kw)
+                tss_expr = build_exact_stratum_ss_expr(
+                    theta=np.array([mean_y]), x_cols=[], add_intercept=True, **ss_kw)
+            else:  # observation-level table: no within-stratum variance
+                all_x = ["1"] + list(kept_rss_cols) if kept_add_intercept else list(kept_rss_cols)
+                rss_expr = f"POW({build_residual_expr(theta, all_x, y_col, weight_col)}, 2) * {q_w}"
+                tss_expr = f"POW({q_y} / {q_w} - ({mean_y:.17e}), 2) * {q_w}"
+            rss, tss = (float(v) for v in self.conn.execute(
+                f"SELECT SUM({rss_expr}), SUM({tss_expr}) FROM {quote_identifier(table_name)}"
+            ).fetchone())
+            r_squared = max(0.0, 1.0 - rss / tss) if tss > 0 else 0.0
 
         result = FitterResult(
             coefficients=theta,

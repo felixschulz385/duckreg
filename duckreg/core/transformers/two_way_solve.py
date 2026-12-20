@@ -1,5 +1,6 @@
 """Exact two-way fixed-effect absorption by eliminating the larger FE (Schur complement)."""
 
+from typing import Optional
 import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import cho_factor, cho_solve
@@ -43,7 +44,19 @@ def solve_reduced(n_a, n_b, ca, cb, c, B):
     return gamma
 
 
-def demean_two_way(code_a, code_b, values, rtol=1e-8):
+def _resolve_input_sd(x: np.ndarray, input_sd: Optional[np.ndarray]) -> np.ndarray:
+    """Return per-column positive finite SDs, defaulting to ``x.std(axis=0)``."""
+    if input_sd is None:
+        sd = x.std(axis=0)
+    else:
+        sd = np.array(input_sd, dtype=np.float64, copy=True).reshape(-1)
+        if sd.shape != (x.shape[1],):
+            raise ValueError(f"input_sd shape {sd.shape} must match values columns ({x.shape[1]},)")
+    sd[~(np.isfinite(sd) & (sd > 0))] = 1.0
+    return sd
+
+
+def demean_two_way(code_a, code_b, values, rtol=1e-8, input_sd: Optional[np.ndarray] = None):
     """Return ``values`` with both FEs partialled out, exactly (no iteration).
 
     ``code_*`` are dense 0-based int codes. The FE with fewer levels is solved densely;
@@ -70,10 +83,9 @@ def demean_two_way(code_a, code_b, values, rtol=1e-8):
 
     # post-solve guard: remaining b-group means, relative to each input column's SD
     # (the output SD can be rounding noise for a column the FEs absorb entirely)
-    sd = x.std(axis=0)
-    sd[~(sd > 0)] = 1.0
+    sd = _resolve_input_sd(x, input_sd)
     err = np.abs(_group_mean(code_b, n_b, out)).max(axis=0) / sd
-    if err.max() > rtol:
+    if not (err.max() <= rtol):
         raise RuntimeError(f"direct two-way solve left relative group means {err.max():.2e} > {rtol:.1e}")
     return out
 
@@ -104,7 +116,7 @@ def pcg(matvec, b, free, inv_m, n_l, stop, max_iter):
     raise RuntimeError(f"PCG did not converge after {max_iter} iterations")
 
 
-def demean_pcg(codes, values, rtol=1e-8, max_iter=None):
+def demean_pcg(codes, values, rtol=1e-8, max_iter=None, input_sd: Optional[np.ndarray] = None):
     """Absorb any number of FEs: eliminate the largest analytically, run Jacobi-PCG on the rest.
 
     ``codes`` are dense 0-based int codes (one array per FE), ``values`` is (n, k) float64 and
@@ -138,8 +150,7 @@ def demean_pcg(codes, values, rtol=1e-8, max_iter=None):
         return d_rest_t(t - mean_a(t))
 
     x = values - values.mean(axis=0)
-    sd = x.std(axis=0)
-    sd[~(sd > 0)] = 1.0
+    sd = _resolve_input_sd(x, input_sd)
     b = d_rest_t(x - mean_a(x))
 
     # Jacobi diagonal: A_ll = n_l - sum_a N_la^2 / n_a. Levels with A_ll ~ 0 are fixed at 0.
@@ -159,6 +170,6 @@ def demean_pcg(codes, values, rtol=1e-8, max_iter=None):
                 / np.bincount(c, minlength=l)[:, None]).max(axis=0) / sd).max()
         for c, l in zip(rest, L)
     )
-    if err > rtol:
+    if not (err <= rtol):
         raise RuntimeError(f"PCG left relative group means {err:.2e} > {rtol:.1e}")
     return out

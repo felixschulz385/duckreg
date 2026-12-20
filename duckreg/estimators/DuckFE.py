@@ -488,6 +488,14 @@ class DuckFE(DuckLinearModel):
             return 1 + len(self._transformer.extra_regressors)
         return 0
 
+    def _get_pre_demean_ss(self) -> Optional[List[Optional[float]]]:
+        if self.method != "iterative_demean" or self._transformer is None:
+            return None
+        pre_map = getattr(self._transformer, "pre_demean_ss", None)
+        if not pre_map:
+            return None
+        return [pre_map.get(col) for col in self._get_x_cols_for_duckdb()]
+
     def _get_k_reg_for_vcov(self) -> Optional[int]:
         if self.method == "mundlak" and hasattr(self, "_mundlak_struct_pos"):
             return len(self._mundlak_struct_pos)

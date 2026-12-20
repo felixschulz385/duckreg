@@ -438,8 +438,13 @@ class Duck2SLS(DuckEstimator):
 
         sql_to_display = self._sql_to_display_map()
         names = (["Intercept"] if has_intercept else []) + [sql_to_display.get(s, s) for s in x_sql]
+        pre_ss = None
+        if not has_intercept and self.fe_cols and self._demean_transformer is not None:
+            pre_map = getattr(self._demean_transformer, "pre_demean_ss", None)
+            if pre_map:
+                pre_ss = [pre_map.get(s) for s in x_sql]
         kept_idx, dropped_names = select_full_rank_columns(
-            batch_XtX, names, tol=self.collin_tol
+            batch_XtX, names, tol=self.collin_tol, pre_demean_ss=pre_ss
         )
         offset = 1 if has_intercept else 0
         if has_intercept and 0 not in kept_idx:
@@ -861,9 +866,19 @@ class Duck2SLS(DuckEstimator):
         else:
             self._build_numpy_arrays_demean()
 
+    def _second_stage_pre_demean_ss(self) -> Optional[List[Optional[float]]]:
+        """Pre-demean SS aligned to second-stage regressors (using raw endog SS for fitted_<endog>)."""
+        if not self.fe_cols or self._demean_transformer is None:
+            return None
+        pre_map = getattr(self._demean_transformer, "pre_demean_ss", None)
+        if not pre_map:
+            return None
+        return [pre_map.get(c) for c in (self._exog_sql + self._actual_endog_sql)]
+
     def _estimate_duckdb_demean(self) -> np.ndarray:
         """Estimate second-stage coefficients via DuckDB (demean path, no intercept)."""
         x_sql       = self._exog_sql + self._fitted_endog_sql
+        residual_x  = self._exog_sql + self._actual_endog_sql
         y_col       = self._outcome_sql[0]
         cluster_col = self._cluster_fitter_arg()
         view        = f"{self._DEMEANED_STAGING}_fit"
@@ -877,8 +892,10 @@ class Duck2SLS(DuckEstimator):
             weight_col=self._weight_col,
             add_intercept=False,
             cluster_col=cluster_col,
+            residual_x_cols=residual_x,
             coef_names=self.coef_names_,
             allow_collinear_drop=False,
+            pre_demean_ss=self._second_stage_pre_demean_ss(),
         )
 
         self._coef_sql_names = x_sql
@@ -941,6 +958,8 @@ class Duck2SLS(DuckEstimator):
         fitter = DuckDBFitter(
             conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
         )
+        pre_map = getattr(self._demean_transformer, "pre_demean_ss", None) if self._demean_transformer else None
+        pre_ss = [pre_map.get(c) for c in x_sql] if pre_map else None
         fit    = fitter.fit(
             table_name="_fs_demean_view",
             x_cols=x_sql,
@@ -949,6 +968,7 @@ class Duck2SLS(DuckEstimator):
             add_intercept=False,
             cluster_col=cluster_col,
             allow_collinear_drop=False,
+            pre_demean_ss=pre_ss,
         )
         if getattr(self, "_no_vcov", False):
             vcov, meta = None, {}
@@ -1077,6 +1097,8 @@ class Duck2SLS(DuckEstimator):
             weights=self._weights,
             coef_names=self.coef_names_,
             allow_collinear_drop=False,
+            pre_demean_ss=self._second_stage_pre_demean_ss(),
+            residual_X=self._X_actual,
         )
         return self._fitter_result.coefficients
 

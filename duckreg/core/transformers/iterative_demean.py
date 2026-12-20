@@ -115,6 +115,9 @@ class IterativeDemeanTransformer(FETransformer):
         self.n_iterations: Optional[int] = None
         self.converged: Optional[bool] = None
         self.demean_method = "probe"
+        self.pre_demean_ss: Dict[str, float] = {}
+        self.pre_demean_sd: Dict[str, float] = {}
+        self._resid_pre_demean_sd: Dict[str, float] = {}
         self._fe_total_levels: int = 0
         self._fe_level_counts: Dict[str, int] = {}
         self._resid_name_map: Dict[str, str] = {}
@@ -217,6 +220,9 @@ class IterativeDemeanTransformer(FETransformer):
         self._build_fe_code_map()
         self.n_iterations = None
         self.converged = None
+        self.pre_demean_ss = {}
+        self.pre_demean_sd = {}
+        self._resid_pre_demean_sd = {}
 
         logger.debug(
             "Starting FE demeaning for table=%s with %d variable(s), %d FE(s), "
@@ -230,6 +236,7 @@ class IterativeDemeanTransformer(FETransformer):
         )
 
         self._init_demeaned_table(variables, where_clause)
+        self._compute_pre_demean_stats(variables)
 
         if self.n_obs == 0:
             self.n_iterations = 0
@@ -327,7 +334,10 @@ class IterativeDemeanTransformer(FETransformer):
                 and min(self._fe_level_counts[s["fe_col"]] for s in order) <= MAX_DENSE_LEVELS
                 and fits_python
             )
-            (self._run_direct_two_way if dense else self._run_sql_pcg)(map_resid_cols)
+            if dense:
+                self._run_direct_two_way(map_resid_cols, rtol=self.tolerance)
+            else:
+                self._run_sql_pcg(map_resid_cols)
             self.n_iterations += swept
         self._compute_fe_levels()
         self._fitted = True
@@ -552,6 +562,43 @@ class IterativeDemeanTransformer(FETransformer):
             self._n_obs,
         )
 
+    def _compute_pre_demean_stats(self, variables: List[str]) -> None:
+        """Compute pre-demeaning sum of squares and SDs on the pruned sample."""
+        if not variables:
+            return
+        if not self._n_obs:
+            for var in variables:
+                self.pre_demean_ss[var] = 0.0
+                self.pre_demean_sd[var] = 1.0
+                self._resid_pre_demean_sd[self._resid_name_map[var]] = 1.0
+            return
+        ss_exprs = ", ".join(
+            f"COUNT(*) * VAR_POP({self.qident(self._resid_name_map[var])})"
+            for var in variables
+        )
+        row = self.conn.execute(
+            f"SELECT {ss_exprs} FROM {self.qident(self._RESULT_TABLE)}"
+        ).fetchone()
+        for var, val in zip(variables, row):
+            ss = float(val) if val is not None and math.isfinite(float(val)) and float(val) >= 0.0 else 0.0
+            sd = math.sqrt(ss / self._n_obs) if ss > 0.0 else 1.0
+            if not math.isfinite(sd) or sd <= 0.0:
+                sd = 1.0
+            self.pre_demean_ss[var] = ss
+            self.pre_demean_sd[var] = sd
+            self._resid_pre_demean_sd[self._resid_name_map[var]] = sd
+
+    def _get_pre_demean_sd_array(self, resid_cols: List[str]) -> np.ndarray:
+        """Return pre-probe SDs aligned to *resid_cols*, falling back to SQL if unpopulated."""
+        if all(r in self._resid_pre_demean_sd for r in resid_cols):
+            return np.array([self._resid_pre_demean_sd[r] for r in resid_cols], dtype=np.float64)
+        sd = np.array(self.conn.execute(
+            "SELECT " + ", ".join(f"STDDEV_POP({self.qident(r)})" for r in resid_cols)
+            + f" FROM {self.qident(self._RESULT_TABLE)}"
+        ).fetchone(), dtype=np.float64)
+        sd[~(np.isfinite(sd) & (sd > 0))] = 1.0
+        return sd
+
     def _configure_map_fe_order(self) -> None:
         """Compute FE distinct counts and choose the MAP sweep order."""
         if not self.fe_cols:
@@ -736,8 +783,9 @@ class IterativeDemeanTransformer(FETransformer):
             for col in self._non_resid_columns(extra_cols)
         ]
 
-    def _run_direct_two_way(self, resid_cols: List[str], rtol: float = 1e-8) -> None:
+    def _run_direct_two_way(self, resid_cols: List[str], rtol: Optional[float] = None) -> None:
         """Exact two-FE absorption: level-sized solve plus one CTAS, no sweeps."""
+        rtol = self.tolerance if rtol is None else rtol
         a_col, b_col = sorted(
             (spec["fe_col"] for spec in self._map_fe_code_order),
             key=lambda c: -self._fe_level_counts[c],
@@ -783,9 +831,7 @@ class IterativeDemeanTransformer(FETransformer):
             self.conn.register("_dw_gamma_df", gamma_df)
             self.conn.execute("CREATE TABLE _dw_gamma AS SELECT * FROM _dw_gamma_df")
             self.conn.unregister("_dw_gamma_df")
-            sd = np.array(self.conn.execute(
-                "SELECT " + ", ".join(f"STDDEV_POP({q(r)})" for r in resid_cols) + f" FROM {res}"
-            ).fetchone(), dtype=np.float64)
+            sd = self._get_pre_demean_sd_array(resid_cols)
 
             gidx = {r: i for i, r in enumerate(resid_cols)}
             select_parts = self._build_passthrough_projection("src")
@@ -800,7 +846,6 @@ class IterativeDemeanTransformer(FETransformer):
             )
 
             # post-solve guard: remaining b-group means relative to each input column's SD
-            sd[~(sd > 0)] = 1.0
             means = self.conn.execute(
                 "SELECT " + ", ".join(f"AVG({q(r)})" for r in resid_cols)
                 + f" FROM {self.qident(self._RESULT_TABLE)} GROUP BY {q(b_col)}"
@@ -809,7 +854,7 @@ class IterativeDemeanTransformer(FETransformer):
                 float(np.nanmax(np.abs(np.asarray(v, dtype=np.float64)))) / sd[i]
                 for i, v in enumerate(means.values())
             )
-            if err > rtol:
+            if not (err <= rtol):
                 raise RuntimeError(
                     f"direct two-way solve left relative group means {err:.2e} > {rtol:.1e}"
                 )
@@ -884,10 +929,7 @@ class IterativeDemeanTransformer(FETransformer):
 
             free = diag > 1e-10 * n_l
             inv_m = np.where(free, 1.0 / np.where(free, diag, 1.0), 0.0)[:, None]
-            sd = np.array(self.conn.execute(
-                "SELECT " + ", ".join(f"STDDEV_POP({q(r)})" for r in resid_cols) + f" FROM {res}"
-            ).fetchall()[0], dtype=np.float64)
-            sd[~(sd > 0)] = 1.0
+            sd = self._get_pre_demean_sd_array(resid_cols)
 
             tsum = lambda j: " + ".join(f"g{i}.g{j}" for i in range(m))
             gjoin = " ".join(f"JOIN _pcg_g g{i} ON c.l{i} = g{i}.lvl" for i in range(m))
@@ -942,7 +984,7 @@ class IterativeDemeanTransformer(FETransformer):
                 ).fetchdf()
                 err = max(err, *(float(np.nanmax(np.abs(means.iloc[:, i].to_numpy(dtype=np.float64)))) / sd[i]
                                  for i in range(k)))
-            if err > self.tolerance:
+            if not (err <= self.tolerance):
                 raise RuntimeError(f"SQL PCG left relative group means {err:.2e} > {self.tolerance:.1e}")
         finally:
             self._drop_tables_if_exist(tmp)

@@ -273,6 +273,9 @@ class DuckLinearModel(DuckEstimator):
     def _get_nuisance_prefix_len(self) -> int:
         return 0
 
+    def _get_pre_demean_ss(self) -> Optional[List[Optional[float]]]:
+        return None
+
     def _get_k_reg_for_vcov(self) -> Optional[int]:
         return None
 
@@ -300,6 +303,7 @@ class DuckLinearModel(DuckEstimator):
             sum_y_sq=sum_y_sq,
             within_ss=within_ss,
             nuisance_prefix_len=self._get_nuisance_prefix_len(),
+            pre_demean_ss=self._get_pre_demean_ss(),
         )
 
         self._apply_fitter_collinearity(self._fitter_result)
@@ -325,6 +329,7 @@ class DuckLinearModel(DuckEstimator):
             cluster_col=cluster_col if cluster_col in view_cols else None,
             coef_names=getattr(self, 'coef_names_', None),
             nuisance_prefix_len=self._get_nuisance_prefix_len(),
+            pre_demean_ss=self._get_pre_demean_ss(),
         )
 
         self._apply_fitter_collinearity(self._fitter_result)

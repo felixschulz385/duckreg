@@ -57,6 +57,8 @@ class NumpyDemeanTransformer(FETransformer):
         self.pre_demean_sd: Dict[str, float] = {}
         self._resid_name_map = {}
         self._fe_total_levels = 0
+        self._fe_level_counts: Dict[str, int] = {}
+        self._nested_fe_parents: Optional[set] = None
         self._frame = None
 
     def _non_resid_columns(self) -> List[str]:
@@ -81,6 +83,11 @@ class NumpyDemeanTransformer(FETransformer):
 
     def fit_transform(self, variables: List[str], where_clause: str = "") -> str:
         self._resid_name_map = {v: f"_resid_{i}" for i, v in enumerate(variables)}
+        self.n_iterations = 0
+        self.converged = None
+        self.demean_method = "probe"
+        self._fe_level_counts = {}
+        self._nested_fe_parents = None
         selected = list(dict.fromkeys(self._non_resid_columns() + variables))
         projection = ", ".join(_q(c) for c in selected)
         null_filter = " AND ".join(f"{_q(c)} IS NOT NULL" for c in selected)
@@ -93,12 +100,23 @@ class NumpyDemeanTransformer(FETransformer):
         ).fetchdf()
         before = len(frame)
 
+        cached_codes = None
+        cached_counts = None
         if self.remove_singletons and self.fe_cols:
             while len(frame):
                 keep = np.ones(len(frame), dtype=bool)
+                pass_codes = []
+                pass_counts = []
                 for fe in self.fe_cols:
-                    keep &= frame.groupby(fe, dropna=False)[fe].transform("size").to_numpy() > 1
+                    code, levels = pd.factorize(frame[fe], sort=False, use_na_sentinel=False)
+                    code = code.astype(np.int32, copy=False)
+                    cnt = np.bincount(code, minlength=len(levels))
+                    keep &= cnt[code] > 1
+                    pass_codes.append(code)
+                    pass_counts.append(cnt)
                 if keep.all():
+                    cached_codes = pass_codes
+                    cached_counts = [c.astype(np.float64) for c in pass_counts]
                     break
                 frame = frame.loc[keep].reset_index(drop=True)
                 if self.singleton_pruning == "one_pass":
@@ -107,13 +125,18 @@ class NumpyDemeanTransformer(FETransformer):
         self._n_obs = len(frame)
         self._validate_fe_nesting(frame)
 
-        codes = []
-        counts = []
-        for fe in self.fe_cols:
-            code, levels = pd.factorize(frame[fe], sort=True)
-            code = code.astype(np.int32, copy=False)
-            codes.append(code)
-            counts.append(np.bincount(code, minlength=len(levels)).astype(np.float64))
+        if cached_codes is not None:
+            codes = cached_codes
+            counts = cached_counts
+        else:
+            codes = []
+            counts = []
+            for fe in self.fe_cols:
+                code, levels = pd.factorize(frame[fe], sort=False, use_na_sentinel=False)
+                code = code.astype(np.int32, copy=False)
+                codes.append(code)
+                counts.append(np.bincount(code, minlength=len(levels)).astype(np.float64))
+        self._fe_level_counts = {fe: len(c) for fe, c in zip(self.fe_cols, counts)}
         self._fe_total_levels = sum(len(c) for c in counts)
 
         values = frame[variables].to_numpy(dtype=np.float64, copy=True)
@@ -139,7 +162,8 @@ class NumpyDemeanTransformer(FETransformer):
                     kept.append(j)
             active_indices = kept
 
-        if len(frame) and codes and active_indices:
+        ordered_pairs = []
+        if len(frame) and codes:
             order = list(range(len(codes)))
             if self.fe_order == "ascending_groups":
                 order.sort(key=lambda idx: (len(counts[idx]), idx))
@@ -147,15 +171,19 @@ class NumpyDemeanTransformer(FETransformer):
                 order.sort(key=lambda idx: (-len(counts[idx]), idx))
             # Drop FEs spanned by a finer FE (parent levels are unions of child levels).
             dropped = set()
-            for c in range(len(codes)):
-                for p in range(len(codes)):
-                    if p == c or p in dropped or c in dropped or len(counts[p]) > len(counts[c]):
-                        continue
-                    pairs = np.unique(codes[c].astype(np.int64) * len(counts[p]) + codes[p])
-                    if len(pairs) == len(counts[c]):
-                        dropped.add(p)
+            if len(codes) >= 2:
+                for c in range(len(codes)):
+                    for p in range(len(codes)):
+                        if p == c or p in dropped or c in dropped or len(counts[p]) > len(counts[c]):
+                            continue
+                        first = np.empty(len(counts[c]), dtype=codes[p].dtype)
+                        first[codes[c]] = codes[p]
+                        if np.all(first[codes[c]] == codes[p]):
+                            dropped.add(p)
+            self._nested_fe_parents = {self.fe_cols[p] for p in dropped}
             ordered_pairs = [(codes[i], counts[i]) for i in order if i not in dropped]
 
+        if len(frame) and codes and active_indices:
             # Two+ FEs: sweep up to PROBE_SWEEPS times first (near-balanced panels converge
             # in ~6, where the exact solve costs more); if not converged, finish via direct
             # two-way solve or Jacobi-PCG.
@@ -175,6 +203,7 @@ class NumpyDemeanTransformer(FETransformer):
                 )
                 # Within-scale per variable, set after the first sweep (relative tolerance).
                 inv_scale = np.ones(values.shape[1])
+                err_2 = None
                 for iteration in range(probe_sweeps):
                     max_sweep_mean = 0.0
                     for code, count in ordered_pairs:
@@ -203,6 +232,14 @@ class NumpyDemeanTransformer(FETransformer):
                         if max_mean <= self.tolerance:
                             self.converged = True
                             break
+                    if probe_sweeps >= 4:
+                        if iteration == 1:
+                            err_2 = max_sweep_mean
+                        elif iteration == 2:
+                            err_3 = max_sweep_mean
+                            rate = err_3 / max(err_2, 1e-30)
+                            if rate > 0.5 and (rate >= 1.0 or err_3 * (rate ** (probe_sweeps - 3)) > self.tolerance):
+                                break
                 if not self.converged:
                     cur = values[:, active_indices].astype(np.float64)
                     input_sd = np.array(
@@ -228,7 +265,7 @@ class NumpyDemeanTransformer(FETransformer):
                             input_sd=input_sd,
                         )
                         self.demean_method = "pcg-memory"
-                    self.n_iterations = probe_sweeps + 1
+                    self.n_iterations += 1
                     self.converged = True
         else:
             self.n_iterations = 0

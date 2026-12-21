@@ -119,6 +119,37 @@ class DuckDBFitter(BaseFitter):
                 f"residual_x_cols length ({len(residual_x_cols)}) must match x_cols length ({len(x_cols)})."
             )
 
+        if (
+            add_intercept
+            and x_cols
+            and self.alpha == 0
+            and coefficients is None
+            and n_obs > 0
+        ):
+            xbar_p1 = XtX[0, 1:] / n_obs
+            ybar_p1 = sum_y / n_obs
+            diag_x = np.diag(XtX)[1:]
+            x_offset = bool(np.any((diag_x > 0.0) & (n_obs * (xbar_p1 ** 2) > 0.99 * diag_x)))
+            y_offset = bool(sum_y_sq > 0.0 and n_obs * (ybar_p1 ** 2) > 0.99 * sum_y_sq)
+            if x_offset or y_offset:
+                return self._fit_centered(
+                    table_name=table_name,
+                    x_cols=x_cols,
+                    y_col=y_col,
+                    weight_col=weight_col,
+                    n_obs=n_obs,
+                    xbar_p1=xbar_p1,
+                    ybar_p1=ybar_p1,
+                    raw_XtX=XtX,
+                    raw_Xty=Xty,
+                    effective_names=effective_names,
+                    residual_x_cols=residual_x_cols,
+                    allow_collinear_drop=allow_collinear_drop,
+                    nuisance_prefix_len=nuisance_prefix_len,
+                    pre_demean_ss=pre_demean_ss,
+                    compute_fit_stats=compute_fit_stats,
+                )
+
         kept_indices = list(range(XtX.shape[0]))
         dropped_collinear: List[str] = []
         if coefficients is None and not self.alpha:
@@ -177,6 +208,244 @@ class DuckDBFitter(BaseFitter):
             vcov_meta={},
             dropped_collinear=dropped_collinear,
             kept_indices=kept_indices,
+        )
+        self._last_result = result
+        return result
+
+    @staticmethod
+    def _centered_moments_sql(
+        conn: duckdb.DuckDBPyConnection,
+        table_name: str,
+        x_cols: List[str],
+        y_col: Optional[str],
+        weight_col: str,
+        xbar_p1: np.ndarray,
+        ybar_p1: float,
+        n_obs: int,
+    ) -> Tuple[np.ndarray, Optional[np.ndarray], np.ndarray, float]:
+        """Compute compensated centered (S_xx, S_xy, x_means, y_mean) in one SQL scan."""
+        from ...utils.formula_parser import quote_identifier
+
+        p = len(x_cols)
+        q_table = quote_identifier(table_name)
+        q_w = quote_identifier(weight_col)
+
+        inner_parts = [
+            f"CAST({quote_identifier(col)} AS DOUBLE) - ({float(xbar_p1[i]):.17e}) AS __cx{i}"
+            for i, col in enumerate(x_cols)
+        ]
+        if y_col is not None:
+            q_y = quote_identifier(y_col)
+            inner_parts.append(
+                f"(CAST({q_y} AS DOUBLE) / CAST({q_w} AS DOUBLE)) - ({float(ybar_p1):.17e}) AS __cy"
+            )
+        inner_parts.append(f"CAST({q_w} AS DOUBLE) AS __w")
+
+        agg_parts = []
+        for i in range(p):
+            for j in range(i, p):
+                agg_parts.append(f"SUM(__cx{i} * __cx{j} * __w)")
+        if y_col is not None:
+            for i in range(p):
+                agg_parts.append(f"SUM(__cx{i} * __cy * __w)")
+        for i in range(p):
+            agg_parts.append(f"SUM(__cx{i} * __w)")
+        if y_col is not None:
+            agg_parts.append("SUM(__cy * __w)")
+        for i in range(p):
+            agg_parts.append(
+                f"(MIN(__cx{i}) FILTER (WHERE __w > 0) = MAX(__cx{i}) FILTER (WHERE __w > 0))"
+            )
+
+        row = conn.execute(
+            f"WITH _c AS (SELECT {', '.join(inner_parts)} FROM {q_table}) "
+            f"SELECT {', '.join(agg_parts)} FROM _c"
+        ).fetchone()
+
+        S_xx = np.zeros((p, p), dtype=np.float64)
+        idx = 0
+        for i in range(p):
+            for j in range(i, p):
+                val = 0.0 if row[idx] is None else float(row[idx])
+                S_xx[i, j] = val
+                S_xx[j, i] = val
+                idx += 1
+        S_xy: Optional[np.ndarray] = None
+        if y_col is not None:
+            S_xy = np.array(
+                [0.0 if row[idx + i] is None else float(row[idx + i]) for i in range(p)],
+                dtype=np.float64,
+            )
+            idx += p
+        drift_x = np.array(
+            [0.0 if row[idx + i] is None else float(row[idx + i]) for i in range(p)],
+            dtype=np.float64,
+        )
+        idx += p
+        drift_y = 0.0
+        if y_col is not None:
+            drift_y = 0.0 if row[idx] is None else float(row[idx])
+            idx += 1
+        is_const = [bool(row[idx + i]) for i in range(p)]
+
+        delta_x = drift_x / n_obs
+        delta_y = drift_y / n_obs
+        x_means = xbar_p1 + delta_x
+        y_mean = float(ybar_p1 + delta_y)
+        S_xx = S_xx - float(n_obs) * np.outer(delta_x, delta_x)
+        if S_xy is not None:
+            S_xy = S_xy - float(n_obs) * delta_x * delta_y
+        for j in range(p):
+            if is_const[j]:
+                S_xx[j, :] = 0.0
+                S_xx[:, j] = 0.0
+                if S_xy is not None:
+                    S_xy[j] = 0.0
+        return S_xx, S_xy, x_means, y_mean
+
+    def _fit_centered(
+        self,
+        table_name: str,
+        x_cols: List[str],
+        y_col: str,
+        weight_col: str,
+        n_obs: int,
+        xbar_p1: np.ndarray,
+        ybar_p1: float,
+        raw_XtX: np.ndarray,
+        raw_Xty: np.ndarray,
+        effective_names: List[str],
+        residual_x_cols: Optional[List[str]],
+        allow_collinear_drop: bool,
+        nuisance_prefix_len: int,
+        pre_demean_ss: Optional[Sequence[Optional[float]]],
+        compute_fit_stats: bool,
+    ) -> FitterResult:
+        """Fit unpenalized WLS with intercept via two-pass compensated centered SQL stats."""
+        from ..sql_builders import build_within_ss_expr
+        from ...utils.formula_parser import quote_identifier
+
+        p = len(x_cols)
+        q_table = quote_identifier(table_name)
+        q_y = quote_identifier(y_col)
+        q_w = quote_identifier(weight_col)
+
+        S_xx, S_xy, x_means, y_mean = self._centered_moments_sql(
+            conn=self.conn,
+            table_name=table_name,
+            x_cols=x_cols,
+            y_col=y_col,
+            weight_col=weight_col,
+            xbar_p1=xbar_p1,
+            ybar_p1=ybar_p1,
+            n_obs=n_obs,
+        )
+
+        XtX_c = np.zeros((1 + p, 1 + p), dtype=np.float64)
+        XtX_c[0, 0] = float(n_obs)
+        XtX_c[1:, 1:] = S_xx
+        Xty_c = np.empty(1 + p, dtype=np.float64)
+        Xty_c[0] = float(n_obs) * y_mean
+        Xty_c[1:] = S_xy
+
+        XtX_c, Xty_c, effective_names, kept_indices, dropped_collinear = _drop_collinear_columns(
+            XtX_c, Xty_c, effective_names, self.collin_tol, allow_collinear_drop,
+            nuisance_prefix_len=nuisance_prefix_len,
+            pre_demean_ss=pre_demean_ss,
+        )
+
+        has_kept_intercept = 0 in kept_indices
+        k_kept = len(kept_indices)
+        kept_slopes = [i - 1 for i in kept_indices if i > 0]
+        x_means_kept = x_means[kept_slopes]
+        rss_source_cols = residual_x_cols if residual_x_cols is not None else x_cols
+        kept_rss_cols = [rss_source_cols[i - 1] for i in kept_indices if i > 0]
+
+        if has_kept_intercept:
+            S_xx_kept = XtX_c[1:, 1:]
+            S_xy_kept = Xty_c[1:]
+            if kept_slopes:
+                beta_1 = np.asarray(safe_solve(S_xx_kept, S_xy_kept, 0.0), dtype=np.float64).reshape(-1)
+                beta_0 = float(y_mean - x_means_kept @ beta_1)
+                theta = np.concatenate(([beta_0], beta_1))
+            else:
+                beta_1 = np.zeros((0,), dtype=np.float64)
+                theta = np.array([y_mean], dtype=np.float64)
+
+            B_c = np.zeros((k_kept, k_kept), dtype=np.float64)
+            B_c[0, 0] = 1.0 / n_obs
+            if k_kept > 1:
+                B_c[1:, 1:] = safe_inv(S_xx_kept, use_pinv=True)
+            T = np.eye(k_kept, dtype=np.float64)
+            if k_kept > 1:
+                T[0, 1:] = -x_means_kept
+            XtX_inv = T @ B_c @ T.T
+            XtX_inv = 0.5 * (XtX_inv + XtX_inv.T)
+            center_state = {
+                "x_means": x_means_kept,
+                "y_mean": y_mean,
+                "B_c": B_c,
+                "T": T,
+                "beta_1": beta_1,
+            }
+        else:
+            raw_kept_XtX = raw_XtX[np.ix_(kept_indices, kept_indices)]
+            raw_kept_Xty = raw_Xty[kept_indices]
+            theta = np.asarray(safe_solve(raw_kept_XtX, raw_kept_Xty, 0.0), dtype=np.float64).reshape(-1)
+            XtX_inv = safe_inv(raw_kept_XtX, use_pinv=True)
+            center_state = None
+
+        XtX_out = raw_XtX[np.ix_(kept_indices, kept_indices)]
+        Xty_out = raw_Xty[kept_indices]
+
+        rss: Optional[float] = None
+        r_squared: Optional[float] = None
+        if compute_fit_stats:
+            within_col, sq_col = self._resolve_ss_cols(table_name, y_col, weight_col)
+            cy_expr = f"((CAST({q_y} AS DOUBLE) / CAST({q_w} AS DOUBLE)) - ({y_mean:.17e}))"
+            if has_kept_intercept:
+                if kept_rss_cols:
+                    slope_terms = " + ".join(
+                        f"({float(beta_1[i]):.17e}) * (CAST({quote_identifier(col)} AS DOUBLE) - ({float(x_means_kept[i]):.17e}))"
+                        for i, col in enumerate(kept_rss_cols)
+                    )
+                    resid_expr = f"({cy_expr} - ({slope_terms}))"
+                else:
+                    resid_expr = cy_expr
+            else:
+                from ..sql_builders import build_residual_expr
+                resid_expr = build_residual_expr(theta, list(kept_rss_cols), y_col, weight_col)
+            if within_col or sq_col:
+                within_expr = build_within_ss_expr(y_col, weight_col, within_col, sq_col)
+                rss_expr = f"({within_expr} + CAST({q_w} AS DOUBLE) * POW({resid_expr}, 2))"
+                tss_expr = f"({within_expr} + CAST({q_w} AS DOUBLE) * POW({cy_expr}, 2))"
+            else:
+                rss_expr = f"POW({resid_expr}, 2) * CAST({q_w} AS DOUBLE)"
+                tss_expr = f"POW({cy_expr}, 2) * CAST({q_w} AS DOUBLE)"
+            rss, tss = (
+                float(v)
+                for v in self.conn.execute(
+                    f"SELECT SUM({rss_expr}), SUM({tss_expr}) FROM {q_table}"
+                ).fetchone()
+            )
+            r_squared = max(0.0, 1.0 - rss / tss) if tss > 0 else 0.0
+
+        result = FitterResult(
+            coefficients=theta,
+            coef_names=effective_names,
+            n_obs=n_obs,
+            vcov=None,
+            se_type="none",
+            r_squared=r_squared,
+            rss=rss,
+            XtX=XtX_out,
+            Xty=Xty_out,
+            XtX_inv=XtX_inv,
+            n_clusters=None,
+            vcov_meta={},
+            dropped_collinear=dropped_collinear,
+            kept_indices=kept_indices,
+            center_state=center_state,
         )
         self._last_result = result
         return result
@@ -252,6 +521,39 @@ class DuckDBFitter(BaseFitter):
                    else safe_inv(XtX, use_pinv=True))
 
         aggregates = {'XtX_inv': XtX_inv, 'theta': theta}
+
+        cs = result.center_state if result is not None else None
+        use_centered = (
+            cs is not None
+            and not self.alpha
+            and add_intercept
+            and len(x_cols) == len(cs["x_means"])
+            and (residual_x_cols is None or len(residual_x_cols) == len(x_cols))
+        )
+        if use_centered:
+            return self._fit_vcov_centered(
+                table_name=table_name,
+                x_cols=x_cols,
+                y_col=y_col,
+                weight_col=weight_col,
+                theta=theta,
+                coefficients=coefficients,
+                result=result,
+                XtX_inv=XtX_inv,
+                n_obs=n_obs,
+                k_eff=k_eff,
+                cluster_col=cluster_col,
+                vcov_spec=vcov_spec,
+                residual_x_cols=residual_x_cols,
+                k_fe=k_fe,
+                n_fe=n_fe,
+                k_fe_nested=k_fe_nested,
+                n_fe_fully_nested=n_fe_fully_nested,
+                z_cols=z_cols,
+                is_iv=is_iv,
+                vcov_slice=vcov_slice,
+                aggregates=aggregates,
+            )
 
         # IV matrices
         tXZ = tZZinv = tZX = None
@@ -368,6 +670,258 @@ class DuckDBFitter(BaseFitter):
             idx = np.asarray(vcov_slice, dtype=int)
             vcov = vcov[np.ix_(idx, idx)]
         return vcov, vcov_meta, aggregates
+
+    def _fit_vcov_centered(
+        self,
+        table_name: str,
+        x_cols: List[str],
+        y_col: str,
+        weight_col: str,
+        theta: np.ndarray,
+        coefficients: Optional[np.ndarray],
+        result: FitterResult,
+        XtX_inv: np.ndarray,
+        n_obs: int,
+        k_eff: int,
+        cluster_col: Union[str, Sequence[str], None],
+        vcov_spec: VcovSpec,
+        residual_x_cols: Optional[List[str]],
+        k_fe: int,
+        n_fe: int,
+        k_fe_nested: int,
+        n_fe_fully_nested: int,
+        z_cols: Optional[List[str]],
+        is_iv: bool,
+        vcov_slice: Optional[List[int]],
+        aggregates: Dict[str, Any],
+    ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
+        """Compute VCOV in centered coordinates via a virtual TEMP VIEW, then transform back."""
+        from ..sql_builders import build_within_ss_expr
+        from ...utils.formula_parser import quote_identifier
+
+        cs = result.center_state
+        x_means = cs["x_means"]
+        y_mean = cs["y_mean"]
+        B_c = cs["B_c"]
+        T = cs["T"]
+        slice_all_slopes = vcov_slice is not None and all(i >= 1 for i in vcov_slice)
+
+        same_theta = (
+            coefficients is None
+            or (
+                result.coefficients is not None
+                and np.array_equal(theta, np.asarray(result.coefficients, dtype=np.float64).flatten())
+            )
+        )
+        if same_theta:
+            theta_c = np.concatenate(([0.0], cs["beta_1"]))
+        else:
+            c0 = float(theta[0] + (x_means @ theta[1:] if len(x_means) else 0.0) - y_mean)
+            theta_c = np.concatenate(([c0], theta[1:]))
+
+        def _finalize(vcov_c: np.ndarray) -> np.ndarray:
+            if slice_all_slopes:
+                if vcov_c.shape[0] != len(vcov_slice):
+                    idx = np.asarray(vcov_slice, dtype=int)
+                    return vcov_c[np.ix_(idx, idx)]
+                return vcov_c
+            vcov_raw = T @ vcov_c @ T.T
+            vcov_raw = 0.5 * (vcov_raw + vcov_raw.T)
+            if vcov_slice is not None:
+                idx = np.asarray(vcov_slice, dtype=int)
+                return vcov_raw[np.ix_(idx, idx)]
+            return vcov_raw
+
+        can_reuse_rss = (
+            vcov_spec.vcov_type == "iid"
+            and self.alpha == 0
+            and result.rss is not None
+            and residual_x_cols is None
+            and not is_iv
+            and same_theta
+        )
+        if can_reuse_rss:
+            context = VcovContext(
+                N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
+                k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
+            )
+            vcov_c, vcov_meta = compute_iid_vcov(
+                bread=B_c, rss=result.rss, context=context,
+                ssc_config=vcov_spec.ssc, is_iv=False,
+            )
+            aggregates["rss"] = result.rss
+            return _finalize(vcov_c), vcov_meta, aggregates
+
+        within_col, sq_col = (None, None)
+        if not is_iv and vcov_spec.vcov_type != "CRV":
+            within_col, sq_col = self._resolve_ss_cols(table_name, y_col, weight_col)
+
+        q_table = quote_identifier(table_name)
+        q_y = quote_identifier(y_col)
+        q_w = quote_identifier(weight_col)
+
+        z_means = None
+        if is_iv and z_cols:
+            z_exprs = [
+                f"SUM(CAST({quote_identifier(c)} AS DOUBLE) * CAST({q_w} AS DOUBLE)) / SUM(CAST({q_w} AS DOUBLE))"
+                for c in z_cols
+            ]
+            z_row = self.conn.execute(
+                f"SELECT {', '.join(z_exprs)} FROM {q_table}"
+            ).fetchone()
+            z_means = np.array([float(v) for v in z_row], dtype=np.float64)
+
+        view_name = "_centered_vcov_view"
+        w_col = "__duckreg_w"
+        cy_col = "__duckreg_cy"
+        select_parts = [
+            f"CAST({q_w} AS DOUBLE) AS {w_col}",
+            f"CAST({q_y} AS DOUBLE) - ({float(y_mean):.17e}) * CAST({q_w} AS DOUBLE) AS {cy_col}",
+        ]
+        cx_cols = []
+        for i, col in enumerate(x_cols):
+            alias = f"__duckreg_cx_{i}"
+            select_parts.append(
+                f"CAST({quote_identifier(col)} AS DOUBLE) - ({float(x_means[i]):.17e}) AS {alias}"
+            )
+            cx_cols.append(alias)
+
+        crx_cols = None
+        if residual_x_cols is not None:
+            crx_cols = []
+            for i, col in enumerate(residual_x_cols):
+                alias = f"__duckreg_crx_{i}"
+                select_parts.append(
+                    f"CAST({quote_identifier(col)} AS DOUBLE) - ({float(x_means[i]):.17e}) AS {alias}"
+                )
+                crx_cols.append(alias)
+
+        cz_cols = None
+        if is_iv and z_cols is not None:
+            cz_cols = []
+            for i, col in enumerate(z_cols):
+                alias = f"__duckreg_cz_{i}"
+                select_parts.append(
+                    f"CAST({quote_identifier(col)} AS DOUBLE) - ({float(z_means[i]):.17e}) AS {alias}"
+                )
+                cz_cols.append(alias)
+
+        cy_wss_col = None
+        if within_col or sq_col:
+            cy_wss_col = "__duckreg_cy_wss"
+            select_parts.append(
+                f"({build_within_ss_expr(y_col, weight_col, within_col, sq_col)}) AS {cy_wss_col}"
+            )
+
+        cl_arg: Union[str, List[str], None] = None
+        if cluster_col is not None:
+            cl_list = [cluster_col] if isinstance(cluster_col, str) else list(cluster_col)
+            seen_cl: Dict[str, str] = {}
+            mapped_cl: List[str] = []
+            for col in cl_list:
+                key = col.casefold()
+                if key not in seen_cl:
+                    alias = f"__duckreg_cl_{len(seen_cl)}"
+                    seen_cl[key] = alias
+                    select_parts.append(f"{quote_identifier(col)} AS {alias}")
+                mapped_cl.append(seen_cl[key])
+            cl_arg = mapped_cl[0] if isinstance(cluster_col, str) else mapped_cl
+
+        self.conn.execute(
+            f"CREATE OR REPLACE TEMP VIEW {view_name} AS "
+            f"SELECT {', '.join(select_parts)} FROM {q_table}"
+        )
+        try:
+            tXZ = tZZinv = tZX = None
+            if is_iv and cz_cols is not None:
+                iv_stats = compute_cross_sufficient_stats_sql(
+                    conn=self.conn, table_name=view_name,
+                    x_cols=cx_cols, z_cols=cz_cols,
+                    weight_col=w_col, add_intercept=True,
+                )
+                tXZ = iv_stats["tXZ"]
+                tZZ = iv_stats["tZZ"]
+                tZZinv = safe_inv(tZZ, use_pinv=True)
+                tZX = tXZ.T
+
+            if vcov_spec.vcov_type == "CRV":
+                agg = compute_residual_aggregates_sql(
+                    theta=theta_c, conn=self.conn, table_name=view_name,
+                    x_cols=cx_cols, y_col=cy_col, weight_col=w_col,
+                    cluster_col=cl_arg, add_intercept=True,
+                    residual_x_cols=crx_cols,
+                    compute_rss=False, compute_cluster_meat=True,
+                    z_cols=cz_cols, is_iv=is_iv,
+                )
+                context = VcovContext(
+                    N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
+                    k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
+                )
+                if "meat_twoway" in agg:
+                    (m1, g1), (m2, g2), (m12, g12) = agg["meat_twoway"]
+                    vcov_c, vcov_meta = compute_twoway_cluster_vcov(
+                        bread=B_c, context=context,
+                        meat_1=m1, G1=g1, meat_2=m2, G2=g2, meat_12=m12, G12=g12,
+                        ssc_config=vcov_spec.ssc,
+                        is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                        slice_indices=vcov_slice if slice_all_slopes else None,
+                    )
+                else:
+                    vcov_c, vcov_meta = compute_cluster_vcov(
+                        bread=B_c, cluster_scores=None,
+                        context=context, G=agg["n_clusters"], ssc_config=vcov_spec.ssc,
+                        is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                        meat=agg["meat"],
+                    )
+                    aggregates["meat"] = agg["meat"]
+                aggregates["n_clusters"] = agg["n_clusters"]
+
+            elif vcov_spec.vcov_type == "iid":
+                rss = compute_residual_aggregates_sql(
+                    theta=theta_c, conn=self.conn, table_name=view_name,
+                    x_cols=cx_cols, y_col=cy_col, weight_col=w_col,
+                    add_intercept=True,
+                    residual_x_cols=crx_cols, compute_rss=True,
+                    is_iv=is_iv, within_ss_col=cy_wss_col, sum_y_sq_col=None,
+                )["rss"]
+                context = VcovContext(
+                    N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
+                    k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
+                )
+                vcov_c, vcov_meta = compute_iid_vcov(
+                    bread=B_c, rss=rss, context=context,
+                    ssc_config=vcov_spec.ssc, is_iv=is_iv,
+                    tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                )
+                aggregates["rss"] = rss
+
+            else:
+                compute_lev = vcov_spec.vcov_detail in ["HC2", "HC3"]
+                agg = compute_residual_aggregates_sql(
+                    theta=theta_c, conn=self.conn, table_name=view_name,
+                    x_cols=cx_cols, y_col=cy_col, weight_col=w_col,
+                    add_intercept=True, residual_x_cols=crx_cols,
+                    XtX_inv=B_c if compute_lev else None,
+                    compute_rss=False, compute_meat=True,
+                    z_cols=cz_cols, is_iv=is_iv,
+                    sum_y_sq_col=None, within_ss_col=cy_wss_col,
+                    hc_type=vcov_spec.vcov_detail if compute_lev else None,
+                )
+                vcov_c, vcov_meta = compute_hetero_vcov(
+                    bread=B_c, meat=agg["meat"],
+                    vcov_type_detail=vcov_spec.vcov_detail,
+                    ssc_config=vcov_spec.ssc,
+                    N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
+                    k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
+                    is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                )
+                aggregates["meat"] = agg["meat"]
+        finally:
+            self.conn.execute(f"DROP VIEW IF EXISTS {view_name}")
+
+        aggregates["XtX_inv"] = XtX_inv
+        aggregates["theta"] = theta
+        return _finalize(vcov_c), vcov_meta, aggregates
 
 
 # ---------------------------------------------------------------------------

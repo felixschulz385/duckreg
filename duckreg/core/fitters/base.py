@@ -126,6 +126,7 @@ class FitterResult:
     dropped_collinear: List[str] = field(default_factory=list)
     kept_indices: Optional[List[int]] = None
     extra: Dict[str, Any] = field(default_factory=dict)
+    center_state: Optional[Dict[str, Any]] = None
 
     # Residual statistics for vcov recomputation
     XtX_inv: Optional[np.ndarray] = None

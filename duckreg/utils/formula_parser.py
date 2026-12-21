@@ -507,6 +507,7 @@ class Formula:
     instruments: Tuple[Variable, ...] = ()
     mediators: Tuple[Variable, ...] = ()
     nested_fes: Tuple[NestedFixedEffect, ...] = ()
+    has_intercept: bool = True
     
     # -------------------------------------------------------------------------
     # Generic lookup helper
@@ -876,36 +877,56 @@ class FormulaParser:
     _LAG_LEAD_PATTERN = re.compile(r'^(L|F)(\d*)\.(.+)$')
     _SHIFT_PATTERN = re.compile(r'^(.+?)\s*([+\-])\s*(\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?|\.\d+(?:[eE][+\-]?\d+)?)$')
     _SIMPLE_IDENTIFIER_PATTERN = re.compile(r'^[A-Za-z_][A-Za-z0-9_\.]*$')
-    _NO_INTERCEPT_MINUS_ONE_RE = re.compile(
-        r'(?:^|[\s+\w])(?<![0-9][eE])-\s*1(?![A-Za-z0-9_.])'
+    _TRAILING_MINUS_ONE_RE = re.compile(
+        r'(?<![0-9][eE])-\s*1(?![A-Za-z0-9_.])\s*$'
     )
 
-    @staticmethod
-    def _strip_parenthesized(expr: str) -> str:
-        """Return *expr* with every parenthesized span replaced by a single space."""
-        out: List[str] = []
-        depth = 0
-        for ch in expr:
-            if ch == '(':
-                if depth == 0:
-                    out.append(' ')
-                depth += 1
-            elif ch == ')':
-                if depth > 0:
+    @classmethod
+    def _strip_trailing_minus_one(cls, term: str) -> Tuple[str, bool]:
+        """Strip trailing top-level '- 1' outside parentheses from *term*."""
+        cleaned = term.strip()
+        stripped_any = False
+        while cleaned:
+            match = cls._TRAILING_MINUS_ONE_RE.search(cleaned)
+            if match is None:
+                break
+            depth = 0
+            for ch in cleaned[:match.start()]:
+                if ch == '(':
+                    depth += 1
+                elif ch == ')':
                     depth -= 1
-            elif depth == 0:
-                out.append(ch)
-        return ''.join(out)
+            if depth != 0:
+                break
+            cleaned = cleaned[:match.start()].strip()
+            stripped_any = True
+        return cleaned, stripped_any
 
-    def _reject_no_intercept(self, cov_string: str) -> None:
-        if any(term.strip() == "0" for term in self._split_terms(cov_string)):
-            raise NotImplementedError(
-                "No-intercept formulas (e.g. 'y ~ 0 + x' or 'y ~ x - 1') are not yet supported."
-            )
-        if self._NO_INTERCEPT_MINUS_ONE_RE.search(self._strip_parenthesized(cov_string)):
-            raise NotImplementedError(
-                "No-intercept formulas (e.g. 'y ~ 0 + x' or 'y ~ x - 1') are not yet supported."
-            )
+    def _strip_no_intercept(self, cov_string: str) -> Tuple[str, bool]:
+        """Strip explicit intercept suppression ('0', '- 1') and return (cleaned, has_intercept)."""
+        has_intercept = True
+        kept_terms: List[str] = []
+        for raw_term in self._split_terms(cov_string):
+            term = raw_term.strip()
+            if not term:
+                continue
+            stripped, stripped_minus_one = self._strip_trailing_minus_one(term)
+            if stripped_minus_one:
+                has_intercept = False
+                if stripped not in ("", "0", "1"):
+                    kept_terms.append(stripped)
+            elif term == "0":
+                has_intercept = False
+            elif term == "1":
+                has_intercept = True
+                kept_terms.append("1")
+            else:
+                kept_terms.append(term)
+
+        if not has_intercept:
+            kept_terms = [t for t in kept_terms if t != "1"]
+
+        return " + ".join(kept_terms), has_intercept
     
     def parse(self, formula: str) -> Formula:
         """Parse a formula string into a Formula object.
@@ -927,9 +948,13 @@ class FormulaParser:
         if len(parts) > 4:
             raise ValueError("Formula can have at most 4 parts separated by |")
         
-        if parts[0]:
-            self._reject_no_intercept(parts[0])
-        covariates, interactions, mediators = self._parse_covariates_with_interactions(parts[0]) if parts[0] else ([], [], [])
+        has_intercept = True
+        cov_string = parts[0]
+        if cov_string:
+            cov_string, has_intercept = self._strip_no_intercept(cov_string)
+        covariates, interactions, mediators = (
+            self._parse_covariates_with_interactions(cov_string) if cov_string else ([], [], [])
+        )
         if len(parts) > 1 and parts[1].strip() != "0":
             fixed_effects, merged_fes, nested_fes = self._parse_fixed_effects(parts[1])
         else:
@@ -939,6 +964,16 @@ class FormulaParser:
         endogenous, instruments = [], []
         if len(parts) > 2 and parts[2].strip() not in ("", "0"):
             endogenous, instruments = self._parse_instruments(parts[2])
+
+        if (
+            not has_intercept
+            and not covariates
+            and not interactions
+            and not endogenous
+            and not fixed_effects
+            and not merged_fes
+        ):
+            raise ValueError("Formula has no regressors and no intercept.")
         
         cluster = None
         if len(parts) > 3 and parts[3].strip() not in ("", "0"):
@@ -959,6 +994,7 @@ class FormulaParser:
             instruments=tuple(instruments),
             mediators=tuple(mediators),
             nested_fes=tuple(nested_fes),
+            has_intercept=has_intercept,
         )
         return self._deduplicate_sql_names(formula_obj)
 

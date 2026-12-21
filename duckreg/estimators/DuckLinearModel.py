@@ -110,6 +110,7 @@ class DuckLinearModel(DuckEstimator):
         self.outcome_vars = formula.get_outcome_names()
         self.covariates = formula.get_covariate_names()
         self.fe_cols = formula.get_fe_names()
+        self.has_intercept = bool(getattr(formula, "has_intercept", True))
         self.cluster_col = None
         
         if not self.outcome_vars:
@@ -395,7 +396,7 @@ class DuckLinearModel(DuckEstimator):
     
     def _needs_intercept_for_duckdb(self) -> bool:
         """Determine if DuckDBFitter should add an intercept."""
-        return not self.fe_cols
+        return (not self.fe_cols) and self.has_intercept
 
     def _get_cluster_ids_from_df(self):
         """Get cluster IDs from compressed dataframe (1D array or [c1, c2])."""

@@ -220,6 +220,7 @@ class DuckMediation(DuckEstimator):
         tolerance: float = 1e-8,
         duckdb_kwargs: Optional[Dict] = None,
         formula=None,
+        has_intercept: Optional[bool] = None,
         **kwargs,
     ):
         super().__init__(
@@ -273,6 +274,11 @@ class DuckMediation(DuckEstimator):
         self.fe_method      = fe_method if self.fe_cols else None
         self.subset         = subset
         self.vcov_spec      = vcov_spec
+        self._no_fe_has_intercept = (
+            bool(getattr(self._formula, "has_intercept", True))
+            if has_intercept is None
+            else bool(has_intercept)
+        )
 
         # convenience aliases expected by DuckEstimator helpers
         self.outcome_vars   = [outcome]
@@ -282,6 +288,16 @@ class DuckMediation(DuckEstimator):
             raise ValueError(
                 f"DuckMediation: fe_method must be 'demean', "
                 f"got {self.fe_method!r}."
+            )
+        if (
+            not self.fe_cols
+            and not self._no_fe_has_intercept
+            and not self.exposures_sql
+            and not self.controls_sql
+        ):
+            raise ValueError(
+                "No-intercept mediation requires at least one exposure or control "
+                "variable when no fixed effects are present."
             )
 
         # ── FE transformer settings ──────────────────────────────────────
@@ -311,7 +327,7 @@ class DuckMediation(DuckEstimator):
         return max(
             1,
             len(self.exposures_sql) + len(self.mediators_sql) + len(self.controls_sql)
-            + (0 if self.fe_cols else 1),
+            + (0 if (self.fe_cols or not self._no_fe_has_intercept) else 1),
         )
 
     # ------------------------------------------------------------------
@@ -856,8 +872,8 @@ class DuckMediation(DuckEstimator):
 
     def _populate_eq_specs_duckdb(self, has_intercept: bool) -> None:
         """Populate per-equation specs without fetching arrays into memory."""
-        fe_corr = self._df_correction if not has_intercept else 0
-        n_fe = len(self.fe_cols) if not has_intercept else 0
+        fe_corr = self._df_correction if (self.fe_cols and self.fe_method == "demean") else 0
+        n_fe = len(self.fe_cols) if (self.fe_cols and self.fe_method == "demean") else 0
         for med in self.mediators_sql:
             regressors = self.exposures_sql + self.controls_sql
             exp_idx = list(range(len(self.exposures_sql)))
@@ -894,7 +910,7 @@ class DuckMediation(DuckEstimator):
         if self.fitter == "duckdb":
             self._create_fit_view(self._STAGING_TABLE, all_vars)
             self.n_obs = int(self.conn.execute(f"SELECT COUNT(*) FROM {self._FIT_VIEW}").fetchone()[0])
-            self._populate_eq_specs_duckdb(has_intercept=True)
+            self._populate_eq_specs_duckdb(has_intercept=self._no_fe_has_intercept)
             logger.debug(f"_stage_no_fe (duckdb): n_obs={self.n_obs}, n_mediator_eqs={len(self.mediators_sql)}")
             return
 
@@ -910,11 +926,11 @@ class DuckMediation(DuckEstimator):
         for med in self.mediators_sql:
             regressors    = self.exposures_sql + self.controls_sql
             exp_idx       = list(range(len(self.exposures_sql)))
-            X             = self._build_X(df, regressors, intercept=True)
+            X             = self._build_X(df, regressors, intercept=self._no_fe_has_intercept)
             y             = df[med].values.reshape(-1, 1)
             spec          = self._make_eq_spec(
                 name=med, dependent=med,
-                regressors=regressors, has_intercept=True,
+                regressors=regressors, has_intercept=self._no_fe_has_intercept,
                 exposure_indices=exp_idx, mediator_indices=[],
                 fe_correction=0, n_fe=0,
             )
@@ -927,11 +943,11 @@ class DuckMediation(DuckEstimator):
             len(self.exposures_sql),
             len(self.exposures_sql) + len(self.mediators_sql),
         ))
-        X_out = self._build_X(df, regressors_out, intercept=True)
+        X_out = self._build_X(df, regressors_out, intercept=self._no_fe_has_intercept)
         y_out = df[self.outcome_col].values.reshape(-1, 1)
         spec_out = self._make_eq_spec(
             name="__outcome__", dependent=self.outcome_col,
-            regressors=regressors_out, has_intercept=True,
+            regressors=regressors_out, has_intercept=self._no_fe_has_intercept,
             exposure_indices=exp_idx_out, mediator_indices=med_idx_out,
             fe_correction=0, n_fe=0,
         )

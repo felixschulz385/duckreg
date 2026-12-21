@@ -79,6 +79,21 @@ class NumpyFitter(BaseFitter):
             and bool(np.any(pos))
             and bool(np.all(Xf[:, 0] == 1.0))
         )
+        if can_center:
+            sqrt_w = np.sqrt(np.maximum(wf, 0.0)).reshape(-1, 1)
+            X1w = Xf[:, 1:] * sqrt_w
+            diag_x = np.sum(X1w ** 2, axis=0)
+            xbar_p1 = (wf @ Xf[:, 1:]) / n_obs
+            x_offset = bool(np.any((diag_x > 0.0) & (n_obs * (xbar_p1 ** 2) > 0.99 * diag_x)))
+            yw = yf * sqrt_w
+            sum_y_sq_col = np.sum(yw ** 2, axis=0)
+            if yf.shape[1] == 1:
+                within = stratum_within_ss(yf[:, 0], wf, within_ss, sum_y_sq)
+                if within is not None:
+                    sum_y_sq_col = sum_y_sq_col + float(within.sum())
+            ybar_p1 = (wf @ yf) / n_obs
+            y_offset = bool(np.any((sum_y_sq_col > 0.0) & (n_obs * (ybar_p1 ** 2) > 0.99 * sum_y_sq_col)))
+            can_center = x_offset or y_offset
 
         if can_center:
             return self._fit_centered(

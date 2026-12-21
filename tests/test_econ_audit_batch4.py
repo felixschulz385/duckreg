@@ -268,6 +268,48 @@ def test_e2_2sls_shifted_exog_and_instrument(fitter, se_method):
 
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "c1"}])
+def test_e2_2sls_only_instrument_shifted(fitter, se_method):
+    rng = np.random.default_rng(415)
+    n = 400
+    c1 = rng.integers(0, 20, size=n)
+    z = rng.normal(size=n)
+    w = rng.normal(size=n)
+    u = rng.normal(size=n)
+    d = 0.8 * z + 0.4 * w + 0.5 * u + rng.normal(0.0, 0.3, size=n)
+    y = 1.5 + 1.4 * d - 0.6 * w + u
+
+    df_ref = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "c1": c1})
+    df_z_only = pd.DataFrame({"y": y, "d": d, "w": w, "z": 1e10 + z, "c1": c1})
+
+    m_ref = duckreg("y ~ w | 0 | (d ~ z)", data=df_ref, se_method=se_method, fitter=fitter)
+    m_z = duckreg("y ~ w | 0 | (d ~ z)", data=df_z_only, se_method=se_method, fitter=fitter)
+
+    np.testing.assert_allclose(m_z.coef()[["w", "d"]], m_ref.coef()[["w", "d"]], rtol=1e-6)
+    np.testing.assert_allclose(m_z.se()[["w", "d"]], m_ref.se()[["w", "d"]], rtol=1e-5)
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "c1"}])
+def test_e2_mundlak_shifted_regressor(fitter, se_method):
+    rng = np.random.default_rng(416)
+    n_u, n_t = 20, 12
+    u = np.repeat(np.arange(n_u), n_t)
+    t = np.tile(np.arange(n_t), n_u)
+    z = rng.normal(size=n_u * n_t)
+    y = 1.0 + 0.4 * (u % 5) + 1.8 * z + rng.normal(0.0, 0.3, size=n_u * n_t)
+
+    df_ref = pd.DataFrame({"y": y, "x": z, "u": u, "t": t, "c1": u})
+    df_sh = pd.DataFrame({"y": y, "x": 1e9 + z, "u": u, "t": t, "c1": u})
+
+    m_ref = duckreg("y ~ x | u + t", data=df_ref, fe_method="mundlak", se_method=se_method, fitter=fitter)
+    m_sh = duckreg("y ~ x | u + t", data=df_sh, fe_method="mundlak", se_method=se_method, fitter=fitter)
+
+    np.testing.assert_allclose(m_sh.coef()["x"], m_ref.coef()["x"], rtol=1e-6)
+    np.testing.assert_allclose(m_sh.se()["x"], m_ref.se()["x"], rtol=1e-5)
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
 @pytest.mark.parametrize(
     "se_method",
     ["iid", "HC1", "HC2", "HC3", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}],
@@ -321,6 +363,7 @@ def test_e2_mediation_shifted_exposure_multi_mediator(fitter, se_method):
         ("y ~ x - 1.5", True, ["x - 1.5"]),
         ("y ~ x - 10", True, ["x - 10"]),
         ("y ~ 1e-1 + x", True, ["1e-1", "x"]),
+        ("y ~ 1.e-1 + x", True, ["1.e-1", "x"]),
         ("y ~ (x - 1)", True, ["(x - 1)"]),
         ("y ~ I(x - 1)", True, ["x - 1"]),
         ("y ~ (x == 0)", True, ["(x == 0)"]),

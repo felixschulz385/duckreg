@@ -878,7 +878,7 @@ class FormulaParser:
     _SHIFT_PATTERN = re.compile(r'^(.+?)\s*([+\-])\s*(\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?|\.\d+(?:[eE][+\-]?\d+)?)$')
     _SIMPLE_IDENTIFIER_PATTERN = re.compile(r'^[A-Za-z_][A-Za-z0-9_\.]*$')
     _TRAILING_MINUS_ONE_RE = re.compile(
-        r'(?<![0-9][eE])-\s*1(?![A-Za-z0-9_.])\s*$'
+        r'(?<![0-9.][eE])-\s*1(?![A-Za-z0-9_.])\s*$'
     )
 
     @classmethod

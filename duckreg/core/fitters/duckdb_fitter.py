@@ -557,6 +557,9 @@ class DuckDBFitter(BaseFitter):
 
         # IV matrices
         tXZ = tZZinv = tZX = None
+        active_table = table_name
+        active_z_cols = z_cols
+        z_view_name = None
         if is_iv and z_cols is not None:
             iv_stats = compute_cross_sufficient_stats_sql(
                 conn=self.conn, table_name=table_name,
@@ -565,6 +568,43 @@ class DuckDBFitter(BaseFitter):
             )
             tXZ = iv_stats['tXZ']
             tZZ = iv_stats['tZZ']
+            if not self.alpha and add_intercept and z_cols and n_obs > 0:
+                diag_z = np.diag(tZZ)[1:]
+                zbar_p1 = tZZ[0, 1:] / n_obs
+                if np.any((diag_z > 0.0) & (n_obs * (zbar_p1 ** 2) > 0.99 * diag_z)):
+                    from ...utils.formula_parser import quote_identifier
+                    _, _, z_means, _ = self._centered_moments_sql(
+                        conn=self.conn,
+                        table_name=table_name,
+                        x_cols=z_cols,
+                        y_col=None,
+                        weight_col=weight_col,
+                        xbar_p1=zbar_p1,
+                        ybar_p1=0.0,
+                        n_obs=n_obs,
+                    )
+                    z_view_name = "_centered_z_vcov_view"
+                    cz_cols = []
+                    cz_selects = ["*"]
+                    for i, col in enumerate(z_cols):
+                        alias = f"__duckreg_cz_{i}"
+                        cz_selects.append(
+                            f"CAST({quote_identifier(col)} AS DOUBLE) - ({float(z_means[i]):.17e}) AS {alias}"
+                        )
+                        cz_cols.append(alias)
+                    self.conn.execute(
+                        f"CREATE OR REPLACE TEMP VIEW {z_view_name} AS "
+                        f"SELECT {', '.join(cz_selects)} FROM {quote_identifier(table_name)}"
+                    )
+                    active_table = z_view_name
+                    active_z_cols = cz_cols
+                    iv_stats = compute_cross_sufficient_stats_sql(
+                        conn=self.conn, table_name=active_table,
+                        x_cols=x_cols, z_cols=active_z_cols,
+                        weight_col=weight_col, add_intercept=add_intercept,
+                    )
+                    tXZ = iv_stats['tXZ']
+                    tZZ = iv_stats['tZZ']
             if self.alpha:
                 tZZ = tZZ + self.alpha * np.eye(tZZ.shape[0])
             tZZinv = safe_inv(tZZ, use_pinv=True)
@@ -572,99 +612,103 @@ class DuckDBFitter(BaseFitter):
             aggregates.update({'tXZ': tXZ, 'tZZinv': tZZinv, 'tZX': tZX})
 
         # Dispatch
-        if vcov_spec.vcov_type == "CRV":
-            agg = compute_residual_aggregates_sql(
-                theta=theta, conn=self.conn, table_name=table_name,
-                x_cols=x_cols, y_col=y_col, weight_col=weight_col,
-                cluster_col=cluster_col, add_intercept=add_intercept,
-                residual_x_cols=residual_x_cols,
-                compute_rss=False, compute_cluster_meat=True,
-                z_cols=z_cols, is_iv=is_iv,
-            )
-            context = VcovContext(
-                N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
-                k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
-            )
-            if 'meat_twoway' in agg:
-                (m1, g1), (m2, g2), (m12, g12) = agg['meat_twoway']
-                vcov, vcov_meta = compute_twoway_cluster_vcov(
-                    bread=XtX_inv, context=context,
-                    meat_1=m1, G1=g1, meat_2=m2, G2=g2, meat_12=m12, G12=g12,
-                    ssc_config=vcov_spec.ssc,
-                    is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
-                    slice_indices=vcov_slice,
+        try:
+            if vcov_spec.vcov_type == "CRV":
+                agg = compute_residual_aggregates_sql(
+                    theta=theta, conn=self.conn, table_name=active_table,
+                    x_cols=x_cols, y_col=y_col, weight_col=weight_col,
+                    cluster_col=cluster_col, add_intercept=add_intercept,
+                    residual_x_cols=residual_x_cols,
+                    compute_rss=False, compute_cluster_meat=True,
+                    z_cols=active_z_cols, is_iv=is_iv,
                 )
-            else:
-                vcov, vcov_meta = compute_cluster_vcov(
-                    bread=XtX_inv, cluster_scores=None,
-                    context=context, G=agg['n_clusters'], ssc_config=vcov_spec.ssc,
-                    is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
-                    meat=agg['meat'],
+                context = VcovContext(
+                    N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
+                    k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
                 )
-                aggregates['meat'] = agg['meat']
-            aggregates['n_clusters'] = agg['n_clusters']
+                if 'meat_twoway' in agg:
+                    (m1, g1), (m2, g2), (m12, g12) = agg['meat_twoway']
+                    vcov, vcov_meta = compute_twoway_cluster_vcov(
+                        bread=XtX_inv, context=context,
+                        meat_1=m1, G1=g1, meat_2=m2, G2=g2, meat_12=m12, G12=g12,
+                        ssc_config=vcov_spec.ssc,
+                        is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                        slice_indices=vcov_slice,
+                    )
+                else:
+                    vcov, vcov_meta = compute_cluster_vcov(
+                        bread=XtX_inv, cluster_scores=None,
+                        context=context, G=agg['n_clusters'], ssc_config=vcov_spec.ssc,
+                        is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                        meat=agg['meat'],
+                    )
+                    aggregates['meat'] = agg['meat']
+                aggregates['n_clusters'] = agg['n_clusters']
 
-        elif vcov_spec.vcov_type == 'iid':
-            # fit() already computed the exact rss for these coefficients.
-            can_reuse_rss = (
-                self.alpha == 0
-                and result is not None
-                and result.rss is not None
-                and residual_x_cols is None
-                and not is_iv
-                and (
-                    coefficients is None
-                    or np.allclose(theta, result.coefficients.flatten())
+            elif vcov_spec.vcov_type == 'iid':
+                # fit() already computed the exact rss for these coefficients.
+                can_reuse_rss = (
+                    self.alpha == 0
+                    and result is not None
+                    and result.rss is not None
+                    and residual_x_cols is None
+                    and not is_iv
+                    and (
+                        coefficients is None
+                        or np.allclose(theta, result.coefficients.flatten())
+                    )
                 )
-            )
-            if can_reuse_rss:
-                rss = result.rss
+                if can_reuse_rss:
+                    rss = result.rss
+                else:
+                    within_col, sq_col = (None, None) if is_iv else self._resolve_ss_cols(
+                        table_name, y_col, weight_col)
+                    rss = compute_residual_aggregates_sql(
+                        theta=theta, conn=self.conn, table_name=active_table,
+                        x_cols=x_cols, y_col=y_col, weight_col=weight_col,
+                        add_intercept=add_intercept,
+                        residual_x_cols=residual_x_cols, compute_rss=True,
+                        is_iv=is_iv, within_ss_col=within_col, sum_y_sq_col=sq_col,
+                    )['rss']
+                context = VcovContext(
+                    N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
+                    k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
+                )
+                vcov, vcov_meta = compute_iid_vcov(
+                    bread=XtX_inv, rss=rss, context=context,
+                    ssc_config=vcov_spec.ssc, is_iv=is_iv,
+                    tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                )
+                aggregates['rss'] = rss
+
             else:
+                compute_lev = vcov_spec.vcov_detail in ["HC2", "HC3"]
                 within_col, sq_col = (None, None) if is_iv else self._resolve_ss_cols(
                     table_name, y_col, weight_col)
-                rss = compute_residual_aggregates_sql(
-                    theta=theta, conn=self.conn, table_name=table_name,
+
+                agg = compute_residual_aggregates_sql(
+                    theta=theta, conn=self.conn, table_name=active_table,
                     x_cols=x_cols, y_col=y_col, weight_col=weight_col,
-                    add_intercept=add_intercept,
-                    residual_x_cols=residual_x_cols, compute_rss=True,
-                    is_iv=is_iv, within_ss_col=within_col, sum_y_sq_col=sq_col,
-                )['rss']
-            context = VcovContext(
-                N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
-                k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
-            )
-            vcov, vcov_meta = compute_iid_vcov(
-                bread=XtX_inv, rss=rss, context=context,
-                ssc_config=vcov_spec.ssc, is_iv=is_iv,
-                tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
-            )
-            aggregates['rss'] = rss
-
-        else:
-            compute_lev = vcov_spec.vcov_detail in ["HC2", "HC3"]
-            within_col, sq_col = (None, None) if is_iv else self._resolve_ss_cols(
-                table_name, y_col, weight_col)
-
-            agg = compute_residual_aggregates_sql(
-                theta=theta, conn=self.conn, table_name=table_name,
-                x_cols=x_cols, y_col=y_col, weight_col=weight_col,
-                add_intercept=add_intercept, residual_x_cols=residual_x_cols,
-                XtX_inv=XtX_inv if compute_lev else None,
-                compute_rss=False,
-                compute_meat=True,
-                z_cols=z_cols, is_iv=is_iv,
-                sum_y_sq_col=sq_col, within_ss_col=within_col,
-                hc_type=vcov_spec.vcov_detail if compute_lev else None,
-            )
-            vcov, vcov_meta = compute_hetero_vcov(
-                bread=XtX_inv, meat=agg['meat'],
-                vcov_type_detail=vcov_spec.vcov_detail,
-                ssc_config=vcov_spec.ssc,
-                N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
-                k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
-                is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
-            )
-            aggregates['meat'] = agg['meat']
+                    add_intercept=add_intercept, residual_x_cols=residual_x_cols,
+                    XtX_inv=XtX_inv if compute_lev else None,
+                    compute_rss=False,
+                    compute_meat=True,
+                    z_cols=active_z_cols, is_iv=is_iv,
+                    sum_y_sq_col=sq_col, within_ss_col=within_col,
+                    hc_type=vcov_spec.vcov_detail if compute_lev else None,
+                )
+                vcov, vcov_meta = compute_hetero_vcov(
+                    bread=XtX_inv, meat=agg['meat'],
+                    vcov_type_detail=vcov_spec.vcov_detail,
+                    ssc_config=vcov_spec.ssc,
+                    N=n_obs, k=k_eff, k_fe=k_fe, n_fe=n_fe,
+                    k_fe_nested=k_fe_nested, n_fe_fully_nested=n_fe_fully_nested,
+                    is_iv=is_iv, tXZ=tXZ, tZZinv=tZZinv, tZX=tZX,
+                )
+                aggregates['meat'] = agg['meat']
+        finally:
+            if z_view_name is not None:
+                self.conn.execute(f"DROP VIEW IF EXISTS {z_view_name}")
 
         if vcov_slice is not None and vcov.shape[0] != len(vcov_slice):
             idx = np.asarray(vcov_slice, dtype=int)

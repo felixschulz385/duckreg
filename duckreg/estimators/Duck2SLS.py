@@ -1082,9 +1082,6 @@ class Duck2SLS(DuckEstimator):
         self.coef_names_     = self._build_second_stage_coef_names(include_intercept=False)
         self._coef_sql_names = x_fitted_cols
 
-        self._weights = np.ones(n)
-        self.n_obs    = n
-
         self._cluster_ids = self._extract_cluster_ids(df)
 
         logger.debug(
@@ -1276,7 +1273,7 @@ class Duck2SLS(DuckEstimator):
         x_sql: List[str],
         y_sql: str,
         cluster_col: Any,
-    ) -> Tuple[np.ndarray, np.ndarray, dict, int]:
+    ) -> Tuple[np.ndarray, np.ndarray, dict, int, Optional[Dict[str, Any]]]:
         """Fit OLS via DuckDBFitter on *table* using column lists."""
         weight_col = self._weight_col
         q_weight = quote_identifier(weight_col)

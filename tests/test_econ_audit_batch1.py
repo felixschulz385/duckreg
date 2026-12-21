@@ -247,17 +247,18 @@ def test_iterative_demean_direct_two_way_honors_custom_tolerance():
 
 
 # --------------------------------------------------------------------------- E4
-@pytest.mark.parametrize("bad_formula", [
-    "y ~ 0 + x",
-    "y ~ x + 0",
-    "y ~ x - 1",
-    "y ~ x1 + x2 - 1",
-    "y ~ -1 + x",
-    "y ~ x -1 | fe",
+@pytest.mark.parametrize(("formula_str", "expected_covs"), [
+    ("y ~ 0 + x", ["x"]),
+    ("y ~ x + 0", ["x"]),
+    ("y ~ x - 1", ["x"]),
+    ("y ~ x1 + x2 - 1", ["x1", "x2"]),
+    ("y ~ -1 + x", ["x"]),
+    ("y ~ x -1 | fe", ["x"]),
 ])
-def test_no_intercept_formulas_raise_not_implemented(bad_formula):
-    with pytest.raises(NotImplementedError, match="No-intercept"):
-        FormulaParser().parse(bad_formula)
+def test_no_intercept_formulas_parse_cleanly(formula_str, expected_covs):
+    parsed = FormulaParser().parse(formula_str)
+    assert parsed.has_intercept is False
+    assert parsed.get_covariate_names() == expected_covs
 
 
 def test_allowed_zero_and_minus_one_inside_parens_or_fe():

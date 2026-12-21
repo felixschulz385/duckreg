@@ -674,13 +674,14 @@ class MediationEffects:
         """
         from scipy import stats as _scipy_stats
 
+        crit = float(_scipy_stats.norm.ppf(0.975))
         rows = []
 
         def _row(etype, exp, med, est, se):
             if se is not None and np.isfinite(se) and se > 0:
                 z = est / se
-                p = float(2 * (1 - _scipy_stats.norm.cdf(abs(z))))
-                lo, hi = est - 1.96 * se, est + 1.96 * se
+                p = float(2 * _scipy_stats.norm.sf(abs(z)))
+                lo, hi = est - crit * se, est + crit * se
             else:
                 z = p = lo = hi = np.nan
             return {

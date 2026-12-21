@@ -1074,12 +1074,15 @@ class DuckMediation(DuckEstimator):
     ) -> MediationEffects:
         """Compute direct / indirect / total indirect / total effects.
 
-        Uses the delta method, taking the mediator-equation block and the
-        outcome-equation block as uncorrelated (the usual Sobel-type
-        assumption).  Within the outcome equation the full vcov matrix is used.
-        Across mediator equations, ``a_cov[j, k, l] = Cov(A[j,k], A[j,l])`` is
-        used when given: it is not zero when mediator errors are correlated, and
-        omitting it mis-states the total indirect and total effect SEs.
+        Uses the delta method, treating the mediator-equation block and the
+        outcome-equation block as uncorrelated (``Cov(A, B) = 0``). Under IID
+        and HC1 this orthogonality holds exactly because the triangular system
+        places ``M`` in the outcome equation, whereas under CRV1 it is an
+        approximation if mediator and outcome errors correlate across units
+        within a cluster. Within the outcome equation the full vcov matrix is
+        used. Across mediator equations, ``a_cov[j, k, l] = Cov(A[j,k], A[j,l])``
+        is used when given: it is not zero when mediator errors are correlated,
+        and omitting it mis-states the total indirect and total effect SEs.
 
         Parameters
         ----------
@@ -1414,28 +1417,42 @@ class DuckMediation(DuckEstimator):
 
         meats = []
         cluster_cols = self._cluster_staging_cols if vcov_spec.vcov_type == "CRV" else []
+        if cluster_cols:
+            from ..core.residual_aggregates import _unpack_symmetric_meat
+            scores = ", ".join(f"SUM(__u * __e{k}) AS a{k}" for k in range(nm))
+            meat_aggs = ", ".join(f"SUM(a{k} * a{l})" for k in range(nm) for l in range(k, nm))
         for p in p_idx:
             if vcov_spec.vcov_type == "CRV":
-                scores = ", ".join(f"SUM(__u * __e{k}) AS a{k}" for k in range(nm))
-                base_sub = f"SELECT {', '.join(resid)}, ({u_expr(p)}) AS __u, {', '.join(quote_identifier(c) for c in cluster_cols)} FROM {q_view}"
-
-                def _group_meat(cols_sub):
-                    grp = ", ".join(quote_identifier(c) for c in cols_sub)
-                    df = self.conn.execute(
-                        f"SELECT {scores} FROM ({base_sub}) GROUP BY {grp}"
-                    ).fetchdf()
-                    S = df.to_numpy(dtype=np.float64)
-                    return S.T @ S
+                def _oneway_meat_sql(c_col: str) -> np.ndarray:
+                    qc = quote_identifier(c_col)
+                    sub_sql = f"SELECT {', '.join(resid)}, ({u_expr(p)}) AS __u, {qc} FROM {q_view}"
+                    row = self.conn.execute(
+                        f"WITH _cs AS (SELECT {scores} FROM ({sub_sql}) GROUP BY {qc}) "
+                        f"SELECT {meat_aggs} FROM _cs"
+                    ).fetchone()
+                    return _unpack_symmetric_meat(row, nm) if row else np.zeros((nm, nm))
 
                 if len(cluster_cols) == 2:
+                    c1, c2 = cluster_cols
                     w1, w2, w12 = ssc_terms if ssc_terms is not None else (1.0, 1.0, -1.0)
-                    meats.append(
-                        w1 * _group_meat([cluster_cols[0]])
-                        + w2 * _group_meat([cluster_cols[1]])
-                        + w12 * _group_meat(cluster_cols)
-                    )
+                    if c1.casefold() == c2.casefold():
+                        meats.append((w1 + w2 + w12) * _oneway_meat_sql(c1))
+                    else:
+                        qc1, qc2 = quote_identifier(c1), quote_identifier(c2)
+                        sub_sql = f"SELECT {', '.join(resid)}, ({u_expr(p)}) AS __u, {qc1}, {qc2} FROM {q_view}"
+                        rows = self.conn.execute(
+                            f"WITH _cs AS ("
+                            f"SELECT GROUPING({qc1}, {qc2}) AS _gid, {scores} "
+                            f"FROM ({sub_sql}) "
+                            f"GROUP BY GROUPING SETS (({qc1}), ({qc2}), ({qc1}, {qc2}))"
+                            f") SELECT _gid, {meat_aggs} FROM _cs GROUP BY _gid"
+                        ).fetchall()
+                        by_gid = {gid: np.zeros((nm, nm)) for gid in (0, 1, 2)}
+                        for row in rows:
+                            by_gid[int(row[0])] = _unpack_symmetric_meat(row[1:], nm)
+                        meats.append(w1 * by_gid[1] + w2 * by_gid[2] + w12 * by_gid[0])
                 else:
-                    meats.append(_group_meat(cluster_cols))
+                    meats.append(_oneway_meat_sql(cluster_cols[0]))
             else:
                 scale = f"POW({u_expr(p)}, 2)"
                 if hc_pow:

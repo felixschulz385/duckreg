@@ -87,6 +87,10 @@ def duckreg(
                 se_method = {"CRV1": "state"}          # one-way clustering
                 se_method = {"CRV1": "state + year"}   # two-way clustering
 
+            For ``'HC2'`` and ``'HC3'``, duckreg matches ``pyfixest`` by
+            applying the ``N / (N - dfk)`` small-sample adjustment (unlike
+            MacKinnon-White / R ``sandwich`` / ``statsmodels``).
+
         fe_method: Method for handling fixed effects (``'auto'``, ``'demean'``, or
             ``'mundlak'``).  When fixed effects are present, ``'auto'`` selects
             ``'demean'`` (iterative alternating projections / exact FE solver).

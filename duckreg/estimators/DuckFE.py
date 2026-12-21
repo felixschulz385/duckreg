@@ -441,6 +441,50 @@ class DuckFE(DuckLinearModel):
         y = y.reshape(-1, 1) if y.ndim == 1 else y
         return y, X, n
 
+    def _ensure_numpy_arrays(self) -> None:
+        """Read demeaned arrays straight from ``_transformer._frame`` when uncompressed."""
+        if (
+            self.method == "iterative_demean"
+            and self.compression_disabled
+            and not self.retain_compressed
+            and not self._data_fetched
+            and self._df_compressed is None
+            and getattr(self._transformer, "_frame", None) is not None
+            and not self._transformer.extra_regressors
+            and not self._transformer.has_intercept
+        ):
+            frame = self._transformer._frame
+            res_name = self._transformer.residual_column_name
+            outcome_sql = [v.sql_name for v in self.formula.outcomes]
+            cov_sql = self._get_rhs_cov_sql_names()
+            y_cols = [res_name(c) for c in outcome_sql]
+            x_cols = [res_name(c) for c in cov_sql]
+            n_obs = len(frame)
+            y = frame[y_cols].to_numpy(dtype=np.float64, copy=False)
+            X = (
+                frame[x_cols].to_numpy(dtype=np.float64, copy=False)
+                if x_cols
+                else np.empty((n_obs, 0), dtype=np.float64)
+            )
+            eff_clusters = self._effective_cluster_cols
+            missing = [c for c in eff_clusters if c not in frame.columns]
+            if missing:
+                raise ValueError(f"Cluster column(s) {missing} missing from demeaned frame.")
+            if not eff_clusters:
+                cluster_ids = None
+            elif len(eff_clusters) == 1:
+                cluster_ids = frame[eff_clusters[0]].values
+            else:
+                cluster_ids = [frame[c].values for c in eff_clusters]
+            self._numpy_y = y.reshape(-1, 1) if y.ndim == 1 else y
+            self._numpy_X = X
+            self._numpy_weights = np.ones(n_obs, dtype=np.float64)
+            self._numpy_cluster_ids = cluster_ids
+            self._numpy_sum_y_sq = None
+            self._numpy_within_ss = None
+            return
+        super()._ensure_numpy_arrays()
+
     # -------------------------------------------------------------------------
     # DuckLinearModel hook overrides
     # -------------------------------------------------------------------------

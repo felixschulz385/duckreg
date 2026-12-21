@@ -595,13 +595,37 @@ class DuckEstimator(ABC):
         cluster_col: Any = None,
     ) -> tuple:
         """Detect redundant FE dimensions (coarser parent spanned by finer FE, or FE nested in cluster)."""
-        levels = getattr(getattr(self, "_transformer", None), "_fe_level_counts", None) or {}
+        transformer = getattr(self, "_transformer", None) or getattr(self, "_demean_transformer", None)
+        levels = getattr(transformer, "_fe_level_counts", None) or {}
+        precomputed_fe_nested = None
+        same_sample = False
+        if transformer is not None:
+            nested_parents = getattr(transformer, "_nested_fe_parents", None)
+            t_fe_cols = getattr(transformer, "fe_cols", None)
+            t_n_obs = getattr(transformer, "_n_obs", None)
+            same_sample = (
+                table_name == getattr(transformer, "_RESULT_TABLE", None)
+                or (
+                    table_name == getattr(self, "_STAGING_TABLE", None)
+                    and getattr(self, "n_obs", None) is not None
+                    and self.n_obs == t_n_obs
+                )
+            )
+            if (
+                nested_parents is not None
+                and t_fe_cols is not None
+                and list(fe_cols) == list(t_fe_cols)
+                and set(fe_cols) <= set(levels)
+                and same_sample
+            ):
+                precomputed_fe_nested = nested_parents
         return compute_fe_nesting_for_table(
             conn=self.conn,
             table_name=table_name,
             fe_cols=fe_cols,
             cluster_col=cluster_col,
-            level_counts=levels,
+            level_counts=levels if same_sample else {},
+            precomputed_fe_nested=precomputed_fe_nested,
         )
 
     def _remove_singleton_observations(self, table_name: str, fe_col_sql_names: List[str]):

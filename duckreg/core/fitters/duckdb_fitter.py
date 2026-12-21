@@ -476,6 +476,7 @@ class DuckDBFitter(BaseFitter):
         ssc_config: Optional[Dict[str, Any]] = None,
         k_reg: Optional[int] = None,
         vcov_slice: Optional[List[int]] = None,
+        iv_matrices: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
         """Compute variance-covariance matrix using DuckDB SQL."""
         vcov_spec = _resolve_vcov_spec(vcov_spec, vcov_type, ssc_config, bool(cluster_col))
@@ -553,6 +554,7 @@ class DuckDBFitter(BaseFitter):
                 is_iv=is_iv,
                 vcov_slice=vcov_slice,
                 aggregates=aggregates,
+                iv_matrices=iv_matrices,
             )
 
         # IV matrices
@@ -561,54 +563,67 @@ class DuckDBFitter(BaseFitter):
         active_z_cols = z_cols
         z_view_name = None
         if is_iv and z_cols is not None:
-            iv_stats = compute_cross_sufficient_stats_sql(
-                conn=self.conn, table_name=table_name,
-                x_cols=x_cols, z_cols=z_cols,
-                weight_col=weight_col, add_intercept=add_intercept,
+            use_precomputed_iv = (
+                iv_matrices is not None
+                and "z_means" not in iv_matrices
+                and not self.alpha
+                and "tXZ" in iv_matrices
+                and "tZZinv" in iv_matrices
+                and "tZX" in iv_matrices
             )
-            tXZ = iv_stats['tXZ']
-            tZZ = iv_stats['tZZ']
-            if not self.alpha and add_intercept and z_cols and n_obs > 0:
-                diag_z = np.diag(tZZ)[1:]
-                zbar_p1 = tZZ[0, 1:] / n_obs
-                if np.any((diag_z > 0.0) & (n_obs * (zbar_p1 ** 2) > 0.99 * diag_z)):
-                    from ...utils.formula_parser import quote_identifier
-                    _, _, z_means, _ = self._centered_moments_sql(
-                        conn=self.conn,
-                        table_name=table_name,
-                        x_cols=z_cols,
-                        y_col=None,
-                        weight_col=weight_col,
-                        xbar_p1=zbar_p1,
-                        ybar_p1=0.0,
-                        n_obs=n_obs,
-                    )
-                    z_view_name = "_centered_z_vcov_view"
-                    cz_cols = []
-                    cz_selects = ["*"]
-                    for i, col in enumerate(z_cols):
-                        alias = f"__duckreg_cz_{i}"
-                        cz_selects.append(
-                            f"CAST({quote_identifier(col)} AS DOUBLE) - ({float(z_means[i]):.17e}) AS {alias}"
+            if use_precomputed_iv:
+                tXZ = iv_matrices["tXZ"]
+                tZZinv = iv_matrices["tZZinv"]
+                tZX = iv_matrices["tZX"]
+            else:
+                iv_stats = compute_cross_sufficient_stats_sql(
+                    conn=self.conn, table_name=table_name,
+                    x_cols=x_cols, z_cols=z_cols,
+                    weight_col=weight_col, add_intercept=add_intercept,
+                )
+                tXZ = iv_stats['tXZ']
+                tZZ = iv_stats['tZZ']
+                if not self.alpha and add_intercept and z_cols and n_obs > 0:
+                    diag_z = np.diag(tZZ)[1:]
+                    zbar_p1 = tZZ[0, 1:] / n_obs
+                    if np.any((diag_z > 0.0) & (n_obs * (zbar_p1 ** 2) > 0.99 * diag_z)):
+                        from ...utils.formula_parser import quote_identifier
+                        _, _, z_means, _ = self._centered_moments_sql(
+                            conn=self.conn,
+                            table_name=table_name,
+                            x_cols=z_cols,
+                            y_col=None,
+                            weight_col=weight_col,
+                            xbar_p1=zbar_p1,
+                            ybar_p1=0.0,
+                            n_obs=n_obs,
                         )
-                        cz_cols.append(alias)
-                    self.conn.execute(
-                        f"CREATE OR REPLACE TEMP VIEW {z_view_name} AS "
-                        f"SELECT {', '.join(cz_selects)} FROM {quote_identifier(table_name)}"
-                    )
-                    active_table = z_view_name
-                    active_z_cols = cz_cols
-                    iv_stats = compute_cross_sufficient_stats_sql(
-                        conn=self.conn, table_name=active_table,
-                        x_cols=x_cols, z_cols=active_z_cols,
-                        weight_col=weight_col, add_intercept=add_intercept,
-                    )
-                    tXZ = iv_stats['tXZ']
-                    tZZ = iv_stats['tZZ']
-            if self.alpha:
-                tZZ = tZZ + self.alpha * np.eye(tZZ.shape[0])
-            tZZinv = safe_inv(tZZ, use_pinv=True)
-            tZX = tXZ.T
+                        z_view_name = "_centered_z_vcov_view"
+                        cz_cols = []
+                        cz_selects = ["*"]
+                        for i, col in enumerate(z_cols):
+                            alias = f"__duckreg_cz_{i}"
+                            cz_selects.append(
+                                f"CAST({quote_identifier(col)} AS DOUBLE) - ({float(z_means[i]):.17e}) AS {alias}"
+                            )
+                            cz_cols.append(alias)
+                        self.conn.execute(
+                            f"CREATE OR REPLACE TEMP VIEW {z_view_name} AS "
+                            f"SELECT {', '.join(cz_selects)} FROM {quote_identifier(table_name)}"
+                        )
+                        active_table = z_view_name
+                        active_z_cols = cz_cols
+                        iv_stats = compute_cross_sufficient_stats_sql(
+                            conn=self.conn, table_name=active_table,
+                            x_cols=x_cols, z_cols=active_z_cols,
+                            weight_col=weight_col, add_intercept=add_intercept,
+                        )
+                        tXZ = iv_stats['tXZ']
+                        tZZ = iv_stats['tZZ']
+                if self.alpha:
+                    tZZ = tZZ + self.alpha * np.eye(tZZ.shape[0])
+                tZZinv = safe_inv(tZZ, use_pinv=True)
+                tZX = tXZ.T
             aggregates.update({'tXZ': tXZ, 'tZZinv': tZZinv, 'tZX': tZX})
 
         # Dispatch
@@ -738,6 +753,7 @@ class DuckDBFitter(BaseFitter):
         is_iv: bool,
         vcov_slice: Optional[List[int]],
         aggregates: Dict[str, Any],
+        iv_matrices: Optional[Dict[str, Any]] = None,
     ) -> Tuple[np.ndarray, Dict[str, Any], Dict[str, Any]]:
         """Compute VCOV in centered coordinates via a virtual TEMP VIEW, then transform back."""
         from ..sql_builders import build_within_ss_expr
@@ -804,16 +820,27 @@ class DuckDBFitter(BaseFitter):
         q_y = quote_identifier(y_col)
         q_w = quote_identifier(weight_col)
 
+        use_precomputed_iv = (
+            is_iv
+            and iv_matrices is not None
+            and "z_means" in iv_matrices
+            and "tXZ" in iv_matrices
+            and "tZZinv" in iv_matrices
+            and "tZX" in iv_matrices
+        )
         z_means = None
         if is_iv and z_cols:
-            z_exprs = [
-                f"SUM(CAST({quote_identifier(c)} AS DOUBLE) * CAST({q_w} AS DOUBLE)) / SUM(CAST({q_w} AS DOUBLE))"
-                for c in z_cols
-            ]
-            z_row = self.conn.execute(
-                f"SELECT {', '.join(z_exprs)} FROM {q_table}"
-            ).fetchone()
-            z_means = np.array([float(v) for v in z_row], dtype=np.float64)
+            if use_precomputed_iv:
+                z_means = iv_matrices["z_means"]
+            else:
+                z_exprs = [
+                    f"SUM(CAST({quote_identifier(c)} AS DOUBLE) * CAST({q_w} AS DOUBLE)) / SUM(CAST({q_w} AS DOUBLE))"
+                    for c in z_cols
+                ]
+                z_row = self.conn.execute(
+                    f"SELECT {', '.join(z_exprs)} FROM {q_table}"
+                ).fetchone()
+                z_means = np.array([float(v) for v in z_row], dtype=np.float64)
 
         view_name = "_centered_vcov_view"
         w_col = "__duckreg_w"
@@ -878,15 +905,20 @@ class DuckDBFitter(BaseFitter):
         try:
             tXZ = tZZinv = tZX = None
             if is_iv and cz_cols is not None:
-                iv_stats = compute_cross_sufficient_stats_sql(
-                    conn=self.conn, table_name=view_name,
-                    x_cols=cx_cols, z_cols=cz_cols,
-                    weight_col=w_col, add_intercept=True,
-                )
-                tXZ = iv_stats["tXZ"]
-                tZZ = iv_stats["tZZ"]
-                tZZinv = safe_inv(tZZ, use_pinv=True)
-                tZX = tXZ.T
+                if use_precomputed_iv:
+                    tXZ = iv_matrices["tXZ"]
+                    tZZinv = iv_matrices["tZZinv"]
+                    tZX = iv_matrices["tZX"]
+                else:
+                    iv_stats = compute_cross_sufficient_stats_sql(
+                        conn=self.conn, table_name=view_name,
+                        x_cols=cx_cols, z_cols=cz_cols,
+                        weight_col=w_col, add_intercept=True,
+                    )
+                    tXZ = iv_stats["tXZ"]
+                    tZZ = iv_stats["tZZ"]
+                    tZZinv = safe_inv(tZZ, use_pinv=True)
+                    tZX = tXZ.T
 
             if vcov_spec.vcov_type == "CRV":
                 agg = compute_residual_aggregates_sql(

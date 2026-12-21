@@ -17,6 +17,7 @@ DEFAULT_SCRATCH_OBJECTS = (
     "_mundlak_design",
     "_mundlak_filtered",
     "_numpy_demeaned_data",
+    "_iv_staging_base",
     "_iv_staging",
     "_duckfe_staging",
     "_demeaned_staging",

@@ -71,6 +71,7 @@ class Duck2SLS(DuckEstimator):
         Estimation backend.
     """
 
+    _STAGING_BASE    = "_iv_staging_base"
     _STAGING_TABLE   = "_iv_staging"
     _COMPRESSED_VIEW = "iv_compressed"
     _CLUSTER_ALIAS   = "__cluster__"
@@ -161,6 +162,7 @@ class Duck2SLS(DuckEstimator):
         self._demean_result_table:  Optional[str]                        = None
         self._df_correction:        int                                  = 0
         self._fe_nesting_cache:     Optional[Tuple[int, int]]            = None
+        self._fitted_exprs:         Dict[str, str]                       = {}
 
         # Numpy-path arrays
         self._y:           Optional[np.ndarray] = None
@@ -177,6 +179,29 @@ class Duck2SLS(DuckEstimator):
 
     def _get_n_coefs(self) -> int:
         return len(self.exogenous_vars) + len(self.endogenous_vars) + int(self._has_intercept)
+
+    def _scratch_object_names(self) -> List[Optional[str]]:
+        return super()._scratch_object_names() + [
+            self._STAGING_BASE,
+            f"{self._DEMEANED_STAGING}_fit",
+        ]
+
+    def _drop_relation(self, name: str) -> None:
+        """Drop an existing TABLE or VIEW named *name* to avoid DuckDB catalog collisions."""
+        rows = self.conn.execute(
+            "SELECT table_catalog, table_schema, table_type "
+            "FROM information_schema.tables "
+            f"WHERE table_name = '{name}' "
+            "AND ((table_catalog = current_database() AND table_schema = current_schema()) "
+            "OR table_catalog = 'temp')"
+        ).fetchall()
+        for catalog, schema, ttype in rows:
+            drop_kw = "VIEW" if ttype == "VIEW" else "TABLE"
+            if catalog == "temp":
+                target = f"temp.{quote_identifier(schema)}.{quote_identifier(name)}"
+            else:
+                target = quote_identifier(name)
+            self.conn.execute(f"DROP {drop_kw} IF EXISTS {target}")
 
     # =========================================================================
     # Properties
@@ -322,8 +347,18 @@ class Duck2SLS(DuckEstimator):
     # =========================================================================
 
     def prepare_data(self):
-        """Build the staging table using formula helpers."""
+        """Build the staging relation (virtual view unless singleton removal needs a table)."""
         from ..utils.formula_parser import FormulaParser
+
+        self._fitted_exprs = {}
+        for rel in (
+            self._STAGING_BASE,
+            self._STAGING_TABLE,
+            self._COMPRESSED_VIEW,
+            self._DEMEANED_STAGING,
+            f"{self._DEMEANED_STAGING}_fit",
+        ):
+            self._drop_relation(rel)
 
         self.formula = FormulaParser.resolve_numeric_merge(
             self.formula, self.conn, self.table_name
@@ -333,58 +368,79 @@ class Duck2SLS(DuckEstimator):
         staging_clusters = self._cluster_staging_cols
 
         select_parts = []
+        seen_sql_cols = set()
 
         fe_sql = self.formula.get_fe_select_sql(boolean_cols)
         if fe_sql:
             select_parts.append(fe_sql)
+            seen_sql_cols.update(self._resolve_fe_sql_names())
         dependency_sql = self.formula.get_fe_dependency_select_sql(boolean_cols)
         if dependency_sql:
             select_parts.append(dependency_sql)
+            seen_sql_cols.update(self.formula.get_fe_dependency_sql_names())
 
-        outcomes_sql = self.formula.get_outcomes_select_sql(boolean_cols)
-        if outcomes_sql:
-            select_parts.append(outcomes_sql)
+        for var in self.formula.outcomes:
+            if var.sql_name not in seen_sql_cols:
+                select_parts.append(var.get_select_sql(boolean_cols))
+                seen_sql_cols.add(var.sql_name)
 
         # Exogenous covariates (exclude intercept and endogenous) and exogenous interactions
         for var in self.formula.covariates:
             if var.is_intercept() or var.display_name in self.endogenous_vars:
                 continue
-            expr = var.get_sql_expression()
-            expr = cast_if_boolean(expr, var.name, boolean_cols)
-            select_parts.append(f"{expr} AS {quote_identifier(var.sql_name)}")
+            if var.sql_name not in seen_sql_cols:
+                expr = cast_if_boolean(var.get_sql_expression(), var.name, boolean_cols)
+                select_parts.append(f"{expr} AS {quote_identifier(var.sql_name)}")
+                seen_sql_cols.add(var.sql_name)
         for inter in self.formula.interactions:
-            select_parts.append(inter.get_select_sql(boolean_cols))
+            if inter.sql_name not in seen_sql_cols:
+                select_parts.append(inter.get_select_sql(boolean_cols))
+                seen_sql_cols.add(inter.sql_name)
 
-        endog_sql = self.formula.get_endogenous_select_sql(boolean_cols)
-        if endog_sql:
-            select_parts.append(endog_sql)
+        for var in self.formula.endogenous:
+            if var.sql_name not in seen_sql_cols:
+                select_parts.append(var.get_select_sql(boolean_cols))
+                seen_sql_cols.add(var.sql_name)
 
-        inst_sql = self.formula.get_instruments_select_sql(boolean_cols)
-        if inst_sql:
-            select_parts.append(inst_sql)
+        for var in self.formula.instruments:
+            if var.sql_name not in seen_sql_cols:
+                select_parts.append(var.get_select_sql(boolean_cols))
+                seen_sql_cols.add(var.sql_name)
 
         # Only select cluster aliases when clustering on non-FE columns;
         # FE columns (including merged FEs) are already selected above.
         fe_sql_set = set(self._resolve_fe_sql_names()) if self.fe_cols else set()
         for eff_c, st_c in zip(eff_clusters, staging_clusters):
-            if eff_c not in fe_sql_set:
+            if eff_c not in fe_sql_set and st_c not in seen_sql_cols:
                 cluster_sql = self.formula.get_cluster_select_sql(
                     boolean_cols, st_c, eff_c
                 )
                 if cluster_sql:
                     select_parts.append(cluster_sql)
+                    seen_sql_cols.add(st_c)
 
-        self.conn.execute(f"""
-        CREATE OR REPLACE TABLE {self._STAGING_TABLE} AS
-        SELECT {', '.join(p for p in select_parts if p)}
-        FROM {self.table_name}
-        {self._build_where_clause(self.subset)}
-        """)
+        base_sql = (
+            f"SELECT {', '.join(p for p in select_parts if p)} "
+            f"FROM {self.table_name} "
+            f"{self._build_where_clause(self.subset)}"
+        )
+        if self.fe_cols and self.remove_singletons:
+            self.conn.execute(
+                f"CREATE OR REPLACE TABLE {self._STAGING_BASE} AS {base_sql}"
+            )
+            self._remove_singleton_fe_observations()
+        else:
+            self.conn.execute(
+                f"CREATE OR REPLACE VIEW {self._STAGING_BASE} AS {base_sql}"
+            )
 
-        self._remove_singleton_fe_observations()
+        self.conn.execute(
+            f"CREATE OR REPLACE VIEW {self._STAGING_TABLE} AS "
+            f"SELECT * FROM {self._STAGING_BASE}"
+        )
 
         self.n_obs = self.conn.execute(
-            f"SELECT COUNT(*) FROM {self._STAGING_TABLE}"
+            f"SELECT COUNT(*) FROM {self._STAGING_BASE}"
         ).fetchone()[0]
         self.n_compression_base_rows = self.n_obs
         self.n_compressed_rows = self.n_obs
@@ -590,10 +646,10 @@ class Duck2SLS(DuckEstimator):
         staging_clusters = self._cluster_staging_cols
         cluster_col      = staging_clusters[0] if staging_clusters else None
 
-        variables = outcome_sql + exog_sql + actual_endog_sql + inst_sql
+        variables = self._dedupe_cols(outcome_sql + exog_sql + actual_endog_sql + inst_sql)
 
         transformer = self._build_demean_transformer(
-            source_table=self._STAGING_TABLE,
+            source_table=self._STAGING_BASE,
             fe_sql_names=fe_sql_names,
             n_var_cols=len(variables),
             cluster_col=cluster_col,
@@ -603,20 +659,7 @@ class Duck2SLS(DuckEstimator):
             merged_fe_component_map=self.formula.get_merged_fe_component_map(),
             n_rows=self.n_obs,
         )
-        backend = self.resolved_demean_backend
         self._demean_result_table = transformer.fit_transform(variables, where_clause="")
-        if backend == "numpy":
-            materialized = "_numpy_iv_demeaned"
-            self.conn.execute(
-                f"CREATE OR REPLACE TEMP TABLE {materialized} AS "
-                f"SELECT * FROM {self._demean_result_table}"
-            )
-            try:
-                self.conn.unregister(self._demean_result_table)
-            except Exception:
-                pass
-            self._demean_result_table = materialized
-            transformer._frame = None
         self._demean_transformer  = transformer
         self._df_correction       = transformer.df_correction
 
@@ -630,6 +673,7 @@ class Duck2SLS(DuckEstimator):
                 select_parts.append(quote_identifier(sc))
         select_parts.append(rename_fragment)
 
+        self._drop_relation(self._DEMEANED_STAGING)
         self.conn.execute(f"""
         CREATE OR REPLACE VIEW {self._DEMEANED_STAGING} AS
         SELECT {', '.join(select_parts)}
@@ -807,18 +851,20 @@ class Duck2SLS(DuckEstimator):
             select_parts.append(f"CAST({q} AS DOUBLE) * CAST({q} AS DOUBLE) AS {quote_identifier(f'sum_{sql_name}_sq')}")
             if sql_name not in group_cols:
                 select_parts.append(f"{q} AS {q}")
+        self._drop_relation(self._COMPRESSED_VIEW)
         self.conn.execute(f"""
-        CREATE OR REPLACE TABLE {self._COMPRESSED_VIEW} AS
+        CREATE OR REPLACE VIEW {self._COMPRESSED_VIEW} AS
         SELECT {', '.join(select_parts)}
         FROM {self._ss_result_table}
         """)
 
-        result = self.conn.execute(
-            f"SELECT SUM({q_weight}), COUNT(*) FROM {self._COMPRESSED_VIEW}"
-        ).fetchone()
-        self.n_obs = int(result[0]) if result[0] else 0
+        if self.n_obs is None:
+            row = self.conn.execute(
+                f"SELECT COUNT(*) FROM {self._COMPRESSED_VIEW}"
+            ).fetchone()
+            self.n_obs = int(row[0]) if row and row[0] else 0
         self.n_compression_base_rows = self.n_obs
-        self.n_compressed_rows = int(result[1]) if result[1] else 0
+        self.n_compressed_rows = self.n_obs
         self._df_compressed = None
         self._data_fetched = False
 
@@ -830,6 +876,7 @@ class Duck2SLS(DuckEstimator):
         q_sum_sq = quote_identifier(f"sum_{outcome_col}_sq")
         q_out_sq = quote_identifier(f"{outcome_col}_sq")
         q_weight = quote_identifier(self._weight_col)
+        self._drop_relation(f"{self._DEMEANED_STAGING}_fit")
         self.conn.execute(f"""
         CREATE OR REPLACE VIEW {self._DEMEANED_STAGING}_fit AS
         SELECT *,
@@ -863,7 +910,7 @@ class Duck2SLS(DuckEstimator):
         self._outcome_sql      = outcome_sql
         self._inst_sql         = inst_sql
 
-        demean_vars     = outcome_sql + exog_sql + actual_endog_sql + inst_sql
+        demean_vars     = self._dedupe_cols(outcome_sql + exog_sql + actual_endog_sql + inst_sql)
         rename_fragment = self._demean_transformer.transform_query(demean_vars)
         fe_sql_names    = self._resolve_fe_sql_names()
         select_parts    = []
@@ -874,8 +921,13 @@ class Duck2SLS(DuckEstimator):
                 select_parts.append(quote_identifier(sc))
         select_parts.append(rename_fragment)
         for fc in fitted_endog_sql:
-            select_parts.append(quote_identifier(fc))
+            expr = self._fitted_exprs.get(fc)
+            if expr is not None:
+                select_parts.append(f"({expr}) AS {quote_identifier(fc)}")
+            else:
+                select_parts.append(quote_identifier(fc))
 
+        self._drop_relation(self._DEMEANED_STAGING)
         self.conn.execute(f"""
         CREATE OR REPLACE VIEW {self._DEMEANED_STAGING} AS
         SELECT {', '.join(select_parts)}
@@ -1023,7 +1075,7 @@ class Duck2SLS(DuckEstimator):
         x_sql: List[str],
         coefs: np.ndarray,
     ):
-        """Write first-stage fitted values into *_demean_result_table* and refresh view."""
+        """Record first-stage fitted expression for projection in *_DEMEANED_STAGING*."""
         fitted_col   = f"fitted_{endog_sql}"
         if x_sql:
             expr_parts = [
@@ -1035,16 +1087,8 @@ class Duck2SLS(DuckEstimator):
         else:
             fitted_expr = "0.0"
 
-        if fitted_col not in self._get_table_columns(self._demean_result_table):
-            self.conn.execute(
-                f"ALTER TABLE {self._demean_result_table} "
-                f"ADD COLUMN {quote_identifier(fitted_col)} DOUBLE"
-            )
-        self.conn.execute(
-            f"UPDATE {self._demean_result_table} "
-            f"SET {quote_identifier(fitted_col)} = {fitted_expr}"
-        )
-        logger.debug(f"Added column '{fitted_col}' to demeaned result table.")
+        self._fitted_exprs[fitted_col] = fitted_expr
+        logger.debug(f"Recorded fitted expression '{fitted_col}' for demeaned view.")
 
     def _build_numpy_arrays_demean(self):
         """Fetch the demeaned staging view and build numpy arrays (no intercept).
@@ -1381,16 +1425,16 @@ class Duck2SLS(DuckEstimator):
                 expr_parts = ["0.0"]
         fitted_expr = " + ".join(expr_parts)
 
-        if fitted_col not in self._get_table_columns(self._STAGING_TABLE):
-            self.conn.execute(
-                f"ALTER TABLE {self._STAGING_TABLE} "
-                f"ADD COLUMN {quote_identifier(fitted_col)} DOUBLE"
-            )
-        self.conn.execute(
-            f"UPDATE {self._STAGING_TABLE} "
-            f"SET {quote_identifier(fitted_col)} = {fitted_expr}"
+        self._fitted_exprs[fitted_col] = fitted_expr
+        fitted_selects = ", ".join(
+            f"({expr}) AS {quote_identifier(col)}"
+            for col, expr in self._fitted_exprs.items()
         )
-        logger.debug(f"Added fitted column '{fitted_col}' to staging table.")
+        self.conn.execute(
+            f"CREATE OR REPLACE VIEW {self._STAGING_TABLE} AS "
+            f"SELECT *, {fitted_selects} FROM {self._STAGING_BASE}"
+        )
+        logger.debug(f"Projected fitted column '{fitted_col}' into {self._STAGING_TABLE}.")
 
     # =========================================================================
     # Singleton removal
@@ -1401,7 +1445,7 @@ class Duck2SLS(DuckEstimator):
             return
         fe_sql_names = self._resolve_fe_sql_names()
         if fe_sql_names:
-            self._remove_singleton_observations(self._STAGING_TABLE, fe_sql_names)
+            self._remove_singleton_observations(self._STAGING_BASE, fe_sql_names)
 
     # =========================================================================
     # Column name helpers

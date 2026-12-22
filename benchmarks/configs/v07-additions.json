@@ -1,0 +1,47 @@
+{
+  "schema_version": 1,
+  "description": "Targeted v0.7 additions closing benchmark gaps: two-way CRV1 (S6 GROUPING SETS), no-FE 2SLS (S7 virtual views & iid/HC1/CRV1), and fitter='auto' vs 'numpy' uncompressed bypasses (S4/S8).",
+  "packages": ["duckreg", "pyfixest", "fixest"],
+  "seed": 20260714,
+  "warmups": 1,
+  "repetitions": 3,
+  "tracks": [
+    {
+      "kind": "matrix",
+      "name": "twoway_crv1",
+      "base": {"input_mode": "parquet"},
+      "N": [100000, 1000000, 10000000],
+      "K": [5],
+      "models": ["pooled", "fe", "iv"],
+      "vcovs": ["CRV1_2way"],
+      "data_regimes": ["continuous"],
+      "threads": [4],
+      "fe_divisors": [100, 500]
+    },
+    {
+      "kind": "matrix",
+      "name": "iv_nofe",
+      "base": {"input_mode": "parquet"},
+      "N": [1000000, 10000000],
+      "K": [5],
+      "models": ["iv_nofe"],
+      "vcovs": ["iid", "HC1", "CRV1", "CRV1_2way"],
+      "data_regimes": ["continuous"],
+      "threads": [4],
+      "fe_divisors": [100, 500]
+    },
+    {
+      "kind": "matrix",
+      "name": "auto_routing",
+      "base": {"input_mode": "memory", "packages": ["duckreg", "pyfixest"]},
+      "N": [100000, 1000000],
+      "K": [5],
+      "models": ["pooled", "fe", "iv_nofe", "iv"],
+      "vcovs": ["HC1"],
+      "fitters": ["auto", "numpy"],
+      "data_regimes": ["continuous"],
+      "threads": [1],
+      "fe_divisors": [100, 500]
+    }
+  ]
+}

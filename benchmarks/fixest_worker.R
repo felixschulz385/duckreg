@@ -14,7 +14,13 @@ fixest::setFixest_nthreads(req$threads)
 data.table::setDTthreads(req$threads)
 arrow::set_cpu_count(req$threads)
 
-vcov <- if (req$vcov == "HC1") "hetero" else stats::as.formula(paste0("~", req$cluster))
+vcov <- if (req$vcov == "HC1") {
+  "hetero"
+} else if (req$vcov == "iid") {
+  "iid"
+} else {
+  stats::as.formula(paste0("~", req$cluster))
+}
 fml <- stats::as.formula(req$formula)
 total <- req$warmups + req$repetitions
 measurements <- vector("list", total)

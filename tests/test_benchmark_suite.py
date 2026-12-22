@@ -51,11 +51,24 @@ def _success_result(case, package):
 
 def test_shipped_profile_sizes_and_unique_ids():
     expected = {"ci": 3, "smoke": 6, "standard": 28, "ooc": 30, "ooc-smoke": 6,
-                "diagnostics": 4}
+                "diagnostics": 4, "v07-additions": 33}
     for name, count in expected.items():
         scenarios = benchlib.expand_profile(benchlib.load_profile(name))
         assert len(scenarios) == count
         assert len({case["scenario_id"] for case in scenarios}) == count
+
+
+def test_v07_additions_formulas_and_distinct_fitter_ids():
+    scenarios = benchlib.expand_profile(benchlib.load_profile("v07-additions"))
+    iv_nofe = next(c for c in scenarios if c["model"] == "iv_nofe" and c["vcov"] == "iid")
+    assert benchlib.formulas(iv_nofe) == (
+        "y ~ x1 + x2 + x3 + x4 + x5 | 0 | (D ~ Z)",
+        "y ~ x1 + x2 + x3 + x4 + x5 | 0 | D ~ Z",
+    )
+    auto_cases = [c for c in scenarios if c["track"] == "auto_routing"]
+    assert {c["fitter"] for c in auto_cases} == {"auto", "numpy"}
+    # Existing profiles keep fitter unset so scenario_ids stay stable.
+    assert "fitter" not in benchlib.expand_profile(benchlib.load_profile("standard-parquet"))[0]
 
 
 def test_identity_includes_second_fe_dimension():

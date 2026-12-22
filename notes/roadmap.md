@@ -1,23 +1,30 @@
 # duckreg Roadmap
 
-Single active tracker for `duckreg` (consolidated 2026-12-08).
+Single active tracker for `duckreg` (updated 2026-12-22).
 Design details and historical specs live in:
 
 - [demeaning-plan.md](demeaning-plan.md) — FE solver review, experiments, and architecture
 - [demean-benchmark-plan.md](demean-benchmark-plan.md) — hard-FE benchmark suite and full-MAP deletion criteria (R1–R3)
-- `.worktrees/session/notes/upstream-divergence-and-roadmap.md` — `py-econometrics/duckreg` (`v0.4.1`) divergence analysis and outreach framing (currently untracked in `.worktrees/session`)
 
 ---
 
-## Current State (2026-12-10)
+## Current State (2026-12-22)
 
-All v0.6.0 implementation, calibration, benchmark, and documentation work (steps 1–7 below) is open in 7 stacked PRs targeting `master` (`#1` `feat/fe-solvers` → `#2` `feat/auto-resources` → `#3` `feat/delete-map` → `#4` `feat/session-integration` → `#5` `feat/mundlak` → `#6` `feat/api-and-base-split` → `#7` `feat/benchmarks-docs-v06`). Remaining work: review/merge PRs `#1`–`#7`, delete `.worktrees/session`, verify green CI on `master`, and tag `v0.6.0`.
+`v0.6.0` is shipped on `master` (PRs `#1`–`#8`, tagged `v0.6.0`). Five stacked post-`v0.6.0` econometric audit and performance batches (`v0.6.1` → `v0.7.0`) are implemented on stacked feature branches:
+
+1. `gemini/econ-batch-1` — scale-invariant rank checks & `collin_tol` wiring (**E1**), pre-demean SS & FE SD guards (**E3**), and degenerate cluster/df `NaN` guards (**E5**).
+2. `gemini/perf-batch-2` — dense-level threshold & memory guard (**S2**), fast >200k system sampling (**S5**), skipped unused fit-stats scans (**S3**), debug F-stat guard (**S1**), and linear `VIEW` + `>=50k` `fitter="auto"` routing to `duckdb` (**S3**, **S4**).
+3. `gemini/perf-batch-3` — single-scan `GROUPING SETS` two-way `CRV1` (**S6**), cross-estimator FE nesting reuse (**S7**), uncompressed `DuckFE` in-memory handoff (**S8**), and `NumpyDemeanTransformer` / SQL-PCG optimizations (**S5**–**S8**).
+4. `gemini/econ-batch-4` — centered moments in `NumpyFitter` and `DuckDBFitter` for large-offset stability including shifted IV instruments (**E2**), no-intercept `0 + ...` support across OLS, FE, 2SLS, and mediation (**E4**), and `HC2`/`HC3` SSC docs & mediation CRV polish (**E6**).
+5. `gemini/perf-batch-5` — `Duck2SLS` virtual staging/compressed views (**S7**), single-pass joint `[Z, D, y]` sufficient statistics with `iv_matrices` reuse in `DuckDBFitter.fit_vcov`, single-fetch / in-memory NumPy handoff, and `>=50k` `fitter="auto"` routing to `duckdb`.
+
+**Remaining for `v0.7.0`:** push stacked PRs targeting `master`, verify green CI across Python 3.10–3.13 (including live `pyfixest` parity tests), refresh sciCORE benchmarks and regenerate `docs/img/benchmark-speed.svg`, review/merge PRs, and tag `v0.7.0`.
 
 **Workflow:** work via feature branches and pull requests targeting `master` (see [AGENTS.md](../AGENTS.md)).
 
 ---
 
-## Sequenced Next Steps
+## Release History (`v0.6.0` — Shipped on `master`, PRs `#1`–`#8`)
 
 ### 1. Calibrate & land automatic resource planning (`resources.py`) — Done (PR #2)
 - Calibrated constants (`C_MAP = 4.0`, `C_POOLED = 1.5`, `MEM_FRACTION = 0.55`) in `duckreg/utils/resources.py` against 100M-row OOC runs (`ooc-20261209` vs `ooc-cal-mem`).
@@ -43,9 +50,12 @@ All v0.6.0 implementation, calibration, benchmark, and documentation work (steps
 ### 7. Headline benchmarks, README speed figure & `py-econometrics` outreach (`T8`) — Done (PR #7)
 - Completed `std-parquet-v06`, `ooc-20261209`, and upstream `v0.4.1` comparison (`benchmarks/upstream_comparison.py`), updated `README.md`, wrote `notes/py-econometrics-pitch.md`, and generated `docs/img/benchmark-speed.svg`.
 
-### 8. Release `v0.6.0` — Ready for Merge & Tag (PR #7)
-- Rebuilt `pdoc` API docs (`docs/`).
-- Remaining: merge PRs `#1`–`#7`, verify green CI on `master` (Python 3.10–3.13), delete `.worktrees/session`, and tag `v0.6.0`.
+### 8. Release `v0.6.0` — Done (PRs #7 & #8)
+- Rebuilt `pdoc` API docs (`docs/`), merged PRs `#1`–`#8`, and tagged `v0.6.0`.
+
+### 9. Econometric Audit & Performance (`v0.6.1` → `v0.7.0`) — Implemented on Stacked Branches
+- Completed Batches 1–5 (`gemini/econ-batch-1` → `gemini/perf-batch-2` → `gemini/perf-batch-3` → `gemini/econ-batch-4` → `gemini/perf-batch-5`).
+- Remaining: push stacked PRs targeting `master`, verify green CI on Python 3.10–3.13 (including live `pyfixest` parity tests), refresh sciCORE benchmarks and regenerate `docs/img/benchmark-speed.svg`, review/merge PRs, and tag `v0.7.0`.
 
 ---
 

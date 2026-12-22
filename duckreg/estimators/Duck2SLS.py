@@ -191,6 +191,9 @@ class Duck2SLS(DuckEstimator):
         return super()._scratch_object_names() + [
             self._STAGING_BASE,
             f"{self._DEMEANED_STAGING}_fit",
+            "_fs_collin_view",
+            "_fs_view",
+            "_fs_demean_view",
         ]
 
     def _drop_relation(self, name: str) -> None:
@@ -367,12 +370,15 @@ class Duck2SLS(DuckEstimator):
         self._staging_df = None
         self._fitted_arrays = None
         self._batch_fitted_endog = None
+        for attr in ("_y", "_X_fitted", "_X_actual", "_Z", "_weights", "_cluster_ids"):
+            setattr(self, attr, None)
 
     def prepare_data(self):
         """Build the staging relation (virtual view unless singleton removal needs a table)."""
         from ..utils.formula_parser import FormulaParser
 
         self._reset_stage_state()
+        self._fe_nesting_cache = None
         self._first_stage_results = {}
         for rel in (
             self._STAGING_BASE,
@@ -454,11 +460,11 @@ class Duck2SLS(DuckEstimator):
             self._remove_singleton_fe_observations()
         else:
             self.conn.execute(
-                f"CREATE OR REPLACE VIEW {self._STAGING_BASE} AS {base_sql}"
+                f"CREATE OR REPLACE TEMP VIEW {self._STAGING_BASE} AS {base_sql}"
             )
 
         self.conn.execute(
-            f"CREATE OR REPLACE VIEW {self._STAGING_TABLE} AS "
+            f"CREATE OR REPLACE TEMP VIEW {self._STAGING_TABLE} AS "
             f"SELECT * FROM {self._STAGING_BASE}"
         )
 
@@ -506,7 +512,7 @@ class Duck2SLS(DuckEstimator):
             from ..core.suffstats import compute_sufficient_stats_sql
             q_weight = quote_identifier(self._weight_col)
             self.conn.execute(
-                f"CREATE OR REPLACE VIEW _fs_collin_view AS SELECT *, 1 AS {q_weight} FROM {table}"
+                f"CREATE OR REPLACE TEMP VIEW _fs_collin_view AS SELECT *, 1 AS {q_weight} FROM {table}"
             )
             y_sql = self.formula.endogenous[0].sql_name
             ss = compute_sufficient_stats_sql(
@@ -769,7 +775,7 @@ class Duck2SLS(DuckEstimator):
         if not no_vcov:
             q_weight = quote_identifier(self._weight_col)
             self.conn.execute(
-                f"CREATE OR REPLACE VIEW {fs_view} AS SELECT *, 1 AS {q_weight} FROM {table}"
+                f"CREATE OR REPLACE TEMP VIEW {fs_view} AS SELECT *, 1 AS {q_weight} FROM {table}"
             )
             vcov_fitter = DuckDBFitter(
                 conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
@@ -805,7 +811,7 @@ class Duck2SLS(DuckEstimator):
                 raw_fs_rss = dtd_j - 2.0 * float(pi_j @ raw_ZtD[:, j]) + quad_j
                 scale_j = max(dtd_j, quad_j)
                 fs_center_state = None
-            fs_rss = max(0.0, raw_fs_rss) if (scale_j == 0.0 or raw_fs_rss >= 1e-6 * scale_j) else None
+            fs_rss = max(0.0, raw_fs_rss) if (scale_j == 0.0 or raw_fs_rss >= 1e-4 * scale_j) else None
 
             fs_fit = FitterResult(
                 coefficients=pi_j,
@@ -984,7 +990,10 @@ class Duck2SLS(DuckEstimator):
             scale = max(yty, quad_xa)
             tss = max(0.0, yty - (sum_y ** 2) / n_obs)
 
-        if scale == 0.0 or raw_rss >= 1e-6 * scale:
+        if (
+            (scale == 0.0 or raw_rss >= 1e-4 * scale)
+            and (centered or yty == 0.0 or tss >= 1e-4 * yty)
+        ):
             rss = max(0.0, raw_rss)
             r_squared = max(0.0, 1.0 - rss / tss) if tss > 0.0 else 0.0
         else:
@@ -1177,6 +1186,16 @@ class Duck2SLS(DuckEstimator):
 
         variables = self._dedupe_cols(outcome_sql + exog_sql + actual_endog_sql + inst_sql)
 
+        prev_transformer = getattr(self, "_demean_transformer", None)
+        if prev_transformer is not None:
+            if hasattr(prev_transformer, "_frame"):
+                prev_transformer._frame = None
+            try:
+                self.conn.unregister("_numpy_demeaned_data")
+            except Exception:
+                pass
+            self._demean_transformer = None
+
         transformer = self._build_demean_transformer(
             source_table=self._STAGING_BASE,
             fe_sql_names=fe_sql_names,
@@ -1204,7 +1223,7 @@ class Duck2SLS(DuckEstimator):
 
         self._drop_relation(self._DEMEANED_STAGING)
         self.conn.execute(f"""
-        CREATE OR REPLACE VIEW {self._DEMEANED_STAGING} AS
+        CREATE OR REPLACE TEMP VIEW {self._DEMEANED_STAGING} AS
         SELECT {', '.join(select_parts)}
         FROM {self._demean_result_table}
         """)
@@ -1382,7 +1401,7 @@ class Duck2SLS(DuckEstimator):
                 select_parts.append(f"{q} AS {q}")
         self._drop_relation(self._COMPRESSED_VIEW)
         self.conn.execute(f"""
-        CREATE OR REPLACE VIEW {self._COMPRESSED_VIEW} AS
+        CREATE OR REPLACE TEMP VIEW {self._COMPRESSED_VIEW} AS
         SELECT {', '.join(select_parts)}
         FROM {self._ss_result_table}
         """)
@@ -1407,7 +1426,7 @@ class Duck2SLS(DuckEstimator):
         q_weight = quote_identifier(self._weight_col)
         self._drop_relation(f"{self._DEMEANED_STAGING}_fit")
         self.conn.execute(f"""
-        CREATE OR REPLACE VIEW {self._DEMEANED_STAGING}_fit AS
+        CREATE OR REPLACE TEMP VIEW {self._DEMEANED_STAGING}_fit AS
         SELECT *,
                1 AS {q_weight},
                {q_out} AS {q_sum},
@@ -1458,7 +1477,7 @@ class Duck2SLS(DuckEstimator):
 
         self._drop_relation(self._DEMEANED_STAGING)
         self.conn.execute(f"""
-        CREATE OR REPLACE VIEW {self._DEMEANED_STAGING} AS
+        CREATE OR REPLACE TEMP VIEW {self._DEMEANED_STAGING} AS
         SELECT {', '.join(select_parts)}
         FROM {self._demean_result_table}
         """)
@@ -1759,7 +1778,9 @@ class Duck2SLS(DuckEstimator):
 
     def fit_vcov(self, se_method: str = "HC1"):
         """Compute vcov with correct 2SLS formula using actual residuals."""
-        vcov_spec = self.vcov_spec or VcovSpec.build(se_method, None, is_iv=True)
+        vcov_spec = self.vcov_spec or VcovSpec.build(
+            se_method, None, has_fixef=bool(self.fe_cols), is_iv=True
+        )
         if self.fitter == "duckdb":
             if self.fe_cols:
                 self._fit_vcov_duckdb_demean(vcov_spec)
@@ -1889,7 +1910,7 @@ class Duck2SLS(DuckEstimator):
             for col, expr in self._fitted_exprs.items()
         )
         self.conn.execute(
-            f"CREATE OR REPLACE VIEW {self._STAGING_TABLE} AS "
+            f"CREATE OR REPLACE TEMP VIEW {self._STAGING_TABLE} AS "
             f"SELECT *, {fitted_selects} FROM {self._STAGING_BASE}"
         )
         logger.debug(f"Projected fitted column '{fitted_col}' into {self._STAGING_TABLE}.")

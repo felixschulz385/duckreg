@@ -459,7 +459,14 @@ def test_memory_error_fallback_numpy_to_duckdb(monkeypatch):
     np.testing.assert_allclose(m_nofe_fb.vcov, ref_nofe.vcov, rtol=1e-10)
 
 
-def test_auto_fitter_routes_large_2sls_to_duckdb():
+    # Check _release_numpy_state frees all working arrays on estimate() MemoryError
+    with patch.object(Duck2SLS, "_estimate_numpy", side_effect=MemoryError("oom")):
+        m_est_nofe_rel = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="none", fitter="auto")
+    for attr in ("_y", "_X_fitted", "_X_actual", "_Z", "_weights", "_cluster_ids"):
+        assert getattr(m_est_nofe_rel, attr) is None
+
+
+def test_auto_fitter_routes_large_2sls_to_duckdb(tmp_path):
     rng = np.random.default_rng(511)
     n = 55_000
     x = rng.normal(size=n)
@@ -471,5 +478,65 @@ def test_auto_fitter_routes_large_2sls_to_duckdb():
     m_large = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", fitter="auto")
     assert m_large.resolved_fitter == "duckdb"
 
+    # Also works when compression=None or Duck2SLS is instantiated directly
+    m_comp_none = duckreg(
+        "y ~ x | 0 | (d ~ z)", data=df, se_method="none", fitter="auto", compression=None
+    )
+    assert m_comp_none.resolved_fitter == "duckdb"
+
+    pq_path = tmp_path / "large.parquet"
+    df.to_parquet(pq_path, index=False)
+    m_direct = Duck2SLS(
+        db_name=":memory:",
+        table_name=f"read_parquet('{pq_path}')",
+        formula=FormulaParser().parse("y ~ x | 0 | (d ~ z)"),
+        fitter="auto",
+    )
+    m_direct.fit(se_method="none")
+    assert m_direct.resolved_fitter == "duckdb"
+
     m_small = duckreg("y ~ x | 0 | (d ~ z)", data=df.iloc[:1_000], se_method="HC1", fitter="auto")
     assert m_small.resolved_fitter == "numpy"
+
+
+def test_file_backed_db_and_repeated_fit_vcov_and_fs_iid_fallback(tmp_path):
+    df = _make_iv_df(n=200, seed=512)
+    pq_path = tmp_path / "iv.parquet"
+    df.to_parquet(pq_path, index=False)
+    db_file = str(tmp_path / "iv_scratch.duckdb")
+
+    # File-backed DuckDB with registered DataFrame (no-FE)
+    m_df = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", fitter="duckdb", db_name=db_file)
+    m_df_ref = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", fitter="numpy")
+    np.testing.assert_allclose(m_df.point_estimate, m_df_ref.point_estimate, rtol=1e-10)
+    np.testing.assert_allclose(m_df.vcov, m_df_ref.vcov, rtol=1e-10)
+
+    # File-backed DuckDB with Parquet + FE + numpy demean_backend + repeated fit_vcov()
+    m_fe = Duck2SLS(
+        db_name=db_file,
+        table_name=f"read_parquet('{pq_path}')",
+        formula=FormulaParser().parse("y ~ x | fe1 | (d1 ~ z1)"),
+        fitter="duckdb",
+        demean_backend="numpy",
+        keep_connection_open=True,
+    )
+    try:
+        m_fe.fit(se_method="HC1")
+        v_hc1 = m_fe.vcov.copy()
+        assert m_fe._ss_iv_matrices is None  # consumed on first fit_vcov
+        # Second fit_vcov computes via DuckDBFitter without cached iv_matrices
+        m_fe.vcov_spec = None
+        m_fe.fit_vcov("iid")
+        v_iid = m_fe.vcov.copy()
+        m_fe_np = duckreg("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="iid", fitter="numpy")
+        np.testing.assert_allclose(v_iid, m_fe_np.vcov, rtol=1e-10)
+        assert not np.allclose(v_hc1, v_iid)
+    finally:
+        m_fe.close()
+
+    # Exact-fit (noiseless) first stage triggers fs_rss=None -> SQL fallback
+    df_exact = df.copy()
+    df_exact["d1"] = 2.0 * df_exact["z1"] + 0.5 * df_exact["x"] + 1.0
+    m_ex = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df_exact, se_method="iid", fitter="duckdb")
+    assert m_ex.first_stage["d1"].results.vcov is not None
+    assert np.allclose(m_ex.first_stage["d1"].results.vcov, 0.0, atol=1e-24)

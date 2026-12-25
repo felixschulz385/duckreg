@@ -34,6 +34,7 @@ where::
 """
 
 import logging
+from functools import partial
 import warnings
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -41,7 +42,7 @@ import numpy as np
 import pandas as pd
 
 from .base import DuckEstimator
-from ..core.linalg import safe_inv, safe_solve, select_full_rank_columns
+from ..core.linalg import safe_inv, safe_solve, select_full_rank_columns, solve_centered
 from ..core.transformers import IterativeDemeanTransformer
 from ..core.fitters.numpy_fitter import NumpyFitter
 from ..core.fitters.base import FitterResult, _drop_collinear_columns
@@ -752,19 +753,14 @@ class Duck2SLS(DuckEstimator):
             d_means = u_means[d_u_idx]
             y_mean = float(u_means[y_u_idx])
 
-            Pi_1 = np.asarray(safe_solve(S_ZZ_k, S_ZD_k, 0.0), dtype=np.float64).reshape(p_z_k, m)
-            Pi_0 = d_means - (z_means_k @ Pi_1)
-            Pi = np.vstack([Pi_0.reshape(1, m), Pi_1])
-
-            B_Z_c = np.zeros((1 + p_z_k, 1 + p_z_k), dtype=np.float64)
-            B_Z_c[0, 0] = 1.0 / n_obs
-            if p_z_k > 0:
-                B_Z_c[1:, 1:] = safe_inv(S_ZZ_k, use_pinv=True)
-            T_Z = np.eye(1 + p_z_k, dtype=np.float64)
-            if p_z_k > 0:
-                T_Z[0, 1:] = -z_means_k
-            ZtZ_inv = T_Z @ B_Z_c @ T_Z.T
-            ZtZ_inv = 0.5 * (ZtZ_inv + ZtZ_inv.T)
+            # Columns are already pruned, so nothing is dropped here
+            *_, theta_fs, ZtZ_inv, fs_cs = solve_centered(
+                S_ZZ_k, S_ZD_k, z_means_k, d_means, n_obs,
+                lambda XtX, Xty: (XtX, Xty, [], list(range(len(XtX))), []),
+            )
+            Pi = theta_fs.reshape(1 + p_z_k, m)
+            Pi_1 = fs_cs["beta_1"].reshape(p_z_k, m)
+            B_Z_c, T_Z = fs_cs["B_c"], fs_cs["T"]
         else:
             Pi = np.asarray(safe_solve(raw_ZtZ, raw_ZtD, 0.0), dtype=np.float64).reshape(raw_ZtZ.shape[0], m)
             ZtZ_inv = safe_inv(raw_ZtZ, use_pinv=True)
@@ -889,37 +885,15 @@ class Duck2SLS(DuckEstimator):
             S_Xy = L_1.T @ S_Zy_k
             x_means_ss = np.concatenate([z_means_k[:p_exog], d_means])
 
-            XtX_c = np.zeros((1 + p_x_slopes, 1 + p_x_slopes), dtype=np.float64)
-            XtX_c[0, 0] = float(n_obs)
-            XtX_c[1:, 1:] = S_XX
-            Xty_c = np.empty(1 + p_x_slopes, dtype=np.float64)
-            Xty_c[0] = float(n_obs) * y_mean
-            Xty_c[1:] = S_Xy
-
-            _drop_collinear_columns(
-                XtX_c, Xty_c, ss_coef_names, self.collin_tol,
+            drop = partial(
+                _drop_collinear_columns, coef_names=ss_coef_names, tol=self.collin_tol,
                 allow_collinear_drop=False, pre_demean_ss=pre_ss_ss,
             )
-
-            beta_1 = np.asarray(safe_solve(S_XX, S_Xy, 0.0), dtype=np.float64).reshape(-1)
-            beta_0 = float(y_mean - x_means_ss @ beta_1)
-            theta = np.concatenate(([beta_0], beta_1))
-
+            *_, theta, XtX_inv, center_state = solve_centered(
+                S_XX, S_Xy, x_means_ss, y_mean, n_obs, drop
+            )
+            beta_1 = center_state["beta_1"]
             k_ss = 1 + p_x_slopes
-            B_c = np.zeros((k_ss, k_ss), dtype=np.float64)
-            B_c[0, 0] = 1.0 / n_obs
-            B_c[1:, 1:] = safe_inv(S_XX, use_pinv=True)
-            T = np.eye(k_ss, dtype=np.float64)
-            T[0, 1:] = -x_means_ss
-            XtX_inv = T @ B_c @ T.T
-            XtX_inv = 0.5 * (XtX_inv + XtX_inv.T)
-            center_state = {
-                "x_means": x_means_ss,
-                "y_mean": y_mean,
-                "B_c": B_c,
-                "T": T,
-                "beta_1": beta_1,
-            }
 
             L_raw = np.zeros((1 + p_z_k, k_ss), dtype=np.float64)
             L_raw[0, 0] = 1.0

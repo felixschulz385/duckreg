@@ -1,4 +1,5 @@
 """Regression tests for audit batch v07-1."""
+import sys
 import warnings
 
 import duckdb
@@ -7,6 +8,7 @@ import pandas as pd
 import pytest
 
 from duckreg import duckreg
+from duckreg.utils.resources import detect_memory_cap
 
 FITTERS = ["numpy", "duckdb"]
 
@@ -370,3 +372,107 @@ def test_unclustered_mediation_se_has_no_cross_equation_term(se_method, fitter):
     a, b = med.coefficients.flat[1], out.coefficients.flat[2]
     expected = np.sqrt(b**2 * med.vcov[1, 1] + a**2 * out.vcov[2, 2])
     np.testing.assert_allclose(np.ravel(eff.indirect_se), [expected], rtol=1e-10)
+
+
+# ---------------------------------------------------------------- F5: integer products
+
+@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("fe", ["", " | g"])
+@pytest.mark.parametrize("formula", ["y ~ big:big2", "y ~ i8*i8b", "y ~ i8^2", "y ~ big^2"])
+def test_integer_products_do_not_overflow(formula, fe, fitter):
+    r = np.random.default_rng(1)
+    n = 400
+    df = pd.DataFrame({
+        "g": r.integers(0, 10, n),
+        "big": r.integers(50_000, 100_000, n).astype("int32"),
+        "big2": r.integers(50_000, 100_000, n).astype("int32"),
+        "i8": r.integers(-120, 120, n).astype("int8"),
+        "i8b": r.integers(-120, 120, n).astype("int8"),
+        "y": r.normal(size=n),
+    })
+    wide = df.astype("float64")
+    cols = {
+        "y ~ big:big2": [wide.big * wide.big2],
+        "y ~ i8*i8b": [wide.i8, wide.i8b, wide.i8 * wide.i8b],
+        "y ~ i8^2": [wide.i8 ** 2],
+        "y ~ big^2": [wide.big ** 2],
+    }[formula]
+    model = duckreg(formula + fe, df, fitter=fitter)
+    got = np.ravel(model.results.coefficients)[0 if fe else 1:]
+    expected = _ols(df.y, cols, df.g if fe else None)[0 if fe else 1:]
+    np.testing.assert_allclose(got, expected, rtol=1e-6)
+
+
+# ---------------------------------------------------------------- F6: Slurm memory 0
+
+@pytest.mark.parametrize("env", [
+    {"SLURM_MEM_PER_NODE": "0"},
+    {"SLURM_MEM_PER_CPU": "0", "SLURM_CPUS_PER_TASK": "4"},
+])
+def test_slurm_memory_zero_sets_no_cap(env, tmp_path):
+    assert detect_memory_cap(str(tmp_path), env) == detect_memory_cap(str(tmp_path), {})
+
+
+# ---------------------------------------------------------------- F7: inputs
+
+def _write_arrow(df, path, kind):
+    pa = pytest.importorskip("pyarrow")
+    from pyarrow import feather
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    if kind == "feather":
+        feather.write_feather(table, path)
+    else:
+        writer = pa.ipc.new_file if kind == "file" else pa.ipc.new_stream
+        with writer(str(path), table.schema) as sink:
+            sink.write_table(table)
+
+
+@pytest.mark.parametrize("kind", ["feather", "file", "stream", "relation"])
+def test_arrow_files_and_foreign_relations(kind, tmp_path):
+    df = _frame()
+    if kind == "relation":
+        con = duckdb.connect()
+        con.register("src", df)
+        data = con.sql("SELECT * FROM src")
+    else:
+        data = tmp_path / ("d.feather" if kind == "feather" else "d.arrow")
+        _write_arrow(df, data, kind)
+    model = duckreg("y ~ x | g", data)
+    expected = duckreg("y ~ x | g", df)
+    np.testing.assert_allclose(model.results.coefficients, expected.results.coefficients)
+    assert model.n_obs == len(df)
+    assert model._source_n_rows == expected._source_n_rows == len(df)  # sizes the resource plan
+
+
+def test_arrow_file_without_pyarrow_names_the_package(tmp_path, monkeypatch):
+    path = tmp_path / "d.arrow"
+    path.write_bytes(b"")
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    with pytest.raises(ImportError, match="'pyarrow'"):
+        duckreg("y ~ x", path)
+
+
+# ---------------------------------------------------------------- F9: two-way warning
+
+def _twoway_warns(seed, scale, fitter):
+    r = np.random.default_rng(seed)
+    n = 60
+    df = pd.DataFrame({
+        "x": r.normal(size=n) * scale,
+        "c1": r.integers(0, 4, n),
+        "c2": r.integers(0, 4, n),
+        "y": r.normal(size=n),
+    })
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        duckreg("y ~ x", df, se_method={"CRV1": "c1 + c2"}, fitter=fitter)
+    return any("positive semi-definite" in str(w.message) for w in caught)
+
+
+@pytest.mark.parametrize("fitter", FITTERS)
+def test_twoway_psd_warning_does_not_depend_on_units(fitter):
+    seeds = range(30)
+    base = [_twoway_warns(s, 1.0, fitter) for s in seeds]
+    assert any(base) and not all(base)
+    for scale in (1e6, 1e-6):
+        assert [_twoway_warns(s, scale, fitter) for s in seeds] == base

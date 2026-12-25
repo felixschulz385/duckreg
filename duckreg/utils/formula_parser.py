@@ -454,7 +454,8 @@ class Interaction:
 
         expr1 = _component_expr(self.var1)
         expr2 = _component_expr(self.var2)
-        return f"(({expr1}) * ({expr2}))"
+        # DOUBLE: integer products overflow (INT32 * INT32, TINYINT * TINYINT)
+        return f"(CAST(({expr1}) AS DOUBLE) * CAST(({expr2}) AS DOUBLE))"
     
     def get_select_sql(self, boolean_cols: Set[str] = None) -> str:
         """Generate SELECT clause fragment: expression AS sql_name"""

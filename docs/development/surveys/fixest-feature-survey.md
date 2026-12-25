@@ -36,10 +36,10 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Weighted least squares | ● | ● | – | Good: weighted sums per group. Touches all solvers and variances | M–L | planned |
 | Frequency weights | – | ● | – | Good: the compressed counts already work this way | S | planned |
 | Offset in OLS | ● | – | – | Trivial for users: subtract it from the outcome | S | no |
-| Poisson with fixed effects | ● | ● | – | Possible: repeats a weighted fixed-effects fit 10 to 25 times, each with full scans | L | open |
+| Poisson with fixed effects | ● | ● | – | Possible: repeats a weighted fixed-effects fit 10 to 25 times, each with full scans | L | planned |
 | Logit, probit | ● | ● | – | As Poisson, with less demand and the incidental-parameters problem | L | no |
 | Negative binomial, non-linear in parameters | ● | – | – | Poor: general likelihood search over all rows | L | no |
-| Quantile regression | – | ◐ no fixed effects | – | Poor: no sufficient statistics | L | no |
+| Quantile regression | – | ◐ no fixed effects | – | Poor: no sufficient statistics, and fixed effects cannot be subtracted | L | no |
 | Mediation, several mediators, joint inference | – | ◐ decomposition | ● | | | done |
 | Balanced-panel Mundlak | – | – | ● | | | done |
 
@@ -79,7 +79,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | iid, HC1 | ● | ● | ● | | | done |
 | HC2, HC3 without fixed effects | ● | ● | ● | | | done |
-| HC2, HC3 with fixed effects | ● | – | – | Hard: needs the leverage of each row | L | no |
+| HC2, HC3 with fixed effects | ● | – | – | Possible with one effect, or if all but the largest have few levels: leverage then follows from group counts and a small matrix. Hard otherwise | M–L | no |
 | Clustered, one-way and two-way | ● | ● | ● | | | done |
 | Clustered, three-way and more | ● up to 4 | ● | – | Good: the same formula with more terms | S | planned |
 | Cluster on an interaction `a^b` | ● | – | – | Good: group by two columns | S | planned |
@@ -87,7 +87,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Wild cluster bootstrap | – | ● extra package | – | Very good: needs only sums per cluster | M | planned |
 | Driscoll-Kraay | ● | ● | – | Very good: scores per period, then a small matrix | S–M | planned |
 | Newey-West for panels | ● | ● | – | Good: self-join on lagged periods | M | planned |
-| Conley (spatial) | ● | – | – | Possible: pairs of nearby places. Cheap only if many rows share a location | L | later |
+| Conley (spatial) | ● | – | – | Possible: pairs of nearby places. Cheap only if many rows share a location | L | planned |
 | Choice of small-sample correction | ● | ● | ◐ internal only | Expose what exists | S | planned |
 | New standard errors without a new fit | ● | ● | – | Good: compute several kinds in one fit | M | planned |
 | User-supplied variance function | ● | – | – | Needs row-level scores in memory | M | no |
@@ -102,7 +102,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Effective F (Olea-Pflueger) | – | ● | – | Very good: existing cross-products and variance | S | planned |
 | Cragg-Donald, Kleibergen-Paap | ● | – | – | Good: small matrices | M | planned |
 | Wu-Hausman, Sargan | ● | – | – | Good: small matrices | S | planned |
-| Weak-instrument robust intervals | – | – | – | Good: Anderson-Rubin from the same cross-products. New to all three | M | later |
+| Weak-instrument robust intervals | – | – | – | Good: Anderson-Rubin from the same cross-products. New to all three | M | planned |
 
 ### 6. Difference-in-differences
 
@@ -144,8 +144,8 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 | Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
-| Regression tables | ● | ● | – | Do not build. Connect to `maketables`, which accepts plug-ins | S | planned |
-| Coefficient and event-study plots | ● | ● | – | Do not build. `tidy()` is enough for any plotting package | S | no |
+| Regression tables | ● | ● | – | Connect to `maketables`, which accepts plug-ins | S | planned |
+| Coefficient and event-study plots | ● | ● | – | Small functions on top of `tidy()` | S | planned |
 
 ### 10. Data size and speed
 
@@ -167,7 +167,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 **Our own strength:** many models from one scan. This follows from the design, and it needs no compiled code.
 
-**Open question:** Poisson with fixed effects is the most important missing estimator, in our judgment, for example for counts in health and trade. It was ruled out on 2026-12-09. See the [roadmap](../roadmap.md#decisions-taken-2026-12-25).
+**Last step:** Poisson with fixed effects is the most important missing estimator, in our judgment, for example for counts in health and trade. It needs weights first.
 
 ## Sources
 

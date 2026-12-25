@@ -22,7 +22,7 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 | Which further backend? | None yet. SQLite runs in the tests only, to keep the SQL portable | [architecture](design/architecture.md) |
 | Own Rust code for speed? | No. Faster SciPy solver first | [Rust note](design/rust-backend.md) |
 | Library of algorithm definitions? | Yes, about eight short pages, each written when its algorithm next changes | [algorithm definitions](design/algorithm-specs.md) |
-| Poisson with fixed effects? | Decide once weights exist, after a test of its running time out of core. It is the most important missing estimator, in our judgment | [survey](surveys/fixest-feature-survey.md) |
+| Poisson with fixed effects? | Yes, in v0.8.6, once weights exist. It is the most important missing estimator, in our judgment | [survey](surveys/fixest-feature-survey.md) |
 
 ## v0.7.0: release what is built
 
@@ -58,19 +58,21 @@ Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.m
 
 **Done when** a standard results table (controls, factors, weights, clustered errors, fit statistics) needs no other package for estimation.
 
-## v0.8.2: panels and event studies
+## v0.8.2: panels, event studies and spatial errors
 
 - [ ] Lags, leads and differences, with a check for gaps in time. (M)
 - [ ] Clustering on interactions and on three or more variables. (S)
 - [ ] Driscoll-Kraay and Newey-West standard errors. (M)
 - [ ] Sun-Abraham, then local projections. (M each)
+- [ ] Conley (spatial) standard errors. Sum the scores per location first, then pair nearby locations. (L)
 
-## v0.8.3: many models, one scan
+## v0.8.3: many models, tables and plots
 
 - [ ] Several outcomes and stepwise regressors from one set of cross-products. Decide first how missing values are treated, since models with different samples cannot share a scan. (M)
 - [ ] Split samples and stepwise fixed effects. (M)
 - [ ] Several kinds of standard errors from one fit. (M)
-- [ ] Plug-in for regression tables with `maketables`. (S)
+- [ ] Regression tables with several models side by side, through a plug-in for `maketables`. (S)
+- [ ] Coefficient and event-study plots, with `matplotlib` as an optional dependency. (S)
 
 **Done when** ten models on the same sample take less than twice the time of one, without fixed effects.
 
@@ -78,18 +80,24 @@ Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.m
 
 - [ ] Jackknife (CRV3) and wild cluster bootstrap from sums per cluster. (M each)
 - [ ] Effective F, Cragg-Donald, Kleibergen-Paap, Wu-Hausman, Sargan. (M)
+- [ ] Anderson-Rubin confidence intervals, valid with weak instruments. (M)
 
 ## v0.8.5: after estimation
 
 - [ ] Estimated fixed effects, with unidentified ones marked. (M)
 - [ ] Residuals, fitted values and predictions, written to a table or Parquet file. (M)
 
+## v0.8.6: Poisson
+
+- [ ] Test the running time out of core on 100M rows with a prototype. Each fit repeats a weighted fixed-effects fit about 10 to 25 times.
+- [ ] Poisson with fixed effects, including a check for observations that are predicted perfectly (separation). (L)
+
 ## Later, if there is demand
 
-Varying slopes · Conley standard errors · two-stage difference-in-differences · Anderson-Rubin intervals · Gelbach decomposition · multiple-testing corrections · always-valid inference · PyTorch or a database server as an engine.
+Varying slopes · two-stage difference-in-differences · Gelbach decomposition · multiple-testing corrections · always-valid inference · PyTorch or a database server as an engine.
 
 ## Not planned
 
 - From the original `duckreg`: the Ibis layer, compressed GLMs, DML, ridge estimators, bitpacked Mundlak.
 - Quantile regression, negative binomial, logit and probit, randomization inference, HC2/HC3 with fixed effects.
-- Own tables and plots, formula macros, GPU solvers for fixed effects.
+- Formula macros, GPU solvers for fixed effects.

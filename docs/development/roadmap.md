@@ -34,7 +34,7 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 
 The [architecture](design/architecture.md) document describes the target. Each step is a separate pull request. `duckreg()` and its results stay the same, and the existing tests must pass each time.
 
-- [ ] 1. Define the model description, the engine contract and one set of tests that every engine must pass.
+- [x] 1. Define the model description, the engine contract and one set of tests that every engine must pass.
 - [ ] 2. Move OLS and fixed effects to the new core, with NumPy and DuckDB.
 - [ ] 3. Apply the stop rule below.
 - [ ] 4. Add the [faster solver](design/fixed-effects-solvers.md#next-solver), after the stop rule so that its gain does not hide a loss elsewhere.

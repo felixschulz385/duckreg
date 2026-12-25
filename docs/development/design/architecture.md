@@ -1,6 +1,6 @@
 # Architecture: exchangeable languages, backends and data sources
 
-Date: 2026-12-25. Status: **decided, not built.** A prototype has tested the central idea.
+Date: 2026-12-25. Status: **engine contract built (NumPy and DuckDB), not yet used by `duckreg()`.** The rest is decided, not built.
 
 ## The idea in short
 
@@ -56,17 +56,18 @@ Rows never leave the engine. What leaves is small: matrices of regressors by reg
 
 ```python
 class Engine(Protocol):
-    capabilities: frozenset[str]
+    capabilities: frozenset[str]                              # {"compress", "sql"}
 
-    def prepare(self, relation, terms, sample) -> Frame: ...      # evaluate terms, filter rows
-    def compress(self, frame, keys, cols) -> Frame: ...           # optional: one row per pattern
-    def gram(self, frame, cols, by=None) -> Gram: ...             # cross-products, also per group
-    def group_sum(self, frame, keys, cols) -> LevelTable: ...     # sums and counts per group
-    def subtract(self, frame, cols, tables) -> Frame: ...         # subtract one value per level
-    def meat(self, frame, left, right, by=None) -> Meat: ...      # cross-products of scores
+    def prepare(self, relation, terms, sample, effects=()) -> Frame: ...  # evaluate, filter
+    def compress(self, frame, keys, cols) -> Frame: ...       # optional: one row per pattern
+    def gram(self, frame, cols) -> Gram: ...                  # count, means, centred cross-products
+    def group_sum(self, frame, keys, cols) -> LevelTable: ... # counts and sums per group
+    def subtract(self, frame, cols, tables) -> Frame: ...     # subtract one value per level
+    def meat(self, frame, left, right=None, by=()) -> Meat: ...  # cross-products of scores
+    def drop(self, frame) -> None: ...                        # free a frame
 ```
 
-`Frame` is opaque: a table name for SQL, arrays for NumPy, tensors for torch. Only its own engine reads it.
+`Frame` is opaque except for its column names and number of observations: a temporary table for SQL, arrays for NumPy. Each column keeps the value it had at `prepare`, which groups the rows, and a current value, which `subtract` changes. The exact rules are in the docstrings of `duckreg/core/engines/contract.py`, and one set of tests checks them for every engine. `gram` has no `by` argument, because nothing needs it before v0.8.4.
 
 Two ideas keep the list this short:
 

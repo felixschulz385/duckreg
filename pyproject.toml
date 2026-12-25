@@ -32,7 +32,7 @@ dependencies = [
 
 [project.optional-dependencies]
 docs = ["pdoc"]
-test = ["pytest", "pyarrow", "pyfixest"]
+test = ["pytest", "pyarrow", "pyfixest>=0.70; python_version >= '3.11'"]  # older versions parse IV formulas differently
 
 [project.urls]
 Homepage = "https://github.com/felixschulz385/duckreg"

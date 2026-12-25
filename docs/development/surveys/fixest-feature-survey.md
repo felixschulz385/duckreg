@@ -53,7 +53,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Any function of the host language | ● | ● | ◐ fixed list, SQL in `I()` | By design: terms must translate to SQL | | no |
 | `a:b`, `a*b` with two variables | ● | ● | ● | | | done |
 | Interactions of three or more | ● | ● | – | Product of columns | S | planned |
-| Factor variables `i(f)`, `C(f)`, text columns | ● | ● | – **`i(t)` is read as numeric `t`** | Good: one scan finds the levels, then one 0/1 column each | M | planned |
+| Factor variables `i(f)`, `C(f)`, text columns | ● | ● | – raises an error | Good: one scan finds the levels, then one 0/1 column each | M | planned |
 | `i(f, x)`, reference levels, binning | ● | ● | – | Same mechanism | M | planned |
 | Lags, leads, differences `l()`, `f()`, `d()` | ● | – | – | Very good: window functions, with a check for gaps in time | M | planned |
 | Polynomials, splines | ● | ● | – | Splines need knots first, then fixed SQL | M | no |

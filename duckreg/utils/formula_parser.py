@@ -868,6 +868,13 @@ class FormulaParser:
         
         if "~" not in formula:
             raise ValueError("Formula must contain '~' separator")
+        # Function names are matched without case, so i(t) would otherwise be read as I(t).
+        if re.search(r"(?<!\w)i\s*\(", formula):
+            raise NotImplementedError(
+                "Factor variables with i() are not supported yet. Create one 0/1 column per level, "
+                "or absorb the variable as a fixed effect: 'y ~ x | t'. "
+                "For arithmetic expressions use a capital I(), e.g. I(t > 2)."
+            )
         
         lhs, rhs = formula.split("~", 1)
         outcomes = self._parse_variable_list(lhs.strip(), VariableRole.OUTCOME)

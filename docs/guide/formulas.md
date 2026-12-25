@@ -38,4 +38,4 @@ Supported formula features in the parser include:
 
 Not supported yet: factor regressors (`i()`, `C()`, text columns), interactions of more than two variables, varying slopes (`fe[x]`), lags and leads, stepwise formulas and several outcomes. Create the columns in your data first. The [roadmap](../development/roadmap.md) says when each is planned.
 
-> **Warning:** `i(t)` does not raise an error at the moment. It is read as the numeric column `t` and gives one slope instead of one dummy per level.
+`i()` and `C()` raise an error. A capital `I()` is for expressions such as `I(t > 2)`.

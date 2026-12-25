@@ -91,12 +91,12 @@ tidy = model.tidy()
 
 `data` can be:
 
-- a path to `.parquet`, `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, `.arrow`, or `.feather`,
+- a path to `.parquet`, `.csv`, `.tsv`, `.json`, `.ndjson`, `.jsonl`, `.arrow`, or `.feather` (the last two need the optional `pyarrow`),
 - a directory of parquet files,
 - a pandas `DataFrame`,
 - a Polars `DataFrame`,
 - a PyArrow table or record batch,
-- a DuckDB relation.
+- a DuckDB relation (copied to an Arrow table first; needs `pyarrow`).
 
 File-backed inputs are resolved into a DuckDB database path and scan expression automatically. In-memory objects are registered as temporary DuckDB views.
 

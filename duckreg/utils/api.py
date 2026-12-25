@@ -28,9 +28,10 @@ _FILE_READERS = {
     ".json": "read_json_auto",
     ".ndjson": "read_json_auto",
     ".jsonl": "read_json_auto",
-    ".arrow": "read_arrow",
-    ".feather": "read_arrow",
 }
+
+# Read with pyarrow: DuckDB has no reader for these
+_ARROW_SUFFIXES = (".arrow", ".feather")
 
 # Name used when an in-memory object is registered as a DuckDB view
 _DUCKDB_VIEW_NAME = "_duckreg_data"
@@ -55,7 +56,7 @@ def _resolve_table_name(data_path: Path) -> str:
                 reader = fn
                 break
         if reader is None:
-            supported = list(_FILE_READERS.keys())
+            supported = [*_FILE_READERS, *_ARROW_SUFFIXES]
             raise ValueError(
                 f"Unsupported file format: '{data_path.suffix}'. "
                 f"Supported extensions: {supported}"
@@ -66,6 +67,28 @@ def _resolve_table_name(data_path: Path) -> str:
         escaped_path = str(data_path).replace("'", "''")
         return f"read_parquet('{escaped_path}/**/*.parquet')"
     raise ValueError(f"Data path not found: {data_path}")
+
+
+def _require_pyarrow(what: str):
+    try:
+        import pyarrow
+    except ImportError as exc:
+        raise ImportError(f"{what} requires the optional package 'pyarrow'.") from exc
+    return pyarrow
+
+
+def _read_arrow_file(path: Path) -> Any:
+    """Load a Feather or Arrow IPC (file or stream format) file as an Arrow table."""
+    pa = _require_pyarrow(f"Reading {path.suffix} files")
+    if path.suffix.lower() == ".feather":
+        from pyarrow import feather
+        return feather.read_table(path, memory_map=True)
+    source = pa.memory_map(str(path))
+    try:
+        return pa.ipc.open_file(source).read_all()
+    except pa.ArrowInvalid:
+        source.seek(0)
+        return pa.ipc.open_stream(source).read_all()
 
 
 def _resolve_db_path(data: str, cache_dir: Optional[str], db_name: Optional[str]) -> str:
@@ -149,11 +172,10 @@ def _resolve_data_source(
     try:
         import duckdb
         if isinstance(data, duckdb.DuckDBPyRelation):
-            # Materialise into an in-memory view; the relation carries its own
-            # connection so we cannot move it — the caller is responsible for
-            # passing the same connection via duckdb_kwargs if needed.
+            # A relation belongs to its own connection: copy it out once.
+            _require_pyarrow("Passing a DuckDB relation")
             db_path = db_name or ":memory:"
-            return db_path, _DUCKDB_VIEW_NAME, data
+            return db_path, _DUCKDB_VIEW_NAME, data.to_arrow_table()
     except ImportError:
         pass
 
@@ -161,7 +183,10 @@ def _resolve_data_source(
     if isinstance(data, (str, Path)):
         data_str = str(data)
         resolved_db = _resolve_db_path(data_str, cache_dir, db_name)
-        table_ref = _resolve_table_name(Path(data_str).resolve())
+        path = Path(data_str).resolve()
+        if path.suffix.lower() in _ARROW_SUFFIXES and path.is_file():
+            return resolved_db, _DUCKDB_VIEW_NAME, _read_arrow_file(path)
+        table_ref = _resolve_table_name(path)
         return resolved_db, table_ref, None
 
     raise TypeError(

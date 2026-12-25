@@ -1,4 +1,5 @@
 """Regression tests for audit batch v07-1."""
+import sys
 import warnings
 
 import duckdb
@@ -410,3 +411,42 @@ def test_integer_products_do_not_overflow(formula, fe, fitter):
 ])
 def test_slurm_memory_zero_sets_no_cap(env, tmp_path):
     assert detect_memory_cap(str(tmp_path), env) == detect_memory_cap(str(tmp_path), {})
+
+
+# ---------------------------------------------------------------- F7: inputs
+
+def _write_arrow(df, path, kind):
+    pa = pytest.importorskip("pyarrow")
+    from pyarrow import feather
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    if kind == "feather":
+        feather.write_feather(table, path)
+    else:
+        writer = pa.ipc.new_file if kind == "file" else pa.ipc.new_stream
+        with writer(str(path), table.schema) as sink:
+            sink.write_table(table)
+
+
+@pytest.mark.parametrize("kind", ["feather", "file", "stream", "relation"])
+def test_arrow_files_and_foreign_relations(kind, tmp_path):
+    df = _frame()
+    if kind == "relation":
+        con = duckdb.connect()
+        con.register("src", df)
+        data = con.sql("SELECT * FROM src")
+    else:
+        data = tmp_path / ("d.feather" if kind == "feather" else "d.arrow")
+        _write_arrow(df, data, kind)
+    model = duckreg("y ~ x | g", data)
+    expected = duckreg("y ~ x | g", df)
+    np.testing.assert_allclose(model.results.coefficients, expected.results.coefficients)
+    assert model.n_obs == len(df)
+    assert model.metadata["resource_plan"] == expected.metadata["resource_plan"]
+
+
+def test_arrow_file_without_pyarrow_names_the_package(tmp_path, monkeypatch):
+    path = tmp_path / "d.arrow"
+    path.write_bytes(b"")
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    with pytest.raises(ImportError, match="'pyarrow'"):
+        duckreg("y ~ x", path)

@@ -288,7 +288,7 @@ def duckreg(
         raise ValueError("resources must be 'auto' or 'off'")
     if resources == "auto":
         from .utils.resources import plan_resources
-        n_rows = _count_rows(data, table_name)
+        n_rows = _count_rows(data if obj_to_register is None else obj_to_register, table_name)
         if n_rows:
             n_model_cols = (
                 len(parsed_formula.get_outcome_names())
@@ -459,11 +459,7 @@ def _count_rows(data: Any, table_name: str) -> Optional[int]:
     """Row count for sizing: len() for frames, parquet metadata or short-lived DuckDB for files."""
     try:
         if not isinstance(data, (str, os.PathLike)):
-            if hasattr(data, "__len__"):
-                return len(data)
-            if hasattr(data, "count"):
-                return int(data.count("*").fetchone()[0])
-            return None
+            return len(data) if hasattr(data, "__len__") else None
         path_str = os.fspath(data)
         if path_str.lower().endswith(".parquet") and os.path.isfile(path_str):
             try:

@@ -697,20 +697,28 @@ def compute_twoway_cluster_vcov(
         ssc_terms = (ssc1, ssc2, ssc12)
         dft = min(G1, G2) - 1
 
+    # Same meats added with absolute weights: a positive scale for each coefficient
+    abs_meat = (
+        abs(ssc_terms[0]) * meat_1 + abs(ssc_terms[1]) * meat_2 + abs(ssc_terms[2]) * meat_12
+    )
     if is_iv and tXZ is not None and tZZinv is not None and tZX is not None:
         meat = tXZ @ tZZinv @ meat @ tZZinv @ tZX
+        abs_meat = tXZ @ tZZinv @ abs_meat @ tZZinv @ tZX
 
     vcov = bread @ meat @ bread
     vcov = 0.5 * (vcov + vcov.T)
+    scale_var = np.diag(bread @ abs_meat @ bread)
     if slice_indices is not None:
         idx = np.asarray(slice_indices, dtype=int)
         vcov = vcov[np.ix_(idx, idx)]
+        scale_var = scale_var[idx]
 
     if np.all(np.isfinite(vcov)):
         eigvals, eigvecs = np.linalg.eigh(vcov)
-        scale = max(1.0, float(np.max(np.abs(eigvals)))) if eigvals.size else 1.0
         min_eig = float(np.min(eigvals)) if eigvals.size else 0.0
-        if min_eig < -1e-12 * scale:
+        # Unit-free: judge negativity after scaling out each regressor's units
+        d = np.sqrt(np.where(scale_var > 0, scale_var, 1.0))
+        if vcov.size and np.linalg.eigvalsh(vcov / np.outer(d, d))[0] < -1e-10:
             warnings.warn(
                 "Two-way cluster variance-covariance matrix is not positive semi-definite; "
                 "negative eigenvalues have been clamped to zero.",

@@ -450,3 +450,29 @@ def test_arrow_file_without_pyarrow_names_the_package(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "pyarrow", None)
     with pytest.raises(ImportError, match="'pyarrow'"):
         duckreg("y ~ x", path)
+
+
+# ---------------------------------------------------------------- F9: two-way warning
+
+def _twoway_warns(seed, scale, fitter):
+    r = np.random.default_rng(seed)
+    n = 60
+    df = pd.DataFrame({
+        "x": r.normal(size=n) * scale,
+        "c1": r.integers(0, 4, n),
+        "c2": r.integers(0, 4, n),
+        "y": r.normal(size=n),
+    })
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        duckreg("y ~ x", df, se_method={"CRV1": "c1 + c2"}, fitter=fitter)
+    return any("positive semi-definite" in str(w.message) for w in caught)
+
+
+@pytest.mark.parametrize("fitter", FITTERS)
+def test_twoway_psd_warning_does_not_depend_on_units(fitter):
+    seeds = range(30)
+    base = [_twoway_warns(s, 1.0, fitter) for s in seeds]
+    assert any(base) and not all(base)
+    for scale in (1e6, 1e-6):
+        assert [_twoway_warns(s, scale, fitter) for s in seeds] == base

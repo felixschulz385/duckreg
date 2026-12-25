@@ -120,6 +120,8 @@ class IterativeDemeanTransformer(FETransformer):
         self._resid_pre_demean_sd: Dict[str, float] = {}
         self._fe_total_levels: int = 0
         self._fe_level_counts: Dict[str, int] = {}
+        self._nested_fe_parents: Optional[set] = None
+        self._fe_dicts_ready: bool = False
         self._resid_name_map: Dict[str, str] = {}
         self._fe_code_map: List[Dict[str, str]] = []
         self._map_fe_code_order: List[Dict[str, str]] = []
@@ -220,9 +222,13 @@ class IterativeDemeanTransformer(FETransformer):
         self._build_fe_code_map()
         self.n_iterations = None
         self.converged = None
+        self.demean_method = "probe"
         self.pre_demean_ss = {}
         self.pre_demean_sd = {}
         self._resid_pre_demean_sd = {}
+        self._fe_level_counts = {}
+        self._nested_fe_parents = None
+        self._fe_dicts_ready = False
 
         logger.debug(
             "Starting FE demeaning for table=%s with %d variable(s), %d FE(s), "
@@ -325,21 +331,25 @@ class IterativeDemeanTransformer(FETransformer):
         # Sweep up to PROBE_SWEEPS times first (near-balanced panels converge in ~6, where
         # the exact solve costs more); if not converged, finish via direct two-way or SQL-PCG.
         probe_sweeps = min(PROBE_SWEEPS, self.max_iterations) if PROBE_SWEEPS > 0 and self.max_iterations > 0 else 0
-        swept = self._run_probe(map_resid_cols, probe_sweeps) if probe_sweeps > 0 else 0
-        if not self.converged:
-            limit_bytes = self._memory_limit_bytes()
-            if len(order) == 2:
-                min_levels = min(self._fe_level_counts[s["fe_col"]] for s in order)
-                dense_bytes = self.n_obs * 64 + min_levels * min_levels * 16
-                fits_python = limit_bytes is None or dense_bytes <= int(0.45 * limit_bytes)
-                dense = min_levels <= MAX_DENSE_LEVELS and fits_python
-            else:
-                dense = False
-            if dense:
-                self._run_direct_two_way(map_resid_cols, rtol=self.tolerance)
-            else:
-                self._run_sql_pcg(map_resid_cols)
-            self.n_iterations += swept
+        try:
+            swept = self._run_probe(map_resid_cols, probe_sweeps) if probe_sweeps > 0 else 0
+            if not self.converged:
+                limit_bytes = self._memory_limit_bytes()
+                if len(order) == 2:
+                    min_levels = min(self._fe_level_counts[s["fe_col"]] for s in order)
+                    dense_bytes = self.n_obs * 64 + min_levels * min_levels * 16
+                    fits_python = limit_bytes is None or dense_bytes <= int(0.45 * limit_bytes)
+                    dense = min_levels <= MAX_DENSE_LEVELS and fits_python
+                else:
+                    dense = False
+                if dense:
+                    self._run_direct_two_way(map_resid_cols, rtol=self.tolerance)
+                else:
+                    self._run_sql_pcg(map_resid_cols)
+                self.n_iterations += swept
+        finally:
+            self._fe_dicts_ready = False
+            self._drop_tables_if_exist([spec["dict_table"] for spec in self._fe_code_map])
         self._compute_fe_levels()
         self._fitted = True
         logger.debug(
@@ -655,6 +665,7 @@ class IterativeDemeanTransformer(FETransformer):
         if dropped:
             logger.debug("Dropping nested FE(s) from MAP sweeps: %s", sorted(dropped))
             ordered_specs = [s for s in ordered_specs if s["fe_col"] not in dropped]
+        self._nested_fe_parents = set(dropped)
 
         self._map_fe_code_order = ordered_specs
         logger.debug(
@@ -792,43 +803,69 @@ class IterativeDemeanTransformer(FETransformer):
             key=lambda c: -self._fe_level_counts[c],
         )
         q, res = self.qident, self.qident(self._RESULT_TABLE)
-        tmp = ["_dw_a", "_dw_b", "_dw_gamma"]
+        spec_by_col = {s["fe_col"]: s for s in self._fe_code_map}
+        tmp = ["_dw_gamma"]
+        use_dicts = (
+            self._fe_dicts_ready
+            and a_col in spec_by_col
+            and b_col in spec_by_col
+        )
+        if use_dicts:
+            da_tbl, da_code = spec_by_col[a_col]["dict_table"], spec_by_col[a_col]["code_col"]
+            db_tbl, db_code = spec_by_col[b_col]["dict_table"], spec_by_col[b_col]["code_col"]
+        else:
+            da_tbl, da_code = "_dw_a", "code"
+            db_tbl, db_code = "_dw_b", "code"
+            tmp.extend(["_dw_a", "_dw_b"])
         self._drop_tables_if_exist(tmp)
         try:
-            for name, col in (("_dw_a", a_col), ("_dw_b", b_col)):
-                self.conn.execute(
-                    f"CREATE TABLE {name} AS SELECT {q(col)}, "
-                    f"CAST(ROW_NUMBER() OVER (ORDER BY {q(col)}) - 1 AS INTEGER) AS code "
-                    f"FROM (SELECT DISTINCT {q(col)} FROM {res}) t"
-                )
+            if not use_dicts:
+                for name, col in (("_dw_a", a_col), ("_dw_b", b_col)):
+                    self.conn.execute(
+                        f"CREATE TABLE {name} AS SELECT {q(col)}, "
+                        f"CAST(ROW_NUMBER() OVER (ORDER BY {q(col)}) - 1 AS INTEGER) AS code "
+                        f"FROM (SELECT DISTINCT {q(col)} FROM {res}) t"
+                    )
             joins = (
-                f"JOIN _dw_a da ON src.{q(a_col)} = da.{q(a_col)} "
-                f"JOIN _dw_b db ON src.{q(b_col)} = db.{q(b_col)}"
+                f"JOIN {q(da_tbl)} da ON src.{q(a_col)} = da.{q(a_col)} "
+                f"JOIN {q(db_tbl)} db ON src.{q(b_col)} = db.{q(b_col)}"
             )
+            da_ref, db_ref = f"da.{q(da_code)}", f"db.{q(db_code)}"
             cells = self.conn.execute(
-                f"SELECT da.code AS ca, db.code AS cb, COUNT(*) AS c FROM {res} src {joins} "
-                "GROUP BY 1, 2"
+                f"SELECT CAST({da_ref} AS INTEGER) AS ca, CAST({db_ref} AS INTEGER) AS cb, "
+                f"COUNT(*) AS c FROM {res} src {joins} GROUP BY 1, 2"
             ).fetchnumpy()
-            ca, cb, c = (np.asarray(cells[k]) for k in ("ca", "cb", "c"))
+            ca = np.asarray(cells["ca"], dtype=np.int64)
+            cb = np.asarray(cells["cb"], dtype=np.int64)
+            c = np.asarray(cells["c"])
             n_a = np.bincount(ca, weights=c).astype(np.float64)
             n_b = np.bincount(cb, weights=c).astype(np.float64)
             R = len(n_b)
 
+            # Center around global mean to prevent catastrophic cancellation when mean(y) >> sd(y).
+            means_0 = self.conn.execute(
+                "SELECT " + ", ".join(f"AVG({q(r)})" for r in resid_cols) + f" FROM {res}"
+            ).fetchone()
+            centered = [
+                f"(src.{q(r)} - ({float(means_0[i] or 0.0):.17e}))"
+                for i, r in enumerate(resid_cols)
+            ]
+
             # B_b = sum over b of (x - mean_a(x)): a-demeaned in a window, no S_t - N'(S_i/n_i).
             inner = ", ".join(
-                f"src.{q(r)} - AVG(src.{q(r)}) OVER (PARTITION BY da.code) AS {q(f'_v{i}')}"
-                for i, r in enumerate(resid_cols)
+                f"{centered[i]} - AVG({centered[i]}) OVER (PARTITION BY {da_ref}) AS {q(f'_v{i}')}"
+                for i in range(len(resid_cols))
             )
             outer = ", ".join(f"SUM({q(f'_v{i}')})" for i in range(len(resid_cols)))
             rows = self.conn.execute(
-                f"SELECT cb, {outer} FROM (SELECT db.code AS cb, {inner} FROM {res} src {joins}) "
-                "GROUP BY cb ORDER BY cb"
+                f"SELECT cb, {outer} FROM (SELECT CAST({db_ref} AS INTEGER) AS cb, {inner} "
+                f"FROM {res} src {joins}) GROUP BY cb ORDER BY cb"
             ).fetchall()
             B = np.array([r[1:] for r in rows], dtype=np.float64).reshape(R, len(resid_cols))
             gamma = solve_reduced(n_a, n_b, ca, cb, c, B)
 
             gamma_df = pd.DataFrame(gamma, columns=[f"_g{i}" for i in range(len(resid_cols))])
-            gamma_df["code"] = np.arange(R)
+            gamma_df["code"] = np.arange(R, dtype=np.int32)
             self.conn.register("_dw_gamma_df", gamma_df)
             self.conn.execute("CREATE TABLE _dw_gamma AS SELECT * FROM _dw_gamma_df")
             self.conn.unregister("_dw_gamma_df")
@@ -838,12 +875,13 @@ class IterativeDemeanTransformer(FETransformer):
             select_parts = self._build_passthrough_projection("src")
             for r in self._resid_name_map.values():
                 if r in gidx:
-                    e = f"(src.{q(r)} - g.{q(f'_g{gidx[r]}')})"
-                    select_parts.append(f"{e} - AVG({e}) OVER (PARTITION BY da.code) AS {q(r)}")
+                    idx = gidx[r]
+                    e = f"({centered[idx]} - g.{q(f'_g{idx}')})"
+                    select_parts.append(f"{e} - AVG({e}) OVER (PARTITION BY {da_ref}) AS {q(r)}")
                 else:
                     select_parts.append(f"src.{q(r)}")
             self._replace_result_with_select(
-                select_parts, joins + " JOIN _dw_gamma g ON db.code = g.code"
+                select_parts, joins + f" JOIN _dw_gamma g ON CAST({db_ref} AS INTEGER) = g.code"
             )
 
             # post-solve guard: remaining b-group means relative to each input column's SD
@@ -878,22 +916,37 @@ class IterativeDemeanTransformer(FETransformer):
         L = [self._fe_level_counts[c] for c in rest]
         off = np.concatenate([[0], np.cumsum(L)]).astype(int)
         R, m = int(off[-1]), len(rest)
-        tmp = ["_pcg_cells", "_pcg_g", "_pcg_s"] + [f"_pcg_d{i}" for i in range(m + 1)]
+        spec_by_col = {s["fe_col"]: s for s in self._fe_code_map}
+        all_cols = [a_col] + rest
+        use_dicts = self._fe_dicts_ready and all(c in spec_by_col for c in all_cols)
+        tmp = ["_pcg_cells", "_pcg_g", "_pcg_s"]
+        if use_dicts:
+            dict_refs = [(spec_by_col[col]["dict_table"], spec_by_col[col]["code_col"]) for col in all_cols]
+        else:
+            dict_refs = [(f"_pcg_d{i}", "code") for i in range(m + 1)]
+            tmp.extend(t for t, _ in dict_refs)
         self._drop_tables_if_exist(tmp)
         try:
-            for i, col in enumerate([a_col] + rest):
-                self.conn.execute(
-                    f"CREATE TABLE _pcg_d{i} AS SELECT {q(col)}, "
-                    f"CAST(ROW_NUMBER() OVER (ORDER BY {q(col)}) - 1 AS INTEGER) AS code "
-                    f"FROM (SELECT DISTINCT {q(col)} FROM {res}) t"
-                )
+            if not use_dicts:
+                for i, col in enumerate(all_cols):
+                    self.conn.execute(
+                        f"CREATE TABLE _pcg_d{i} AS SELECT {q(col)}, "
+                        f"CAST(ROW_NUMBER() OVER (ORDER BY {q(col)}) - 1 AS INTEGER) AS code "
+                        f"FROM (SELECT DISTINCT {q(col)} FROM {res}) t"
+                    )
             # level l_f = global index of an FE level (code + offset); ca = code of the eliminated FE
             joins = " ".join(
-                f"JOIN _pcg_d{i} d{i} ON src.{q(col)} = d{i}.{q(col)}" for i, col in enumerate([a_col] + rest)
+                f"JOIN {q(tbl)} d{i} ON src.{q(col)} = d{i}.{q(col)}"
+                for i, (col, (tbl, _)) in enumerate(zip(all_cols, dict_refs))
             )
-            lvl = ", ".join(f"d{i + 1}.code + {off[i]} AS l{i}" for i in range(m))
+            d0_ref = f"CAST(d0.{q(dict_refs[0][1])} AS INTEGER)"
+            lvl_exprs = [
+                f"CAST(d{i + 1}.{q(dict_refs[i + 1][1])} AS INTEGER) + {off[i]}"
+                for i in range(m)
+            ]
+            lvl = ", ".join(f"{expr} AS l{i}" for i, expr in enumerate(lvl_exprs))
             self.conn.execute(
-                f"CREATE TABLE _pcg_cells AS SELECT d0.code AS ca, {lvl}, COUNT(*)::DOUBLE AS c "
+                f"CREATE TABLE _pcg_cells AS SELECT {d0_ref} AS ca, {lvl}, COUNT(*)::DOUBLE AS c "
                 f"FROM {res} src {joins} GROUP BY ALL ORDER BY ca"
             )
             n_l, diag = np.zeros(R), np.zeros(R)
@@ -907,17 +960,25 @@ class IterativeDemeanTransformer(FETransformer):
                 n_l[got["l"]], diag[got["l"]] = got["n"], got["d"]
             diag = n_l - diag  # Jacobi diagonal A_ll = n_l - sum_a N_la^2 / n_a
 
+            means_0 = self.conn.execute(
+                "SELECT " + ", ".join(f"AVG({q(r)})" for r in resid_cols) + f" FROM {res}"
+            ).fetchone()
+            centered = [
+                f"(src.{q(r)} - ({float(means_0[j] or 0.0):.17e}))"
+                for j, r in enumerate(resid_cols)
+            ]
+
             # right-hand side: sum over level l of the a-demeaned values, without cancellation
             inner = ", ".join(
-                f"src.{q(r)} - AVG(src.{q(r)}) OVER (PARTITION BY d0.code) AS v{j}"
-                for j, r in enumerate(resid_cols)
+                f"{centered[j]} - AVG({centered[j]}) OVER (PARTITION BY {d0_ref}) AS v{j}"
+                for j in range(len(resid_cols))
             )
-            lv = ", ".join(f"d{i + 1}.code + {off[i]} AS l{i}" for i in range(m))
+            lv = ", ".join(f"{expr} AS l{i}" for i, expr in enumerate(lvl_exprs))
             outer = ", ".join(f"SUM(v{j}) AS s{j}" for j in range(k))
             if m == 1:
                 rows = self.conn.execute(
                     f"SELECT l0 AS l, {outer} FROM "
-                    f"(SELECT d1.code + {off[0]} AS l0, {inner} FROM {res} src {joins}) t "
+                    f"(SELECT {lvl_exprs[0]} AS l0, {inner} FROM {res} src {joins}) t "
                     "GROUP BY l0"
                 ).fetchdf()
             else:
@@ -950,13 +1011,21 @@ class IterativeDemeanTransformer(FETransformer):
                     + f" FROM _pcg_cells c {gjoin} GROUP BY c.ca"
                 )
                 out = np.zeros((R, k))
-                for i in range(m):
+                sum_exprs = ", ".join(f"SUM(c.c * (({tsum(j)}) - s.s{j}))" for j in range(k))
+                if m == 1:
                     got = self.conn.execute(
-                        f"SELECT c.l{i} AS l, "
-                        + ", ".join(f"SUM(c.c * (({tsum(j)}) - s.s{j}))" for j in range(k))
-                        + f" FROM _pcg_cells c {gjoin} JOIN _pcg_s s USING (ca) GROUP BY c.l{i}"
+                        f"SELECT c.l0 AS l, {sum_exprs} "
+                        f"FROM _pcg_cells c {gjoin} JOIN _pcg_s s USING (ca) GROUP BY c.l0"
                     ).fetchdf()
-                    out[got["l"].to_numpy(dtype=int)] = got.iloc[:, 1:].to_numpy(dtype=np.float64)
+                else:
+                    l_cols = ", ".join(f"c.l{i}" for i in range(m))
+                    grouping_sets = ", ".join(f"(c.l{i})" for i in range(m))
+                    got = self.conn.execute(
+                        f"SELECT COALESCE({l_cols}) AS l, {sum_exprs} "
+                        f"FROM _pcg_cells c {gjoin} JOIN _pcg_s s USING (ca) "
+                        f"GROUP BY GROUPING SETS ({grouping_sets})"
+                    ).fetchdf()
+                out[got["l"].to_numpy(dtype=int)] = got.iloc[:, 1:].to_numpy(dtype=np.float64)
                 return out
 
             pcg_max = max(200, 2 * R) if self.max_iterations == 1000 else self.max_iterations
@@ -966,12 +1035,13 @@ class IterativeDemeanTransformer(FETransformer):
             select_parts = self._build_passthrough_projection("src")
             gidx = {r: j for j, r in enumerate(resid_cols)}
             gj_joins = " ".join(
-                f"JOIN _pcg_g g{i} ON d{i + 1}.code + {off[i]} = g{i}.lvl" for i in range(m)
+                f"JOIN _pcg_g g{i} ON {lvl_exprs[i]} = g{i}.lvl" for i in range(m)
             )
             for r in self._resid_name_map.values():
                 if r in gidx:
-                    e = f"(src.{q(r)} - " + "(" + " + ".join(f"g{i}.g{gidx[r]}" for i in range(m)) + "))"
-                    select_parts.append(f"{e} - AVG({e}) OVER (PARTITION BY d0.code) AS {q(r)}")
+                    idx = gidx[r]
+                    e = f"({centered[idx]} - " + "(" + " + ".join(f"g{i}.g{idx}" for i in range(m)) + "))"
+                    select_parts.append(f"{e} - AVG({e}) OVER (PARTITION BY {d0_ref}) AS {q(r)}")
                 else:
                     select_parts.append(f"src.{q(r)}")
             self._replace_result_with_select(select_parts, joins + " " + gj_joins)
@@ -1174,6 +1244,7 @@ class IterativeDemeanTransformer(FETransformer):
                     FROM (SELECT DISTINCT {fe_sql} FROM {fe_store_sql}) t
                     """
                 )
+            self._fe_dicts_ready = True
 
             code_select = ", ".join(
                 f"d{idx}.{self.qident(spec['code_col'])}"
@@ -1205,6 +1276,7 @@ class IterativeDemeanTransformer(FETransformer):
             )
             conv_sql_exact = self._build_convergence_sql(resid_cols, "_resid_store")
             min_check = min(5, max_sweeps)
+            err_2 = None
 
             for iteration in range(max_sweeps):
                 for spec in self._map_fe_code_order:
@@ -1244,6 +1316,44 @@ class IterativeDemeanTransformer(FETransformer):
                         resid_cols, "_resid_store", scales
                     )
 
+                if max_sweeps >= 4 and sweeps_done == 2:
+                    err_2 = self._measure_max_group_mean(conv_sql_exact)
+                    logger.debug(
+                        "Probe iteration %d: exact max_group_mean=%.2e",
+                        sweeps_done,
+                        err_2,
+                    )
+                    if err_2 < self.tolerance:
+                        self.n_iterations = sweeps_done
+                        self.converged = True
+                        self.demean_method = "probe"
+                        break
+                    continue
+
+                if max_sweeps >= 4 and sweeps_done == 3:
+                    err_3 = self._measure_max_group_mean(conv_sql_exact)
+                    logger.debug(
+                        "Probe iteration %d: exact max_group_mean=%.2e",
+                        sweeps_done,
+                        err_3,
+                    )
+                    if err_3 < self.tolerance:
+                        self.n_iterations = sweeps_done
+                        self.converged = True
+                        self.demean_method = "probe"
+                        break
+                    rate = err_3 / max(err_2, 1e-30)
+                    if rate > 0.5 and (rate >= 1.0 or err_3 * (rate ** (max_sweeps - 3)) > self.tolerance):
+                        logger.debug(
+                            "Probe aborting early at sweep %d (rate=%.3f, err_2=%.2e, err_3=%.2e)",
+                            sweeps_done,
+                            rate,
+                            err_2,
+                            err_3,
+                        )
+                        break
+                    continue
+
                 if sweeps_done < min_check and sweeps_done < max_sweeps:
                     continue
 
@@ -1264,7 +1374,7 @@ class IterativeDemeanTransformer(FETransformer):
                     )
                     break
         finally:
-            if self._table_exists("_fe_store") and self._table_exists("_resid_store"):
+            if self.converged and self._table_exists("_fe_store") and self._table_exists("_resid_store"):
                 output_exprs = ", ".join(
                     f"f.{self.qident(col)}" for col in self._non_resid_columns()
                 )
@@ -1304,10 +1414,11 @@ class IterativeDemeanTransformer(FETransformer):
                           ON f.{row_id_sql} = src.{row_id_sql}
                         """
                     )
-            self._drop_tables_if_exist(
-                ["_fe_store", "_resid_store", "_resid_new"]
-                + [spec["dict_table"] for spec in self._fe_code_map]
-            )
+            drop_list = ["_fe_store", "_resid_store", "_resid_new"]
+            if self.converged:
+                self._fe_dicts_ready = False
+                drop_list.extend(spec["dict_table"] for spec in self._fe_code_map)
+            self._drop_tables_if_exist(drop_list)
         return sweeps_done
 
     def _compute_fe_levels(self) -> None:

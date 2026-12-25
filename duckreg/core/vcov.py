@@ -20,6 +20,7 @@ Architecture:
 from __future__ import annotations
 
 import numpy as np
+import pandas as pd
 import logging
 import warnings
 from typing import Dict, Any, Tuple, Optional, List
@@ -736,15 +737,16 @@ def compute_twoway_cluster_vcov(
 
 def _cluster_pair_ids(ids1, ids2) -> np.ndarray:
     """Compact integer pair codes for two cluster vectors (avoids O(G1*G2) bincount)."""
-    _, code1 = np.unique(np.asarray(ids1).reshape(-1), return_inverse=True)
-    _, code2 = np.unique(np.asarray(ids2).reshape(-1), return_inverse=True)
-    g2_stride = int(code2.max()) + 1 if len(code2) else 0
+    code1, _ = pd.factorize(np.asarray(ids1).reshape(-1), sort=False, use_na_sentinel=False)
+    code2, u2 = pd.factorize(np.asarray(ids2).reshape(-1), sort=False, use_na_sentinel=False)
+    g2_stride = len(u2)
     return code1.astype(np.int64) * g2_stride + code2.astype(np.int64)
 
 
 def compute_cluster_scores(
     scores: np.ndarray,
-    cluster_ids: np.ndarray
+    cluster_ids: np.ndarray,
+    sort: bool = True,
 ) -> Tuple[np.ndarray, int]:
     """
     Aggregate scores by cluster.
@@ -755,6 +757,9 @@ def compute_cluster_scores(
         Score matrix (n, k)
     cluster_ids : np.ndarray
         Cluster identifiers (n,)
+    sort : bool
+        Sort cluster rows by identifier order (default ``True``). Pass ``False``
+        when only ``S.T @ S`` is needed.
         
     Returns
     -------
@@ -764,11 +769,13 @@ def compute_cluster_scores(
     ids = np.asarray(cluster_ids).reshape(-1)
     if len(ids) != len(scores):
         raise ValueError("cluster_ids and scores must have the same number of rows")
-    # np.unique handles numeric, string, datetime, and object identifiers and
-    # returns compact integer codes in one pass through the score matrix.
-    _, codes = np.unique(ids, return_inverse=True)
-    G = int(codes.max()) + 1 if len(codes) else 0
     dtype = np.result_type(scores, float)
+    if len(ids) == 0:
+        return np.empty((0, scores.shape[1]), dtype=dtype), 0
+    codes, uniques = pd.factorize(ids, sort=sort, use_na_sentinel=False)
+    G = len(uniques)
+    if scores.shape[1] == 0:
+        return np.empty((G, 0), dtype=dtype), G
     cluster_scores = np.column_stack([
         np.bincount(codes, weights=np.asarray(scores[:, j], dtype=dtype), minlength=G)
         for j in range(scores.shape[1])

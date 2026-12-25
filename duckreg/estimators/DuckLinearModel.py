@@ -304,17 +304,24 @@ class DuckLinearModel(DuckEstimator):
     def _get_vcov_slice(self) -> Optional[List[int]]:
         return None
 
+    def _ensure_numpy_arrays(self) -> None:
+        """Populate cached numpy estimation/vcov arrays from compressed data."""
+        self._ensure_data_fetched()
+
+        y, X, n = self.collect_data(data=self.df_compressed)
+        self._numpy_y, self._numpy_X = y, X
+        self._numpy_weights = n
+        self._numpy_cluster_ids = self._get_cluster_ids_from_df()
+        self._numpy_sum_y_sq = self._get_sum_y_sq_from_df()
+        self._numpy_within_ss = self._get_within_ss_from_df()
+
     def _estimate_numpy(self) -> np.ndarray:
         """Estimate using in-memory numpy WLS"""
-        self._ensure_data_fetched()
-        
-        y, X, n = self.collect_data(data=self.df_compressed)
-        cluster_ids = self._get_cluster_ids_from_df()
-        sum_y_sq = self._get_sum_y_sq_from_df()
-        within_ss = self._get_within_ss_from_df()
-        self._numpy_y, self._numpy_X = y, X
-        self._numpy_weights, self._numpy_cluster_ids = n, cluster_ids
-        self._numpy_sum_y_sq, self._numpy_within_ss = sum_y_sq, within_ss
+        self._ensure_numpy_arrays()
+        y, X, n = self._numpy_y, self._numpy_X, self._numpy_weights
+        cluster_ids = self._numpy_cluster_ids
+        sum_y_sq = self._numpy_sum_y_sq
+        within_ss = self._numpy_within_ss
         
         self._update_coef_names()  # so collinearity checks name the display columns
         numpy_fitter = NumpyFitter(alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
@@ -465,16 +472,11 @@ class DuckLinearModel(DuckEstimator):
     def _fit_vcov_numpy(self):
         """Compute vcov using numpy (in-memory) backend via NumpyFitter"""
         if getattr(self, "_numpy_X", None) is None:
-            self._ensure_data_fetched()
-            y, X, n = self.collect_data(data=self.df_compressed)
-            cluster_ids = self._get_cluster_ids_from_df()
-            sum_y_sq = self._get_sum_y_sq_from_df()
-            within_ss = self._get_within_ss_from_df()
-        else:
-            y, X, n = self._numpy_y, self._numpy_X, self._numpy_weights
-            cluster_ids = self._numpy_cluster_ids
-            sum_y_sq = getattr(self, "_numpy_sum_y_sq", None)
-            within_ss = getattr(self, "_numpy_within_ss", None)
+            self._ensure_numpy_arrays()
+        y, X, n = self._numpy_y, self._numpy_X, self._numpy_weights
+        cluster_ids = self._numpy_cluster_ids
+        sum_y_sq = getattr(self, "_numpy_sum_y_sq", None)
+        within_ss = getattr(self, "_numpy_within_ss", None)
         k_fe, n_fe, k_fe_nested, n_fe_fully_nested = self._get_vcov_fe_params()
         
         # Resolve vcov_spec: use stored spec or default to HC1

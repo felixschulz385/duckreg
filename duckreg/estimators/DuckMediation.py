@@ -1271,14 +1271,14 @@ class DuckMediation(DuckEstimator):
             elif isinstance(ids, (list, tuple)) and len(ids) == 2:
                 from ..core.vcov import compute_cluster_scores as _ccs, _cluster_pair_ids
                 Psi = E * u[:, None]
-                s1, _ = _ccs(Psi, ids[0])
-                s2, _ = _ccs(Psi, ids[1])
-                s12, _ = _ccs(Psi, _cluster_pair_ids(ids[0], ids[1]))
+                s1, _ = _ccs(Psi, ids[0], sort=False)
+                s2, _ = _ccs(Psi, ids[1], sort=False)
+                s12, _ = _ccs(Psi, _cluster_pair_ids(ids[0], ids[1]), sort=False)
                 w1, w2, w12 = ssc_terms if ssc_terms is not None else (1.0, 1.0, -1.0)
                 meats.append(w1 * (s1.T @ s1) + w2 * (s2.T @ s2) + w12 * (s12.T @ s12))
             else:
                 from ..core.vcov import compute_cluster_scores as _ccs
-                S, _ = _ccs(E * u[:, None], ids)
+                S, _ = _ccs(E * u[:, None], ids, sort=False)
                 meats.append(S.T @ S)
         return meats
 

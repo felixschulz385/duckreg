@@ -17,6 +17,7 @@ def compute_fe_nesting_for_table(
     fe_cols: List[str],
     cluster_col: Any = None,
     level_counts: Optional[Dict[str, int]] = None,
+    precomputed_fe_nested: Optional[set] = None,
 ) -> Tuple[int, int]:
     """Detect redundant FE dimensions (coarser parent spanned by finer FE, or FE nested in cluster)."""
     if not fe_cols or conn is None:
@@ -28,31 +29,38 @@ def compute_fe_nesting_for_table(
     levels = level_counts or {}
 
     if len(fe_cols) >= 2:
-        for i, fe_b in enumerate(fe_cols):
-            if i in already_nested:
-                continue
-            fe_b_sql = quote_identifier(fe_b)
-            for j, fe_a in enumerate(fe_cols):
-                if i == j or j in already_nested:
-                    continue
-                if levels.get(fe_a, 0) > levels.get(fe_b, float("inf")):
-                    continue
-                fe_a_sql = quote_identifier(fe_a)
-                row = conn.execute(f"""
-                    SELECT MAX(cnt) AS max_a_per_b,
-                           COUNT(DISTINCT a_val) AS n_levels_a
-                    FROM (
-                        SELECT {fe_b_sql},
-                               COUNT(DISTINCT {fe_a_sql}) AS cnt,
-                               MIN({fe_a_sql}) AS a_val
-                        FROM {table_name}
-                        GROUP BY {fe_b_sql}
-                    ) t
-                """).fetchone()
-                if row is not None and row[0] == 1:
-                    already_nested.add(j)
+        if precomputed_fe_nested is not None and all(fe in levels for fe in fe_cols):
+            for i, fe in enumerate(fe_cols):
+                if fe in precomputed_fe_nested:
+                    already_nested.add(i)
                     n_fe_fully_nested += 1
-                    k_fe_nested += int(row[1]) if row[1] is not None else 0
+                    k_fe_nested += int(levels[fe])
+        else:
+            for i, fe_b in enumerate(fe_cols):
+                if i in already_nested:
+                    continue
+                fe_b_sql = quote_identifier(fe_b)
+                for j, fe_a in enumerate(fe_cols):
+                    if i == j or j in already_nested:
+                        continue
+                    if levels.get(fe_a, 0) > levels.get(fe_b, float("inf")):
+                        continue
+                    fe_a_sql = quote_identifier(fe_a)
+                    row = conn.execute(f"""
+                        SELECT MAX(cnt) AS max_a_per_b,
+                               COUNT(DISTINCT a_val) AS n_levels_a
+                        FROM (
+                            SELECT {fe_b_sql},
+                                   COUNT(DISTINCT {fe_a_sql}) AS cnt,
+                                   MIN({fe_a_sql}) AS a_val
+                            FROM {table_name}
+                            GROUP BY {fe_b_sql}
+                        ) t
+                    """).fetchone()
+                    if row is not None and row[0] == 1:
+                        already_nested.add(j)
+                        n_fe_fully_nested += 1
+                        k_fe_nested += int(row[1]) if row[1] is not None else 0
 
     cluster_cols = (
         [cluster_col] if isinstance(cluster_col, str)

@@ -286,6 +286,7 @@ class DuckEstimator(ABC):
                 se_method=se_method,
                 has_fixef=has_fixef,
                 is_iv=is_iv,
+                has_cluster_col=bool(getattr(self, 'cluster_col', None)),
             )
 
         try:
@@ -375,7 +376,8 @@ class DuckEstimator(ABC):
             has_fixef = bool(getattr(self, 'fe_cols', None))
             is_iv     = bool(getattr(self, 'endogenous_vars', None))
             self.vcov_spec = VcovSpec.build(
-                effective, None, has_fixef=has_fixef, is_iv=is_iv
+                effective, None, has_fixef=has_fixef, is_iv=is_iv,
+                has_cluster_col=bool(getattr(self, 'cluster_col', None)),
             )
 
         if effective == SEMethod.NONE:

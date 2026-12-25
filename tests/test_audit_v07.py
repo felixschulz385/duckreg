@@ -8,6 +8,8 @@ import pandas as pd
 import pytest
 
 from duckreg import duckreg
+from duckreg.core.fitters.base import _resolve_vcov_spec
+from duckreg.core.vcov import parse_vcov_specification
 from duckreg.utils.resources import available_cpus, detect_memory_cap
 
 FITTERS = ["numpy", "duckdb"]
@@ -520,3 +522,17 @@ def test_continuous_transforms_are_not_compressed(formula, n):
 def test_available_cpus_respects_slurm():
     assert available_cpus({"SLURM_CPUS_PER_TASK": "1"}) == 1
     assert available_cpus({"SLURM_CPUS_PER_TASK": "100000"}) == available_cpus({})
+
+
+# ---------------------------------------------------------------- F14: bare CRV1
+
+@pytest.mark.parametrize("se", ["CRV1", {"CRV1": ""}, {"CRV1": "  "}])
+@pytest.mark.parametrize("formula", ["y ~ d", "y ~ d | q", "y ~ d + via(c)"])
+def test_bare_crv1_is_rejected_with_the_right_form(formula, se):
+    with pytest.raises(ValueError, match=r"\{'CRV1': 'cluster_col'\}"):
+        duckreg(formula, _discrete_frame(500), se_method=se)
+
+
+def test_bare_crv1_works_with_a_separate_cluster():
+    assert parse_vcov_specification("CRV1", has_cluster_col=True)[3] is None
+    assert _resolve_vcov_spec(None, "CRV1", None, has_clusters=True).is_clustered

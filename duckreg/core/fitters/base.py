@@ -56,7 +56,7 @@ def _resolve_vcov_spec(
         return vcov_spec
     _vtype = vcov_type or 'HC1'
     if has_clusters and _vtype not in ('CRV1', 'CRV3'):
-        _base = VcovSpec.build('CRV1', ssc_config)
+        _base = VcovSpec.build('CRV1', ssc_config, has_cluster_col=True)
         return VcovSpec(
             vcov_type='CRV',
             vcov_detail='CRV1',
@@ -64,7 +64,7 @@ def _resolve_vcov_spec(
             cluster_vars=None,
             ssc=_base.ssc,
         )
-    return VcovSpec.build(_vtype, ssc_config)
+    return VcovSpec.build(_vtype, ssc_config, has_cluster_col=has_clusters)
 
 
 def _drop_collinear_columns(

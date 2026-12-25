@@ -748,7 +748,8 @@ class DuckMediation(DuckEstimator):
         indirect, total indirect, and total effects.
         """
         vcov_spec = self.vcov_spec or VcovSpec.build(
-            se_method, has_fixef=bool(self.fe_cols)
+            se_method, has_fixef=bool(self.fe_cols),
+            has_cluster_col=bool(self.cluster_col),
         )
 
         k_fe  = self._df_correction if self.fe_method == "demean" else 0

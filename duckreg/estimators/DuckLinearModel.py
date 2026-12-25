@@ -51,6 +51,7 @@ class DuckLinearModel(DuckEstimator):
     
     _COMPRESSED_VIEW = "_compressed_view"
     _DUCKDB_AUTO_FETCH_MAX_ROWS = 250_000
+    _prefer_duckdb_when_uncompressed = True
     
     def __init__(
         self,
@@ -214,22 +215,43 @@ class DuckLinearModel(DuckEstimator):
             f"SELECT * FROM {self._COMPRESSED_VIEW}"
         ).fetchdf()
 
-    def _create_compressed_view(self):
-        """Materialise compressed data as a DuckDB table.
+    def _drop_compressed_view_if_exists(self) -> None:
+        """Drop any existing TABLE or VIEW named ``self._COMPRESSED_VIEW``."""
+        row = self.conn.execute(
+            "SELECT table_type FROM information_schema.tables "
+            "WHERE table_catalog = current_database() "
+            "AND table_schema = current_schema() "
+            f"AND table_name = '{self._COMPRESSED_VIEW}'"
+        ).fetchone()
+        if row is not None:
+            drop_kw = "VIEW" if row[0] == "VIEW" else "TABLE"
+            self.conn.execute(f"DROP {drop_kw} {self._COMPRESSED_VIEW}")
 
-        Using TABLE (not VIEW) means the aggregation over the source parquet
-        files is executed exactly once here.  Subsequent queries (sufficient
-        statistics, cluster-score residuals, data fetch for numpy fitter, …)
-        all hit the already-materialised in-process table rather than
-        re-scanning the source data from disk on every access.
-        """
+    def _create_compressed_view(self):
+        """Materialise grouped strata as a TABLE, or expose uncompressed rows as a VIEW."""
         if self.agg_query is None:
             raise ValueError("agg_query must be set before creating view")
+
+        self._drop_compressed_view_if_exists()
+        if self.compression_disabled:
+            self.conn.execute(
+                f"CREATE OR REPLACE VIEW {self._COMPRESSED_VIEW} AS {self.agg_query}"
+            )
+            transformer = getattr(self, "_transformer", None)
+            if transformer is not None and getattr(transformer, "_n_obs", None) is not None:
+                n = int(transformer.n_obs)
+            else:
+                row = self.conn.execute(
+                    f"SELECT COUNT(*) FROM {self._COMPRESSED_VIEW}"
+                ).fetchone()
+                n = int(row[0]) if row and row[0] else 0
+            self.n_obs = self.n_compression_base_rows = self.n_compressed_rows = n
+            return
 
         self.conn.execute(
             f"CREATE OR REPLACE TABLE {self._COMPRESSED_VIEW} AS {self.agg_query}"
         )
-        
+
         q_weight = quote_identifier(self._weight_col)
         result = self.conn.execute(f"""
             SELECT SUM({q_weight}) as n_obs, COUNT(*) as n_compressed 
@@ -317,6 +339,11 @@ class DuckLinearModel(DuckEstimator):
         view_cols = self._get_view_columns()
 
         self._update_coef_names()
+        need_fit_stats = (
+            not getattr(self, "_no_vcov", False)
+            and self.vcov_spec is not None
+            and self.vcov_spec.vcov_type == "iid"
+        )
         duckdb_fitter = DuckDBFitter(
             conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
         )
@@ -330,6 +357,7 @@ class DuckLinearModel(DuckEstimator):
             coef_names=getattr(self, 'coef_names_', None),
             nuisance_prefix_len=self._get_nuisance_prefix_len(),
             pre_demean_ss=self._get_pre_demean_ss(),
+            compute_fit_stats=need_fit_stats,
         )
 
         self._apply_fitter_collinearity(self._fitter_result)

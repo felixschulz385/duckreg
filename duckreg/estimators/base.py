@@ -398,6 +398,13 @@ class DuckEstimator(ABC):
         k = max(1, int(getattr(self, "_get_n_coefs", lambda: 1)()))
         cluster_cols = len(getattr(getattr(self, "vcov_spec", None), "cluster_vars", []) or [])
         self.estimated_memory = 3 * rows * (8 * (k + 2) + 8 * cluster_cols)
+        if (
+            self.compression_disabled
+            and rows >= 50_000
+            and getattr(self, "_prefer_duckdb_when_uncompressed", False)
+        ):
+            self.fitter = self.resolved_fitter = "duckdb"
+            return
         budget = min(2 * 1024**3, self._duckdb_memory_budget())
         self.fitter = self.resolved_fitter = "numpy" if self.estimated_memory < budget else "duckdb"
 

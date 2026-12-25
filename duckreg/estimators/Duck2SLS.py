@@ -483,7 +483,8 @@ class Duck2SLS(DuckEstimator):
             logger.debug(f"Duck2SLS: running first stage for {endog_var}")
             fs_result = self._run_single_first_stage(endog_var, kept_exog, kept_inst)
             self._first_stage_results[endog_var] = fs_result
-            logger.debug(f"  F-stat={fs_result.f_statistic}")
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(f"  F-stat={fs_result.f_statistic}")
 
     def _run_single_first_stage(
         self,
@@ -728,10 +729,11 @@ class Duck2SLS(DuckEstimator):
                 results=reg_results,
                 instrument_names=kept_inst_display,
             )
-            logger.debug(
-                f"Demean first stage '{endog_var}': "
-                f"F-stat={self._first_stage_results[endog_var].f_statistic}"
-            )
+            if logger.isEnabledFor(logging.DEBUG):
+                logger.debug(
+                    f"Demean first stage '{endog_var}': "
+                    f"F-stat={self._first_stage_results[endog_var].f_statistic}"
+                )
 
     # =========================================================================
     # Second stage setup
@@ -960,6 +962,11 @@ class Duck2SLS(DuckEstimator):
         )
         pre_map = getattr(self._demean_transformer, "pre_demean_ss", None) if self._demean_transformer else None
         pre_ss = [pre_map.get(c) for c in x_sql] if pre_map else None
+        need_fit_stats = (
+            not getattr(self, "_no_vcov", False)
+            and self.vcov_spec is not None
+            and self.vcov_spec.vcov_type == "iid"
+        )
         fit    = fitter.fit(
             table_name="_fs_demean_view",
             x_cols=x_sql,
@@ -969,6 +976,7 @@ class Duck2SLS(DuckEstimator):
             cluster_col=cluster_col,
             allow_collinear_drop=False,
             pre_demean_ss=pre_ss,
+            compute_fit_stats=need_fit_stats,
         )
         if getattr(self, "_no_vcov", False):
             vcov, meta = None, {}
@@ -1236,6 +1244,11 @@ class Duck2SLS(DuckEstimator):
         fitter = DuckDBFitter(
             conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol
         )
+        need_fit_stats = (
+            not getattr(self, "_no_vcov", False)
+            and self.vcov_spec is not None
+            and self.vcov_spec.vcov_type == "iid"
+        )
         fit    = fitter.fit(
             table_name="_fs_view",
             x_cols=x_sql,
@@ -1244,6 +1257,7 @@ class Duck2SLS(DuckEstimator):
             add_intercept=True,
             cluster_col=cluster_col,
             allow_collinear_drop=False,
+            compute_fit_stats=need_fit_stats,
         )
         if getattr(self, "_no_vcov", False):
             vcov, meta = None, {}

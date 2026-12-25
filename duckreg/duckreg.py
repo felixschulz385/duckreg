@@ -268,6 +268,7 @@ def duckreg(
 
     # Memory/disk plan: only large fits change (file-backed db, scratch dir, limits); user settings always win.
     resource_plan = None
+    n_rows: Optional[int] = None
     if resources not in ("auto", "off"):
         raise ValueError("resources must be 'auto' or 'off'")
     if resources == "auto":
@@ -414,6 +415,9 @@ def duckreg(
         estimator = DuckFE(**_common, method=fe_method_str, **_demean_extra)
     else:
         estimator = DuckRegression(**_common)
+
+    if n_rows is not None:
+        estimator._source_n_rows = n_rows
 
     # For in-memory data sources, register the object as a DuckDB view, then fit.
     try:

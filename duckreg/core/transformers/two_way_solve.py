@@ -6,9 +6,9 @@ import scipy.sparse as sp
 from scipy.linalg import cho_factor, cho_solve
 from scipy.sparse.csgraph import connected_components
 
-# shortcut: dense Cholesky of the R x R reduced system, fine to ~10k levels (5 s, 0.8 GB);
-# larger R needs the banded/PCG paths from the demeaning plan (section 10.5).
-MAX_DENSE_LEVELS = 10_000
+# shortcut: dense Cholesky of the R x R reduced system, fine to <= 2k levels (< 0.1 s, 32 MB);
+# larger sparse graphs run much faster and in minimal RAM on PCG.
+MAX_DENSE_LEVELS = 2_000
 # MAP sweeps tried before the exact solve: near-balanced panels converge in ~6 sweeps.
 PROBE_SWEEPS = 8
 
@@ -40,7 +40,7 @@ def solve_reduced(n_a, n_b, ca, cb, c, B):
     free = np.setdiff1d(np.arange(R), pinned)
     gamma = np.zeros_like(B)
     if len(free):
-        gamma[free] = cho_solve(cho_factor(A[np.ix_(free, free)]), B[free])
+        gamma[free] = cho_solve(cho_factor(A[np.ix_(free, free)], overwrite_a=True), B[free])
     return gamma
 
 

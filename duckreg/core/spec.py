@@ -21,6 +21,10 @@ def _check(expr) -> Expr:
     if not isinstance(expr, (tuple, list)) or not expr or not isinstance(expr[0], str):
         raise ValueError(f"not an expression node: {expr!r}")
     op, *args = expr
+    if op == "sql":
+        if not args or not all(isinstance(a, str) for a in args):
+            raise ValueError(f"bad {op!r} node: {expr!r}")
+        return tuple(expr)
     if op in _LEAVES:
         if (len(args) != 1 or not isinstance(args[0], _LEAVES[op]) or isinstance(args[0], bool)
                 or (isinstance(args[0], float) and not math.isfinite(args[0]))):
@@ -32,9 +36,11 @@ def _check(expr) -> Expr:
 
 
 def columns(expr):
-    """Source columns an expression reads. Those inside ``sql`` text are unknown."""
+    """Source columns an expression reads. Those inside ``sql`` text are only the listed ones."""
     if expr[0] == "col":
         yield expr[1]
+    elif expr[0] == "sql":
+        yield from expr[2:]
     elif expr[0] not in _LEAVES:
         for arg in expr[1:]:
             yield from columns(arg)
@@ -73,6 +79,7 @@ class ModelSpec:
     mediators: tuple = ()
     effects: tuple = ()
     clusters: tuple = ()
+    nested: tuple = ()
     intercept: bool = True
     vcov: str = "HC1"
     sample: SampleSpec = SampleSpec()
@@ -83,6 +90,13 @@ class ModelSpec:
             if not all(isinstance(t, Term) for t in terms):
                 raise ValueError(f"{field} must hold Term objects")
             object.__setattr__(self, field, terms)
+        nested = tuple(
+            (c, p) for item in self.nested
+            for c, p in (item,)
+        ) if all(isinstance(item, (tuple, list)) and len(item) == 2 for item in self.nested) else None
+        if nested is None or not all(isinstance(c, str) and isinstance(p, Term) for c, p in nested):
+            raise ValueError("nested must hold (child_name, Term) pairs")
+        object.__setattr__(self, "nested", nested)
 
 
 def to_json(spec: ModelSpec) -> str:
@@ -93,6 +107,7 @@ def from_json(text: str) -> ModelSpec:
     data = json.loads(text)
     for field in _TERM_FIELDS:
         data[field] = [Term(**t) for t in data[field]]
+    data["nested"] = [(c, Term(**p)) for c, p in data.get("nested", ())]
     data["sample"] = SampleSpec(**data["sample"])
     return ModelSpec(**data)
 
@@ -129,10 +144,20 @@ def _parse(text: str, sql: str, is_subset: bool = False) -> Expr:
             case ast.Constant(value=int() | float() as value) if _NUMBER.fullmatch(segment) and math.isfinite(value):
                 return ("num", value)
             case ast.BinOp(left=left, op=op, right=right) if type(op) in _BINARY:
+                if is_subset and isinstance(op, ast.Pow) and (
+                    (isinstance(left, ast.BinOp) and isinstance(left.op, ast.Pow)
+                     and not ast.get_source_segment(source, left).startswith("("))
+                    or (isinstance(right, ast.BinOp) and isinstance(right.op, ast.Pow)
+                        and not ast.get_source_segment(source, right).startswith("("))
+                ):
+                    raise _Unsupported
                 return (_BINARY[type(op)], walk(left), walk(right))
             case ast.Compare(left=left, ops=[op], comparators=[right]) if type(op) in _BINARY:
                 return (_BINARY[type(op)], walk(left), walk(right))
             case ast.UnaryOp(op=ast.USub(), operand=arg):
+                if is_subset and isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Pow) \
+                        and not ast.get_source_segment(source, arg).startswith("("):
+                    raise _Unsupported
                 return ("neg", walk(arg))
             case ast.UnaryOp(op=ast.Not(), operand=arg):
                 return ("not", walk(arg))
@@ -155,9 +180,14 @@ def _parse(text: str, sql: str, is_subset: bool = False) -> Expr:
         return ("sql", sql)
 
 
-def _variable(var) -> Term:
+def _variable(var, formula=None) -> Term:
     if var.is_expr():
-        return Term(var.display_name, _parse(var.name, var.get_sql_expression()))
+        expr = _parse(var.name, var.get_sql_expression())
+        if expr[0] == "sql" and formula is not None:
+            cols = set()
+            formula._collect_source_columns(var, cols)
+            expr = ("sql", expr[1], *sorted(cols))
+        return Term(var.display_name, expr)
     expr = ("col", var.name)
     if var.transform.value != "none":
         if var.transform_shift:
@@ -169,9 +199,7 @@ def _variable(var) -> Term:
 def from_formula(formula, *, vcov: str, clusters=(), subset: str | None = None,
                  singletons: str = "iterative") -> ModelSpec:
     """Build a ModelSpec from a parsed ``Formula``; ``clusters`` are column or merged-effect names."""
-    if formula.nested_fes:
-        raise NotImplementedError("declared nesting (child %in% parent) is not in the model description yet")
-    merged = {m.name: Term(m.name, ("cell", *(_variable(c).expr for c in m.components)))
+    merged = {m.name: Term(m.name, ("cell", *(_variable(c, formula).expr for c in m.components)))
               for m in formula.merged_fes}
 
     def cluster(name):
@@ -181,18 +209,24 @@ def from_formula(formula, *, vcov: str, clusters=(), subset: str | None = None,
         return merged.get(name) or Term(name, ("col", name))
 
     endogenous = {v.name for v in formula.endogenous}
-    exogenous = [_variable(v) for v in formula.covariates
+    exogenous = [_variable(v, formula) for v in formula.covariates
                  if not v.is_intercept() and v.name not in endogenous]
-    exogenous += [Term(i.name, ("*", _variable(i.var1).expr, _variable(i.var2).expr))
+    exogenous += [Term(i.name, ("*", _variable(i.var1, formula).expr, _variable(i.var2, formula).expr))
                   for i in formula.interactions]
+    fe_by_sql = {v.sql_name: v.display_name for v in formula.fixed_effects}
+    nested = tuple(
+        (fe_by_sql.get(n.child_sql_name, n.child_name), Term(n.parent_name, ("col", n.parent_name)))
+        for n in formula.nested_fes
+    )
     return ModelSpec(
-        outcomes=[_variable(v) for v in formula.outcomes],
+        outcomes=[_variable(v, formula) for v in formula.outcomes],
         exogenous=exogenous,
-        endogenous=[_variable(v) for v in formula.endogenous],
-        instruments=[_variable(v) for v in formula.instruments],
-        mediators=[_variable(v) for v in formula.mediators],
-        effects=[*(_variable(v) for v in formula.fixed_effects), *merged.values()],
+        endogenous=[_variable(v, formula) for v in formula.endogenous],
+        instruments=[_variable(v, formula) for v in formula.instruments],
+        mediators=[_variable(v, formula) for v in formula.mediators],
+        effects=[*(_variable(v, formula) for v in formula.fixed_effects), *merged.values()],
         clusters=[cluster(c) for c in clusters],
+        nested=nested,
         intercept=formula.has_intercept,
         vcov=vcov,
         sample=SampleSpec(_parse(subset, subset, is_subset=True) if subset else None, singletons),

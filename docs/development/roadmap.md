@@ -36,6 +36,10 @@ The [architecture](design/architecture.md) document describes the target. Each s
 
 - [x] 1. Define the model description, the engine contract and one set of tests that every engine must pass.
 - [ ] 2. Move OLS and fixed effects to the new core, with NumPy and DuckDB.
+  - Fix a wrong sign: `I(-x^2)` is computed as `(-x)^2`. The model description already reads it correctly. Add a regression test.
+  - Extend the contract: `prepare` reports how many rows each filter dropped, and `sql` text lists the columns it reads, so that missing values in them are checked.
+  - Before the stop rule, reduce what a DuckDB frame stores. Today each numeric column is kept twice, as the original value for grouping and as the current value.
+  - DuckDB needs its own absorption for very large effects. `group_sum` returns one row per level to Python, and `subtract` checks all levels on each call.
 - [ ] 3. Apply the stop rule below.
 - [ ] 4. Add the [faster solver](design/fixed-effects-solvers.md#next-solver), after the stop rule so that its gain does not hide a loss elsewhere.
 - [ ] 5. Move 2SLS, then mediation. Delete each old version in the same pull request.

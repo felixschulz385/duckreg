@@ -128,8 +128,8 @@ def test_virtual_views_no_fe_and_fe_paths(monkeypatch, tmp_path):
         tables = set(m_nofe.conn.execute("SELECT table_name FROM duckdb_tables()").fetchdf()["table_name"])
         assert "_iv_staging_base" in views
         assert "_iv_staging" in views
-        assert "iv_compressed" in views
-        assert "iv_compressed" not in tables
+        assert "_duckreg_iv_compressed" in views
+        assert "_duckreg_iv_compressed" not in tables
         assert "_iv_staging" not in tables
         assert not any("ALTER TABLE" in q or "UPDATE " in q for q in executed_sql)
     finally:

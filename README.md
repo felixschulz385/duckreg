@@ -159,7 +159,7 @@ Supported `se_method` values:
 - `remove_singletons`: drop singleton FE groups before estimation (default `True`).
 - `subset`: SQL `WHERE` filter applied before estimation.
 - `cache_dir`: location for DuckDB cache files for file-backed inputs.
-- `db_name`: explicit DuckDB database path.
+- `db_name`: DuckDB database path. A missing file is created and kept; an existing file is never opened or changed (the fit uses a temporary database next to it, deleted afterwards).
 - `fitter`: `"auto"` (default), `"numpy"`, or `"duckdb"`.
 - `compression`: `"auto"` (default), `None`, rounding digits `int >= 0`, or `-1`.
 - `demean_backend`: `"auto"` (default), `"numpy"`, or `"duckdb"`.

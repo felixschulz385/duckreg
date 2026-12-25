@@ -7,13 +7,16 @@ It handles formula parsing, data source resolution, and estimator selection.
 import logging
 import os
 import warnings
+from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
+from .core.session import remove_db_files
 from .core.vcov import VcovSpec
 from .estimators.base import SEMethod
 from .utils.api import (
     FEMethod,
     _resolve_data_source,
+    _scratch_db_path,
     _DUCKDB_VIEW_NAME,
 )
 
@@ -101,7 +104,9 @@ def duckreg(
         cache_dir: Directory for DuckDB cache files.  Also accepts
             ``memory_limit`` and ``max_temp_directory_size`` as top-level
             keyword arguments.
-        db_name: Full path to a persistent DuckDB database file.
+        db_name: Path to a DuckDB database file.  A missing file is created and
+            kept.  An existing file is never opened or changed: the fit uses a
+            temporary database next to it, deleted afterwards.
         fitter: Estimation backend – ``'auto'`` (default; selects ``'numpy'`` when
             it fits the memory budget and falls back to ``'duckdb'``),
             ``'numpy'`` (in-memory), or ``'duckdb'`` (out-of-core).
@@ -265,10 +270,16 @@ def duckreg(
     # ------------------------------------------------------------------
     # 4. Resolve data source
     # ------------------------------------------------------------------
+    # Never open a user's existing database: fit in a scratch file next to it.
+    scratch_db = bool(db_name) and str(db_name) != ":memory:" and os.path.exists(db_name)
+    if scratch_db:
+        db_name = _scratch_db_path(Path(db_name).parent, str(db_name))
     resolved_db, table_name, obj_to_register = _resolve_data_source(
         data, cache_dir, db_name
     )
-    _cleanup_db = bool(db_name is None and cache_dir is not None and resolved_db != ":memory:")
+    _cleanup_db = scratch_db or bool(
+        db_name is None and cache_dir is not None and resolved_db != ":memory:"
+    )
 
     # Memory/disk plan: only large fits change (file-backed db, scratch dir, limits); user settings always win.
     resource_plan = None
@@ -343,56 +354,87 @@ def duckreg(
     )
     _demean_extra = resolved_demean
 
-    # ── Mediation model (via(...) syntax) ────────────────────────────
-    if parsed_formula.has_mediators():
-        if has_iv:
-            raise NotImplementedError(
-                "Combining mediation via(...) with instrumental variables is not supported."
+    try:
+        # ── Mediation model (via(...) syntax) ────────────────────────────
+        if parsed_formula.has_mediators():
+            if has_iv:
+                raise NotImplementedError(
+                    "Combining mediation via(...) with instrumental variables is not supported."
+                )
+            from .estimators import DuckMediation
+
+            # All non-intercept, non-mediator covariates (and interactions) are treated as exposures.
+            med_vars = list(parsed_formula.mediators)
+            med_names = [v.name for v in med_vars]
+            exposure_names = [
+                v.name for v in parsed_formula.covariates if not v.is_intercept()
+            ] + [i.name for i in parsed_formula.interactions]
+
+            # Resolve single cluster_col only for 1-way clustering; 2-way reads vcov_spec.cluster_vars.
+            _cluster_col: Optional[str] = None
+            if (
+                vcov_spec is not None
+                and vcov_spec.is_clustered
+                and vcov_spec.cluster_vars
+                and len(vcov_spec.cluster_vars) == 1
+            ):
+                _cluster_col = vcov_spec.cluster_vars[0]
+
+            _med_fe_method = resolved_fe_method if fe_cols else None
+
+            estimator = DuckMediation(
+                db_name=resolved_db,
+                table_name=table_name,
+                outcome=parsed_formula.get_outcome_names()[0],
+                exposures=exposure_names,
+                mediators=med_names,
+                fe_cols=fe_cols,
+                fe_method=_med_fe_method,
+                cluster_col=_cluster_col,
+                vcov_spec=vcov_spec,
+                fitter=fitter,
+                subset=subset,
+                seed=seed,
+                remove_singletons=remove_singletons,
+                duckdb_kwargs=duckdb_kwargs or None,
+                formula=parsed_formula,
+                retain_compressed=retain_compressed,
+                demean_backend=demean_backend,
+                collin_tol=collin_tol,
+                cleanup_db=_cleanup_db,
+                **_demean_extra,
             )
-        from .estimators import DuckMediation
 
-        # All non-intercept, non-mediator covariates (and interactions) are treated as exposures.
-        med_vars = list(parsed_formula.mediators)
-        med_names = [v.name for v in med_vars]
-        exposure_names = [
-            v.name for v in parsed_formula.covariates if not v.is_intercept()
-        ] + [i.name for i in parsed_formula.interactions]
+            try:
+                if obj_to_register is not None:
+                    estimator.conn.register(_DUCKDB_VIEW_NAME, obj_to_register)
 
-        # Resolve single cluster_col only for 1-way clustering; 2-way reads vcov_spec.cluster_vars.
-        _cluster_col: Optional[str] = None
-        if (
-            vcov_spec is not None
-            and vcov_spec.is_clustered
-            and vcov_spec.cluster_vars
-            and len(vcov_spec.cluster_vars) == 1
-        ):
-            _cluster_col = vcov_spec.cluster_vars[0]
+                if resource_plan is not None:
+                    estimator.metadata["resource_plan"] = resource_plan.reason
+                    estimator._cleanup_temp_dir = resource_plan.temp_directory
+                estimator.fit(se_method=se_method)
+            except Exception:
+                estimator.close()
+                raise
+            logger.debug("=== duckreg END (mediation) ===")
+            return estimator
 
-        _med_fe_method = resolved_fe_method if fe_cols else None
+        if has_iv:
+            estimator = Duck2SLS(
+                **_common,
+                method=resolved_fe_method or "demean",
+                **_demean_extra,
+            )
+        elif fe_cols:
+            fe_method_str = "mundlak" if resolved_fe_method == FEMethod.MUNDLAK else "iterative_demean"
+            estimator = DuckFE(**_common, method=fe_method_str, **_demean_extra)
+        else:
+            estimator = DuckRegression(**_common)
 
-        estimator = DuckMediation(
-            db_name=resolved_db,
-            table_name=table_name,
-            outcome=parsed_formula.get_outcome_names()[0],
-            exposures=exposure_names,
-            mediators=med_names,
-            fe_cols=fe_cols,
-            fe_method=_med_fe_method,
-            cluster_col=_cluster_col,
-            vcov_spec=vcov_spec,
-            fitter=fitter,
-            subset=subset,
-            seed=seed,
-            remove_singletons=remove_singletons,
-            duckdb_kwargs=duckdb_kwargs or None,
-            formula=parsed_formula,
-            retain_compressed=retain_compressed,
-            demean_backend=demean_backend,
-            collin_tol=collin_tol,
-            cleanup_db=_cleanup_db,
-            **_demean_extra,
-        )
+        if n_rows is not None:
+            estimator._source_n_rows = n_rows
 
+        # For in-memory data sources, register the object as a DuckDB view, then fit.
         try:
             if obj_to_register is not None:
                 estimator.conn.register(_DUCKDB_VIEW_NAME, obj_to_register)
@@ -404,39 +446,13 @@ def duckreg(
         except Exception:
             estimator.close()
             raise
-        logger.debug("=== duckreg END (mediation) ===")
+
+        logger.debug("=== duckreg END ===")
         return estimator
-
-    if has_iv:
-        estimator = Duck2SLS(
-            **_common,
-            method=resolved_fe_method or "demean",
-            **_demean_extra,
-        )
-    elif fe_cols:
-        fe_method_str = "mundlak" if resolved_fe_method == FEMethod.MUNDLAK else "iterative_demean"
-        estimator = DuckFE(**_common, method=fe_method_str, **_demean_extra)
-    else:
-        estimator = DuckRegression(**_common)
-
-    if n_rows is not None:
-        estimator._source_n_rows = n_rows
-
-    # For in-memory data sources, register the object as a DuckDB view, then fit.
-    try:
-        if obj_to_register is not None:
-            estimator.conn.register(_DUCKDB_VIEW_NAME, obj_to_register)
-
-        if resource_plan is not None:
-            estimator.metadata["resource_plan"] = resource_plan.reason
-            estimator._cleanup_temp_dir = resource_plan.temp_directory
-        estimator.fit(se_method=se_method)
     except Exception:
-        estimator.close()
+        if _cleanup_db:
+            remove_db_files(resolved_db)
         raise
-
-    logger.debug("=== duckreg END ===")
-    return estimator
 
 
 def _count_rows(data: Any, table_name: str) -> Optional[int]:

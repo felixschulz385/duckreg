@@ -25,7 +25,7 @@ class IterativeDemeanTransformer(FETransformer):
     robust global check, but it is not identical to the finite-tolerance
     row-level update norm used by fixest / PyFixest.
 
-    After :meth:`fit_transform`, ``demeaned_data`` contains the original FE
+    After :meth:`fit_transform`, ``_duckreg_demeaned_data`` contains the original FE
     columns, the original cluster column if supplied, and one safe internal
     residual column per transformed variable. :meth:`transform_query`
     projects those internal residual columns back to the original variable
@@ -64,7 +64,7 @@ class IterativeDemeanTransformer(FETransformer):
         If provided, forwarded to ``SET threads``.
     """
 
-    _RESULT_TABLE = "demeaned_data"
+    _RESULT_TABLE = "_duckreg_demeaned_data"
     _ROW_ID_COL = "_row_id"
 
     def __init__(
@@ -384,7 +384,7 @@ class IterativeDemeanTransformer(FETransformer):
 
     @property
     def n_obs(self) -> int:
-        """Observations in ``demeaned_data`` after filtering."""
+        """Observations in ``_duckreg_demeaned_data`` after filtering."""
         if self._n_obs is None:
             raise RuntimeError("fit_transform() has not been called yet.")
         return self._n_obs
@@ -766,7 +766,7 @@ class IterativeDemeanTransformer(FETransformer):
         return is_complete
 
     def _replace_result_with_select(self, select_parts: List[str], joins: str = "") -> None:
-        """Replace ``demeaned_data`` with a final projection (``joins`` follow ``src``)."""
+        """Replace ``_duckreg_demeaned_data`` with a final projection (``joins`` follow ``src``)."""
         result_table_sql = self.qident(self._RESULT_TABLE)
         final_table_sql = self.qident("_result_final")
         try:
@@ -1166,7 +1166,7 @@ class IterativeDemeanTransformer(FETransformer):
         return float(result[0])
 
     def _finalize_result_from_source(self, source_table: str) -> None:
-        """Rebuild ``demeaned_data`` without the internal row-id column."""
+        """Rebuild ``_duckreg_demeaned_data`` without the internal row-id column."""
         result_table_sql = self.qident(self._RESULT_TABLE)
         source_table_sql = self.qident(source_table)
         final_table_sql = self.qident("_result_final")

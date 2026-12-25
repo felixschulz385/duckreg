@@ -12,8 +12,7 @@ import duckdb
 logger = logging.getLogger(__name__)
 
 DEFAULT_SCRATCH_OBJECTS = (
-    "demeaned_data",
-    "design_matrix",
+    "_duckreg_demeaned_data",
     "_mundlak_design",
     "_mundlak_filtered",
     "_numpy_demeaned_data",
@@ -24,14 +23,12 @@ DEFAULT_SCRATCH_OBJECTS = (
     "_demeaned_staging_fit",
     "_mediation_demeaned",
     "_mediation_fit",
-    "iv_compressed",
+    "_duckreg_iv_compressed",
     "_resid_store",
     "_singleton_work",
     "_singleton_next",
-    "_numpy_iv_demeaned",
     "_fs_view",
     "_fs_demean_view",
-    "_fs_first_stage_norm",
     "_fs_collin_view",
 )
 
@@ -66,6 +63,16 @@ def cleanup_internal_objects(
                 pass
 
 
+def remove_db_files(db_name: str) -> None:
+    """Delete a scratch database with its WAL and spill directory."""
+    for suffix in ("", ".wal"):
+        try:
+            Path(f"{db_name}{suffix}").unlink(missing_ok=True)
+        except OSError:
+            pass
+    shutil.rmtree(f"{db_name}.tmp", ignore_errors=True)
+
+
 def close_estimator_resources(
     conn: Optional[duckdb.DuckDBPyConnection],
     db_name: Optional[str],
@@ -86,12 +93,7 @@ def close_estimator_resources(
         and db_name
         and db_name != ":memory:"
     ):
-        for suffix in ("", ".wal"):
-            try:
-                Path(f"{db_name}{suffix}").unlink(missing_ok=True)
-            except OSError:
-                pass
-        shutil.rmtree(f"{db_name}.tmp", ignore_errors=True)
+        remove_db_files(db_name)
     if cleanup_temp_dir and not keep_connection_open:
         shutil.rmtree(cleanup_temp_dir, ignore_errors=True)
 

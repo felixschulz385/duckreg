@@ -45,6 +45,8 @@ check: all group means of the result are below tolerance
 
 Two changes bring the gain: the exact solution for three or more effects, and products with small sparse matrices where the iterative solver used all rows.
 
+This note is about speed only. Sharing one core between Python, R and Julia is a separate argument for Rust, see [architecture.md](architecture.md#languages).
+
 ## Options
 
 | Option | Gain | Cost |

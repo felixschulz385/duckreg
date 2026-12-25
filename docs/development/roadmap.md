@@ -63,9 +63,10 @@ Varying slopes · Conley standard errors · two-stage difference-in-differences 
 
 ## Decisions needed
 
-1. **Poisson with fixed effects.** Compressed GLMs were ruled out on 2026-12-09. Poisson with fixed effects is a different method, and in our judgment the most important missing estimator. It needs weights first. Recommendation: decide after v0.8, on the basis of a test of its running time out of core.
-2. **Rust.** Recommendation: no own Rust code; faster SciPy solver first. See the [Rust note](design/rust-backend.md).
-3. **Library of algorithm definitions.** Recommendation: yes, about eight short pages, starting with the algorithms that v0.8 changes. See the [proposal](design/algorithm-specs.md).
+1. **Architecture.** The [proposal](design/architecture.md) separates languages, engines and data sources. Recommendation: do it right after v0.7.0 and before the features below, because each feature would otherwise be written once per backend and then moved. All later releases shift by one.
+2. **Poisson with fixed effects.** Compressed GLMs were ruled out on 2026-12-09. Poisson with fixed effects is a different method, and in our judgment the most important missing estimator. It needs weights first. Recommendation: decide after v0.8, on the basis of a test of its running time out of core.
+3. **Rust.** Recommendation: no own Rust code; faster SciPy solver first. See the [Rust note](design/rust-backend.md).
+4. **Library of algorithm definitions.** Recommendation: yes, about eight short pages, starting with the algorithms that v0.8 changes. See the [proposal](design/algorithm-specs.md).
 
 ## Not planned
 

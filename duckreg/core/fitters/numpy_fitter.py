@@ -5,7 +5,7 @@ In-memory OLS estimation using numpy.
 import numpy as np
 import logging
 import warnings
-from typing import List, Tuple, Optional, Dict, Any
+from typing import List, Sequence, Tuple, Optional, Dict, Any
 
 from ..linalg import safe_solve, safe_inv
 from ..vcov import VcovSpec
@@ -52,6 +52,8 @@ class NumpyFitter(BaseFitter):
         within_ss: Optional[np.ndarray] = None,
         allow_collinear_drop: bool = True,
         nuisance_prefix_len: int = 0,
+        pre_demean_ss: Optional[Sequence[Optional[float]]] = None,
+        residual_X: Optional[np.ndarray] = None,
     ) -> FitterResult:
         """Fit WLS model using numpy."""
         X, y, weights, n_rows, n_obs = _validate_and_prepare_data(X, y, weights)
@@ -70,6 +72,7 @@ class NumpyFitter(BaseFitter):
             XtX, Xty, coef_names, kept_indices, dropped_collinear = _drop_collinear_columns(
                 XtX, Xty, coef_names, self.collin_tol, allow_collinear_drop,
                 nuisance_prefix_len=nuisance_prefix_len,
+                pre_demean_ss=pre_demean_ss,
             )
 
         theta = (np.asarray(coefficients) if coefficients is not None
@@ -81,7 +84,17 @@ class NumpyFitter(BaseFitter):
         # rss and tss from per-stratum residuals: the sum(y^2) - theta'X'y shortcut
         # cancels catastrophically when mean(y) >> sd(y). Columns of y are outcomes.
         Xf, yf, wf = (np.asarray(a, dtype=np.float64) for a in (X, y, weights))
-        X_kept = Xf[:, kept_indices] if len(kept_indices) < Xf.shape[1] else Xf
+        if residual_X is not None:
+            X_resid_src = np.asarray(residual_X, dtype=np.float64)
+            if X_resid_src.ndim == 1:
+                X_resid_src = X_resid_src.reshape(-1, 1)
+            if X_resid_src.shape != Xf.shape:
+                raise ValueError(
+                    f"residual_X shape {X_resid_src.shape} must match X shape {Xf.shape}."
+                )
+        else:
+            X_resid_src = Xf
+        X_kept = X_resid_src[:, kept_indices] if len(kept_indices) < X_resid_src.shape[1] else X_resid_src
         w_col = wf.reshape(-1, 1)
         within = stratum_within_ss(yf[:, 0], wf, within_ss, sum_y_sq) if yf.shape[1] == 1 else None
         within_total = 0.0 if within is None else float(within.sum())

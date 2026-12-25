@@ -51,12 +51,18 @@ class RegressionResults:
         se = self.std_errors
         if se is None:
             return None
-        return self.coefficients.flatten() / se
+        coef = self.coefficients.flatten()
+        out = np.full_like(coef, np.nan, dtype=float)
+        valid = np.isfinite(se) & (se > 0)
+        np.divide(coef, se, out=out, where=valid)
+        return out
 
     @property
     def _crit_95(self) -> float:
         from scipy import stats
-        if self.df_t is not None and self.df_t > 0:
+        if self.df_t is not None:
+            if self.df_t <= 0:
+                return float("nan")
             return float(stats.t.ppf(0.975, self.df_t))
         return float(stats.norm.ppf(0.975))
     
@@ -66,7 +72,9 @@ class RegressionResults:
         if t is None:
             return None
         from scipy import stats
-        if self.df_t is not None and self.df_t > 0:
+        if self.df_t is not None:
+            if self.df_t <= 0:
+                return np.full_like(t, np.nan, dtype=float)
             return 2 * stats.t.sf(np.abs(t), self.df_t)
         return 2 * stats.norm.sf(np.abs(t))
     
@@ -288,21 +296,28 @@ class FirstStageResults:
         coefs = self.coefficients.flatten()
         inst_coefs = coefs[inst_indices]
         inst_vcov = self.vcov[np.ix_(inst_indices, inst_indices)]
+        if not np.all(np.isfinite(inst_vcov)):
+            return None, None
         
         try:
             inst_vcov_inv = np.linalg.inv(inst_vcov)
             wald_stat = inst_coefs @ inst_vcov_inv @ inst_coefs
+            if not np.isfinite(wald_stat):
+                return None, None
             n_inst = len(inst_indices)
             f_stat = wald_stat / n_inst
             
             # P-value
             from scipy import stats
             df1 = n_inst
-            df2 = (
-                self.results.df_t
-                if self.results.df_t is not None and self.results.df_t > 0
-                else max(1, (self.n_obs or 1000) - len(coefs))
-            )
+            if self.results.df_t is not None:
+                if self.results.df_t <= 0:
+                    self._f_stat = float(f_stat)
+                    self._f_pvalue = float("nan")
+                    return self._f_stat, self._f_pvalue
+                df2 = self.results.df_t
+            else:
+                df2 = max(1, (self.n_obs or 1000) - len(coefs))
             f_pvalue = 1 - stats.f.cdf(f_stat, df1, df2)
             
             self._f_stat = float(f_stat)

@@ -531,6 +531,15 @@ class DuckMediation(DuckEstimator):
             if name not in self.dropped_collinear:
                 self.dropped_collinear.append(name)
 
+    def _eq_pre_demean_ss(self, spec: EquationSpec) -> Optional[List[Optional[float]]]:
+        """Pre-demean SS aligned to *spec* regressors on the demean path."""
+        if not self.fe_cols or self.fe_method != "demean" or self._demean_transformer is None or spec.has_intercept:
+            return None
+        pre_map = getattr(self._demean_transformer, "pre_demean_ss", None)
+        if not pre_map:
+            return None
+        return [pre_map.get(c) for c in spec.regressors]
+
     def estimate(self) -> np.ndarray:
         """Run OLS for each equation; return outcome-equation coefficients."""
         self.dropped_collinear = []
@@ -555,6 +564,7 @@ class DuckMediation(DuckEstimator):
                         cluster_col=self._cluster_fitter_arg(),
                         coef_names=spec.coef_names,
                         allow_collinear_drop=bool(self.controls_sql),
+                        pre_demean_ss=self._eq_pre_demean_ss(spec),
                     )
                 self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
                 for w_msg in caught_warns:
@@ -581,6 +591,7 @@ class DuckMediation(DuckEstimator):
                         cluster_col=self._cluster_fitter_arg(),
                         coef_names=spec.coef_names,
                         allow_collinear_drop=bool(self.controls_sql),
+                        pre_demean_ss=self._eq_pre_demean_ss(spec),
                     )
                 self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
                 for w_msg in caught_warns:
@@ -598,7 +609,10 @@ class DuckMediation(DuckEstimator):
                 ])
                 XtX = X.T @ X
                 kept_idx, dropped_med = select_full_rank_columns(
-                    XtX, first_spec.coef_names, tol=self.collin_tol
+                    XtX,
+                    first_spec.coef_names,
+                    tol=self.collin_tol,
+                    pre_demean_ss=self._eq_pre_demean_ss(first_spec),
                 )
                 if dropped_med:
                     for name in mediator_names:
@@ -640,6 +654,7 @@ class DuckMediation(DuckEstimator):
                         weights=np.ones(len(eq["y"])),
                         coef_names=spec.coef_names,
                         allow_collinear_drop=bool(self.controls_sql),
+                        pre_demean_ss=self._eq_pre_demean_ss(spec),
                     )
                 if raw.dropped_collinear:
                     self._apply_eq_collinearity(spec, raw.dropped_collinear, raw.kept_indices or [])
@@ -1103,11 +1118,13 @@ class DuckMediation(DuckEstimator):
             if a_cov is not None and a_cov.shape == (ne, nm, nm):
                 cov = 0.5 * (a_cov[j] + a_cov[j].T)
                 np.fill_diagonal(cov, A_var[j])
+                if not np.all(np.isfinite(cov)):
+                    return float("nan")
                 eigvals, eigvecs = np.linalg.eigh(cov)
                 if eigvals.size and float(np.min(eigvals)) < 0.0:
                     cov = (eigvecs * np.maximum(eigvals, 0.0)) @ eigvecs.T
                     cov = 0.5 * (cov + cov.T)
-                return float(max(0.0, B @ cov @ B))
+                return float(np.maximum(0.0, B @ cov @ B))
             return float(np.sum(B ** 2 * A_var[j]))
 
         TIE_var = np.zeros(ne)
@@ -1148,7 +1165,7 @@ class DuckMediation(DuckEstimator):
         # ── SE for direct effects (from outcome vcov diagonal) ────────
         if out_vcov is not None:
             de_se = np.array([
-                np.sqrt(max(0.0, float(out_vcov[de_idx[j], de_idx[j]])))
+                float(np.sqrt(np.maximum(0.0, out_vcov[de_idx[j], de_idx[j]])))
                 if j < len(de_idx) and de_idx[j] < out_vcov.shape[0]
                 else np.nan
                 for j in range(ne)

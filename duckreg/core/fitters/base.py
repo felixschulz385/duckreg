@@ -74,10 +74,11 @@ def _drop_collinear_columns(
     tol: float,
     allow_collinear_drop: bool,
     nuisance_prefix_len: int = 0,
+    pre_demean_ss: Optional[Sequence[Optional[float]]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, List[str], List[int], List[str]]:
     """Drop rank-deficient columns left-to-right, ignoring leading nuisance columns in warnings."""
     n_cols = int(XtX.shape[0])
-    bad = set(collinear_columns(XtX, tol=tol))
+    bad = set(collinear_columns(XtX, tol=tol, pre_demean_ss=pre_demean_ss))
     kept = [i for i in range(n_cols) if i not in bad]
     if not kept or (n_cols > nuisance_prefix_len and not any(i >= nuisance_prefix_len for i in kept)):
         struct_names = [coef_names[i] for i in range(nuisance_prefix_len, n_cols)]

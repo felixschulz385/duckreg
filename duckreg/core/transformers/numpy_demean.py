@@ -1,7 +1,7 @@
 """Exact in-memory alternating-projection fixed-effect transformer."""
 
 import logging
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -53,6 +53,8 @@ class NumpyDemeanTransformer(FETransformer):
         self.n_iterations = 0
         self.converged: Optional[bool] = None
         self.demean_method = "probe"
+        self.pre_demean_ss: Dict[str, float] = {}
+        self.pre_demean_sd: Dict[str, float] = {}
         self._resid_name_map = {}
         self._fe_total_levels = 0
         self._frame = None
@@ -115,6 +117,17 @@ class NumpyDemeanTransformer(FETransformer):
         self._fe_total_levels = sum(len(c) for c in counts)
 
         values = frame[variables].to_numpy(dtype=np.float64, copy=True)
+        self.pre_demean_ss = {}
+        self.pre_demean_sd = {}
+        n_obs = len(frame)
+        for j, var in enumerate(variables):
+            col = values[:, j]
+            ss = float(np.sum((col - col.mean()) ** 2)) if n_obs > 0 else 0.0
+            if not np.isfinite(ss) or ss < 0.0:
+                ss = 0.0
+            self.pre_demean_ss[var] = ss
+            sd = float(np.sqrt(ss / n_obs)) if n_obs > 0 and ss > 0.0 else 1.0
+            self.pre_demean_sd[var] = sd if np.isfinite(sd) and sd > 0.0 else 1.0
         active_indices = list(range(values.shape[1]))
         if self.drop_constant_variables and len(frame) and codes:
             kept = []
@@ -192,15 +205,27 @@ class NumpyDemeanTransformer(FETransformer):
                             break
                 if not self.converged:
                     cur = values[:, active_indices].astype(np.float64)
+                    input_sd = np.array(
+                        [self.pre_demean_sd[variables[j]] for j in active_indices],
+                        dtype=np.float64,
+                    )
                     if len(ordered_pairs) == 2 and min(len(c) for _, c in ordered_pairs) <= MAX_DENSE_LEVELS:
                         values[:, active_indices] = demean_two_way(
-                            ordered_pairs[0][0], ordered_pairs[1][0], cur, self.tolerance
+                            ordered_pairs[0][0],
+                            ordered_pairs[1][0],
+                            cur,
+                            self.tolerance,
+                            input_sd=input_sd,
                         )
                         self.demean_method = "direct"
                     else:
                         pcg_max = None if self.max_iterations == 1000 else self.max_iterations
                         values[:, active_indices] = demean_pcg(
-                            [c for c, _ in ordered_pairs], cur, self.tolerance, max_iter=pcg_max
+                            [c for c, _ in ordered_pairs],
+                            cur,
+                            self.tolerance,
+                            max_iter=pcg_max,
+                            input_sd=input_sd,
                         )
                         self.demean_method = "pcg-memory"
                     self.n_iterations = probe_sweeps + 1

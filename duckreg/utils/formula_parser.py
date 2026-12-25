@@ -876,6 +876,36 @@ class FormulaParser:
     _LAG_LEAD_PATTERN = re.compile(r'^(L|F)(\d*)\.(.+)$')
     _SHIFT_PATTERN = re.compile(r'^(.+?)\s*([+\-])\s*(\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?|\.\d+(?:[eE][+\-]?\d+)?)$')
     _SIMPLE_IDENTIFIER_PATTERN = re.compile(r'^[A-Za-z_][A-Za-z0-9_\.]*$')
+    _NO_INTERCEPT_MINUS_ONE_RE = re.compile(
+        r'(?:^|[\s+\w])(?<![0-9][eE])-\s*1(?![A-Za-z0-9_.])'
+    )
+
+    @staticmethod
+    def _strip_parenthesized(expr: str) -> str:
+        """Return *expr* with every parenthesized span replaced by a single space."""
+        out: List[str] = []
+        depth = 0
+        for ch in expr:
+            if ch == '(':
+                if depth == 0:
+                    out.append(' ')
+                depth += 1
+            elif ch == ')':
+                if depth > 0:
+                    depth -= 1
+            elif depth == 0:
+                out.append(ch)
+        return ''.join(out)
+
+    def _reject_no_intercept(self, cov_string: str) -> None:
+        if any(term.strip() == "0" for term in self._split_terms(cov_string)):
+            raise NotImplementedError(
+                "No-intercept formulas (e.g. 'y ~ 0 + x' or 'y ~ x - 1') are not yet supported."
+            )
+        if self._NO_INTERCEPT_MINUS_ONE_RE.search(self._strip_parenthesized(cov_string)):
+            raise NotImplementedError(
+                "No-intercept formulas (e.g. 'y ~ 0 + x' or 'y ~ x - 1') are not yet supported."
+            )
     
     def parse(self, formula: str) -> Formula:
         """Parse a formula string into a Formula object.
@@ -897,6 +927,8 @@ class FormulaParser:
         if len(parts) > 4:
             raise ValueError("Formula can have at most 4 parts separated by |")
         
+        if parts[0]:
+            self._reject_no_intercept(parts[0])
         covariates, interactions, mediators = self._parse_covariates_with_interactions(parts[0]) if parts[0] else ([], [], [])
         if len(parts) > 1 and parts[1].strip() != "0":
             fixed_effects, merged_fes, nested_fes = self._parse_fixed_effects(parts[1])

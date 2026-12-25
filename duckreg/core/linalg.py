@@ -32,7 +32,11 @@ def safe_solve(
         return np.linalg.solve(regularized_A, b)
 
 
-def collinear_columns(XtX: np.ndarray, tol: float = 1e-12) -> list:
+def collinear_columns(
+    XtX: np.ndarray,
+    tol: float = 1e-12,
+    pre_demean_ss: Optional[Sequence[Optional[float]]] = None,
+) -> list:
     """Indices of columns of ``XtX`` that are linear combinations of earlier columns.
 
     Columns are scanned in order (later ones are reported, as fixest drops them).
@@ -44,17 +48,30 @@ def collinear_columns(XtX: np.ndarray, tol: float = 1e-12) -> list:
     d = np.diag(XtX)
     if d.size == 0:
         return []
-    # shortcut: 1e-24 catches float noise on exact/direct FE solves, but 3+ FE iterative solves at tol=1e-8 can leave ~N*tol^2
-    floor = max(1e-24 * max(float(d.max()), 0.0), 1e-24)
+    if pre_demean_ss is not None and len(pre_demean_ss) != d.size:
+        raise ValueError(
+            f"pre_demean_ss length ({len(pre_demean_ss)}) must match XtX columns ({d.size})."
+        )
+    s = np.where((d > 0.0) & np.isfinite(d), np.sqrt(np.where(d > 0.0, d, 1.0)), 0.0)
     kept, flagged = [], []
     for j in range(d.size):
-        if d[j] <= floor:
+        if not np.isfinite(d[j]) or d[j] <= 0.0:
             flagged.append(j)
             continue
+        if pre_demean_ss is not None and pre_demean_ss[j] is not None:
+            pre_ss = pre_demean_ss[j]
+            if not np.isfinite(pre_ss) or pre_ss <= 0.0 or d[j] <= tol * pre_ss:
+                flagged.append(j)
+                continue
         if kept:
-            b = XtX[kept, j]
-            coef = np.linalg.lstsq(XtX[np.ix_(kept, kept)], b, rcond=None)[0]
-            if d[j] - float(b @ coef) <= tol * d[j]:
+            s_kept = s[kept]
+            c = (XtX[kept, j] / s_kept) / s[j]
+            C_kept = (XtX[np.ix_(kept, kept)] / s_kept[:, None]) / s_kept[None, :]
+            if not (np.isfinite(c).all() and np.isfinite(C_kept).all()):
+                flagged.append(j)
+                continue
+            coef = np.linalg.lstsq(C_kept, c, rcond=None)[0]
+            if 1.0 - float(c @ coef) <= tol:
                 flagged.append(j)
                 continue
         kept.append(j)
@@ -65,6 +82,7 @@ def select_full_rank_columns(
     XtX: np.ndarray,
     coef_names: Optional[Sequence[str]] = None,
     tol: float = 1e-12,
+    pre_demean_ss: Optional[Sequence[Optional[float]]] = None,
 ) -> Tuple[List[int], List[str]]:
     """Return ``(kept_indices, dropped_names)`` for a full-rank subset of ``XtX``.
 
@@ -74,7 +92,7 @@ def select_full_rank_columns(
     n_cols = int(np.asarray(XtX).shape[0])
     if n_cols == 0:
         return [], []
-    bad = set(collinear_columns(XtX, tol=tol))
+    bad = set(collinear_columns(XtX, tol=tol, pre_demean_ss=pre_demean_ss))
     kept = [i for i in range(n_cols) if i not in bad]
     if not kept:
         names = (
@@ -92,9 +110,14 @@ def select_full_rank_columns(
     return kept, dropped
 
 
-def raise_if_collinear(XtX: np.ndarray, coef_names=None, tol: float = 1e-12) -> None:
+def raise_if_collinear(
+    XtX: np.ndarray,
+    coef_names=None,
+    tol: float = 1e-12,
+    pre_demean_ss: Optional[Sequence[Optional[float]]] = None,
+) -> None:
     """Raise ValueError naming collinear columns of ``XtX`` (no silent ridge/pinv)."""
-    bad = collinear_columns(XtX, tol=tol)
+    bad = collinear_columns(XtX, tol=tol, pre_demean_ss=pre_demean_ss)
     if bad:
         names = [coef_names[i] if coef_names else f"column {i}" for i in bad]
         raise ValueError(

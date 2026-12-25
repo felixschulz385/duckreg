@@ -103,6 +103,7 @@ class DuckDBFitter(BaseFitter):
         coef_names: Optional[List[str]] = None,
         allow_collinear_drop: bool = True,
         nuisance_prefix_len: int = 0,
+        pre_demean_ss: Optional[Sequence[Optional[float]]] = None,
     ) -> FitterResult:
         """Fit WLS model using DuckDB sufficient statistics."""
         XtX, Xty, n_obs, sum_y, sum_y_sq, ss_coef_names = compute_sufficient_stats_sql(
@@ -112,17 +113,24 @@ class DuckDBFitter(BaseFitter):
         )
         effective_names = list(coef_names) if coef_names is not None else ss_coef_names
 
+        if residual_x_cols is not None and len(residual_x_cols) != len(x_cols):
+            raise ValueError(
+                f"residual_x_cols length ({len(residual_x_cols)}) must match x_cols length ({len(x_cols)})."
+            )
+
         kept_indices = list(range(XtX.shape[0]))
         dropped_collinear: List[str] = []
         if coefficients is None and not self.alpha:
             XtX, Xty, effective_names, kept_indices, dropped_collinear = _drop_collinear_columns(
                 XtX, Xty, effective_names, self.collin_tol, allow_collinear_drop,
                 nuisance_prefix_len=nuisance_prefix_len,
+                pre_demean_ss=pre_demean_ss,
             )
 
         offset = 1 if add_intercept else 0
         kept_add_intercept = (0 in kept_indices) if add_intercept else False
-        kept_x_cols = [x_cols[i - offset] for i in kept_indices if not (add_intercept and i == 0)]
+        rss_source_cols = residual_x_cols if residual_x_cols is not None else x_cols
+        kept_rss_cols = [rss_source_cols[i - offset] for i in kept_indices if not (add_intercept and i == 0)]
 
         theta = (coefficients.flatten() if coefficients is not None
                  else safe_solve(XtX, Xty, self.alpha))
@@ -139,11 +147,11 @@ class DuckDBFitter(BaseFitter):
             ss_kw = dict(sum_y_col=y_col, sum_y_sq_col=sq_col, weight_col=weight_col,
                          within_ss_col=within_col)
             rss_expr = build_exact_stratum_ss_expr(
-                theta=theta, x_cols=kept_x_cols, add_intercept=kept_add_intercept, **ss_kw)
+                theta=theta, x_cols=kept_rss_cols, add_intercept=kept_add_intercept, **ss_kw)
             tss_expr = build_exact_stratum_ss_expr(
                 theta=np.array([mean_y]), x_cols=[], add_intercept=True, **ss_kw)
         else:  # observation-level table: no within-stratum variance
-            all_x = ["1"] + list(kept_x_cols) if kept_add_intercept else list(kept_x_cols)
+            all_x = ["1"] + list(kept_rss_cols) if kept_add_intercept else list(kept_rss_cols)
             rss_expr = f"POW({build_residual_expr(theta, all_x, y_col, weight_col)}, 2) * {q_w}"
             tss_expr = f"POW({q_y} / {q_w} - ({mean_y:.17e}), 2) * {q_w}"
         rss, tss = (float(v) for v in self.conn.execute(

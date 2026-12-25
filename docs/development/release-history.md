@@ -2,7 +2,7 @@
 
 What each release did and why. Current plans are in the [roadmap](roadmap.md). What users must change is in the [migration notes](../guide/migration.md).
 
-## v0.7.0 (not tagged yet)
+## v0.7.0 (December 2026, PRs #9 to #20)
 
 **Statistics and accuracy** (PRs #9, #12)
 

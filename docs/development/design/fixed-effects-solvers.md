@@ -1,8 +1,10 @@
 # Fixed-effects demeaning: review findings and implementation plan
 
-> Active tracker moved to [roadmap.md](roadmap.md); this document is kept as the design and experiment archive.
+Status: **implemented** (v0.6.0, see sections 11 and 12), except the change proposed in
+[rust-backend.md](rust-backend.md). This is the original plan with its experiments; open work is in the
+[roadmap](../roadmap.md). The experiment scripts are not in git.
 
-Status: **final plan, nothing implemented.** Decisions made 2026-12-04: see section 9, which supersedes
+Original note: decisions made 2026-12-04: see section 9, which supersedes
 sections 5 and 6 where they differ (all three algorithm options via one runtime dispatcher; raise on
 non-convergence; drop FLOAT; general-purpose package, so both staggered and near-balanced panels are
 in scope and nothing is gated on one user's data). Written 2026-12-03 after an Opus review of

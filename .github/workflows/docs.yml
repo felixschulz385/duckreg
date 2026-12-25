@@ -26,12 +26,11 @@ jobs:
           python-version: '3.13'
 
       - run: pip install -e ".[docs]"
-      # ADJUST THIS: build your documentation into docs/.
-      # We use a custom build script for pdoc itself, ideally you just run `pdoc -o docs/ ...` here.
-      - run: pdoc duckreg -o docs/ --math
+      # The README is the landing page; copy docs/ so its figure and links to docs/ resolve.
+      - run: pdoc duckreg -o site/ --math && cp -R docs site/docs
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: docs/
+          path: site/
 
   # Deploy the artifact to GitHub pages.
   # This is a separate job so that only actions/deploy-pages has the necessary permissions.

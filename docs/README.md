@@ -1,0 +1,43 @@
+# duckreg documentation
+
+| I want to… | Read |
+|---|---|
+| fit my first model | [guide/getting-started.md](guide/getting-started.md) |
+| write a formula | [guide/formulas.md](guide/formulas.md) |
+| choose standard errors | [guide/standard-errors.md](guide/standard-errors.md) |
+| tune memory, compression or backends | [guide/options.md](guide/options.md) |
+| update old code | [guide/migration.md](guide/migration.md) |
+| know what comes next | [development/roadmap.md](development/roadmap.md) |
+| compare `fixest`, `pyfixest` and `duckreg` | [development/surveys/fixest-feature-survey.md](development/surveys/fixest-feature-survey.md) |
+| contribute or cut a release | [development/contributing.md](development/contributing.md) |
+
+The function reference is generated from the docstrings with `pdoc` and published on the project website. It is not stored in git.
+
+## Structure
+
+```
+docs/
+├── guide/            for users: how to use the package
+├── development/      for developers
+│   ├── roadmap.md            the only active plan
+│   ├── release-history.md    what each release did
+│   ├── contributing.md       setup, tests, releases, writing docs
+│   ├── benchmark-results.md  measured speed and memory
+│   ├── design/               how something works or why we chose it
+│   ├── surveys/              what other packages do
+│   └── archive/              finished plans, kept for the record, not updated
+└── img/              figures
+```
+
+Design documents:
+
+- [design/fixed-effects-solvers.md](development/design/fixed-effects-solvers.md): how fixed effects are absorbed, with the experiments behind it
+- [design/rust-backend.md](development/design/rust-backend.md): is compiled code worth it next to NumPy?
+- [design/algorithm-specs.md](development/design/algorithm-specs.md): should we keep a library of algorithm definitions?
+
+Archive:
+
+- [archive/demean-benchmark-plan.md](development/archive/demean-benchmark-plan.md): the benchmark that decided the removal of the old solver
+- [archive/upstream-pitch-v0.6.md](development/archive/upstream-pitch-v0.6.md): comparison with the original `duckreg`, v0.4.1
+
+The [benchmark suite](../benchmarks/README.md) is documented next to its code.

@@ -17,9 +17,9 @@ Design details and historical specs live in:
 3. `gemini/perf-batch-3` — single-scan `GROUPING SETS` two-way `CRV1` (**S6**), cross-estimator FE nesting reuse (**S7**), uncompressed `DuckFE` in-memory handoff (**S8**), and `NumpyDemeanTransformer` / SQL-PCG optimizations (**S5**–**S8**).
 4. `gemini/econ-batch-4` — centered moments in `NumpyFitter` and `DuckDBFitter` for large-offset stability including shifted IV instruments (**E2**), no-intercept `0 + ...` support across OLS, FE, 2SLS, and mediation (**E4**), and `HC2`/`HC3` SSC docs & mediation CRV polish (**E6**).
 5. `gemini/perf-batch-5` — `Duck2SLS` virtual staging/compressed views (**S7**), single-pass joint `[Z, D, y]` sufficient statistics with `iv_matrices` reuse in `DuckDBFitter.fit_vcov`, single-fetch / in-memory NumPy handoff, and `>=50k` `fitter="auto"` routing to `duckdb`.
-6. `gemini/bench-v07` — canonical sciCORE v0.7 benchmarks (`std-parquet-v07`, `ooc-v07`, `demean-v07`) reflected in `README.md` and `docs/img/benchmark-speed.svg`, plus `benchmarks/configs/v07-additions.json` (`CRV1_2way`, `iv_nofe`, `iid`, `fitter` routing).
+6. `gemini/bench-v07` — completed all 4 sciCORE v0.7 suites (`std-parquet-v07`, `ooc-v07`, `demean-v07`, and `v07-additions` covering `CRV1_2way`, `iv_nofe`, `iid`, and `fitter` routing) and refreshed `README.md` and `docs/img/benchmark-speed.svg`.
 
-**Remaining for `v0.7.0`:** verify green CI on stacked PRs across Python 3.10–3.13 (note: GitHub Actions runs `pytest -m "not slow"` without `pyfixest`; verify live `pyfixest` parity locally), collect `v07-additions` Slurm results, review/merge PRs on approval, and tag `v0.7.0`.
+**Remaining for `v0.7.0`:** review/merge stacked PRs `#9`–`#14` once CI passes across Python 3.10–3.13 (note: GitHub Actions runs `pytest -m "not slow"` without `pyfixest`; live `fixest`/`pyfixest` parity was verified across all 4 sciCORE suites), then tag `v0.7.0`.
 
 **Workflow:** work via feature branches and pull requests targeting `master` (see [AGENTS.md](../AGENTS.md)).
 
@@ -54,9 +54,9 @@ Design details and historical specs live in:
 ### 8. Release `v0.6.0` — Done (PRs #7 & #8)
 - Rebuilt `pdoc` API docs (`docs/`), merged PRs `#1`–`#8`, and tagged `v0.6.0`.
 
-### 9. Econometric Audit & Performance (`v0.6.1` → `v0.7.0`) — Implemented on Stacked Branches
-- Completed Batches 1–5 (`gemini/econ-batch-1` → `gemini/perf-batch-2` → `gemini/perf-batch-3` → `gemini/econ-batch-4` → `gemini/perf-batch-5`) and refreshed canonical sciCORE benchmarks (`std-parquet-v07`, `ooc-v07`, `demean-v07`), `README.md`, and `docs/img/benchmark-speed.svg` on `gemini/bench-v07`.
-- Remaining: verify green CI on Python 3.10–3.13, inspect `v07-additions` Slurm results, review/merge PRs, and tag `v0.7.0`.
+### 9. Econometric Audit & Performance (`v0.6.1` → `v0.7.0`) — Implemented on Stacked PRs (`#9`–`#14`)
+- Completed Batches 1–5 (`gemini/econ-batch-1` → `gemini/perf-batch-5`) and all 4 sciCORE v0.7 benchmark suites (`std-parquet-v07`, `ooc-v07`, `demean-v07`, `v07-additions`), refreshing `README.md` and `docs/img/benchmark-speed.svg` on `gemini/bench-v07`.
+- Remaining: review/merge PRs `#9`–`#14` after green CI and tag `v0.7.0`.
 
 ---
 

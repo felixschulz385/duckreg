@@ -40,6 +40,14 @@ def _literal(value):
     return f"CAST('{float(value)!r}' AS DOUBLE)"  # a plain 1.5 would be a DECIMAL
 
 
+def _has_sql(expr) -> bool:
+    if expr[0] == "sql":
+        return True
+    if expr[0] in ("col", "num", "str"):
+        return False
+    return any(_has_sql(a) for a in expr[1:])
+
+
 def _sql(expr):
     op, *args = expr
     if op == "col":
@@ -103,8 +111,11 @@ class _DuckFrame(Frame):
 
     def centred(self, name, center=0.0):
         if name == INTERCEPT:
-            return f"(1 - {_literal(center)})"
-        return f"({self.v(name)} - {_literal(float(center - self.off.get(name, 0.0)))})"
+            return "1" if center == 0.0 else f"(1 - {_literal(center)})"
+        shift = float(center - self.off.get(name, 0.0))
+        if shift == 0.0:
+            return self.v(name)
+        return f"({self.v(name)} - {_literal(shift)})"
 
     def weight(self):
         return "1" if self.keys is None else "n"
@@ -157,50 +168,75 @@ class DuckDBEngine:
                 raise ValueError(f"no column {name!r} in terms")
 
         source = _source_relation_sql(relation)
-        floats = {row[0] for row in self._rows(f"DESCRIBE SELECT * FROM {source}")
-                  if row[1] in ("FLOAT", "DOUBLE")}
-        if floats:  # also for sql text, which reads the source columns directly
-            clean = ", ".join(f"NULLIF({_quote(c)}, {_NAN}) AS {_quote(c)}" for c in floats)
+        source_types = {row[0]: row[1] for row in self._rows(f"DESCRIBE SELECT * FROM {source}")}
+        floats = {col for col, dtype in source_types.items() if dtype in ("FLOAT", "DOUBLE")}
+        term_cols = list(dict.fromkeys(c for expr in by_name.values() for c in columns(expr)))
+        where_cols = set(columns(sample.where)) if sample.where is not None else set()
+        has_sql = (sample.where is not None and _has_sql(sample.where)) or any(
+            _has_sql(e) for e in by_name.values()
+        )
+        nullif_floats = floats if has_sql else (floats & (where_cols - set(term_cols)))
+        if nullif_floats:  # NaN stays missing even in Parquet scans
+            clean = ", ".join(f"NULLIF({_quote(c)}, {_NAN}) AS {_quote(c)}" for c in nullif_floats)
             source = f"(SELECT * REPLACE ({clean}) FROM {source})"
 
         where_parts = [
             f"isfinite({_quote(c)})" if c in floats else f"{_quote(c)} IS NOT NULL"
-            for c in dict.fromkeys(c for expr in by_name.values() for c in columns(expr))
+            for c in term_cols
         ]
         if sample.where is not None:
             where_parts.append(_sql(sample.where))
         base_where = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
-        selected = ", ".join(f"{_sql(e)} AS c{i}" for i, e in enumerate(by_name.values()))
-        evaluated = f"SELECT {selected} FROM {source}{base_where}" if selected else f"SELECT 1 AS _empty FROM {source}{base_where}"
-        types = [row[1] for row in self._rows(f"DESCRIBE {evaluated}")] if selected else []
         position = {name: i for i, name in enumerate(by_name)}
-        numeric = {name for name, i in position.items() if _NUMERIC.fullmatch(types[i])}
 
-        k_col, v_col, proj_parts, keep_parts = {}, {}, [], []
-        for name, i in position.items():
-            if name in numeric and name not in group_keys:
-                v_col[name] = f"v{i}"
-                proj_parts.append(f"CAST(c{i} AS DOUBLE) AS v{i}")
-            else:
-                k_col[name] = f"k{i}"
-                proj_parts.append(f"c{i} AS k{i}")
-            if name in numeric:
-                keep_parts.append(f"(c{i} IS NOT NULL AND isfinite(CAST(c{i} AS DOUBLE)))")
-            else:
-                keep_parts.append(f"c{i} IS NOT NULL")
+        if by_name and all(e[0] == "col" and e[1] in source_types for e in by_name.values()):
+            # Fast flat path for plain column selections: avoids nested subqueries and duplicate checks.
+            numeric = {name for name, e in by_name.items() if _NUMERIC.fullmatch(source_types[e[1]])}
+            k_col, v_col, proj_parts = {}, {}, []
+            for name, i in position.items():
+                cname = by_name[name][1]
+                qcol = _quote(cname)
+                if name in numeric and name not in group_keys:
+                    v_col[name] = f"v{i}"
+                    proj_parts.append(f"{qcol} AS v{i}" if source_types[cname] == "DOUBLE"
+                                      else f"CAST({qcol} AS DOUBLE) AS v{i}")
+                else:
+                    k_col[name] = f"k{i}"
+                    proj_parts.append(f"{qcol} AS k{i}")
+            nonfinite = 0
+            query = f"SELECT {', '.join(proj_parts)} FROM {source}{base_where}"
+        else:
+            selected = ", ".join(f"{_sql(e)} AS c{i}" for i, e in enumerate(by_name.values()))
+            evaluated = (f"SELECT {selected} FROM {source}{base_where}" if selected
+                         else f"SELECT 1 AS _empty FROM {source}{base_where}")
+            types = [row[1] for row in self._rows(f"DESCRIBE {evaluated}")] if selected else []
+            numeric = {name for name, i in position.items() if _NUMERIC.fullmatch(types[i])}
 
-        numeric_expr_terms = [name for name in numeric if by_name[name][0] not in ("col", "num")]
-        nonfinite = 0
-        if numeric_expr_terms:
-            nf_cond = " AND ".join(
-                f"(c{position[n]} IS NOT NULL AND isfinite(CAST(c{position[n]} AS DOUBLE)))"
-                for n in numeric_expr_terms
-            )
-            nonfinite = int(self._rows(f"SELECT COUNT(*) FROM ({evaluated}) _e WHERE NOT ({nf_cond})")[0][0])
+            k_col, v_col, proj_parts, keep_parts = {}, {}, [], []
+            for name, i in position.items():
+                if name in numeric and name not in group_keys:
+                    v_col[name] = f"v{i}"
+                    proj_parts.append(f"CAST(c{i} AS DOUBLE) AS v{i}")
+                else:
+                    k_col[name] = f"k{i}"
+                    proj_parts.append(f"c{i} AS k{i}")
+                if name in numeric:
+                    keep_parts.append(f"(c{i} IS NOT NULL AND isfinite(CAST(c{i} AS DOUBLE)))")
+                else:
+                    keep_parts.append(f"c{i} IS NOT NULL")
 
-        proj = ", ".join(proj_parts) if proj_parts else "1 AS _empty"
-        keep_sql = f" WHERE {' AND '.join(keep_parts)}" if keep_parts else ""
-        query = f"SELECT {proj} FROM ({evaluated}) _e{keep_sql}"
+            numeric_expr_terms = [name for name in numeric if by_name[name][0] not in ("col", "num")]
+            nonfinite = 0
+            if numeric_expr_terms:
+                nf_cond = " AND ".join(
+                    f"(c{position[n]} IS NOT NULL AND isfinite(CAST(c{position[n]} AS DOUBLE)))"
+                    for n in numeric_expr_terms
+                )
+                nonfinite = int(self._rows(f"SELECT COUNT(*) FROM ({evaluated}) _e WHERE NOT ({nf_cond})")[0][0])
+
+            proj = ", ".join(proj_parts) if proj_parts else "1 AS _empty"
+            keep_sql = f" WHERE {' AND '.join(keep_parts)}" if keep_parts else ""
+            query = f"SELECT {proj} FROM ({evaluated}) _e{keep_sql}"
         cells = {name: expr for name, expr in by_name.items() if expr[0] == "cell"}
 
         obj_name = self._name()
@@ -247,7 +283,11 @@ class DuckDBEngine:
 
         off = {}
         if cols:
-            means = self._rows(f"SELECT {', '.join(f'AVG({frame.v(c)})' for c in cols)} FROM {frame.table}")[0]
+            means = self._rows(
+                f"SELECT {', '.join(f'AVG(_s{i})' for i in range(len(cols)))} FROM ("
+                f"SELECT {', '.join(f'{frame.v(c)} AS _s{i}' for i, c in enumerate(cols))} "
+                f"FROM {frame.table} LIMIT 2048)"
+            )[0]
             off = {c: float(m) if m is not None else 0.0 for c, m in zip(cols, means)}
 
         k_col, v_col, group_exprs, select = {}, {}, [], []
@@ -463,17 +503,32 @@ class DuckDBEngine:
         a = [f"a{i}" for i in range(len(s1))]
         b = a if same_side else [f"b{j}" for j in range(len(s2))]
 
+        def prod(*parts):
+            non_one = [p for p in parts if p != "1"]
+            return " * ".join(non_one) if non_one else "1"
+
         def ungrouped():
             within = [f"{_literal(float(x * y))} * {frame.within(c, d)}"
                       for c, x in left.resid.items() if c != INTERCEPT
                       for d, y in right.resid.items() if d != INTERCEPT and frame.within(c, d)]
-            q = f"({' + '.join([f'{w} * {e1} * {e2}', *within])}) * {f1} * {f2} AS q"
+            if f1 != "1" or f2 != "1" or within:
+                inner = [f"{s} AS {n}" for s, n in zip(s1, a)]
+                if not same_side:
+                    inner += [f"{s} AS {n}" for s, n in zip(s2, b)]
+                base_direct = prod(w, e1, e1 if same_side else e2)
+                q_direct = f"({' + '.join([base_direct, *within])})" if within else base_direct
+                inner.append(f"{prod(q_direct, f1, f2)} AS q")
+            else:
+                # Precompute e1/e2 once per row when no leverage or within-pattern terms exist
+                inner = [f"{s} AS {n}" for s, n in zip(s1, a)]
+                if not same_side:
+                    inner += [f"{s} AS {n}" for s, n in zip(s2, b)]
+                inner.append(f"{prod(w, e1, e1 if same_side else e2)} AS q")
+
             if same_side:
-                inner = [f"{s} AS {n}" for s, n in zip(s1, a)] + [q]
                 pairs = [(i, j) for i in range(len(a)) for j in range(i, len(a))]
                 outer = [f"SUM({a[i]} * {a[j]} * q)" for i, j in pairs]
             else:
-                inner = [f"{s} AS {n}" for s, n in zip([*s1, *s2], [*a, *b])] + [q]
                 outer = [f"SUM({i} * {j} * q)" for i in a for j in b]
             if frame._n_obs is None:
                 n_expr = "COUNT(*)" if frame.keys is None else "COALESCE(SUM(n), 0)"
@@ -495,9 +550,30 @@ class DuckDBEngine:
 
         def grouped_many(groupings):
             unique_sets = list(dict.fromkeys(frozenset(g) for g in groupings))
-            inner = [f"SUM({s} * {w} * {e1} * {f1}) AS {n}" for s, n in zip(s1, a)]
-            if not same_side:
-                inner += [f"SUM({s} * {w} * {e2} * {f2}) AS {n}" for s, n in zip(s2, b)]
+            all_keys = list(dict.fromkeys(k for g in groupings for k in g))
+            k_cols = [frame.k(k) for k in all_keys]
+            if f1 == "1" and f2 == "1":
+                s1_names = [f"_s1_{i}" for i in range(len(s1))]
+                s2_names = s1_names if same_side else [f"_s2_{j}" for j in range(len(s2))]
+                sub_proj = [f"{kc} AS _k{i}" for i, kc in enumerate(k_cols)]
+                sub_proj += [f"{s} AS {sn}" for s, sn in zip(s1, s1_names)]
+                if not same_side:
+                    sub_proj += [f"{s} AS {sn}" for s, sn in zip(s2, s2_names)]
+                sub_proj.append(f"{prod(w, e1)} AS _we1")
+                if not same_side:
+                    sub_proj.append(f"{prod(w, e2)} AS _we2")
+                k_refs = [f"_k{i}" for i in range(len(k_cols))]
+                inner = [f"SUM({sn} * _we1) AS {an}" for sn, an in zip(s1_names, a)]
+                if not same_side:
+                    inner += [f"SUM({sn} * _we2) AS {bn}" for sn, bn in zip(s2_names, b)]
+                src_sql = f"(SELECT {', '.join(sub_proj)} FROM {frame.table})"
+            else:
+                k_refs = k_cols
+                inner = [f"SUM({prod(s, w, e1, f1)}) AS {n}" for s, n in zip(s1, a)]
+                if not same_side:
+                    inner += [f"SUM({prod(s, w, e2, f2)}) AS {n}" for s, n in zip(s2, b)]
+                src_sql = frame.table
+
             if same_side:
                 pairs = [(i, j) for i in range(len(a)) for j in range(i, len(a))]
                 outer = [f"SUM({a[i]} * {a[j]})" for i, j in pairs]
@@ -513,21 +589,19 @@ class DuckDBEngine:
                 return np.array([0.0 if x is None else x for x in vals], dtype=float).reshape(len(a), len(b))
 
             if len(unique_sets) == 1:
-                gcols = ", ".join(frame.k(k) for k in next(iter(unique_sets)))
+                gcols = ", ".join(k_refs[all_keys.index(k)] for k in next(iter(unique_sets)))
                 query = (f"SELECT COUNT(*), {', '.join(outer)} FROM ("
-                         f"SELECT {', '.join(inner)} FROM {frame.table} GROUP BY {gcols})")
+                         f"SELECT {', '.join(inner)} FROM {src_sql} GROUP BY {gcols})")
                 row = self._rows(query)[0]
                 return {next(iter(unique_sets)): Meat(unpack(row[1:]), int(row[0] or 0))}
 
-            all_keys = list(dict.fromkeys(k for g in groupings for k in g))
-            k_cols = [frame.k(k) for k in all_keys]
             gsets_sql = ", ".join(
-                f"({', '.join(frame.k(k) for k in all_keys if k in s)})" for s in unique_sets
+                f"({', '.join(k_refs[all_keys.index(k)] for k in all_keys if k in s)})" for s in unique_sets
             )
             query = (
                 f"WITH scores AS ("
-                f"SELECT GROUPING({', '.join(k_cols)}) AS _gid, {', '.join(inner)} "
-                f"FROM {frame.table} GROUP BY GROUPING SETS ({gsets_sql})"
+                f"SELECT GROUPING({', '.join(k_refs)}) AS _gid, {', '.join(inner)} "
+                f"FROM {src_sql} GROUP BY GROUPING SETS ({gsets_sql})"
                 f") SELECT _gid, COUNT(*), {', '.join(outer)} FROM scores GROUP BY _gid"
             )
             by_gid = {

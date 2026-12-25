@@ -236,15 +236,18 @@ def _expand_track(item: dict[str, Any], profile: dict[str, Any]) -> list[dict[st
                         for regime in _values(item, "data_regimes", [base["data_regime"]]):
                             for threads in _values(item, "threads", [base["threads"]]):
                                 for budget in _values(item, "memory_gb", [None]):
-                                    case = dict(base, N=int(n), K=int(k), model=model,
-                                                vcov=vcov, data_regime=regime,
-                                                threads=int(threads))
-                                    divisor1, divisor2 = item.get("fe_divisors", [100, 500])
-                                    case["nFE1"] = max(2, int(n) // int(divisor1))
-                                    case["nFE2"] = max(2, int(n) // int(divisor2))
-                                    if budget is not None:
-                                        case["memory_gb"] = int(budget)
-                                    cases.append(case)
+                                    for fitter in _values(item, "fitters", [base.get("fitter")]):
+                                        case = dict(base, N=int(n), K=int(k), model=model,
+                                                    vcov=vcov, data_regime=regime,
+                                                    threads=int(threads))
+                                        divisor1, divisor2 = item.get("fe_divisors", [100, 500])
+                                        case["nFE1"] = max(2, int(n) // int(divisor1))
+                                        case["nFE2"] = max(2, int(n) // int(divisor2))
+                                        if budget is not None:
+                                            case["memory_gb"] = int(budget)
+                                        if fitter is not None:
+                                            case["fitter"] = fitter
+                                        cases.append(case)
     elif kind == "fe_cardinality":
         for pair in item["levels"]:
             cases.append(dict(base, nFE1=int(pair[0]), nFE2=int(pair[1])))
@@ -303,7 +306,7 @@ def expand_profile(profile: dict[str, Any]) -> list[dict[str, Any]]:
     for case in cases:
         _validate_case(case)
         identity = {field: case[field] for field in IDENTITY_FIELDS}
-        for optional in ("diagnostic", "memory_gb"):
+        for optional in ("diagnostic", "memory_gb", "fitter"):
             if case.get(optional) is not None:
                 identity[optional] = case[optional]
         scenario_id = stable_id(identity)
@@ -326,10 +329,12 @@ def _validate_case(case: dict[str, Any]) -> None:
             raise ValueError(f"{field} must be positive: {case!r}")
     if int(case["warmups"]) < 0:
         raise ValueError(f"warmups must be non-negative: {case!r}")
-    if case["model"] not in {"pooled", "fe", "iv", "diagnostic"}:
+    if case["model"] not in {"pooled", "fe", "iv", "iv_nofe", "diagnostic"}:
         raise ValueError(f"Unknown model: {case['model']!r}")
-    if case["vcov"] not in {"HC1", "CRV1", "none"}:
+    if case["vcov"] not in {"HC1", "CRV1", "CRV1_2way", "iid", "none"}:
         raise ValueError(f"Unknown vcov: {case['vcov']!r}")
+    if case.get("fitter") not in {None, "auto", "numpy", "duckdb"}:
+        raise ValueError(f"Unknown fitter: {case.get('fitter')!r}")
     if case.get("demean_backend") not in {None, "numpy", "duckdb"}:
         raise ValueError(f"Unknown demean_backend: {case['demean_backend']!r}")
     structure = case["fe_structure"]
@@ -356,7 +361,7 @@ def _validate_case(case: dict[str, Any]) -> None:
     if case["model"] == "diagnostic" and case["vcov"] != "none":
         raise ValueError("Diagnostic scenarios must use vcov='none'")
     if case["model"] != "diagnostic" and case["vcov"] == "none":
-        raise ValueError("Comparison scenarios must use HC1 or CRV1")
+        raise ValueError("Comparison scenarios must use HC1, CRV1, CRV1_2way, or iid")
     if "fixest" in case["packages"] and case["input_mode"] != "parquet":
         raise ValueError("fixest scenarios must use parquet input")
     if case.get("memory_gb") is not None and int(case["memory_gb"]) < 1:
@@ -766,7 +771,8 @@ def run_fixest(case: dict[str, Any], parquet: str, scratch: Path) -> dict[str, A
     output = scratch / "fixest_result.json"
     atomic_json(request, {
         "parquet": parquet, "formula": formulas(case)[1], "vcov": case["vcov"],
-        "cluster": "fe1", "threads": int(case["threads"]),
+        "cluster": "fe1 + fe2" if case["vcov"] == "CRV1_2way" else "fe1",
+        "threads": int(case["threads"]),
         "warmups": int(case["warmups"]), "repetitions": int(case["repetitions"]),
         "output": str(output),
     })
@@ -800,6 +806,9 @@ def formulas(case: dict[str, Any]) -> tuple[str, str]:
     if model == "iv":
         return (f"y ~ {x_vars} | {fes} | (D ~ Z)",
                 f"y ~ {x_vars} | {fes} | D ~ Z")
+    if model == "iv_nofe":
+        return (f"y ~ {x_vars} | 0 | (D ~ Z)",
+                f"y ~ {x_vars} | 0 | D ~ Z")
     raise ValueError(f"Unknown model: {model}")
 
 
@@ -922,6 +931,9 @@ def prepare_fit(package: str, case: dict[str, Any]):
         se_method: str | dict[str, str] = case["vcov"]
         if case["vcov"] == "CRV1":
             se_method = {"CRV1": "fe1"}
+        elif case["vcov"] == "CRV1_2way":
+            se_method = {"CRV1": "fe1 + fe2"}
+        fitter = case.get("fitter") or "duckdb"
         job_gb = int(case["resources"]["memory_gb"])
         # DuckDB gets 60% of the job cap; the rest covers Python, numpy and pyarrow.
         memory_mb = int(job_gb * 0.6 * 1024)
@@ -931,7 +943,7 @@ def prepare_fit(package: str, case: dict[str, Any]):
         def fit(data: Any):
             return duckreg(
                 duck_formula, data, se_method=se_method, fe_method="demean",
-                fitter="duckdb", threads=int(case["threads"]), **backend, **limits,
+                fitter=fitter, threads=int(case["threads"]), **backend, **limits,
             )
         return fit
 
@@ -939,7 +951,14 @@ def prepare_fit(package: str, case: dict[str, Any]):
     import pyfixest as pf
 
     numba.set_num_threads(int(case["threads"]))
-    vcov: str | dict[str, str] = "hetero" if case["vcov"] == "HC1" else {"CRV1": "fe1"}
+    if case["vcov"] == "HC1":
+        vcov: str | dict[str, str] = "hetero"
+    elif case["vcov"] == "iid":
+        vcov = "iid"
+    elif case["vcov"] == "CRV1_2way":
+        vcov = {"CRV1": "fe1 + fe2"}
+    else:
+        vcov = {"CRV1": "fe1"}
     def fit(data: Any):
         if isinstance(data, str):  # file input: reading is part of the timed fit
             data = pd.read_parquet(data)
@@ -1175,7 +1194,7 @@ def execute_scenario(run_id: str, scenario: dict[str, Any], use_srun: bool = Fal
 
 def _comparison(left: dict[str, Any], right: dict[str, Any]) -> dict[str, Any]:
     model = left["case"]["model"]
-    coef_rtol, se_rtol = ((1e-3, 1e-2) if model == "iv" else (1e-6, 1e-3))
+    coef_rtol, se_rtol = ((1e-3, 1e-2) if model in {"iv", "iv_nofe"} else (1e-6, 1e-3))
     names_left, names_right = set(left["coefficients"]), set(right["coefficients"])
     se_left, se_right = set(left["standard_errors"]), set(right["standard_errors"])
     common = sorted(names_left & names_right)
@@ -1233,7 +1252,7 @@ def _reference_comparison(result: dict[str, Any], reference: dict[str, float]) -
 
 
 RESULT_FIELDS = [
-    "run_id", "scenario_id", "package", *IDENTITY_FIELDS, "memory_gb", "diagnostic",
+    "run_id", "scenario_id", "package", *IDENTITY_FIELDS, "memory_gb", "diagnostic", "fitter",
     "phase", "iteration", "status", "validation_status", "validation_reason",
     "wall_seconds", "cpu_seconds", "peak_rss_mb", "data_generation_seconds",
     "nobs", "demean_method", "db_mode", "resource_plan", "max_coef_relative_error", "max_se_relative_error", "job_id",
@@ -1328,6 +1347,7 @@ def collect_results(run_id: str) -> pd.DataFrame:
                     memory_gb=case.get("memory_gb"),
                     package=package,
                     diagnostic=case.get("diagnostic"),
+                    fitter=case.get("fitter"),
                     phase=measurement.get("phase"),
                     iteration=measurement.get("iteration"),
                     status=status,
@@ -1391,7 +1411,7 @@ def summary_table(frame: pd.DataFrame) -> pd.DataFrame:
     steady = good[good["phase"] == "steady"]
     if steady.empty:
         steady = good[good["phase"] == "cold"]
-    keys = [*IDENTITY_FIELDS, "memory_gb", "diagnostic", "package"]
+    keys = [*IDENTITY_FIELDS, "memory_gb", "diagnostic", "fitter", "package"]
     summary = steady.groupby(keys, dropna=False, as_index=False).agg(
         median_seconds=("wall_seconds", "median"),
         q25_seconds=("wall_seconds", lambda value: value.quantile(0.25)),
@@ -1442,7 +1462,7 @@ def build_report(run_id: str) -> Path:
     frame = pd.read_csv(csv_path) if csv_path.exists() else collect_results(run_id)
     frame = frame.reindex(columns=RESULT_FIELDS)  # older runs lack newer columns
     summary = summary_table(frame)
-    identity = [*IDENTITY_FIELDS, "memory_gb", "diagnostic"]
+    identity = [*IDENTITY_FIELDS, "memory_gb", "diagnostic", "fitter"]
     metrics = ["median_seconds", "q25_seconds", "q75_seconds",
                "peak_rss_mb", "repetitions"]
     compared = summary[summary["package"] == "duckreg"][identity + metrics].rename(

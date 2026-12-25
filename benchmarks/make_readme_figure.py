@@ -28,9 +28,15 @@ def _fmt_time(sec: float) -> str:
     return f"{sec:.1f}s"
 
 
-def build_svg(runs_dir: Path) -> str:
-    std = pd.read_csv(runs_dir / "std_parquet_v06_results.csv")
-    ooc = pd.read_csv(runs_dir / "ooc_results.csv")
+def build_svg(
+    runs_dir: Path,
+    *,
+    std_csv: str = "std_parquet_v07_results.csv",
+    ooc_csv: str = "ooc_v07_results.csv",
+    version: str = "v0.7",
+) -> str:
+    std = pd.read_csv(runs_dir / std_csv)
+    ooc = pd.read_csv(runs_dir / ooc_csv)
 
     caps = [192, 32, 16, 8, 4, 2]
     ooc_lookup: dict[tuple[str, str, int, str], tuple[str, float, float]] = {}
@@ -95,7 +101,7 @@ def build_svg(runs_dir: Path) -> str:
 
     parts: list[str] = []
     parts.append(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="title desc">
-  <title id="title">duckreg v0.6 benchmarks</title>
+  <title id="title">duckreg {html.escape(version)} benchmarks</title>
   <desc id="desc">Comparison of duckreg, R fixest, and pyfixest on 100M-row memory-cap survival down to 2 GB and peak memory usage on 10M-100M Parquet datasets.</desc>
   <style>
     :root {{
@@ -313,10 +319,18 @@ def build_svg(runs_dir: Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
+    parser.add_argument("--std-csv", default="std_parquet_v07_results.csv")
+    parser.add_argument("--ooc-csv", default="ooc_v07_results.csv")
+    parser.add_argument("--version", default="v0.7")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
 
-    svg = build_svg(args.runs_dir)
+    svg = build_svg(
+        args.runs_dir,
+        std_csv=args.std_csv,
+        ooc_csv=args.ooc_csv,
+        version=args.version,
+    )
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(svg, encoding="utf-8")
     print(f"Wrote {args.out} ({len(svg):,} bytes)")

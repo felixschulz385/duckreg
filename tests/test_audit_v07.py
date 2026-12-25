@@ -7,6 +7,7 @@ import pandas as pd
 import pytest
 
 from duckreg import duckreg
+from duckreg.utils.resources import detect_memory_cap
 
 FITTERS = ["numpy", "duckdb"]
 
@@ -399,3 +400,13 @@ def test_integer_products_do_not_overflow(formula, fe, fitter):
     got = np.ravel(model.results.coefficients)[0 if fe else 1:]
     expected = _ols(df.y, cols, df.g if fe else None)[0 if fe else 1:]
     np.testing.assert_allclose(got, expected, rtol=1e-6)
+
+
+# ---------------------------------------------------------------- F6: Slurm memory 0
+
+@pytest.mark.parametrize("env", [
+    {"SLURM_MEM_PER_NODE": "0"},
+    {"SLURM_MEM_PER_CPU": "0", "SLURM_CPUS_PER_TASK": "4"},
+])
+def test_slurm_memory_zero_sets_no_cap(env, tmp_path):
+    assert detect_memory_cap(str(tmp_path), env) == detect_memory_cap(str(tmp_path), {})

@@ -56,10 +56,10 @@ def detect_memory_cap(root: str = "/", env: Optional[dict] = None) -> int:
         value = _read_int(root_p / rel)
         if value and value < 2**60:  # cgroup v1 reports ~2**63 for "unlimited"
             caps.append(value)
-    if env.get("SLURM_MEM_PER_NODE"):
-        caps.append(int(env["SLURM_MEM_PER_NODE"]) * MB)
-    if env.get("SLURM_MEM_PER_CPU") and env.get("SLURM_CPUS_PER_TASK"):
-        caps.append(int(env["SLURM_MEM_PER_CPU"]) * int(env["SLURM_CPUS_PER_TASK"]) * MB)
+    # Slurm: a memory request of 0 means "all of the node", so it sets no cap.
+    per_node = int(env.get("SLURM_MEM_PER_NODE") or 0)
+    per_cpu = int(env.get("SLURM_MEM_PER_CPU") or 0) * int(env.get("SLURM_CPUS_PER_TASK") or 0)
+    caps += [mb * MB for mb in (per_node, per_cpu) if mb]
     return min(caps)
 
 

@@ -1,4 +1,6 @@
 """Regression tests for audit batch v07-1."""
+import warnings
+
 import duckdb
 import numpy as np
 import pandas as pd
@@ -175,3 +177,82 @@ def test_missing_database_is_still_created_and_kept(tmp_path):
     path = tmp_path / "new.db"
     duckreg("y ~ x", _frame(), db_name=str(path)).close()
     assert path.exists()
+
+
+# ---------------------------------------------------------------- F3: log of <= 0
+
+def _frame_nonpositive():
+    df = _frame()
+    df["x0"] = df.x
+    df["y0"] = np.exp(df.y / 5)
+    df["d"] = df.w
+    df.loc[0:9, "x0"] = 0.0
+    df.loc[10:14, "x0"] = -1.0
+    df.loc[15:21, "y0"] = 0.0
+    df.loc[22:24, "d"] = 0.0
+    return df
+
+
+F3_CASES = {
+    "pooled": "log(y0) ~ log(x0) + z",
+    "fe": "log(y0) ~ log(x0) + z | g",
+    "iv": "log(y0) ~ z | 0 | (m ~ log(x0))",
+    "iv_fe": "log(y0) ~ z | g | (m ~ log(x0))",
+    "mediation": "log(y0) ~ log(x0) + z + via(m)",
+    "mediation_fe": "log(y0) ~ log(x0) + via(m) | g",
+}
+
+
+def _finite_rows(df):
+    return df[(df.x0 > 0) & (df.y0 > 0)].reset_index(drop=True)
+
+
+def _fit_with_warnings(formula, data, **kwargs):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model = duckreg(formula, data, **kwargs)
+    return model, [str(w.message) for w in caught if "non-finite" in str(w.message)]
+
+
+@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("backend", FITTERS)
+@pytest.mark.parametrize("case", F3_CASES)
+def test_non_finite_transforms_are_dropped(case, backend, fitter, tmp_path):
+    df = _frame_nonpositive()
+    path = tmp_path / "data.parquet"  # DuckDB once folded isnan() away on parquet scans
+    df.to_parquet(path)
+    kwargs = dict(fitter=fitter, demean_backend=backend, se_method="HC1")
+    model, messages = _fit_with_warnings(F3_CASES[case], str(path), **kwargs)
+    hand, none = _fit_with_warnings(F3_CASES[case], _finite_rows(df), **kwargs)
+
+    n_bad = len(df) - len(_finite_rows(df))
+    assert messages == [
+        f"Dropped {n_bad} row(s) with non-finite transformed values "
+        "(e.g. log of zero or of a negative number)."
+    ]
+    assert none == []
+    assert model.n_obs == hand.n_obs
+    np.testing.assert_allclose(model.results.coefficients, hand.results.coefficients, rtol=1e-6)
+    np.testing.assert_allclose(model.results.std_errors, hand.results.std_errors, rtol=1e-6)
+
+
+@pytest.mark.parametrize("fitter", FITTERS)
+def test_non_finite_transforms_are_dropped_under_mundlak(fitter):
+    df = _frame().iloc[:400].copy()
+    df["g"] = np.repeat(np.arange(40), 10)
+    df["x0"] = df.x.where(df.g > 1, 0.0)  # whole groups, so the panel stays balanced
+    model, messages = _fit_with_warnings("y ~ log(x0) | g", df, fe_method="mundlak", fitter=fitter)
+    hand, _ = _fit_with_warnings("y ~ log(x0) | g", df[df.x0 > 0], fe_method="mundlak", fitter=fitter)
+    assert len(messages) == 1 and model.n_obs == hand.n_obs == 380
+    np.testing.assert_allclose(model.results.coefficients, hand.results.coefficients, rtol=1e-6)
+
+
+@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("formula", ["y ~ x + I(w / d)", "y ~ x + z:log(x0)"])
+def test_non_finite_expressions_and_interaction_parts_are_dropped(formula, fitter):
+    df = _frame_nonpositive()
+    model, messages = _fit_with_warnings(formula, df, fitter=fitter)
+    keep = df[df.d != 0] if "I(" in formula else df[df.x0 > 0]
+    hand, _ = _fit_with_warnings(formula, keep, fitter=fitter)
+    assert model.n_obs == len(keep) and len(messages) == 1
+    np.testing.assert_allclose(model.results.coefficients, hand.results.coefficients, rtol=1e-6)

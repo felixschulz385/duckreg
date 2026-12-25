@@ -750,6 +750,23 @@ class Formula:
 
         return list(cols)
 
+    def get_finite_checks(self) -> List[str]:
+        """Finiteness predicates for transformed and numeric-expression terms.
+
+        ``ln(0)`` and friends give -inf/NaN, which the raw-column checks miss.
+        """
+        terms = [*self.outcomes, *self.covariates, *self.endogenous,
+                 *self.instruments, *self.mediators]
+        terms += [c for i in self.interactions for c in (i.var1, i.var2)]
+        return list(dict.fromkeys(
+            f"isfinite(CAST(({var.get_sql_expression()}) AS DOUBLE))"
+            for var in terms
+            if not var.is_intercept() and (
+                var.transform != TransformType.NONE
+                or (var.is_expr() and not var.expression_is_boolean)
+            )
+        ))
+
     def get_expression_null_checks(self) -> List[str]:
         """Get NULL-check predicates for SQL expression terms."""
         checks = []

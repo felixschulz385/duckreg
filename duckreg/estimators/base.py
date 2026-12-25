@@ -1,5 +1,6 @@
 """Base estimator class for all DuckDB-based estimators"""
 import logging
+import warnings
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any, List
 
@@ -143,6 +144,7 @@ class DuckEstimator(ABC):
         self.n_compression_base_rows: Optional[int] = None
         self.n_rows_dropped_singletons: int = 0
         self._cleanup_temp_dir: Optional[str] = None
+        self._nonfinite_counted = False
         
         self._init_connection()
 
@@ -582,12 +584,29 @@ class DuckEstimator(ABC):
     def _build_where_clause(self, user_subset: Optional[str] = None) -> str:
         """Build WHERE clause with NULL checks (including external cluster) and optional subset."""
         formula = getattr(self, "formula", None) or getattr(self, "_formula", None)
-        return build_where_clause_sql(
+        where = build_where_clause_sql(
             formula=formula,
             user_subset=user_subset,
             float_cols=self._get_float_columns(),
             eff_clusters=getattr(self, "_effective_cluster_cols", []) or [],
         )
+        checks = formula.get_finite_checks() if formula is not None else []
+        if not checks:
+            return where
+        finite = " AND ".join(checks)
+        if not self._nonfinite_counted:  # several callers; warn once
+            self._nonfinite_counted = True
+            dropped = self.conn.execute(
+                f"SELECT COUNT(*) FROM {self.table_name} {where} AND NOT ({finite})"
+            ).fetchone()[0]
+            if dropped:
+                warnings.warn(
+                    f"Dropped {dropped} row(s) with non-finite transformed values "
+                    "(e.g. log of zero or of a negative number).",
+                    UserWarning,
+                    stacklevel=2,
+                )
+        return f"{where} AND {finite}"
 
     def _compute_fe_nesting_for_table(
         self,

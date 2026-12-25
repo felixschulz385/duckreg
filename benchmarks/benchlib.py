@@ -361,7 +361,7 @@ def _validate_case(case: dict[str, Any]) -> None:
     if case["model"] == "diagnostic" and case["vcov"] != "none":
         raise ValueError("Diagnostic scenarios must use vcov='none'")
     if case["model"] != "diagnostic" and case["vcov"] == "none":
-        raise ValueError("Comparison scenarios must use HC1 or CRV1")
+        raise ValueError("Comparison scenarios must use HC1, CRV1, CRV1_2way, or iid")
     if "fixest" in case["packages"] and case["input_mode"] != "parquet":
         raise ValueError("fixest scenarios must use parquet input")
     if case.get("memory_gb") is not None and int(case["memory_gb"]) < 1:

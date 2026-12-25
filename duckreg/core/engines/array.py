@@ -1,0 +1,286 @@
+"""NumPy engine; grouping by ``pandas.factorize``."""
+
+import operator
+
+import numpy as np
+import pandas as pd
+
+from ..spec import columns
+from .contract import INTERCEPT, Frame, Gram, LevelTable, Meat, check_scores, check_tables
+
+_ARITHMETIC = {"+": np.add, "-": np.subtract, "*": np.multiply, "/": np.divide, "^": np.power}
+_COMPARE = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le,
+            ">": operator.gt, ">=": operator.ge}
+_DOMAIN = {"log": (np.log, lambda a: a > 0), "log1p": (np.log1p, lambda a: a > -1),
+           "sqrt": (np.sqrt, lambda a: a >= 0), "exp": (np.exp, lambda a: True)}
+
+
+def _combine(codes):
+    """One dense group id per distinct combination of integer code arrays."""
+    ids = codes[0]
+    for other in codes[1:]:
+        ids = pd.factorize(ids * (other.max(initial=0) + 1) + other)[0]
+    return ids
+
+
+def _column(data):
+    """A source column as (plain NumPy array, missing mask)."""
+    series = pd.Series(data)
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        series = series.astype(object)
+    missing = series.isna().to_numpy()
+    if isinstance(series.dtype, pd.api.extensions.ExtensionDtype) and series.dtype.kind in "biuf":
+        return series.to_numpy(series.dtype.numpy_dtype, na_value=0), missing
+    values = series.to_numpy()
+    if values.dtype == object:
+        kind = pd.api.types.infer_dtype(values, skipna=True)
+        target = {"integer": np.int64, "boolean": bool, "floating": float, "decimal": float,
+                  "mixed-integer-float": float, "date": "datetime64[us]", "datetime": "datetime64[us]"}.get(kind)
+        if target:
+            out = np.zeros(len(values), dtype=target)
+            out[~missing] = values[~missing].astype(target)
+            values = out
+    return values, missing
+
+
+def _number(values):
+    if values.dtype.kind not in "biuf":
+        raise TypeError("arithmetic needs numeric columns")
+    return values.astype(np.float64)
+
+
+def _evaluate(expr, relation, n):
+    """(values, missing) of an expression over ``n`` rows."""
+    op, *args = expr
+    if op == "col":
+        return _column(relation[args[0]])
+    if op in ("num", "str"):
+        return np.full(n, args[0], dtype=object if op == "str" else None), np.zeros(n, bool)
+    if op == "sql":
+        raise NotImplementedError(f"this engine cannot evaluate SQL text: {args[0]!r}")
+    values, masks = zip(*(_evaluate(a, relation, n) for a in args))
+    missing = np.logical_or.reduce(masks)
+    if op == "cell":
+        ids = _combine([pd.factorize(v)[0] for v in values])
+        return ids.astype(object), missing  # object: a group key, never a number
+    if op in _COMPARE:
+        a, b = (v[~missing] for v in values)
+        if a.dtype.kind == "M" or b.dtype.kind == "M":
+            a, b = a.astype("datetime64[us]"), b.astype("datetime64[us]")
+        elif a.size and (a.dtype.kind in "biuf") != (b.dtype.kind in "biuf"):
+            raise TypeError(f"cannot compare a number with text ({op})")
+        result = np.zeros(n, bool)
+        result[~missing] = _COMPARE[op](a, b)
+        return result, missing
+    if op in ("and", "or", "not"):
+        truth = [_number(v) != 0 for v in values]
+        if op == "not":
+            return ~truth[0], missing
+        # three-valued logic: a known False settles "and", a known True settles "or"
+        settles = op == "or"
+        settled = np.logical_or.reduce([(t == settles) & ~m for t, m in zip(truth, masks)])
+        return (settled if settles else ~settled), missing & ~settled
+    values = [_number(v) for v in values]
+    with np.errstate(all="ignore"):
+        if op in _DOMAIN:
+            function, domain = _DOMAIN[op]
+            missing = missing | ~np.asarray(domain(values[0]))
+            result = function(values[0])
+        elif op == "neg":
+            result = -values[0]
+        else:
+            if op == "/":
+                missing = missing | (values[1] == 0)
+            result = _ARITHMETIC[op](*values)
+    return result, missing | np.isnan(result)
+
+
+class _ArrayFrame(Frame):
+    """``x`` value per numeric column (plus ``off``); ``raw`` identity, coded on first use."""
+
+    def __init__(self, cols, n_obs, x, raw, codes, off=None, weight=None, within=None,
+                 within_cols=(), keys=None, moved=frozenset()):
+        super().__init__(cols, n_obs, x, keys)
+        self.x, self.raw, self.codes, self.moved = x, raw, codes, moved
+        self.off, self.weight = off or {}, weight
+        self.within, self.within_cols = within, within_cols  # (rows, q, q) and its q columns
+
+    def code(self, name):
+        if name not in self.codes:
+            self.codes[name] = pd.factorize(self.raw[name])[0].astype(np.int64)
+        return self.codes[name]
+
+    def rows(self):
+        return self.n_obs if self.weight is None else len(self.weight)
+
+    def total(self, values):
+        """Sum over observations of a per-row value."""
+        return (values if self.weight is None else values * self.weight).sum()
+
+    def centred(self, name, center=0.0):
+        if name == INTERCEPT:
+            return np.full(self.rows(), 1.0 - center)
+        return self.x[name] - (center - self.off.get(name, 0.0))
+
+    def within_product(self, a, b):
+        """Within-pattern sum of e_a * e_b for two residual coefficient dicts."""
+        if self.within is None:
+            return 0.0
+        ca, cb = (np.array([r.get(c, 0.0) for c in self.within_cols]) for r in (a, b))
+        return np.einsum("pij,i,j->p", self.within, ca, cb)
+
+
+class ArrayEngine:
+    capabilities = frozenset({"compress"})
+
+    def prepare(self, relation, terms, sample, effects=()):
+        by_name = {}
+        for term in terms:
+            if term.name == INTERCEPT or by_name.setdefault(term.name, term.expr) != term.expr:
+                raise ValueError(f"term name {term.name!r} is reserved or used for two expressions")
+        n = len(relation) if isinstance(relation, pd.DataFrame) else len(next(iter(relation.values())))
+        keep = np.ones(n, bool)
+        if sample.where is not None:
+            values, missing = _evaluate(sample.where, relation, n)
+            keep &= (_number(values) != 0) & ~missing
+        raw, x = {}, {}
+        for name, expr in by_name.items():
+            for column in columns(expr):
+                keep &= ~_column(relation[column])[1]
+            raw[name], missing = _evaluate(expr, relation, n)
+            keep &= ~missing
+            if raw[name].dtype.kind in "biuf":
+                x[name] = raw[name].astype(np.float64)
+                keep &= np.isfinite(x[name])
+        raw = {k: v[keep] for k, v in raw.items()}
+        x = {k: v[keep] for k, v in x.items()}
+        frame = _ArrayFrame(by_name, keep.sum(), x, raw, {})
+        if effects and sample.singletons != "keep":
+            frame.need(effects)
+            codes = [frame.code(e) for e in effects]
+            keep = np.ones(frame.n_obs, bool)
+            while True:
+                before = keep.sum()
+                for code in codes:
+                    keep &= np.bincount(code[keep], minlength=frame.n_obs)[code] >= 2
+                if sample.singletons == "one_pass" or keep.sum() == before:
+                    break
+            frame = _ArrayFrame(by_name, keep.sum(), {k: v[keep] for k, v in x.items()},
+                                {k: v[keep] for k, v in raw.items()},
+                                {k: v[keep] for k, v in frame.codes.items()})
+        return frame
+
+    def compress(self, frame, keys, cols):
+        if frame.keys is not None:
+            raise ValueError("the frame is already compressed")
+        keys = tuple(dict.fromkeys(keys))
+        cols = [c for c in dict.fromkeys(cols) if c not in keys]
+        frame.need(keys)
+        frame.need(cols, numeric=True)
+        codes = [frame.code(k) for k in keys]
+        codes += [pd.factorize(frame.x[k])[0] for k in keys if k in frame.moved]
+        ids = pd.factorize(_combine(codes))[0] if codes else np.zeros(frame.n_obs, np.int64)
+        first = np.unique(ids, return_index=True)[1]
+        n = np.bincount(ids, minlength=len(first)).astype(np.float64)
+        x = {k: frame.x[k][first] for k in keys if k in frame.numeric}
+        off, deviations = {}, []
+        for c in cols:
+            # offset first: group means of small numbers keep their precision
+            off[c] = frame.x[c].mean() if frame.n_obs else 0.0
+            z = frame.x[c] - off[c]
+            x[c] = np.bincount(ids, z, len(first)) / n
+            deviations.append(z - x[c][ids])
+            off[c] += frame.off.get(c, 0.0)
+        within = np.zeros((len(first), len(cols), len(cols)))
+        for i, di in enumerate(deviations):
+            for j, dj in enumerate(deviations):
+                within[:, i, j] = np.bincount(ids, di * dj, len(first))
+        return _ArrayFrame((*keys, *cols), frame.n_obs, x, {}, {k: frame.code(k)[first] for k in keys},
+                           off, n, within, tuple(cols), keys)
+
+    def gram(self, frame, cols):
+        frame.need(cols, numeric=True)
+        n, k = frame.n_obs, len(cols)
+        if not n:
+            return Gram(0, np.full(k, np.nan), np.zeros((k, k)))
+        mean = np.array([frame.total(frame.x[c]) / n for c in cols])
+        D = np.column_stack([frame.x[c] - m for c, m in zip(cols, mean)]).reshape(frame.rows(), k)
+        weighted = D if frame.weight is None else D * frame.weight[:, None]
+        rest = weighted.sum(axis=0)  # corrects the rounding of the mean
+        cross = weighted.T @ D - np.outer(rest, rest) / n
+        if frame.within is not None:
+            total = frame.within.sum(axis=0)
+            position = {c: i for i, c in enumerate(frame.within_cols)}
+            for i, a in enumerate(cols):
+                for j, b in enumerate(cols):
+                    if a in position and b in position:
+                        cross[i, j] += total[position[a], position[b]]
+        means = mean + rest / n + np.array([frame.off.get(c, 0.0) for c in cols])
+        return Gram(n, means, cross)
+
+    def group_sum(self, frame, keys, cols):
+        frame.need(keys, key=True)
+        frame.need(cols, numeric=True)
+        if keys:
+            codes = [frame.code(k) for k in keys]
+            ids = pd.factorize(_combine(codes))[0]
+            first = np.unique(ids, return_index=True)[1]
+        else:
+            codes, ids, first = [], np.zeros(frame.rows(), np.int64), np.zeros(1, np.int64)
+        size = len(first)
+        weight = np.ones(frame.rows()) if frame.weight is None else frame.weight
+        n = np.bincount(ids, weight, size).astype(np.int64)
+        values = np.zeros((size, len(cols)))
+        for j, c in enumerate(cols):
+            values[:, j] = np.bincount(ids, weight * frame.x[c], size) + n * frame.off.get(c, 0.0)
+        return LevelTable(tuple(keys), tuple(code[first] for code in codes), n, values)
+
+    def subtract(self, frame, cols, tables):
+        check_tables(frame, cols, tables)
+        x = dict(frame.x)
+        for table in tables:
+            size = len(table.values)
+            if table.keys:
+                ids = _combine([np.concatenate([level, frame.code(k)])
+                                for k, level in zip(table.keys, table.levels)])
+                position = pd.Index(ids[:size]).get_indexer(ids[size:])
+            else:
+                position = np.zeros(frame.n_obs, np.int64) if size else np.full(frame.n_obs, -1)
+            if (position < 0).any():
+                raise ValueError(f"a level of {table.keys} is missing from the table")
+            for j, c in enumerate(cols):
+                x[c] = x[c] - table.values[position, j]
+        for k in frame.cols:  # identities must be fixed before values change
+            if k in cols:
+                frame.code(k)
+        return _ArrayFrame(frame.cols, frame.n_obs, x, frame.raw, frame.codes,
+                           moved=frame.moved | set(cols))
+
+    def meat(self, frame, left, right=None, by=()):
+        right = left if right is None else right
+        check_scores(frame, (left, right), by)
+
+        def side(scores):
+            S = np.column_stack([frame.centred(c, scores.centers.get(c, 0.0)) for c in scores.cols])
+            e = np.zeros(frame.rows())
+            for c, b in scores.resid.items():
+                e += b * frame.centred(c, scores.centers.get(c, 0.0))
+            f = 1.0
+            if scores.leverage is not None:
+                h = np.einsum("ij,jk,ik->i", S, scores.leverage, S)
+                f = np.maximum(1.0 - h, 1e-10) ** -scores.power
+            return S, e, f
+
+        (S1, e1, f1), (S2, e2, f2) = side(left), side(right)
+        w = 1.0 if frame.weight is None else frame.weight
+        if not by:
+            q = (w * e1 * e2 + frame.within_product(left.resid, right.resid)) * f1 * f2
+            return Meat((S1 * np.reshape(q, (-1, 1))).T @ S2, frame.n_obs)
+        ids = pd.factorize(_combine([frame.code(k) for k in by]))[0]
+        size = ids.max(initial=-1) + 1
+        A, B = (np.column_stack([np.bincount(ids, column * (w * e * f), size) for column in S.T])
+                for S, e, f in ((S1, e1, f1), (S2, e2, f2)))
+        return Meat(A.T @ B, int(size))
+
+    def drop(self, frame):
+        frame.x, frame.raw, frame.codes, frame.within = {}, {}, {}, None

@@ -30,7 +30,7 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 - [ ] **Fix a wrong result:** `y ~ x + i(t)` is fitted with `t` as a number, without a warning. `i()` must raise an error until factor variables exist. (S)
 - [ ] Tag `v0.7.0`.
 
-## v0.8: exchangeable engines
+## v0.8.0: exchangeable engines
 
 The [architecture](design/architecture.md) document describes the target. Each step is a separate pull request. `duckreg()` and its results stay the same, and the existing tests must pass each time.
 
@@ -48,7 +48,7 @@ Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.m
 
 **Stop rule:** after step 2, compare speed and memory with v0.7 on the sciCORE suites. If the 100M-row runs need more than 10% more time or no longer fit in 2 GB, revise the contract before going on.
 
-## v0.9: everyday regression
+## v0.8.1: everyday regression
 
 - [ ] Factor variables: `i(f)`, `i(f, x)`, `C(f)`, text columns, reference level. Gives simple event studies. (M)
 - [ ] Interactions of three or more variables; IV part without parentheses. (S)
@@ -58,14 +58,14 @@ Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.m
 
 **Done when** a standard results table (controls, factors, weights, clustered errors, fit statistics) needs no other package for estimation.
 
-## v0.10: panels and event studies
+## v0.8.2: panels and event studies
 
 - [ ] Lags, leads and differences, with a check for gaps in time. (M)
 - [ ] Clustering on interactions and on three or more variables. (S)
 - [ ] Driscoll-Kraay and Newey-West standard errors. (M)
 - [ ] Sun-Abraham, then local projections. (M each)
 
-## v0.11: many models, one scan
+## v0.8.3: many models, one scan
 
 - [ ] Several outcomes and stepwise regressors from one set of cross-products. Decide first how missing values are treated, since models with different samples cannot share a scan. (M)
 - [ ] Split samples and stepwise fixed effects. (M)
@@ -74,12 +74,12 @@ Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.m
 
 **Done when** ten models on the same sample take less than twice the time of one, without fixed effects.
 
-## v0.12: few clusters and weak instruments
+## v0.8.4: few clusters and weak instruments
 
 - [ ] Jackknife (CRV3) and wild cluster bootstrap from sums per cluster. (M each)
 - [ ] Effective F, Cragg-Donald, Kleibergen-Paap, Wu-Hausman, Sargan. (M)
 
-## v0.13: after estimation
+## v0.8.5: after estimation
 
 - [ ] Estimated fixed effects, with unidentified ones marked. (M)
 - [ ] Residuals, fitted values and predictions, written to a table or Parquet file. (M)

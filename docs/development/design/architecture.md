@@ -56,18 +56,21 @@ Rows never leave the engine. What leaves is small: matrices of regressors by reg
 
 ```python
 class Engine(Protocol):
-    capabilities: frozenset[str]                              # {"compress", "sql"}
+    capabilities: frozenset[str]                              # {"compress", "sql", "absorb"}
 
-    def prepare(self, relation, terms, sample, effects=()) -> Frame: ...  # evaluate, filter
-    def compress(self, frame, keys, cols) -> Frame: ...       # optional: one row per pattern
+    def prepare(self, relation, terms, sample, effects=(), keys=()) -> Frame: ...  # evaluate, filter
+    def compress(self, frame, keys, cols, by=(), digits=None) -> Frame: ...       # optional: one row per pattern
     def gram(self, frame, cols) -> Gram: ...                  # count, means, centred cross-products
+    def count_groups(self, frame, keys) -> int: ...           # distinct group count
     def group_sum(self, frame, keys, cols) -> LevelTable: ... # counts and sums per group
     def subtract(self, frame, cols, tables) -> Frame: ...     # subtract one value per level
-    def meat(self, frame, left, right=None, by=()) -> Meat: ...  # cross-products of scores
+    def meat(self, frame, left, right=None, by=((),)) -> tuple[Meat, ...]: ...  # cross-products of scores
+    def absorb(self, frame, effects, cols, *, max_iterations=1000, tolerance=1e-8,
+               order="input", drop_constant=False) -> Absorbed: ...  # optional: absorb FEs (drops input frame)
     def drop(self, frame) -> None: ...                        # free a frame
 ```
 
-`Frame` is opaque except for its column names and number of observations: a temporary table for SQL, arrays for NumPy. Each column keeps the value it had at `prepare`, which groups the rows, and a current value, which `subtract` changes. The exact rules are in the docstrings of `duckreg/core/engines/contract.py`, and one set of tests checks them for every engine. `gram` has no `by` argument, because nothing needs it before v0.8.4.
+`Frame` is opaque except for its column names, observation count (`n_obs`, lazy) and dropped-row counts (`dropped`): a temporary view or table for SQL, arrays for NumPy. Only declared `effects` or `keys` can group rows; each column keeps the identity it had at `prepare` and a current value, which `subtract` and `absorb` change. The exact rules are in the docstrings of `duckreg/core/engines/contract.py`, and one set of tests checks them for every engine. `gram` has no `by` argument, because nothing needs it before v0.8.4.
 
 Two ideas keep the list this short:
 

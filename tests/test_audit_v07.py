@@ -256,3 +256,94 @@ def test_non_finite_expressions_and_interaction_parts_are_dropped(formula, fitte
     hand, _ = _fit_with_warnings(formula, keep, fitter=fitter)
     assert model.n_obs == len(keep) and len(messages) == 1
     np.testing.assert_allclose(model.results.coefficients, hand.results.coefficients, rtol=1e-6)
+
+
+# ---------------------------------------------------------------- F4: Cov(A, B)
+
+def _frame_clustered(n_g=40, m=12, seed=3):
+    r = np.random.default_rng(seed)
+    n = n_g * m
+    g1 = np.repeat(np.arange(n_g), m)
+    g2 = np.tile(np.arange(30), n)[:n]
+    fe = r.integers(0, 6, n)
+    c = (r.exponential(size=n_g) - 1)[g1] + 0.5 * r.normal(size=30)[g2]
+    cx = r.normal(size=n_g)[g1]
+    x = cx + 0.3 * r.normal(size=n)
+    m1 = 0.5 * x + c + 0.2 * fe + r.normal(size=n)
+    m2 = 0.3 * x - 0.5 * c + r.normal(size=n)
+    y = 0.3 * x + 0.6 * m1 - 0.4 * m2 + c * cx + 0.1 * fe + r.normal(size=n)
+    return pd.DataFrame(dict(y=y, x=x, m1=m1, m2=m2, g1=g1, g2=g2, fe=fe))
+
+
+def _stacked_effects_se(df, mediators, clusters, fe, model):
+    """SEs from one influence function per effect, stacked over both equations.
+
+    Each equation's influence function is scaled by the square root of its
+    small-sample factor, read off duckreg's own per-equation slope variances.
+    """
+    cols = ["y", "x", *mediators]
+    data = df[cols].astype(float)
+    if fe:
+        data = data - data.groupby(df.fe).transform("mean")
+    const = [] if fe else [np.ones(len(df))]
+
+    def cluster_cov(psi):
+        def meat(keys):
+            S = pd.DataFrame(psi).groupby(keys).sum().to_numpy()
+            return S.T @ S
+        keys = [df[c] for c in clusters]
+        if len(keys) == 1:
+            return meat(keys)
+        return meat(keys[:1]) + meat(keys[1:]) - meat(keys)
+
+    def equation(dep, rhs, result):
+        X = np.column_stack(const + [data[v] for v in rhs])
+        beta = np.linalg.lstsq(X, data[dep], rcond=None)[0]
+        psi = (X * (data[dep] - X @ beta).to_numpy()[:, None]) @ np.linalg.inv(X.T @ X)
+        k0 = len(const)
+        ssc = np.diag(result.vcov)[k0:] / np.diag(cluster_cov(psi))[k0:]
+        np.testing.assert_allclose(ssc, ssc[0], rtol=1e-6)
+        assert 0.9 < ssc[0] < 1.2
+        return beta[k0:], psi[:, k0:] * np.sqrt(ssc[0])
+
+    results = model.mediation_results
+    a, psi_a = [], []
+    for med in mediators:
+        beta, psi = equation(med, ["x"], results.mediator_results[med])
+        a.append(beta[0])
+        psi_a.append(psi[:, 0])
+    theta, psi_out = equation("y", ["x", *mediators], results.outcome_result)
+    b = theta[1:]
+
+    indirect = [b[k] * psi_a[k] + a[k] * psi_out[:, 1 + k] for k in range(len(mediators))]
+    total_indirect = sum(indirect)
+    total = total_indirect + psi_out[:, 0]
+    se = np.sqrt(np.diag(cluster_cov(np.column_stack([*indirect, total_indirect, total]))))
+    return se[:-2], se[-2], se[-1]
+
+
+@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("fe", [False, True])
+@pytest.mark.parametrize("clusters", [["g1"], ["g1", "g2"]])
+@pytest.mark.parametrize("mediators", [["m1"], ["m1", "m2"]])
+def test_clustered_mediation_se_matches_stacked_influence(mediators, clusters, fe, fitter):
+    df = _frame_clustered()
+    formula = f"y ~ x + via({', '.join(mediators)})" + (" | fe" if fe else "")
+    model = duckreg(formula, df, se_method={"CRV1": " + ".join(clusters)}, fitter=fitter)
+    eff = model.mediation_results.effects
+    indirect, total_indirect, total = _stacked_effects_se(df, mediators, clusters, fe, model)
+    np.testing.assert_allclose(np.ravel(eff.indirect_se), indirect, rtol=1e-6)
+    np.testing.assert_allclose(eff.total_indirect_se, [total_indirect], rtol=1e-6)
+    np.testing.assert_allclose(eff.total_se, [total], rtol=1e-6)
+
+
+@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("se_method", ["iid", "HC1"])
+def test_unclustered_mediation_se_has_no_cross_equation_term(se_method, fitter):
+    df = _frame_clustered()
+    model = duckreg("y ~ x + via(m1)", df, se_method=se_method, fitter=fitter)
+    res, eff = model.mediation_results, model.mediation_results.effects
+    med, out = res.mediator_results["m1"], res.outcome_result
+    a, b = med.coefficients.flat[1], out.coefficients.flat[2]
+    expected = np.sqrt(b**2 * med.vcov[1, 1] + a**2 * out.vcov[2, 2])
+    np.testing.assert_allclose(np.ravel(eff.indirect_se), [expected], rtol=1e-10)

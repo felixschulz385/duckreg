@@ -820,8 +820,9 @@ class DuckMediation(DuckEstimator):
 
         self._eq_vcov_meta = eq_meta
         a_cov = self._mediator_cross_cov(vcov_spec, med_results, eq_ssc)
+        ab_cov = self._path_cross_cov(vcov_spec, outcome_result, eq_meta)
         effects = (
-            self._compute_effects(med_results, outcome_result, a_cov=a_cov)
+            self._compute_effects(med_results, outcome_result, a_cov=a_cov, ab_cov=ab_cov)
             if outcome_result is not None else None
         )
 
@@ -1067,15 +1068,17 @@ class DuckMediation(DuckEstimator):
         med_results: Dict[str, RegressionResults],
         outcome_result: RegressionResults,
         a_cov: Optional[np.ndarray] = None,
+        ab_cov: Optional[np.ndarray] = None,
     ) -> MediationEffects:
         """Compute direct / indirect / total indirect / total effects.
 
-        Uses the delta method, treating the mediator-equation block and the
-        outcome-equation block as uncorrelated (``Cov(A, B) = 0``). Under IID
-        and HC1 this orthogonality holds exactly because the triangular system
-        places ``M`` in the outcome equation, whereas under CRV1 it is an
-        approximation if mediator and outcome errors correlate across units
-        within a cluster. Within the outcome equation the full vcov matrix is
+        Uses the delta method. Under IID and HC errors the mediator-equation
+        and outcome-equation blocks are uncorrelated (``Cov(A, B) = 0``) because
+        the triangular system places ``M`` in the outcome equation. Under CRV1
+        errors may correlate across units within a cluster, so
+        ``ab_cov[j, k, q] = Cov(A[j,k], theta_out[q])`` enters the indirect,
+        total indirect and total effect variances (see
+        :meth:`_path_cross_cov`). Within the outcome equation the full vcov matrix is
         used. Across mediator equations, ``a_cov[j, k, l] = Cov(A[j,k], A[j,l])``
         is used when given: it is not zero when mediator errors are correlated,
         and omitting it mis-states the total indirect and total effect SEs.
@@ -1154,6 +1157,8 @@ class DuckMediation(DuckEstimator):
                         else 0.0
                     )
                     IE_var[j, k] = B[k] ** 2 * var_Ajk + A[j, k] ** 2 * var_Bk
+                    if ab_cov is not None and b_i >= 0:
+                        IE_var[j, k] += 2.0 * A[j, k] * B[k] * ab_cov[j, k, b_i]
         IE_se = np.sqrt(np.maximum(IE_var, 0.0))
 
         # ── total indirect effect TIE[j] = sum_k IE[j,k] ─────────────
@@ -1186,6 +1191,8 @@ class DuckMediation(DuckEstimator):
                         g[b_i] = A[j, k]
                 out_part = float(g @ out_vcov @ g)
                 TIE_var[j] = med_part + out_part
+                if ab_cov is not None:
+                    TIE_var[j] += 2.0 * float(B @ ab_cov[j] @ g)
         TIE_se = np.sqrt(np.maximum(TIE_var, 0.0))
 
         # ── total effects TE[j] = DE[j] + TIE[j] ────────────────────
@@ -1206,6 +1213,8 @@ class DuckMediation(DuckEstimator):
                         g_te[b_i] = A[j, k]
                 out_part = float(g_te @ out_vcov @ g_te)
                 TE_var[j] = med_part + out_part
+                if ab_cov is not None:
+                    TE_var[j] += 2.0 * float(B @ ab_cov[j] @ g_te)
         TE_se = np.sqrt(np.maximum(TE_var, 0.0))
 
         # ── SE for direct effects (from outcome vcov diagonal) ────────
@@ -1288,43 +1297,34 @@ class DuckMediation(DuckEstimator):
                 out[j_idx] = ssc * (bread[p, p] * m / (N - 1 if N > 1 else 1) if vcov_spec.vcov_type == "iid" else m)
         return out
 
-    def _cross_meat_numpy(self, vcov_spec, names, thetas, bread, p_idx, hc_pow, ssc_terms=None, raws=None):
-        X = np.asarray(self._eq_data[names[0]]["X"], dtype=np.float64)
-        raw_list = list(raws) if raws is not None else [self._eq_raw[m][1] for m in names]
-        spec0 = self._eq_data[names[0]]["eq_spec"]
-        cs_x = next(
-            (
-                r.center_state for r in raw_list
-                if r.center_state is not None
-                and spec0.has_intercept
-                and X.shape[1] == 1 + len(r.center_state["x_means"])
-            ),
-            None,
-        )
-        if cs_x is not None:
-            X_work = np.empty_like(X, dtype=np.float64)
-            X_work[:, 0] = 1.0
-            if len(cs_x["x_means"]):
-                X_work[:, 1:] = X[:, 1:] - cs_x["x_means"]
-            bread_work = cs_x["B_c"]
-        else:
-            X_work = X
-            bread_work = bread
+    @staticmethod
+    def _bread(raw):
+        return raw.XtX_inv if raw.XtX_inv is not None else safe_inv(raw.XtX, use_pinv=True)
 
-        e_cols = []
-        for m, th, r in zip(names, thetas, raw_list):
-            y_m = np.asarray(self._eq_data[m]["y"], dtype=np.float64).reshape(-1)
-            cs_m = r.center_state
-            if cs_m is not None and spec0.has_intercept and X.shape[1] == 1 + len(cs_m["x_means"]):
-                xm = cs_m["x_means"]
-                x_c = X[:, 1:] - xm if len(xm) else np.empty((len(X), 0), dtype=np.float64)
-                e_cols.append((y_m - cs_m["y_mean"]) - (x_c @ cs_m["beta_1"] if len(xm) else 0.0))
-            else:
-                e_cols.append(y_m - X @ th)
-        E = np.column_stack(e_cols)
+    def _eq_design_numpy(self, name, theta, raw):
+        """``(X, bread, residuals)`` of one equation, centered when the fit was."""
+        eq = self._eq_data[name]
+        spec = eq["eq_spec"]
+        X = np.asarray(eq["X"], dtype=np.float64)
+        y = np.asarray(eq["y"], dtype=np.float64).reshape(-1)
+        cs = raw.center_state
+        if cs is None or not spec.has_intercept or X.shape[1] != 1 + len(cs["x_means"]):
+            return X, self._bread(raw), y - X @ theta
+        X_work = np.ones_like(X)
+        X_work[:, 1:] = X[:, 1:] - cs["x_means"]
+        e = y - cs["y_mean"]
+        if len(cs["x_means"]):
+            e = e - X_work[:, 1:] @ cs["beta_1"]
+        return X_work, cs["B_c"], e
+
+    def _cross_meat_numpy(self, vcov_spec, names, thetas, bread, p_idx, hc_pow, ssc_terms=None, raws=None):
+        raw_list = list(raws) if raws is not None else [self._eq_raw[m][1] for m in names]
+        designs = [self._eq_design_numpy(m, th, r) for m, th, r in zip(names, thetas, raw_list)]
+        X_work, bread_work = designs[0][0], designs[0][1]  # shared across mediators
+        E = np.column_stack([d[2] for d in designs])
         if vcov_spec.vcov_type == "iid":
             return [E.T @ E for _ in p_idx]
-        s = np.ones(len(X))
+        s = np.ones(len(X_work))
         if hc_pow:
             h = np.sum((X_work @ bread_work) * X_work, axis=1)
             s = 1.0 / np.maximum(1.0 - h, 1e-10) ** hc_pow
@@ -1350,57 +1350,42 @@ class DuckMediation(DuckEstimator):
                 meats.append(S.T @ S)
         return meats
 
+    def _eq_design_sql(self, spec, theta, raw):
+        """SQL ``(x_exprs, bread, residual)`` of one equation, centered when the fit was."""
+        from ..core.sql_builders import _quote_col, build_residual_expr
+        from ..utils.formula_parser import quote_identifier
+
+        q_w = quote_identifier(self._weight_col)
+        cs = raw.center_state
+        if cs is None or not spec.has_intercept or len(spec.regressors) != len(cs["x_means"]):
+            x_cols = ["1"] + list(spec.regressors) if spec.has_intercept else list(spec.regressors)
+            resid = build_residual_expr(theta, x_cols, spec.dependent, self._weight_col)
+            return [_quote_col(x) for x in x_cols], self._bread(raw), resid
+        xm, b1 = cs["x_means"], cs.get("beta_1")
+        centered = [
+            f"(CAST({quote_identifier(col)} AS DOUBLE) - ({float(xm[i]):.17e}))"
+            for i, col in enumerate(spec.regressors)
+        ]
+        resid = (
+            f"((CAST({quote_identifier(spec.dependent)} AS DOUBLE) / CAST({q_w} AS DOUBLE))"
+            f" - ({float(cs['y_mean']):.17e}))"
+        )
+        if centered:
+            slopes = " + ".join(f"({float(b1[i]):.17e}) * {x}" for i, x in enumerate(centered))
+            resid = f"({resid} - ({slopes}))"
+        return ["1"] + centered, cs["B_c"], resid
+
     def _cross_meat_sql(self, vcov_spec, specs, thetas, bread, p_idx, hc_pow, ssc_terms=None, raws=None):
-        from ..core.sql_builders import _quote_col, build_residual_expr, build_leverage_expr
+        from ..core.sql_builders import build_leverage_expr
         from ..utils.formula_parser import quote_identifier
 
         spec = specs[0]  # regressors are identical across mediator equations
         raw_list = list(raws) if raws is not None else [self._eq_raw[sp.name][1] for sp in specs]
-        cs_x = next(
-            (
-                r.center_state for r in raw_list
-                if r.center_state is not None
-                and spec.has_intercept
-                and len(spec.regressors) == len(r.center_state["x_means"])
-            ),
-            None,
-        )
+        designs = [self._eq_design_sql(sp, th, r) for sp, th, r in zip(specs, thetas, raw_list)]
+        x_exprs, bread_work = designs[0][0], designs[0][1]
+        is_centered = raw_list[0].center_state is not None and spec.has_intercept
         q_view = quote_identifier(self._FIT_VIEW)
-        q_w = quote_identifier(self._weight_col)
-
-        if cs_x is not None:
-            xm_shared = cs_x["x_means"]
-            x_exprs = ["1"] + [
-                f"(CAST({quote_identifier(col)} AS DOUBLE) - ({float(xm_shared[i]):.17e}))"
-                for i, col in enumerate(spec.regressors)
-            ]
-            bread_work = cs_x["B_c"]
-        else:
-            x_cols_raw = ["1"] + list(spec.regressors) if spec.has_intercept else list(spec.regressors)
-            x_exprs = [_quote_col(x) for x in x_cols_raw]
-            bread_work = bread
-
-        resid = []
-        for k, (th, sp, r) in enumerate(zip(thetas, specs, raw_list)):
-            cs_k = r.center_state
-            if cs_k is not None and sp.has_intercept and len(sp.regressors) == len(cs_k["x_means"]):
-                xm = cs_k["x_means"]
-                b1 = cs_k["beta_1"]
-                cy = f"((CAST({quote_identifier(sp.dependent)} AS DOUBLE) / CAST({q_w} AS DOUBLE)) - ({float(cs_k['y_mean']):.17e}))"
-                if len(xm):
-                    slopes = " + ".join(
-                        f"({float(b1[i]):.17e}) * (CAST({quote_identifier(col)} AS DOUBLE) - ({float(xm[i]):.17e}))"
-                        for i, col in enumerate(sp.regressors)
-                    )
-                    r_expr = f"({cy} - ({slopes}))"
-                else:
-                    r_expr = cy
-                resid.append(f"CAST({r_expr} AS DOUBLE) AS __e{k}")
-            else:
-                x_cols_k = ["1"] + list(sp.regressors) if sp.has_intercept else list(sp.regressors)
-                resid.append(
-                    f"CAST({build_residual_expr(th, x_cols_k, sp.dependent, self._weight_col)} AS DOUBLE) AS __e{k}"
-                )
+        resid = [f"CAST({d[2]} AS DOUBLE) AS __e{k}" for k, d in enumerate(designs)]
         nm = len(thetas)
 
         def u_expr(p):
@@ -1452,7 +1437,7 @@ class DuckMediation(DuckEstimator):
             else:
                 scale = f"POW({u_expr(p)}, 2)"
                 if hc_pow:
-                    if cs_x is not None:
+                    if is_centered:
                         k_w = len(x_exprs)
                         h = " + ".join(
                             f"({x_exprs[j]}) * ({bread_work[j, l]:.17e}) * ({x_exprs[l]})"
@@ -1468,6 +1453,106 @@ class DuckMediation(DuckEstimator):
                     f"SELECT {sums} FROM (SELECT {', '.join(resid)}, ({scale}) AS __s FROM {q_view})"
                 ).fetchone()
                 meats.append(np.array(row, dtype=np.float64).reshape(nm, nm))
+        return meats
+
+    # ------------------------------------------------------------------
+    # Cross-equation covariance of path A and the outcome coefficients
+    # ------------------------------------------------------------------
+
+    def _path_cross_cov(
+        self,
+        vcov_spec: VcovSpec,
+        outcome_result: Optional[RegressionResults],
+        eq_meta: Dict[str, Dict[str, Any]],
+    ) -> Optional[np.ndarray]:
+        """CRV1 ``Cov(A[j,k], theta_out[q])``, shape ``(ne, nm, k_out)``.
+
+        Sums the products of the two equations' cluster scores. Each cross term
+        takes the geometric mean of the equations' small-sample factors (two-way:
+        per inclusion-exclusion term, with that term's sign). Only exposure and
+        mediator entries ``q`` are filled. ``None`` for iid / HC errors, where
+        the two equations are uncorrelated.
+        """
+        if vcov_spec.vcov_type != "CRV" or outcome_result is None or not self.mediators_sql:
+            return None
+        out_name = "__outcome__"
+        out_spec: EquationSpec = self._eq_data[out_name]["eq_spec"]
+        off = out_spec.intercept_offset()
+        q_idx = [off + i for i in out_spec.exposure_indices + out_spec.mediator_indices]
+
+        def terms(name):
+            meta = eq_meta[name]
+            ssc = meta.get("ssc_terms")
+            return (meta["ssc"],) if ssc is None else ssc
+
+        out = np.zeros((len(self.exposures_sql), len(self.mediators_sql), len(outcome_result.coefficients)))
+        for k, med in enumerate(self.mediators_sql):
+            spec: EquationSpec = self._eq_data[med]["eq_spec"]
+            p_idx = [spec.intercept_offset() + i for i in spec.exposure_indices]
+            weights = [
+                np.sign(a) * np.sqrt(abs(a * b)) for a, b in zip(terms(med), terms(out_name))
+            ]
+            meats = (
+                self._cross_scores_sql if self.fitter == "duckdb" else self._cross_scores_numpy
+            )((med, out_name), (p_idx, q_idx))
+            out[:, k, q_idx] = sum(w * m for w, m in zip(weights, meats))
+        return out
+
+    def _cross_scores_numpy(self, names, idx):
+        """Cluster-score cross products of two equations, one per clustering term."""
+        from ..core.vcov import compute_cluster_scores, _cluster_pair_ids
+
+        psi = []
+        for name, cols in zip(names, idx):
+            raw = self._eq_raw[name][1]
+            theta = np.asarray(raw.coefficients, dtype=np.float64).reshape(-1)
+            X, bread, e = self._eq_design_numpy(name, theta, raw)
+            psi.append((X @ bread[:, cols]) * e[:, None])
+        n_left = psi[0].shape[1]
+        psi = np.hstack(psi)
+
+        ids = self._eq_data[names[0]]["cluster_ids"]
+        if isinstance(ids, (list, tuple)):
+            ids = [ids[0], ids[1], _cluster_pair_ids(ids[0], ids[1])]
+        else:
+            ids = [ids]
+        meats = []
+        for cluster in ids:
+            S, _ = compute_cluster_scores(psi, cluster, sort=False)
+            meats.append(S[:, :n_left].T @ S[:, n_left:])
+        return meats
+
+    def _cross_scores_sql(self, names, idx):
+        """Out-of-core counterpart of :meth:`_cross_scores_numpy`."""
+        from ..utils.formula_parser import quote_identifier
+
+        selects, aliases = [], []
+        for side, name, cols in zip("ab", names, idx):
+            _, raw, eq = self._eq_raw[name]
+            theta = np.asarray(raw.coefficients, dtype=np.float64).reshape(-1)
+            x_exprs, bread, resid = self._eq_design_sql(eq["eq_spec"], theta, raw)
+            for i, col in enumerate(cols):
+                u = " + ".join(f"({bread[c, col]:.17e}) * ({x})" for c, x in enumerate(x_exprs))
+                selects.append(f"({u}) * ({resid}) AS __{side}{i}")
+            aliases.append([f"__{side}{i}" for i in range(len(cols))])
+
+        clusters = [quote_identifier(c) for c in self._cluster_staging_cols]
+        groups = [[c] for c in clusters]
+        if len(clusters) == 2:
+            groups.append(clusters)
+        sums = ", ".join(f"SUM({a}) AS {a}" for side in aliases for a in side)
+        crosses = ", ".join(f"SUM({a} * {b})" for a in aliases[0] for b in aliases[1])
+        source = (
+            f"SELECT {', '.join(selects + list(dict.fromkeys(clusters)))} "
+            f"FROM {quote_identifier(self._FIT_VIEW)}"
+        )
+        meats = []
+        for group in groups:
+            row = self.conn.execute(
+                f"WITH _cs AS (SELECT {sums} FROM ({source}) GROUP BY {', '.join(dict.fromkeys(group))}) "
+                f"SELECT {crosses} FROM _cs"
+            ).fetchone()
+            meats.append(np.array(row, dtype=np.float64).reshape(len(aliases[0]), len(aliases[1])))
         return meats
 
     # ------------------------------------------------------------------

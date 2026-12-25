@@ -1043,7 +1043,9 @@ class TestTwoWayCluster:
         covA = _clamp(ssc_a * m_a)
         covb = _clamp(ssc_o * (bo @ m_o @ bo))
         A = np.array(A)
-        oracle_tie_se = float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A))
+        cross, _ = _cgm(np.column_stack([Psi, Po @ bo]))  # Cov(A, outcome coefficients)
+        covAb = np.sqrt(ssc_a * ssc_o) * cross[:2, 4:]
+        oracle_tie_se = float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A + 2 * B @ covAb @ A))
         np.testing.assert_allclose(float(np.ravel(med_np.mediation_results.effects.total_indirect_se)[0]), oracle_tie_se, rtol=1e-8)
 
         med_fe_np = duckreg("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, fitter="numpy")

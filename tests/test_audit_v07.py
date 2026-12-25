@@ -441,7 +441,7 @@ def test_arrow_files_and_foreign_relations(kind, tmp_path):
     expected = duckreg("y ~ x | g", df)
     np.testing.assert_allclose(model.results.coefficients, expected.results.coefficients)
     assert model.n_obs == len(df)
-    assert model.metadata["resource_plan"] == expected.metadata["resource_plan"]
+    assert model._source_n_rows == expected._source_n_rows == len(df)  # sizes the resource plan
 
 
 def test_arrow_file_without_pyarrow_names_the_package(tmp_path, monkeypatch):

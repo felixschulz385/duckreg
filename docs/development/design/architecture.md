@@ -1,6 +1,6 @@
 # Architecture: exchangeable languages, backends and data sources
 
-Date: 2026-12-25. Status: **proposal, not yet decided.** A prototype has tested the central idea.
+Date: 2026-12-25. Status: **decided, not built.** A prototype has tested the central idea.
 
 ## The idea in short
 
@@ -123,11 +123,11 @@ The planner looks for a direct loader first, then takes the Arrow route. Copying
 
 | Way | What it means | Cost | Which engines can R and Julia use? |
 |---|---|---|---|
-| **A. Thin packages around the Python core (recommended first)** | R and Julia build the model description, pass a path or an Arrow table, and turn the result into native objects | Small. Users need Python in the background; `reticulate` can set it up through `py_require()` | All |
+| **A. Thin packages around the Python core (chosen)** | R and Julia build the model description, pass a path or an Arrow table, and turn the result into native objects | Small. Users need Python in the background; `reticulate` can set it up through `py_require()` | All |
 | B. Shared core in Rust with a C interface | Each language, Python included, calls the same library | Large: rewrite of parser, planner, statistics and SQL generation; builds for each platform | DuckDB, databases, a Rust array engine. Not NumPy or torch |
 | C. Separate implementation per language | Common definitions and test cases, separate code | Grows with each language | Those written for it |
 
-This adds to the [Rust note](rust-backend.md). For speed, Rust is not worth it. **Reach across languages is the better argument for Rust**, but only once there are R or Julia users for whom way A is not good enough.
+For speed alone, Rust is not worth it, see the [Rust note](rust-backend.md). **Reach across languages is the better argument for Rust**, but only once there are R or Julia users for whom way A is not good enough.
 
 The rule that keeps B open costs nothing: only plain data and Arrow cross the border to a frontend, never a Python object.
 
@@ -146,7 +146,7 @@ It implements `load`, `gram`, `group_sum`, `subtract` and `meat` for three engin
 | Three effects, clustered | NumPy | 1.70 | 13.65 |
 | Three effects, clustered | DuckDB | 3.77 | 8.21 |
 
-The comparison favours the prototype: it skips checks for missing values, singletons and collinearity. Much of its gain comes from the [better solver](rust-backend.md#the-better-algorithm), not from the structure.
+The comparison favours the prototype: it skips checks for missing values, singletons and collinearity. Much of its gain comes from the [better solver](fixed-effects-solvers.md#next-solver), not from the structure.
 
 **Not tested, and where the design could still fail:**
 
@@ -166,14 +166,4 @@ The comparison favours the prototype: it skips checks for missing values, single
 
 ## How to get there
 
-Each step is a separate pull request. `duckreg()` and its results stay the same, and the existing tests must pass each time.
-
-1. Define the model description, the engine contract and one set of tests that every engine must pass.
-2. Move OLS and fixed effects to the new core, with NumPy and DuckDB.
-3. Move 2SLS, then mediation. Delete each old version in the same pull request.
-4. Add the loader registry. NumPy then no longer needs DuckDB to read its data.
-5. Run the engine tests on SQLite, in the test suite only. This keeps the SQL portable.
-6. Merge `fitter` and `demean_backend` into one `engine` option, with a transition period.
-7. First R package around the core.
-
-**Stop rule:** after step 2, compare speed and memory with v0.7 on the sciCORE suites. If the 100M-row runs need more than 10% more time or no longer fit in 2 GB, revise the contract before going on.
+The steps and the stop rule are in the [roadmap](../roadmap.md#v08-exchangeable-engines).

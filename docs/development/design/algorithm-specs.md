@@ -1,6 +1,6 @@
 # Should we keep a library of algorithm definitions?
 
-Date: 2026-12-25. Status: **recommendation, not yet decided.**
+Date: 2026-12-25. Status: **decided, no page written yet.**
 
 ## Answer
 
@@ -30,7 +30,7 @@ They would live in `docs/algorithms/`, as a third part next to `guide/` and `dev
 
 | Page | Implemented in | Priority |
 |---|---|---|
-| Absorbing fixed effects | NumPy, SQL | 1: changes in v0.8 |
+| Absorbing fixed effects | NumPy, SQL | 1: the solver changes next |
 | Variance: iid, HC, clustered, corrections | NumPy, SQL | 1: weights change it |
 | Compression and sufficient statistics | SQL | 1: weights change it |
 | Centred least squares | NumPy, SQL | 2 |
@@ -39,7 +39,7 @@ They would live in `docs/algorithms/`, as a third part next to `guide/` and `dev
 | Mediation effects and their variance | NumPy, SQL | 3 |
 | Balanced-panel Mundlak | shared | 3 |
 
-New estimators get their page first, then the code.
+New estimators get their page first, then the code. The page on absorbing fixed effects replaces [fixed-effects-solvers.md](fixed-effects-solvers.md), so that the method is described once.
 
 ## Template
 
@@ -56,4 +56,4 @@ Status, date, references (paper, equation numbers)
 8. Checks             tests, reference packages
 ```
 
-The pseudo-logic in [rust-backend.md](rust-backend.md#the-better-algorithm) shows the intended level of detail.
+The pseudo-logic in [fixed-effects-solvers.md](fixed-effects-solvers.md#next-solver) shows the intended level of detail.

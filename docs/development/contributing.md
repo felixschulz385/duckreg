@@ -19,9 +19,12 @@ Within the package:
 
 ## Development
 
-All work goes through pull requests, see [`AGENTS.md`](../../AGENTS.md). Run the test suite from the repository root:
+All work goes through pull requests, see [`AGENTS.md`](../../AGENTS.md). Set up an environment and run the test suite from the repository root:
 
 ```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -e ".[test]"
 pytest
 ```
 
@@ -49,5 +52,6 @@ git push origin master --tags
 
 - One topic has one home. Link to it instead of repeating it.
 - Plans go into the [roadmap](roadmap.md) only. A design document explains one decision or one method, and starts with its status.
+- Version numbers of planned features appear in the roadmap only.
 - When a plan is finished, move it to `archive/` and add one line to the [release history](release-history.md).
 - A change to the public API updates the guide in the same pull request.

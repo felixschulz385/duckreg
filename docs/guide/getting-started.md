@@ -14,31 +14,7 @@ This helps when the data are too large to hold comfortably in memory, or when co
 
 ## Installation
 
-Install from the repository root:
-
-```bash
-pip install .
-```
-
-For development:
-
-```bash
-python -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install -e ".[test]"
-```
-
-The project targets Python 3.10 through 3.13 in CI.
-
-## Dependencies
-
-Runtime dependencies are kept light:
-
-- `duckdb`
-- `numpy`
-- `pandas`
-- `scipy`
+See the [README](../../README.md#installation). To work on the package itself, see [contributing](../development/contributing.md#development).
 
 ## Quick start
 

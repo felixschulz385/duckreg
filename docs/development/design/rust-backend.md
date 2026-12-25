@@ -1,6 +1,6 @@
 # Would Rust help next to NumPy?
 
-Date: 2026-12-25. Status: **recommendation, not yet decided.**
+Date: 2026-12-25. Status: **decided:** no own Rust code for now.
 
 ## Answer
 
@@ -25,25 +25,7 @@ I timed that solver on three difficult panels: 1M rows, 200,000 units, 7 columns
 
 **Limits.** This is one laptop, one size and three panels. The prototype has not been tested on 10M rows, on weights or in the test suite.
 
-## The better algorithm
-
-Today the three-way case applies an iterative solver to all rows, one column at a time. But after removing the largest fixed effect, the system has only as many unknowns as the other effects have levels, here 1,100. That is small enough to solve exactly. We already do this for two effects; the same algebra holds for more.
-
-```
-Input:  effects D1 (most levels), D2..Dm; columns V; limit Rmax = 2000
-Dr <- [D2 ... Dm]                     sparse, one 1 per row and effect
-x  <- V - mean(V)
-N  <- D1' Dr                          cell counts, sparse
-A  <- Dr' Dr - N' diag(1/n1) N        R x R, R = levels in D2..Dm
-b  <- Dr' x  - N' diag(1/n1) D1' x
-if R <= Rmax:  g <- pseudo-inverse(A) b            exact
-else:          g <- preconditioned CG on A g = b   product with A uses Dr'Dr and N, not the rows
-t  <- x - Dr g
-return t - (group means of t by D1)
-check: all group means of the result are below tolerance
-```
-
-Two changes bring the gain: the exact solution for three or more effects, and products with small sparse matrices where the iterative solver used all rows.
+The prototype uses the [next solver](fixed-effects-solvers.md#next-solver): an exact solution for three or more effects, and small sparse products in place of passes over all rows.
 
 This note is about speed only. Sharing one core between Python, R and Julia is a separate argument for Rust, see [architecture.md](architecture.md#languages).
 
@@ -51,7 +33,7 @@ This note is about speed only. Sharing one core between Python, R and Julia is a
 
 | Option | Gain | Cost |
 |---|---|---|
-| **A. SciPy solver (recommended)** | 1.7 to 9.7 times faster solver in the test | Small change in one file, no new dependency |
+| **A. SciPy solver (chosen)** | 1.7 to 9.7 times faster solver in the test | Small change in one file, no new dependency |
 | B. `within` as an optional extra | Strong on very sparse networks, weights and varying slopes included | 3 MB package, still changing (0.4 to 0.5), used only in memory |
 | C. Our own Rust core | Control over everything | Build system, wheels for each platform and Python version, a third implementation of each algorithm to keep equal, Rust knowledge for each contributor |
 

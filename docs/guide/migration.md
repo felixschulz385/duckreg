@@ -1,4 +1,17 @@
-# Migration notes for 0.4.6
+# Migration notes
+
+What to check when you update. The full list of changes is in the [release history](../development/release-history.md).
+
+## 0.7.0
+
+- DuckDB 1.1 or newer is required.
+- `db_name` with an existing file no longer writes into that file.
+- Rows where `log()` of a regressor or fixed effect is not defined are dropped with a warning. Before, the regressor was dropped or the fit returned `NaN`.
+- Clustered standard errors of indirect and total mediation effects change, because they now include the covariance between the equations.
+- `x + I(x)` drops one term with a collinearity warning. Before, the two were merged silently.
+- Estimates with `x + log(x)` in the formula, or with an interacted fixed effect such as `log(g)^t` where both columns are integers, were wrong in 0.5.1 and 0.6.0. Run them again.
+
+## 0.4.6
 
 The defaults are now `fitter="auto"`, `compression="auto"`,
 `demean_backend="auto"`, and `retain_compressed=False`. Automatic compression

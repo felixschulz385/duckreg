@@ -31,13 +31,14 @@ docs/
 
 Design documents:
 
-- [design/fixed-effects-solvers.md](development/design/fixed-effects-solvers.md): how fixed effects are absorbed, with the experiments behind it
-- [design/architecture.md](development/design/architecture.md): proposal for exchangeable languages, engines and data sources
-- [design/rust-backend.md](development/design/rust-backend.md): is compiled code worth it next to NumPy?
-- [design/algorithm-specs.md](development/design/algorithm-specs.md): should we keep a library of algorithm definitions?
+- [design/fixed-effects-solvers.md](development/design/fixed-effects-solvers.md): how fixed effects are absorbed, now and next
+- [design/architecture.md](development/design/architecture.md): exchangeable languages, engines and data sources
+- [design/rust-backend.md](development/design/rust-backend.md): why we write no Rust code for now
+- [design/algorithm-specs.md](development/design/algorithm-specs.md): which algorithm definitions we will write, and the template
 
 Archive:
 
+- [archive/demeaning-plan.md](development/archive/demeaning-plan.md): the plan and experiments behind the v0.6 solvers
 - [archive/demean-benchmark-plan.md](development/archive/demean-benchmark-plan.md): the benchmark that decided the removal of the old solver
 - [archive/upstream-pitch-v0.6.md](development/archive/upstream-pitch-v0.6.md): comparison with the original `duckreg`, v0.4.1
 

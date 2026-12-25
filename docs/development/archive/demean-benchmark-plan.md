@@ -1,6 +1,6 @@
 # Benchmark plan: delete full MAP, README speed figure
 
-Status: **finished**, not updated. Written 2026-12-04. The results are in [fixed-effects-solvers.md, section 12](../design/fixed-effects-solvers.md).
+Status: **finished**, not updated. Written 2026-12-04. The results are in [demeaning-plan.md, section 12](demeaning-plan.md).
 
 ## Decisions taken
 

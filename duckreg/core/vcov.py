@@ -520,6 +520,11 @@ def compute_hetero_vcov(
     leverage adjustment is already inside ``meat`` (the fitters build it
     per stratum, which is exact because x is constant within a stratum).
 
+    Note that HC2 and HC3 retain pyfixest's ``N / (N - dfk)`` small-sample
+    multiplier (via ``compute_ssc(..., vcov_type="hetero")``), unlike
+    MacKinnon-White / R ``sandwich`` / ``statsmodels`` which omit that
+    multiplier for HC2 and HC3.
+
     Parameters
     ----------
     bread : (k, k) ``(X'X)^{-1}`` (or the IV bread)

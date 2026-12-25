@@ -91,6 +91,8 @@ class DuckFE(DuckLinearModel):
             )
         if not self.fe_cols:
             raise ValueError("DuckFE requires at least one fixed effect.")
+        if not self._get_rhs_cov_sql_names():
+            raise ValueError("Fixed-effects regression requires at least one covariate.")
 
         self.method = method
         self.max_iterations = max_iterations

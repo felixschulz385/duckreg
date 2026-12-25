@@ -38,10 +38,11 @@ class DuckRegression(DuckLinearModel):
                 f"DuckRegression is for pooled OLS only (no fixed effects). "
                 f"Use DuckFE for fixed effects estimation."
             )
+        if not self.has_intercept and not self.covariates:
+            raise ValueError("Cannot fit no-intercept regression with no covariates.")
 
     def _get_n_coefs(self) -> int:
-        # Pooled OLS always includes intercept + covariates
-        return (len(self.covariates) + 1) * len(self.outcome_vars)
+        return (len(self.covariates) + int(self.has_intercept)) * len(self.outcome_vars)
 
     def _get_vcov_fe_params(self) -> Tuple[int, int, int, int]:
         """Return (k_fe, n_fe, k_fe_nested, n_fe_fully_nested) = (0, 0, 0, 0) for pooled OLS.
@@ -64,7 +65,7 @@ class DuckRegression(DuckLinearModel):
         display_names, sql_names = build_coef_name_lists(
             formula=self.formula,
             fe_method=None,  # Pooled OLS, no FE
-            include_intercept=True,
+            include_intercept=self.has_intercept,
             fe_cols=None,
             is_iv=False
         )
@@ -205,8 +206,11 @@ class DuckRegression(DuckLinearModel):
         if covariate_sql_names:
             X = data[covariate_sql_names].values
             X = X.reshape(-1, 1) if X.ndim == 1 else X
-            X = np.c_[np.ones(len(data)), X]
+            if self.has_intercept:
+                X = np.c_[np.ones(len(data)), X]
         else:
+            if not self.has_intercept:
+                raise ValueError("Cannot fit no-intercept regression with no covariates.")
             X = np.ones((len(data), 1))
 
         y = y.reshape(-1, 1) if y.ndim == 1 else y
@@ -215,6 +219,6 @@ class DuckRegression(DuckLinearModel):
             covariate_display_names = [
                 v.display_name for v in self.formula.covariates if not v.is_intercept()
             ] + [i.name for i in self.formula.interactions]
-            self.coef_names_ = ['Intercept'] + covariate_display_names
+            self.coef_names_ = (['Intercept'] if self.has_intercept else []) + covariate_display_names
 
         return y, X, n

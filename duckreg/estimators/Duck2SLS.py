@@ -119,6 +119,7 @@ class Duck2SLS(DuckEstimator):
         # Formula extractions
         self.outcome_vars    = formula.get_outcome_names()
         self.fe_cols         = formula.get_fe_names()
+        self._has_intercept  = (not self.fe_cols) and bool(getattr(self.formula, "has_intercept", True))
         self.cluster_col     = None
         self.endogenous_vars = formula.get_endogenous_display_names()
         self.instrument_vars = formula.get_instrument_display_names()
@@ -175,7 +176,7 @@ class Duck2SLS(DuckEstimator):
         )
 
     def _get_n_coefs(self) -> int:
-        return len(self.exogenous_vars) + len(self.endogenous_vars) + (0 if self.fe_cols else 1)
+        return len(self.exogenous_vars) + len(self.endogenous_vars) + int(self._has_intercept)
 
     # =========================================================================
     # Properties
@@ -427,14 +428,32 @@ class Duck2SLS(DuckEstimator):
                 f"CREATE OR REPLACE VIEW _fs_collin_view AS SELECT *, 1 AS {q_weight} FROM {table}"
             )
             y_sql = self.formula.endogenous[0].sql_name
-            batch_XtX = compute_sufficient_stats_sql(
+            ss = compute_sufficient_stats_sql(
                 conn=self.conn,
                 table_name="_fs_collin_view",
                 x_cols=x_sql,
                 y_col=y_sql,
                 weight_col=self._weight_col,
                 add_intercept=has_intercept,
-            ).XtX
+            )
+            batch_XtX = ss.XtX
+            if has_intercept and x_sql and ss.n_obs > 0:
+                xbar_p1 = batch_XtX[0, 1:] / ss.n_obs
+                diag_x = np.diag(batch_XtX)[1:]
+                if np.any((diag_x > 0.0) & (ss.n_obs * (xbar_p1 ** 2) > 0.99 * diag_x)):
+                    S_xx, _, _, _ = DuckDBFitter._centered_moments_sql(
+                        conn=self.conn,
+                        table_name="_fs_collin_view",
+                        x_cols=x_sql,
+                        y_col=None,
+                        weight_col=self._weight_col,
+                        xbar_p1=xbar_p1,
+                        ybar_p1=0.0,
+                        n_obs=ss.n_obs,
+                    )
+                    batch_XtX = np.zeros_like(batch_XtX)
+                    batch_XtX[0, 0] = float(ss.n_obs)
+                    batch_XtX[1:, 1:] = S_xx
 
         sql_to_display = self._sql_to_display_map()
         names = (["Intercept"] if has_intercept else []) + [sql_to_display.get(s, s) for s in x_sql]
@@ -477,7 +496,7 @@ class Duck2SLS(DuckEstimator):
         exog_sql = self._get_exog_sql()
         inst_sql = self._get_inst_sql()
         kept_exog, kept_inst = self._prune_first_stage_columns(
-            self._STAGING_TABLE, exog_sql, inst_sql, has_intercept=True
+            self._STAGING_TABLE, exog_sql, inst_sql, has_intercept=self._has_intercept
         )
         for endog_var in self.endogenous_vars:
             logger.debug(f"Duck2SLS: running first stage for {endog_var}")
@@ -506,11 +525,11 @@ class Duck2SLS(DuckEstimator):
         y_sql = endog_var_obj.sql_name
 
         if self.fitter == "duckdb":
-            coefs, vcov, vcov_meta, n = self._ols_duckdb(
+            coefs, vcov, vcov_meta, n, center_state = self._ols_duckdb(
                 self._STAGING_TABLE, x_sql, y_sql, cluster_col
             )
         else:
-            coefs, vcov, vcov_meta, n = self._ols_numpy(
+            coefs, vcov, vcov_meta, n, center_state = self._ols_numpy(
                 self._STAGING_TABLE, x_sql, y_sql, cluster_col
             )
 
@@ -518,9 +537,12 @@ class Duck2SLS(DuckEstimator):
             endog_sql=endog_var_obj.sql_name,
             x_sql=x_sql,
             coefs=coefs,
+            center_state=center_state,
         )
 
-        coef_names = self._build_fs_display_names(exog_sql, inst_sql)
+        coef_names = self._build_fs_display_names(
+            exog_sql, inst_sql, include_intercept=self._has_intercept
+        )
         sql_to_display = self._sql_to_display_map()
         kept_inst_display = [sql_to_display.get(s, s) for s in inst_sql]
 
@@ -1080,14 +1102,30 @@ class Duck2SLS(DuckEstimator):
         n = len(df)
 
         self._y = df[self._outcome_sql[0]].values.reshape(-1, 1)
-        self._X_fitted   = np.c_[np.ones(n), df[x_fitted_cols].values]
-        self._X_actual   = np.c_[np.ones(n), df[x_actual_cols].values]
-        self._Z  = np.c_[np.ones(n), df[z_cols].values]
+
+        def _to_2d(cols: List[str]) -> np.ndarray:
+            arr = df[cols].to_numpy(dtype=np.float64)
+            return arr.reshape(-1, 1) if arr.ndim == 1 else arr
+
+        X_fitted_raw = _to_2d(x_fitted_cols)
+        X_actual_raw = _to_2d(x_actual_cols)
+        Z_raw        = _to_2d(z_cols)
+
+        if self._has_intercept:
+            self._X_fitted   = np.c_[np.ones(n), X_fitted_raw]
+            self._X_actual   = np.c_[np.ones(n), X_actual_raw]
+            self._Z          = np.c_[np.ones(n), Z_raw]
+            self.coef_names_ = self._build_second_stage_coef_names(include_intercept=True)
+            self._coef_sql_names = ["Intercept"] + x_fitted_cols
+        else:
+            self._X_fitted   = X_fitted_raw
+            self._X_actual   = X_actual_raw
+            self._Z          = Z_raw
+            self.coef_names_ = self._build_second_stage_coef_names(include_intercept=False)
+            self._coef_sql_names = list(x_fitted_cols)
+
         self._weights = np.ones(n)
         self.n_obs    = n
-
-        self.coef_names_     = self._build_second_stage_coef_names(include_intercept=True)
-        self._coef_sql_names = ["Intercept"] + x_fitted_cols
 
         self._cluster_ids = self._extract_cluster_ids(df)
 
@@ -1116,21 +1154,21 @@ class Duck2SLS(DuckEstimator):
         y_col       = f"sum_{self._outcome_sql[0]}"
         cluster_col = self._cluster_fitter_arg()
 
-        self.coef_names_     = self._build_second_stage_coef_names(include_intercept=True)
+        self.coef_names_     = self._build_second_stage_coef_names(include_intercept=self._has_intercept)
         duckdb_fitter = DuckDBFitter(conn=self.conn, alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
         self._fitter_result = duckdb_fitter.fit(
             table_name=self._COMPRESSED_VIEW,
             x_cols=x_sql,
             y_col=y_col,
             weight_col=self._weight_col,
-            add_intercept=True,
+            add_intercept=self._has_intercept,
             cluster_col=cluster_col,
             residual_x_cols=residual_x,
             coef_names=self.coef_names_,
             allow_collinear_drop=False,
         )
 
-        self._coef_sql_names = ["Intercept"] + x_sql
+        self._coef_sql_names = (["Intercept"] + x_sql) if self._has_intercept else list(x_sql)
         return self._fitter_result.coefficients
 
     # =========================================================================
@@ -1183,6 +1221,7 @@ class Duck2SLS(DuckEstimator):
             n_fe=len(self.fe_cols or []),
             k_fe_nested=k_fe_nested,
             n_fe_fully_nested=n_fe_fully_nested,
+            existing_result=self._fitter_result,
         )
         self.vcov        = vcov
         self.vcov_spec   = vcov_spec
@@ -1207,7 +1246,7 @@ class Duck2SLS(DuckEstimator):
             x_cols=x_sql,
             y_col=y_col,
             weight_col=self._weight_col,
-            add_intercept=True,
+            add_intercept=self._has_intercept,
             coefficients=self.point_estimate,
             cluster_col=cluster_col,
             vcov_spec=vcov_spec,
@@ -1234,7 +1273,7 @@ class Duck2SLS(DuckEstimator):
         x_sql: List[str],
         y_sql: str,
         cluster_col: Any,
-    ) -> Tuple[np.ndarray, np.ndarray, dict, int]:
+    ) -> Tuple[np.ndarray, np.ndarray, dict, int, Optional[Dict[str, Any]]]:
         """Fit OLS via DuckDBFitter on *table* using column lists."""
         weight_col = self._weight_col
         q_weight = quote_identifier(weight_col)
@@ -1254,7 +1293,7 @@ class Duck2SLS(DuckEstimator):
             x_cols=x_sql,
             y_col=y_sql,
             weight_col=weight_col,
-            add_intercept=True,
+            add_intercept=self._has_intercept,
             cluster_col=cluster_col,
             allow_collinear_drop=False,
             compute_fit_stats=need_fit_stats,
@@ -1264,12 +1303,12 @@ class Duck2SLS(DuckEstimator):
         else:
             vcov, meta, _ = fitter.fit_vcov(
                 table_name="_fs_view", x_cols=x_sql, y_col=y_sql,
-                weight_col=weight_col, add_intercept=True,
+                weight_col=weight_col, add_intercept=self._has_intercept,
                 cluster_col=cluster_col, coefficients=fit.coefficients,
                 vcov_spec=self.vcov_spec,
                 existing_result=fit,
             )
-        return fit.coefficients.flatten(), vcov, meta, fit.n_obs
+        return fit.coefficients.flatten(), vcov, meta, fit.n_obs, fit.center_state
 
     def _ols_numpy(
         self,
@@ -1277,17 +1316,24 @@ class Duck2SLS(DuckEstimator):
         x_sql: List[str],
         y_sql: str,
         cluster_col: Any,
-    ) -> Tuple[np.ndarray, np.ndarray, dict, int]:
+    ) -> Tuple[np.ndarray, np.ndarray, dict, int, Optional[Dict[str, Any]]]:
         """Fit OLS via NumpyFitter on *table* using column lists."""
         df  = self._fetch_projected_df(table, x_sql + [y_sql] + self._cluster_staging_cols)
         n   = len(df)
         y   = df[y_sql].values.reshape(-1, 1)
-        X   = np.c_[np.ones(n), df[x_sql].values]
+        if self._has_intercept:
+            X = np.c_[np.ones(n), df[x_sql].values]
+            coef_names = ["Intercept"] + list(x_sql)
+        else:
+            X = df[x_sql].to_numpy(dtype=np.float64)
+            if X.ndim == 1:
+                X = X.reshape(-1, 1)
+            coef_names = list(x_sql)
         w   = np.ones(n)
         ids = self._extract_cluster_ids(df)
         fitter = NumpyFitter(alpha=0.0, se_type="stata", collin_tol=self.collin_tol)
         fit    = fitter.fit(
-            X=X, y=y, weights=w, coef_names=["Intercept"] + x_sql,
+            X=X, y=y, weights=w, coef_names=coef_names,
             allow_collinear_drop=False,
         )
         if getattr(self, "_no_vcov", False):
@@ -1297,7 +1343,7 @@ class Duck2SLS(DuckEstimator):
                 X=X, y=y, weights=w, coefficients=fit.coefficients,
                 cluster_ids=ids, vcov_spec=self.vcov_spec, existing_result=fit,
             )
-        return fit.coefficients.flatten(), vcov, meta, n
+        return fit.coefficients.flatten(), vcov, meta, n, fit.center_state
 
     # =========================================================================
     # Fitted-value transfer  (design_matrix → staging table)
@@ -1308,16 +1354,31 @@ class Duck2SLS(DuckEstimator):
         endog_sql: str,
         x_sql: List[str],
         coefs: np.ndarray,
+        center_state: Optional[Dict[str, Any]] = None,
     ):
-        """Compute first-stage fitted values directly on the staging table.
-
-        Coefficients are ordered as [intercept, *x_sql].
-        """
+        """Compute first-stage fitted values directly on the staging table."""
         fitted_col = f"fitted_{endog_sql}"
 
-        expr_parts = [f"{float(coefs[0]):.17e}"]
-        for i, col in enumerate(x_sql):
-            expr_parts.append(f"({float(coefs[i + 1]):.17e} * CAST({quote_identifier(col)} AS DOUBLE))")
+        if self._has_intercept and center_state is not None and len(center_state["x_means"]) == len(x_sql):
+            x_means = center_state["x_means"]
+            beta_1 = center_state["beta_1"]
+            expr_parts = [f"{float(center_state['y_mean']):.17e}"]
+            for i, col in enumerate(x_sql):
+                expr_parts.append(
+                    f"({float(beta_1[i]):.17e} * (CAST({quote_identifier(col)} AS DOUBLE) - ({float(x_means[i]):.17e})))"
+                )
+        elif self._has_intercept:
+            expr_parts = [f"{float(coefs[0]):.17e}"]
+            for i, col in enumerate(x_sql):
+                expr_parts.append(f"({float(coefs[i + 1]):.17e} * CAST({quote_identifier(col)} AS DOUBLE))")
+        else:
+            if x_sql:
+                expr_parts = [
+                    f"({float(coefs[i]):.17e} * CAST({quote_identifier(col)} AS DOUBLE))"
+                    for i, col in enumerate(x_sql)
+                ]
+            else:
+                expr_parts = ["0.0"]
         fitted_expr = " + ".join(expr_parts)
 
         if fitted_col not in self._get_table_columns(self._STAGING_TABLE):
@@ -1369,10 +1430,11 @@ class Duck2SLS(DuckEstimator):
         self,
         exog_sql: List[str],
         inst_sql: List[str],
+        include_intercept: bool = True,
     ) -> List[str]:
         """Human-readable coefficient names for first-stage output."""
         sql_to_display = self._sql_to_display_map()
-        names = ["Intercept"]
+        names = ["Intercept"] if include_intercept else []
         for sql in exog_sql:
             names.append(sql_to_display.get(sql, sql))
         for sql in inst_sql:

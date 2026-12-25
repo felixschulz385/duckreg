@@ -126,6 +126,7 @@ class FitterResult:
     dropped_collinear: List[str] = field(default_factory=list)
     kept_indices: Optional[List[int]] = None
     extra: Dict[str, Any] = field(default_factory=dict)
+    center_state: Optional[Dict[str, Any]] = None
 
     # Residual statistics for vcov recomputation
     XtX_inv: Optional[np.ndarray] = None
@@ -290,12 +291,32 @@ def compute_vcov_dispatch(
     # IV matrices
     tXZ = tZZinv = tZX = None
     if is_iv and Z is not None:
+        Zf = np.asarray(Z, dtype=np.float64)
+        if (
+            not alpha
+            and n_obs > 0
+            and Zf.ndim == 2
+            and Zf.shape[1] > 1
+            and bool(np.any(weights > 0))
+            and bool(np.all(Zf[:, 0] == 1.0))
+        ):
+            diag_z = np.sum((Zf[:, 1:] ** 2) * weights.reshape(-1, 1), axis=0)
+            zbar_p1 = (weights @ Zf[:, 1:]) / n_obs
+            if np.any((diag_z > 0.0) & (n_obs * (zbar_p1 ** 2) > 0.99 * diag_z)):
+                first_pos = int(np.flatnonzero(weights > 0)[0])
+                z_ref = Zf[first_pos, 1:]
+                dz = Zf[:, 1:] - z_ref
+                z_shift = (weights @ dz) / n_obs
+                Z = np.empty_like(Zf, dtype=np.float64)
+                Z[:, 0] = 1.0
+                Z[:, 1:] = dz - z_shift
+                Zf = Z
         sqrt_w = np.sqrt(weights).reshape(-1, 1)
-        Xw, Zw = X * sqrt_w, Z * sqrt_w
+        Xw, Zw = X * sqrt_w, Zf * sqrt_w
         tXZ = Xw.T @ Zw
         tZZ = Zw.T @ Zw
         if alpha:
-            tZZ = tZZ + alpha * np.eye(Z.shape[1])
+            tZZ = tZZ + alpha * np.eye(Zf.shape[1])
         tZZinv = safe_inv(tZZ, use_pinv=True)
         tZX = tXZ.T
         aggregates.update({'tXZ': tXZ, 'tZZinv': tZZinv, 'tZX': tZX})

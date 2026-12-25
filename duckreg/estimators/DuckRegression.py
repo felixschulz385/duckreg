@@ -30,7 +30,10 @@ class DuckRegression(DuckLinearModel):
         self.covariates = [
             v.name for v in self.formula.covariates if not v.is_intercept()
         ] + [i.name for i in self.formula.interactions]
-        self.strata_cols = list(self.covariates)
+        # SQL names: ``x`` and ``log(x)`` share a column name
+        self.strata_cols = [
+            v.sql_name for v in self.formula.covariates if not v.is_intercept()
+        ] + [i.sql_name for i in self.formula.interactions]
         
         # Warn if FE columns are specified (should use different estimator)
         if self.fe_cols:
@@ -92,22 +95,7 @@ class DuckRegression(DuckLinearModel):
         else:
             select_parts, group_by_parts = [], []
 
-        strata_sql_names = []
-        for col_name in self.strata_cols:
-            var = (self.formula.get_covariate_by_name(col_name) or
-                   self.formula.get_fe_by_name(col_name))
-            if var:
-                strata_sql_names.append(var.sql_name)
-            else:
-                interaction = self.formula.get_interaction_by_name(col_name)
-                if interaction:
-                    strata_sql_names.append(interaction.sql_name)
-                else:
-                    mfe = self.formula.get_merged_fe_by_name(col_name)
-                    if mfe:
-                        strata_sql_names.append(mfe.sql_name)
-                    else:
-                        strata_sql_names.append(col_name)
+        strata_sql_names = list(self.strata_cols)
 
         eff_clusters = self._effective_cluster_cols
         appended_clusters = []

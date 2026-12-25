@@ -87,9 +87,14 @@ def _resolve_db_path(data: str, cache_dir: Optional[str], db_name: Optional[str]
     data_path = Path(data).resolve()
     resolved_cache = Path(cache_dir)
     resolved_cache.mkdir(exist_ok=True, parents=True)
-    data_hash = hashlib.md5(str(data_path).encode()).hexdigest()[:8]
+    return _scratch_db_path(resolved_cache, str(data_path))
+
+
+def _scratch_db_path(directory: Path, key: str) -> str:
+    """Unique per-run database path inside *directory*."""
+    key_hash = hashlib.md5(key.encode()).hexdigest()[:8]
     run_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
-    return str(resolved_cache / f"duckreg_{data_hash}_{run_id}.db")
+    return str(directory / f"duckreg_{key_hash}_{run_id}.db")
 
 
 def _resolve_data_source(

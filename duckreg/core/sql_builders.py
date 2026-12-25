@@ -204,53 +204,32 @@ def build_strata_select_sql(
     """
     Build SELECT and GROUP BY parts for strata columns.
     
-    Handles interactions, merged FEs, and optional rounding for compression.
-    This function looks up Variable objects from the formula to get proper
-    SQL expressions and aliases.
+    ``strata_cols`` are SQL names of covariates and interactions; optional
+    rounding for compression.
     """
     if formula is None:
         raise ValueError("formula cannot be None")
     if not strata_cols:
         raise ValueError("strata_cols cannot be empty")
     
-    from ..utils.formula_parser import cast_if_boolean, _make_sql_safe_name, quote_identifier
+    from ..utils.formula_parser import cast_if_boolean, quote_identifier
     
+    variables = {v.sql_name: v for v in formula.covariates}
+    interactions = {i.sql_name: i for i in formula.interactions}
     select_parts, group_by_parts = [], []
     
-    for col_name in strata_cols:
-        # Try to find Variable object
-        var = (formula.get_covariate_by_name(col_name) or 
-               formula.get_fe_by_name(col_name))
-        
-        if var:
-            if var.is_expr() and var.expression_is_boolean:
-                # Parenthesised boolean / arithmetic expression: cast to SMALLINT
-                # and never apply ROUND (booleans are discrete; ROUND fails on them).
-                col_expr = f"CAST({var.get_sql_expression()} AS SMALLINT)"
-                select_expr = f"{col_expr} AS {quote_identifier(var.sql_name)}"
-                group_expr = col_expr
-            else:
-                col_expr = var.get_sql_expression()
-                col_expr = cast_if_boolean(col_expr, var.name, boolean_cols)
-                select_expr, group_expr = build_round_expr(col_expr, var.sql_name, round_strata)
+    for sql_name in strata_cols:
+        var = variables.get(sql_name)
+        if var is None:
+            col_expr = interactions[sql_name].get_sql_expression(boolean_cols)
+            select_expr, group_expr = build_round_expr(col_expr, sql_name, round_strata)
+        elif var.is_expr() and var.expression_is_boolean:
+            # Booleans are discrete: cast to SMALLINT, never ROUND.
+            group_expr = f"CAST({var.get_sql_expression()} AS SMALLINT)"
+            select_expr = f"{group_expr} AS {quote_identifier(sql_name)}"
         else:
-            # Handle interactions or merged FEs
-            interaction = formula.get_interaction_by_name(col_name)
-            if interaction:
-                col_expr = interaction.get_sql_expression(boolean_cols)
-                select_expr, group_expr = build_round_expr(col_expr, interaction.sql_name, round_strata)
-            else:
-                mfe = formula.get_merged_fe_by_name(col_name)
-                if mfe:
-                    col_expr = mfe.get_sql_expression(boolean_cols)
-                    select_expr, group_expr = build_round_expr(col_expr, mfe.sql_name, round_strata)
-                else:
-                    # Fallback: raw column
-                    col_expr = formula.get_covariate_expression(col_name, boolean_cols)
-                    if col_expr == quote_identifier(col_name) or col_expr == col_name:
-                        col_expr = formula.get_fe_expression(col_name, boolean_cols)
-                    safe_name = _make_sql_safe_name(col_name)
-                    select_expr, group_expr = build_round_expr(col_expr, safe_name, round_strata)
+            col_expr = cast_if_boolean(var.get_sql_expression(), var.name, boolean_cols)
+            select_expr, group_expr = build_round_expr(col_expr, sql_name, round_strata)
         
         select_parts.append(select_expr)
         group_by_parts.append(group_expr)

@@ -73,7 +73,7 @@ class Duck2SLS(DuckEstimator):
 
     _STAGING_BASE    = "_iv_staging_base"
     _STAGING_TABLE   = "_iv_staging"
-    _COMPRESSED_VIEW = "iv_compressed"
+    _COMPRESSED_VIEW = "_duckreg_iv_compressed"
     _CLUSTER_ALIAS   = "__cluster__"
     _DEMEANED_STAGING = "_demeaned_staging"
     _supports_compression = False
@@ -1164,7 +1164,7 @@ class Duck2SLS(DuckEstimator):
 
         Runs the transformer once on the union of outcomes, exogenous
         regressors, endogenous variables, and instruments.  The result is
-        stored in the ``demeaned_data`` temp table. A renaming view
+        stored in the ``_duckreg_demeaned_data`` temp table. A renaming view
         ``_demeaned_staging`` is created so that downstream SQL uses the
         original column names again.
 

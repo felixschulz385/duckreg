@@ -1045,7 +1045,7 @@ class TestDemeanConvergence:
             f"SELECT {t.transform_query(['x', 'y'])} FROM {t.qident(result)}"
         ).fetchdf()
 
-        assert result == "demeaned_data"
+        assert result == "_duckreg_demeaned_data"
         assert t.n_iterations == 0
         assert t.df_correction == 0
         assert t.n_obs == len(df)

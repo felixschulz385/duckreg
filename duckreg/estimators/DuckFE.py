@@ -108,16 +108,8 @@ class DuckFE(DuckLinearModel):
     # -------------------------------------------------------------------------
 
     def _resolve_fe_sql_names(self) -> List[str]:
-        """Resolve FE logical names to SQL-safe names via formula metadata."""
-        result = []
-        for fe_name in self.fe_cols:
-            fe_var = self.formula.get_fe_by_name(fe_name)
-            mfe = self.formula.get_merged_fe_by_name(fe_name)
-            result.append(
-                fe_var.sql_name if fe_var
-                else (mfe.sql_name if mfe else fe_name)
-            )
-        return result
+        """SQL names of the fixed effects, merged ones last."""
+        return self.formula.get_fe_sql_names()
 
     def _get_rhs_cov_sql_names(self) -> List[str]:
         """SQL names of all non-intercept RHS regressors, including interactions."""
@@ -204,7 +196,12 @@ class DuckFE(DuckLinearModel):
         outcome_sql = [v.sql_name for v in self.formula.outcomes]
         cov_sql = self._get_rhs_cov_sql_names()
 
-        extra_select_exprs = []
+        # Transformed FEs, e.g. log(g) or I(g > 3)
+        extra_select_exprs = [
+            var.get_select_sql(boolean_cols)
+            for var in self.formula.fixed_effects
+            if var.transform != TransformType.NONE or var.is_expr()
+        ]
 
         # Merged FE expressions (e.g. country_year from country^year)
         for mfe in self.formula.merged_fes:
@@ -234,7 +231,7 @@ class DuckFE(DuckLinearModel):
             self._drop_staging_if_exists()
             self.conn.execute(f"""
             CREATE OR REPLACE VIEW {self._STAGING_TABLE} AS
-            SELECT *, {', '.join(extra_select_exprs)}
+            SELECT *, {', '.join(dict.fromkeys(extra_select_exprs))}
             FROM {self.table_name}
             """)
             source_table = self._STAGING_TABLE

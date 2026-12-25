@@ -328,16 +328,8 @@ class Duck2SLS(DuckEstimator):
     # =========================================================================
 
     def _resolve_fe_sql_names(self) -> List[str]:
-        """Resolve FE logical names to SQL-safe names via formula metadata."""
-        result = []
-        for fe_name in self.fe_cols:
-            fe_var = self.formula.get_fe_by_name(fe_name)
-            mfe    = self.formula.get_merged_fe_by_name(fe_name)
-            result.append(
-                fe_var.sql_name if fe_var
-                else (mfe.sql_name if mfe else fe_name)
-            )
-        return result
+        """SQL names of the fixed effects, merged ones last."""
+        return self.formula.get_fe_sql_names()
 
     def _get_transformer_carry_cols(self) -> List[str]:
         """Columns needed for FE nesting validation/decomposition and extra cluster vars."""

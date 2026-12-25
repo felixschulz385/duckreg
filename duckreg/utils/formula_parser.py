@@ -662,14 +662,8 @@ class Formula:
     # Lookup methods (using generic helper)
     # -------------------------------------------------------------------------
     
-    def get_merged_fe_by_name(self, name: str) -> Optional[MergedFixedEffect]:
-        return self._find_in_tuple(self.merged_fes, name)
-    
     def get_covariate_by_name(self, name: str) -> Optional[Variable]:
         return self._find_in_tuple(self.covariates, name)
-    
-    def get_fe_by_name(self, name: str) -> Optional[Variable]:
-        return self._find_in_tuple(self.fixed_effects, name)
     
     # -------------------------------------------------------------------------
     # Source column methods (for NULL checks in WHERE clause)
@@ -721,6 +715,9 @@ class Formula:
         terms = [*self.outcomes, *self.covariates, *self.endogenous,
                  *self.instruments, *self.mediators]
         terms += [c for i in self.interactions for c in (i.var1, i.var2)]
+        # FEs: only log() and the like, an I(...) expression may be text
+        fes = [*self.fixed_effects, *(c for m in self.merged_fes for c in m.components)]
+        terms += [v for v in fes if v.transform != TransformType.NONE]
         return list(dict.fromkeys(
             f"isfinite(CAST(({var.get_sql_expression()}) AS DOUBLE))"
             for var in terms
@@ -1397,9 +1394,11 @@ class FormulaParser:
                 new_mfes.append(mfe)
                 continue
 
-            # Check that every component column is an integer type.
+            # Check that every component is a plain integer column: packing would
+            # round log(g) to an integer and merge distinct levels.
             all_numeric = all(
-                col_type.get(comp.name, "") in _NUMERIC_TYPES
+                comp.transform == TransformType.NONE and not comp.is_expr()
+                and col_type.get(comp.name, "") in _NUMERIC_TYPES
                 for comp in mfe.components
             )
 

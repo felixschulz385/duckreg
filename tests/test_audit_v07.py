@@ -536,3 +536,53 @@ def test_bare_crv1_is_rejected_with_the_right_form(formula, se):
 def test_bare_crv1_works_with_a_separate_cluster():
     assert parse_vcov_specification("CRV1", has_cluster_col=True)[3] is None
     assert _resolve_vcov_spec(None, "CRV1", None, has_clusters=True).is_clustered
+
+
+# ---------------------------------------------------------------------------
+# Transformed fixed effects
+# ---------------------------------------------------------------------------
+
+def _fe_frame():
+    rng = np.random.default_rng(3)
+    n = 800
+    g, t = rng.integers(1, 9, n), rng.integers(0, 5, n)
+    df = pd.DataFrame({"g": g, "t": t, "z": rng.normal(size=n), "m": rng.normal(size=n)})
+    df["x"] = df.z + 0.3 * g + rng.normal(size=n)
+    df["y"] = df.x + 0.5 * df.m + g + 0.2 * t + rng.normal(size=n)
+    return df.assign(lg=np.log(g), big=(g > 3).astype(int), mod=g % 3)
+
+
+@pytest.mark.parametrize("backend", ["numpy", "duckdb"])
+@pytest.mark.parametrize("formula, by_hand", [
+    ("y ~ x | log(g)", "y ~ x | lg"),
+    ("y ~ x | I(g > 3) + t", "y ~ x | big + t"),
+    ("y ~ x | (g > 3)", "y ~ x | big"),
+    ("y ~ x | I(g % 3) + t", "y ~ x | mod + t"),
+    ("y ~ x | I(g > 3) + g", "y ~ x | big + g"),
+    ("y ~ x | t + I(t > 2) + log(g)", "y ~ x | t + lg"),
+    ("y ~ 1 | I(g > 3) + g | (x ~ z)", "y ~ 1 | g | (x ~ z)"),
+    ("y ~ x + via(m) | log(g) + t", "y ~ x + via(m) | lg + t"),
+    ("y ~ x | log(g)^t", "y ~ x | g^t"),
+    ("y ~ 1 | log(g)^t | (x ~ z)", "y ~ 1 | g^t | (x ~ z)"),
+    ("y ~ x + via(m) | log(g)^t", "y ~ x + via(m) | g^t"),
+])
+def test_transformed_fixed_effects_match_a_column_made_by_hand(formula, by_hand, backend):
+    df = _fe_frame()
+    kwargs = dict(fitter=backend, demean_backend=backend, se_method="HC1")
+    model, hand = duckreg(formula, df, **kwargs), duckreg(by_hand, df, **kwargs)
+    np.testing.assert_allclose(model.coef(), hand.coef(), rtol=1e-8)
+    np.testing.assert_allclose(model.se(), hand.se(), rtol=1e-8)
+
+
+@pytest.mark.parametrize("formula", ["y ~ x | log(g0)", "y ~ x | log(g0)^t", "y ~ 1 | log(g0) | (x ~ z)"])
+def test_non_finite_fixed_effect_levels_are_dropped(formula):
+    df = _fe_frame()
+    df["g0"] = df.g - 2  # -1 and 0 have no logarithm
+    if LN_ZERO_RAISES:
+        return _assert_duckdb_rejects(formula, df)
+    model, messages = _fit_with_warnings(formula, df)
+    hand, _ = _fit_with_warnings(formula, df[df.g0 > 0])
+    assert len(messages) == 1 and f"{(df.g0 <= 0).sum()} row" in messages[0]
+    assert model.n_obs == hand.n_obs == (df.g0 > 0).sum()
+    np.testing.assert_allclose(model.coef(), hand.coef(), rtol=1e-8)
+    np.testing.assert_allclose(model.se(), hand.se(), rtol=1e-8)

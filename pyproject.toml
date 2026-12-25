@@ -26,7 +26,7 @@ classifiers = [
 dependencies = [
     "numpy",
     "pandas",
-    "duckdb",
+    "duckdb>=1.1",
     "scipy",
 ]
 

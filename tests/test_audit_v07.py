@@ -370,3 +370,32 @@ def test_unclustered_mediation_se_has_no_cross_equation_term(se_method, fitter):
     a, b = med.coefficients.flat[1], out.coefficients.flat[2]
     expected = np.sqrt(b**2 * med.vcov[1, 1] + a**2 * out.vcov[2, 2])
     np.testing.assert_allclose(np.ravel(eff.indirect_se), [expected], rtol=1e-10)
+
+
+# ---------------------------------------------------------------- F5: integer products
+
+@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("fe", ["", " | g"])
+@pytest.mark.parametrize("formula", ["y ~ big:big2", "y ~ i8*i8b", "y ~ i8^2", "y ~ big^2"])
+def test_integer_products_do_not_overflow(formula, fe, fitter):
+    r = np.random.default_rng(1)
+    n = 400
+    df = pd.DataFrame({
+        "g": r.integers(0, 10, n),
+        "big": r.integers(50_000, 100_000, n).astype("int32"),
+        "big2": r.integers(50_000, 100_000, n).astype("int32"),
+        "i8": r.integers(-120, 120, n).astype("int8"),
+        "i8b": r.integers(-120, 120, n).astype("int8"),
+        "y": r.normal(size=n),
+    })
+    wide = df.astype("float64")
+    cols = {
+        "y ~ big:big2": [wide.big * wide.big2],
+        "y ~ i8*i8b": [wide.i8, wide.i8b, wide.i8 * wide.i8b],
+        "y ~ i8^2": [wide.i8 ** 2],
+        "y ~ big^2": [wide.big ** 2],
+    }[formula]
+    model = duckreg(formula + fe, df, fitter=fitter)
+    got = np.ravel(model.results.coefficients)[0 if fe else 1:]
+    expected = _ols(df.y, cols, df.g if fe else None)[0 if fe else 1:]
+    np.testing.assert_allclose(got, expected, rtol=1e-6)

@@ -4,10 +4,11 @@ In-memory OLS estimation using numpy.
 
 import numpy as np
 import logging
+from functools import partial
 import warnings
 from typing import List, Sequence, Tuple, Optional, Dict, Any
 
-from ..linalg import safe_solve, safe_inv
+from ..linalg import safe_solve, safe_inv, solve_centered
 from ..vcov import VcovSpec
 from .. import compute_sufficient_stats_numpy, compute_residual_aggregates_numpy
 from ..suffstats import SuffStats
@@ -218,22 +219,13 @@ class NumpyFitter(BaseFitter):
         S_xx = X1w.T @ X1w
         S_xy = X1w.T @ yw
 
-        XtX_c = np.zeros((k_full, k_full), dtype=np.float64)
-        XtX_c[0, 0] = float(n_obs)
-        XtX_c[1:, 1:] = S_xx
-        if m == 1:
-            Xty_c = np.empty(k_full, dtype=np.float64)
-            Xty_c[0] = float(n_obs) * float(y_means[0])
-            Xty_c[1:] = S_xy.reshape(-1)
-        else:
-            Xty_c = np.empty((k_full, m), dtype=np.float64)
-            Xty_c[0, :] = float(n_obs) * y_means
-            Xty_c[1:, :] = S_xy
-
-        XtX_c, Xty_c, coef_names, kept_indices, dropped_collinear = _drop_collinear_columns(
-            XtX_c, Xty_c, coef_names, self.collin_tol, allow_collinear_drop,
-            nuisance_prefix_len=nuisance_prefix_len,
-            pre_demean_ss=pre_demean_ss,
+        drop = partial(
+            _drop_collinear_columns, coef_names=coef_names, tol=self.collin_tol,
+            allow_collinear_drop=allow_collinear_drop,
+            nuisance_prefix_len=nuisance_prefix_len, pre_demean_ss=pre_demean_ss,
+        )
+        XtX_c, Xty_c, coef_names, kept_indices, dropped_collinear, theta, XtX_inv, center_state = (
+            solve_centered(S_xx, S_xy, x_means, y_means, n_obs, drop)
         )
 
         has_kept_intercept = 0 in kept_indices
@@ -244,32 +236,7 @@ class NumpyFitter(BaseFitter):
         if has_kept_intercept:
             S_xx_kept = XtX_c[1:, 1:]
             S_xy_kept = Xty_c[1:]
-            if kept_slopes:
-                beta_1 = safe_solve(S_xx_kept, S_xy_kept, 0.0)
-                if m == 1:
-                    beta_1 = np.asarray(beta_1, dtype=np.float64).reshape(-1)
-                    beta_0 = float(y_means[0] - x_means_kept @ beta_1)
-                    theta = np.concatenate(([beta_0], beta_1))
-                else:
-                    beta_1 = np.asarray(beta_1, dtype=np.float64)
-                    beta_0 = y_means.reshape(1, -1) - x_means_kept.reshape(1, -1) @ beta_1
-                    theta = np.vstack([beta_0, beta_1])
-            else:
-                beta_1 = np.zeros((0,), dtype=np.float64) if m == 1 else np.zeros((0, m), dtype=np.float64)
-                theta = (
-                    np.array([float(y_means[0])], dtype=np.float64)
-                    if m == 1 else y_means.reshape(1, -1)
-                )
-
-            B_c = np.zeros((k_kept, k_kept), dtype=np.float64)
-            B_c[0, 0] = 1.0 / n_obs
-            if k_kept > 1:
-                B_c[1:, 1:] = safe_inv(S_xx_kept, use_pinv=True)
-            T = np.eye(k_kept, dtype=np.float64)
-            if k_kept > 1:
-                T[0, 1:] = -x_means_kept
-            XtX_inv = T @ B_c @ T.T
-            XtX_inv = 0.5 * (XtX_inv + XtX_inv.T)
+            beta_1 = center_state["beta_1"]
 
             XtX = np.empty((k_kept, k_kept), dtype=np.float64)
             XtX[0, 0] = float(n_obs)
@@ -297,13 +264,6 @@ class NumpyFitter(BaseFitter):
             else:
                 fitted_c = np.zeros_like(yf)
             resid = y_c - fitted_c
-            center_state = {
-                "x_means": x_means_kept,
-                "y_mean": float(y_means[0]) if m == 1 else y_means,
-                "B_c": B_c,
-                "T": T,
-                "beta_1": beta_1,
-            }
         else:
             # Edge case: intercept dropped via explicit pre_demean_ss
             X_kept_raw = Xf[:, kept_indices]
@@ -318,7 +278,6 @@ class NumpyFitter(BaseFitter):
             XtX_inv = safe_inv(XtX, use_pinv=True)
             X_resid_kept = X_resid_src[:, kept_indices]
             resid = yf - (X_resid_kept @ theta).reshape(yf.shape)
-            center_state = None
 
         w_col = wf.reshape(-1, 1)
         within = stratum_within_ss(yf[:, 0], wf, within_ss, sum_y_sq) if m == 1 else None

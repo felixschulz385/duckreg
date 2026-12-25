@@ -4,12 +4,13 @@ Out-of-core OLS estimation using DuckDB sufficient statistics.
 
 import numpy as np
 import logging
+from functools import partial
 import warnings
 from typing import List, Sequence, Tuple, Optional, Dict, Any, Union
 
 import duckdb
 
-from ..linalg import safe_solve, safe_inv
+from ..linalg import safe_solve, safe_inv, solve_centered
 from ..vcov import (
     VcovContext,
     VcovSpec,
@@ -341,59 +342,25 @@ class DuckDBFitter(BaseFitter):
             n_obs=n_obs,
         )
 
-        XtX_c = np.zeros((1 + p, 1 + p), dtype=np.float64)
-        XtX_c[0, 0] = float(n_obs)
-        XtX_c[1:, 1:] = S_xx
-        Xty_c = np.empty(1 + p, dtype=np.float64)
-        Xty_c[0] = float(n_obs) * y_mean
-        Xty_c[1:] = S_xy
-
-        XtX_c, Xty_c, effective_names, kept_indices, dropped_collinear = _drop_collinear_columns(
-            XtX_c, Xty_c, effective_names, self.collin_tol, allow_collinear_drop,
-            nuisance_prefix_len=nuisance_prefix_len,
-            pre_demean_ss=pre_demean_ss,
+        drop = partial(
+            _drop_collinear_columns, coef_names=effective_names, tol=self.collin_tol,
+            allow_collinear_drop=allow_collinear_drop,
+            nuisance_prefix_len=nuisance_prefix_len, pre_demean_ss=pre_demean_ss,
+        )
+        _, _, effective_names, kept_indices, dropped_collinear, theta, XtX_inv, center_state = (
+            solve_centered(S_xx, S_xy, x_means, y_mean, n_obs, drop)
         )
 
         has_kept_intercept = 0 in kept_indices
-        k_kept = len(kept_indices)
-        kept_slopes = [i - 1 for i in kept_indices if i > 0]
-        x_means_kept = x_means[kept_slopes]
         rss_source_cols = residual_x_cols if residual_x_cols is not None else x_cols
         kept_rss_cols = [rss_source_cols[i - 1] for i in kept_indices if i > 0]
-
         if has_kept_intercept:
-            S_xx_kept = XtX_c[1:, 1:]
-            S_xy_kept = Xty_c[1:]
-            if kept_slopes:
-                beta_1 = np.asarray(safe_solve(S_xx_kept, S_xy_kept, 0.0), dtype=np.float64).reshape(-1)
-                beta_0 = float(y_mean - x_means_kept @ beta_1)
-                theta = np.concatenate(([beta_0], beta_1))
-            else:
-                beta_1 = np.zeros((0,), dtype=np.float64)
-                theta = np.array([y_mean], dtype=np.float64)
-
-            B_c = np.zeros((k_kept, k_kept), dtype=np.float64)
-            B_c[0, 0] = 1.0 / n_obs
-            if k_kept > 1:
-                B_c[1:, 1:] = safe_inv(S_xx_kept, use_pinv=True)
-            T = np.eye(k_kept, dtype=np.float64)
-            if k_kept > 1:
-                T[0, 1:] = -x_means_kept
-            XtX_inv = T @ B_c @ T.T
-            XtX_inv = 0.5 * (XtX_inv + XtX_inv.T)
-            center_state = {
-                "x_means": x_means_kept,
-                "y_mean": y_mean,
-                "B_c": B_c,
-                "T": T,
-                "beta_1": beta_1,
-            }
+            x_means_kept, beta_1 = center_state["x_means"], center_state["beta_1"]
         else:
             raw_kept_XtX = raw_XtX[np.ix_(kept_indices, kept_indices)]
             raw_kept_Xty = raw_Xty[kept_indices]
             theta = np.asarray(safe_solve(raw_kept_XtX, raw_kept_Xty, 0.0), dtype=np.float64).reshape(-1)
             XtX_inv = safe_inv(raw_kept_XtX, use_pinv=True)
-            center_state = None
 
         XtX_out = raw_XtX[np.ix_(kept_indices, kept_indices)]
         Xty_out = raw_Xty[kept_indices]

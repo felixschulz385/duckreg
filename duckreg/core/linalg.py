@@ -154,3 +154,50 @@ def safe_inv(A: np.ndarray, use_pinv: bool = False) -> np.ndarray:
             logger.debug("Using pseudo-inverse due to singular matrix")
             return np.linalg.pinv(A)
         raise
+
+
+def solve_centered(S_xx, S_xy, x_means, y_mean, n_obs, drop):
+    """OLS with intercept from centered moments; ``y_mean`` may hold several outcomes.
+
+    ``drop(XtX, Xty)`` removes collinear columns and returns
+    ``(XtX, Xty, names, kept, dropped)``.  Returns those five followed by
+    ``theta, XtX_inv, center_state``, which are all ``None`` if the intercept
+    was dropped.  ``XtX`` and ``Xty`` are the kept *centered* moments.
+    """
+    p = len(x_means)
+    y_means = np.atleast_1d(np.asarray(y_mean, dtype=np.float64))
+    m = y_means.size
+    XtX = np.zeros((1 + p, 1 + p), dtype=np.float64)
+    XtX[0, 0] = float(n_obs)
+    XtX[1:, 1:] = S_xx
+    Xty = np.vstack([float(n_obs) * y_means, np.reshape(S_xy, (p, m))])
+    XtX, Xty, names, kept, dropped = drop(XtX, Xty.reshape(-1) if m == 1 else Xty)
+    if 0 not in kept:
+        return XtX, Xty, names, kept, dropped, None, None, None
+
+    k = len(kept)
+    x_means = x_means[[i - 1 for i in kept if i > 0]]
+    beta_1 = np.asarray(safe_solve(XtX[1:, 1:], Xty[1:], 0.0), dtype=np.float64)
+    if m == 1:
+        beta_1 = beta_1.reshape(-1)
+        theta = np.concatenate(([float(y_means[0] - x_means @ beta_1)], beta_1))
+    else:
+        theta = np.vstack([y_means.reshape(1, -1) - x_means.reshape(1, -1) @ beta_1, beta_1])
+
+    # Bread in centered coordinates, mapped back to the raw intercept by T
+    B_c = np.zeros((k, k), dtype=np.float64)
+    B_c[0, 0] = 1.0 / n_obs
+    T = np.eye(k, dtype=np.float64)
+    if k > 1:
+        B_c[1:, 1:] = safe_inv(XtX[1:, 1:], use_pinv=True)
+        T[0, 1:] = -x_means
+    XtX_inv = T @ B_c @ T.T
+    XtX_inv = 0.5 * (XtX_inv + XtX_inv.T)
+    center_state = {
+        "x_means": x_means,
+        "y_mean": float(y_means[0]) if m == 1 else y_means,
+        "B_c": B_c,
+        "T": T,
+        "beta_1": beta_1,
+    }
+    return XtX, Xty, names, kept, dropped, theta, XtX_inv, center_state

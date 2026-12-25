@@ -207,6 +207,23 @@ def _finite_rows(df):
     return df[(df.x0 > 0) & (df.y0 > 0)].reset_index(drop=True)
 
 
+def _ln_zero_raises():
+    """DuckDB 1.x raises on ln(0); 2.x returns -inf."""
+    try:
+        duckdb.sql("SELECT ln(0::DOUBLE)").fetchall()
+    except duckdb.Error:
+        return True
+    return False
+
+
+LN_ZERO_RAISES = _ln_zero_raises()
+
+
+def _assert_duckdb_rejects(formula, data, **kwargs):
+    with pytest.raises(duckdb.Error):
+        duckreg(formula, data, **kwargs)
+
+
 def _fit_with_warnings(formula, data, **kwargs):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -222,6 +239,8 @@ def test_non_finite_transforms_are_dropped(case, backend, fitter, tmp_path):
     path = tmp_path / "data.parquet"  # DuckDB once folded isnan() away on parquet scans
     df.to_parquet(path)
     kwargs = dict(fitter=fitter, demean_backend=backend, se_method="HC1")
+    if LN_ZERO_RAISES:
+        return _assert_duckdb_rejects(F3_CASES[case], str(path), **kwargs)
     model, messages = _fit_with_warnings(F3_CASES[case], str(path), **kwargs)
     hand, none = _fit_with_warnings(F3_CASES[case], _finite_rows(df), **kwargs)
 
@@ -241,6 +260,8 @@ def test_non_finite_transforms_are_dropped_under_mundlak(fitter):
     df = _frame().iloc[:400].copy()
     df["g"] = np.repeat(np.arange(40), 10)
     df["x0"] = df.x.where(df.g > 1, 0.0)  # whole groups, so the panel stays balanced
+    if LN_ZERO_RAISES:
+        return _assert_duckdb_rejects("y ~ log(x0) | g", df, fe_method="mundlak", fitter=fitter)
     model, messages = _fit_with_warnings("y ~ log(x0) | g", df, fe_method="mundlak", fitter=fitter)
     hand, _ = _fit_with_warnings("y ~ log(x0) | g", df[df.x0 > 0], fe_method="mundlak", fitter=fitter)
     assert len(messages) == 1 and model.n_obs == hand.n_obs == 380
@@ -251,6 +272,8 @@ def test_non_finite_transforms_are_dropped_under_mundlak(fitter):
 @pytest.mark.parametrize("formula", ["y ~ x + I(w / d)", "y ~ x + z:log(x0)"])
 def test_non_finite_expressions_and_interaction_parts_are_dropped(formula, fitter):
     df = _frame_nonpositive()
+    if LN_ZERO_RAISES and "log(" in formula:
+        return _assert_duckdb_rejects(formula, df, fitter=fitter)
     model, messages = _fit_with_warnings(formula, df, fitter=fitter)
     keep = df[df.d != 0] if "I(" in formula else df[df.x0 > 0]
     hand, _ = _fit_with_warnings(formula, keep, fitter=fitter)

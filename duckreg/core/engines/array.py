@@ -28,6 +28,8 @@ def _column(data):
     series = pd.Series(data)
     if isinstance(series.dtype, pd.CategoricalDtype):
         series = series.astype(object)
+    if isinstance(series.dtype, pd.DatetimeTZDtype):
+        series = series.dt.tz_convert("UTC").dt.tz_localize(None)
     missing = series.isna().to_numpy()
     if isinstance(series.dtype, pd.api.extensions.ExtensionDtype) and series.dtype.kind in "biuf":
         return series.to_numpy(series.dtype.numpy_dtype, na_value=0), missing

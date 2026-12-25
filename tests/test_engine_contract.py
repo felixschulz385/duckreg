@@ -286,6 +286,7 @@ KEYS = {
     "quoted": ["a'b", 'a"b', "a'b", "", 'a"b', "a'b"],
     "date": [datetime.date(2020, 1, d) for d in (1, 2, 1, 3, 2, 1)],
     "timestamp": pd.to_datetime([f"2020-01-01 00:00:0{d}" for d in (1, 2, 1, 3, 2, 1)]),
+    "timestamptz": pd.to_datetime([f"2020-01-01 00:00:0{d}" for d in (1, 2, 1, 3, 2, 1)]).tz_localize("Europe/Zurich"),
     "int64": [2**53, 2**53 + 1, 2**53, 2**53 + 2, 2**53 + 1, 2**53],
     "nullable_int64": pd.array([2**53, 2**53 + 1, 2**53, 2**53 + 2, 2**53 + 1, 2**53], dtype="Int64"),
     "float": [0.5, 0.1 + 0.2, 0.5, 0.3, 0.1 + 0.2, 0.5],

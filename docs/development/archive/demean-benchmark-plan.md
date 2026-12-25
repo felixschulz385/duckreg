@@ -1,8 +1,6 @@
 # Benchmark plan: delete full MAP, README speed figure
 
-> Active tracker moved to [roadmap.md](roadmap.md); this document is kept as the benchmark spec and R1–R3 deletion-rule archive.
-
-Status: plan only, nothing implemented. Written 2026-12-04.
+Status: **finished**, not updated. Written 2026-12-04. The results are in [demeaning-plan.md, section 12](demeaning-plan.md).
 
 ## Decisions taken
 

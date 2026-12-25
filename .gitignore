@@ -51,7 +51,4 @@ foreign/*
 benchmarks/logs/*
 duckreg/_scm_version.py
 # Generated API docs (rebuilt by the website workflow)
-docs/duckreg.html
-docs/duckreg/
-docs/search.js
-docs/index.html
+site/

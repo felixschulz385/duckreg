@@ -10,7 +10,8 @@ import numpy as np
 import pandas as pd
 
 from ..spec import Term, columns
-from .contract import INTERCEPT, Frame, Gram, LevelTable, Meat, check_scores, check_tables
+from ..transformers.iterative_demean import IterativeDemeanTransformer
+from .contract import INTERCEPT, Absorbed, Frame, Gram, LevelTable, Meat, check_scores, check_tables
 
 _NUMERIC = re.compile(r"BOOLEAN|U?(TINY|SMALL|BIG|HUGE)?INT(EGER)?|FLOAT|DOUBLE|DECIMAL\(.*\)")
 _NAN = "CAST('nan' AS DOUBLE)"
@@ -117,7 +118,7 @@ class _DuckFrame(Frame):
 
 
 class DuckDBEngine:
-    capabilities = frozenset({"compress", "sql"})
+    capabilities = frozenset({"compress", "sql", "absorb"})
 
     def __init__(self, conn):
         self.conn = conn  # not owned
@@ -576,3 +577,82 @@ class DuckDBEngine:
     def drop(self, frame):
         kind = "VIEW" if frame.is_view else "TABLE"
         self.conn.execute(f"DROP {kind} IF EXISTS {frame.table}")
+
+    def absorb(
+        self,
+        frame,
+        effects,
+        cols,
+        *,
+        max_iterations=1000,
+        tolerance=1e-8,
+        order="input",
+        drop_constant=False,
+    ):
+        transformer = None
+        try:
+            if frame.keys is not None:
+                raise ValueError("cannot absorb on a compressed frame")
+            effects = tuple(dict.fromkeys(effects))
+            cols = tuple(dict.fromkeys(cols))
+            frame.need(effects, group=True)
+            frame.need(cols, numeric=True)
+            fe_sql = [frame.k(e) for e in effects]
+            var_sql = [frame.v_col[c] if c in frame.v_col else frame.k(c) for c in cols]
+            carry_sql = []
+            for c in frame.cols:
+                if c in effects:
+                    continue
+                if c in cols:
+                    if c in frame.group_keys:
+                        carry_sql.append(frame.k(c))
+                elif c in frame.k_col:
+                    carry_sql.append(frame.k(c))
+                else:
+                    carry_sql.append(frame.v_col[c])
+            transformer = IterativeDemeanTransformer(
+                conn=self.conn,
+                table_name=frame.table,
+                fe_cols=fe_sql,
+                remove_singletons=False,
+                carry_cols=carry_sql,
+                max_iterations=max_iterations,
+                tolerance=tolerance,
+                fe_order=order,
+                drop_constant_variables=drop_constant,
+                prepared=True,
+            )
+            result_table = transformer.fit_transform(var_sql)
+            k_to_term = {frame.k(e): e for e in effects}
+            levels = {
+                e: int(transformer._fe_level_counts.get(frame.k(e), 0))
+                for e in effects
+            }
+            redundant = frozenset(
+                k_to_term[k_name]
+                for k_name in (transformer._nested_fe_parents or ())
+                if k_name in k_to_term
+            )
+            ss_before = {
+                c: float(transformer.pre_demean_ss.get(v_sql, 0.0))
+                for c, v_sql in zip(cols, var_sql)
+            }
+            new_v_col = dict(frame.v_col)
+            for c, v_sql in zip(cols, var_sql):
+                new_v_col[c] = transformer.residual_column_name(v_sql)
+            out = _DuckFrame(
+                self.conn, result_table, frame.cols, transformer.n_obs, frame.numeric,
+                frame.position, frame.k_col, new_v_col, group_keys=frame.group_keys,
+                dropped=frame.dropped, is_view=False, cells=frame.cells,
+                moved=frame.moved | (set(cols) & frame.group_keys),
+            )
+            return Absorbed(
+                out, levels, redundant, ss_before,
+                int(transformer.n_iterations or 0), transformer.demean_method,
+            )
+        except Exception:
+            if transformer is not None:
+                self.conn.execute(f"DROP TABLE IF EXISTS {transformer._RESULT_TABLE}")
+            raise
+        finally:
+            self.drop(frame)

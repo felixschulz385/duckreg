@@ -85,6 +85,18 @@ class Meat:
     n_groups: int
 
 
+@dataclass(frozen=True)
+class Absorbed:
+    """Result of ``Engine.absorb``."""
+
+    frame: Frame
+    levels: dict
+    redundant: frozenset
+    ss_before: dict
+    iterations: int
+    method: str
+
+
 def check_scores(frame, sides, by):
     by = tuple(tuple(g) for g in by)
     for g in by:
@@ -181,3 +193,18 @@ class Engine(Protocol):
 
     def drop(self, frame) -> None:
         """Free a frame; may be called twice."""
+
+    def absorb(
+        self,
+        frame,
+        effects,
+        cols,
+        *,
+        max_iterations=1000,
+        tolerance=1e-8,
+        order="input",
+        drop_constant=False,
+    ) -> Absorbed:
+        """Absorb fixed effects ``effects`` out of ``cols``. Optional capability
+        ``"absorb"``. Takes over and drops the input ``frame`` (on errors too).
+        """

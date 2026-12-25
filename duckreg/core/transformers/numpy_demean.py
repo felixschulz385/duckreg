@@ -16,6 +16,167 @@ def _q(name: str) -> str:
     return '"' + name.replace('"', '""') + '"'
 
 
+def absorb_arrays(
+    values: np.ndarray,
+    codes: List[np.ndarray],
+    counts: List[np.ndarray],
+    fe_names: List[str],
+    var_names: List[str],
+    *,
+    max_iterations: int = 1000,
+    tolerance: float = 1e-8,
+    order: str = "input",
+    drop_constant: bool = False,
+):
+    """Absorb fixed effects out of ``values`` in-place and return solver metadata."""
+    if order not in {"input", "ascending_groups", "descending_groups"}:
+        raise ValueError(
+            "order must be 'input', 'ascending_groups', or 'descending_groups'; "
+            f"got {order!r}"
+        )
+    n_obs = len(values)
+    pre_demean_ss: Dict[str, float] = {}
+    pre_demean_sd: Dict[str, float] = {}
+    for j, var in enumerate(var_names):
+        col = values[:, j]
+        ss = float(np.sum((col - col.mean()) ** 2)) if n_obs > 0 else 0.0
+        if not np.isfinite(ss) or ss < 0.0:
+            ss = 0.0
+        pre_demean_ss[var] = ss
+        sd = float(np.sqrt(ss / n_obs)) if n_obs > 0 and ss > 0.0 else 1.0
+        pre_demean_sd[var] = sd if np.isfinite(sd) and sd > 0.0 else 1.0
+
+    active_indices = list(range(values.shape[1]))
+    if drop_constant and n_obs and codes:
+        kept = []
+        for j in active_indices:
+            col = values[:, j]
+            if np.all(col == col[0]):
+                values[:, j] = 0.0
+            else:
+                kept.append(j)
+        active_indices = kept
+
+    ordered_pairs = []
+    redundant = set()
+    if n_obs and codes:
+        fe_order = list(range(len(codes)))
+        if order == "ascending_groups":
+            fe_order.sort(key=lambda idx: (len(counts[idx]), idx))
+        elif order == "descending_groups":
+            fe_order.sort(key=lambda idx: (-len(counts[idx]), idx))
+        # Drop FEs spanned by a finer FE (parent levels are unions of child levels).
+        dropped = set()
+        if len(codes) >= 2:
+            for c in range(len(codes)):
+                for p in range(len(codes)):
+                    if p == c or p in dropped or c in dropped or len(counts[p]) > len(counts[c]):
+                        continue
+                    first = np.empty(len(counts[c]), dtype=codes[p].dtype)
+                    first[codes[c]] = codes[p]
+                    if np.all(first[codes[c]] == codes[p]):
+                        dropped.add(p)
+        redundant = {fe_names[p] for p in dropped}
+        ordered_pairs = [(codes[i], counts[i]) for i in fe_order if i not in dropped]
+
+    n_iterations = 0
+    converged = True
+    demean_method = "probe"
+    if n_obs and codes and active_indices:
+        # Two+ FEs: sweep up to PROBE_SWEEPS times first (near-balanced panels converge
+        # in ~6, where the exact solve costs more); if not converged, finish via direct
+        # two-way solve or Jacobi-PCG.
+        if len(ordered_pairs) == 1:
+            code, count = ordered_pairs[0]
+            for j in active_indices:
+                sums = np.bincount(code, weights=values[:, j], minlength=len(count))
+                values[:, j] -= (sums / count)[code]
+            n_iterations = 1
+        else:
+            converged = False
+            probe_sweeps = (
+                min(PROBE_SWEEPS, max_iterations)
+                if PROBE_SWEEPS > 0 and max_iterations > 0
+                else 0
+            )
+            # Within-scale per variable, set after the first sweep (relative tolerance).
+            inv_scale = np.ones(values.shape[1])
+            err_2 = None
+            for iteration in range(probe_sweeps):
+                max_sweep_mean = 0.0
+                for code, count in ordered_pairs:
+                    for j in active_indices:
+                        sums = np.bincount(code, weights=values[:, j], minlength=len(count))
+                        means = sums / count
+                        step_max = float(np.max(np.abs(means))) * inv_scale[j]
+                        if step_max > max_sweep_mean:
+                            max_sweep_mean = step_max
+                        values[:, j] -= means[code]
+                if iteration == 0:
+                    for j in active_indices:
+                        sd = float(np.std(values[:, j]))
+                        inv_scale[j] = 1.0 / sd if np.isfinite(sd) and sd > 0 else 1.0
+                n_iterations = iteration + 1
+                if max_sweep_mean <= tolerance:
+                    # Exact verification pass across all dimensions before stopping.
+                    max_mean = 0.0
+                    for code, count in ordered_pairs:
+                        for j in active_indices:
+                            sums = np.bincount(code, weights=values[:, j], minlength=len(count))
+                            max_mean = max(
+                                max_mean,
+                                float(np.max(np.abs(sums / count))) * inv_scale[j],
+                            )
+                    if max_mean <= tolerance:
+                        converged = True
+                        break
+                if probe_sweeps >= 4:
+                    if iteration == 1:
+                        err_2 = max_sweep_mean
+                    elif iteration == 2:
+                        err_3 = max_sweep_mean
+                        rate = err_3 / max(err_2, 1e-30)
+                        if rate > 0.5 and (rate >= 1.0 or err_3 * (rate ** (probe_sweeps - 3)) > tolerance):
+                            break
+            if not converged:
+                cur = values[:, active_indices].astype(np.float64)
+                input_sd = np.array(
+                    [pre_demean_sd[var_names[j]] for j in active_indices],
+                    dtype=np.float64,
+                )
+                if len(ordered_pairs) == 2 and min(len(c) for _, c in ordered_pairs) <= MAX_DENSE_LEVELS:
+                    values[:, active_indices] = demean_two_way(
+                        ordered_pairs[0][0],
+                        ordered_pairs[1][0],
+                        cur,
+                        tolerance,
+                        input_sd=input_sd,
+                    )
+                    demean_method = "direct"
+                else:
+                    pcg_max = None if max_iterations == 1000 else max_iterations
+                    values[:, active_indices] = demean_pcg(
+                        [c for c, _ in ordered_pairs],
+                        cur,
+                        tolerance,
+                        max_iter=pcg_max,
+                        input_sd=input_sd,
+                    )
+                    demean_method = "pcg-memory"
+                n_iterations += 1
+                converged = True
+
+    return (
+        values,
+        pre_demean_ss,
+        pre_demean_sd,
+        frozenset(redundant),
+        n_iterations,
+        converged,
+        demean_method,
+    )
+
+
 class NumpyDemeanTransformer(FETransformer):
     """Absorb fixed effects with compact codes and vectorized group reductions."""
 
@@ -140,136 +301,26 @@ class NumpyDemeanTransformer(FETransformer):
         self._fe_total_levels = sum(len(c) for c in counts)
 
         values = frame[variables].to_numpy(dtype=np.float64, copy=True)
-        self.pre_demean_ss = {}
-        self.pre_demean_sd = {}
-        n_obs = len(frame)
-        for j, var in enumerate(variables):
-            col = values[:, j]
-            ss = float(np.sum((col - col.mean()) ** 2)) if n_obs > 0 else 0.0
-            if not np.isfinite(ss) or ss < 0.0:
-                ss = 0.0
-            self.pre_demean_ss[var] = ss
-            sd = float(np.sqrt(ss / n_obs)) if n_obs > 0 and ss > 0.0 else 1.0
-            self.pre_demean_sd[var] = sd if np.isfinite(sd) and sd > 0.0 else 1.0
-        active_indices = list(range(values.shape[1]))
-        if self.drop_constant_variables and len(frame) and codes:
-            kept = []
-            for j in active_indices:
-                col = values[:, j]
-                if np.all(col == col[0]):
-                    values[:, j] = 0.0
-                else:
-                    kept.append(j)
-            active_indices = kept
-
-        ordered_pairs = []
-        if len(frame) and codes:
-            order = list(range(len(codes)))
-            if self.fe_order == "ascending_groups":
-                order.sort(key=lambda idx: (len(counts[idx]), idx))
-            elif self.fe_order == "descending_groups":
-                order.sort(key=lambda idx: (-len(counts[idx]), idx))
-            # Drop FEs spanned by a finer FE (parent levels are unions of child levels).
-            dropped = set()
-            if len(codes) >= 2:
-                for c in range(len(codes)):
-                    for p in range(len(codes)):
-                        if p == c or p in dropped or c in dropped or len(counts[p]) > len(counts[c]):
-                            continue
-                        first = np.empty(len(counts[c]), dtype=codes[p].dtype)
-                        first[codes[c]] = codes[p]
-                        if np.all(first[codes[c]] == codes[p]):
-                            dropped.add(p)
-            self._nested_fe_parents = {self.fe_cols[p] for p in dropped}
-            ordered_pairs = [(codes[i], counts[i]) for i in order if i not in dropped]
-
-        if len(frame) and codes and active_indices:
-            # Two+ FEs: sweep up to PROBE_SWEEPS times first (near-balanced panels converge
-            # in ~6, where the exact solve costs more); if not converged, finish via direct
-            # two-way solve or Jacobi-PCG.
-            if len(ordered_pairs) == 1:
-                code, count = ordered_pairs[0]
-                for j in active_indices:
-                    sums = np.bincount(code, weights=values[:, j], minlength=len(count))
-                    values[:, j] -= (sums / count)[code]
-                self.n_iterations = 1
-                self.converged = True
-            else:
-                self.converged = False
-                probe_sweeps = (
-                    min(PROBE_SWEEPS, self.max_iterations)
-                    if PROBE_SWEEPS > 0 and self.max_iterations > 0
-                    else 0
-                )
-                # Within-scale per variable, set after the first sweep (relative tolerance).
-                inv_scale = np.ones(values.shape[1])
-                err_2 = None
-                for iteration in range(probe_sweeps):
-                    max_sweep_mean = 0.0
-                    for code, count in ordered_pairs:
-                        for j in active_indices:
-                            sums = np.bincount(code, weights=values[:, j], minlength=len(count))
-                            means = sums / count
-                            step_max = float(np.max(np.abs(means))) * inv_scale[j]
-                            if step_max > max_sweep_mean:
-                                max_sweep_mean = step_max
-                            values[:, j] -= means[code]
-                    if iteration == 0:
-                        for j in active_indices:
-                            sd = float(np.std(values[:, j]))
-                            inv_scale[j] = 1.0 / sd if np.isfinite(sd) and sd > 0 else 1.0
-                    self.n_iterations = iteration + 1
-                    if max_sweep_mean <= self.tolerance:
-                        # Exact verification pass across all dimensions before stopping.
-                        max_mean = 0.0
-                        for code, count in ordered_pairs:
-                            for j in active_indices:
-                                sums = np.bincount(code, weights=values[:, j], minlength=len(count))
-                                max_mean = max(
-                                    max_mean,
-                                    float(np.max(np.abs(sums / count))) * inv_scale[j],
-                                )
-                        if max_mean <= self.tolerance:
-                            self.converged = True
-                            break
-                    if probe_sweeps >= 4:
-                        if iteration == 1:
-                            err_2 = max_sweep_mean
-                        elif iteration == 2:
-                            err_3 = max_sweep_mean
-                            rate = err_3 / max(err_2, 1e-30)
-                            if rate > 0.5 and (rate >= 1.0 or err_3 * (rate ** (probe_sweeps - 3)) > self.tolerance):
-                                break
-                if not self.converged:
-                    cur = values[:, active_indices].astype(np.float64)
-                    input_sd = np.array(
-                        [self.pre_demean_sd[variables[j]] for j in active_indices],
-                        dtype=np.float64,
-                    )
-                    if len(ordered_pairs) == 2 and min(len(c) for _, c in ordered_pairs) <= MAX_DENSE_LEVELS:
-                        values[:, active_indices] = demean_two_way(
-                            ordered_pairs[0][0],
-                            ordered_pairs[1][0],
-                            cur,
-                            self.tolerance,
-                            input_sd=input_sd,
-                        )
-                        self.demean_method = "direct"
-                    else:
-                        pcg_max = None if self.max_iterations == 1000 else self.max_iterations
-                        values[:, active_indices] = demean_pcg(
-                            [c for c, _ in ordered_pairs],
-                            cur,
-                            self.tolerance,
-                            max_iter=pcg_max,
-                            input_sd=input_sd,
-                        )
-                        self.demean_method = "pcg-memory"
-                    self.n_iterations += 1
-                    self.converged = True
-        else:
-            self.n_iterations = 0
-            self.converged = True
+        (
+            values,
+            self.pre_demean_ss,
+            self.pre_demean_sd,
+            redundant,
+            self.n_iterations,
+            self.converged,
+            self.demean_method,
+        ) = absorb_arrays(
+            values,
+            codes,
+            counts,
+            self.fe_cols,
+            variables,
+            max_iterations=self.max_iterations,
+            tolerance=self.tolerance,
+            order=self.fe_order,
+            drop_constant=self.drop_constant_variables,
+        )
+        self._nested_fe_parents = set(redundant) if (len(frame) and codes) else None
 
         for j, variable in enumerate(variables):
             frame[self._resid_name_map[variable]] = values[:, j]

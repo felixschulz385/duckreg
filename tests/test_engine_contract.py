@@ -708,17 +708,32 @@ def absorb_via_contract(engine, frame, effects, cols):
     return demean(frame, a)[0], [len(ta.n), len(tb.n)]
 
 
-def fit(engine, data, spec):
+def fit(engine, data, spec, use_absorb=False):
     """OLS is 2SLS with the regressors as their own instruments. Returns coefficients and SEs by name."""
     E, names = engine.engine, lambda ts: [t.name for t in ts]
     y, exog, endog, inst = (names(ts) for ts in (spec.outcomes, spec.exogenous, spec.endogenous, spec.instruments))
     fe, clusters = names(spec.effects), names(spec.clusters)
     all_terms = [*spec.outcomes, *spec.exogenous, *spec.endogenous, *spec.instruments, *spec.effects, *spec.clusters]
-    frame = E.prepare(engine.load(data), all_terms, spec.sample, fe, clusters)
+    all_terms += [parent for _, parent in spec.nested]
+    all_keys = tuple(dict.fromkeys([*fe, *clusters]))
+    frame = E.prepare(engine.load(data), all_terms, spec.sample, fe, all_keys)
     cols = [*y, *endog, *exog, *inst]
-    levels = []
-    if fe:
+    if fe and use_absorb:
+        absorbed = E.absorb(frame, fe, cols)
+        frame = absorbed.frame
+        levels_map = absorbed.levels
+        nested_fes = set(absorbed.redundant)
+        for name in fe:
+            if name not in nested_fes and any(
+                E.count_groups(frame, [name, c]) == levels_map[name] for c in clusters
+            ):
+                nested_fes.add(name)
+    elif fe:
         frame, levels = absorb_via_contract(E, frame, fe, cols)
+        levels_map = dict(zip(fe, levels))
+        nested_fes = {name for name in fe if name in clusters}
+    else:
+        levels_map, nested_fes = {}, set()
     constant = [] if fe else ["_intercept"]
     X, W = constant + endog + exog, constant + inst + exog
     gram = E.gram(frame, cols)
@@ -730,9 +745,11 @@ def fit(engine, data, spec):
     beta = bread @ (P.T @ M.loc[W, y[0]].to_numpy())
     resid = {y[0]: 1.0, **dict(zip(X, -beta))}
 
-    nested = [i for i, name in enumerate(fe) if name in clusters]
-    context = VcovContext(N=gram.n, k=len(X), k_fe=sum(levels), n_fe=len(fe),
-                          k_fe_nested=sum(levels[i] for i in nested), n_fe_fully_nested=len(nested))
+    context = VcovContext(
+        N=gram.n, k=len(X), k_fe=sum(levels_map.values()), n_fe=len(fe),
+        k_fe_nested=sum(levels_map[name] for name in nested_fes),
+        n_fe_fully_nested=len(nested_fes),
+    )
     ssc = SSCConfig.for_formula(has_fixef=bool(fe), is_clustered=bool(clusters))
 
     def meat(by=((),), **kwargs):
@@ -797,6 +814,103 @@ def test_reproduces_duckreg(engine, formula, vcov, clusters):
     got = got.loc[reference.coef_names]
     np.testing.assert_allclose(got.b, np.ravel(reference.coefficients), rtol=1e-8)
     np.testing.assert_allclose(got.se, np.sqrt(np.diag(reference.vcov)), rtol=1e-8)
+
+
+def _staggered_panel(seed=11):
+    rng = np.random.default_rng(seed)
+    rows = []
+    # Diagonal band of unit x period creates slow MAP convergence, hitting direct solve
+    for u in range(40):
+        for t in range(u % 10, u % 10 + 4):
+            for _ in range(2):
+                x1 = rng.normal() + 0.3 * u - 0.2 * t
+                x2 = rng.normal()
+                rows.append((u, t % 15, u % 5, x1, x2, 1.5 * x1 - 0.8 * x2 + 0.4 * u - 0.3 * (t % 15) + rng.normal(), u % 8))
+    return pd.DataFrame(rows, columns=["u", "t", "s", "x1", "x2", "y", "g"])
+
+
+def _mobility_graph(seed=13):
+    rng = np.random.default_rng(seed)
+    rows = []
+    # Bipartite worker-firm graph + year effect that fails 8-sweep probe, hitting PCG
+    for w in range(120):
+        firms = [w % 30, (w + 1) % 30, (w + 3) % 30]
+        for idx, yr in enumerate(range(4)):
+            f = firms[idx % len(firms)]
+            x1 = rng.normal() + 0.1 * w - 0.2 * f
+            x2 = rng.normal()
+            rows.append((w, f, yr, 0.7 * x1 + 1.2 * x2 + 0.1 * w - 0.15 * f + 0.3 * yr + rng.normal(), x1, x2, w % 15))
+    return pd.DataFrame(rows, columns=["w", "f", "yr", "y", "x1", "x2", "g"])
+
+
+def test_reproduces_duckreg_with_absorb(engine):
+    assert "absorb" in engine.engine.capabilities
+    reg_df = regression_data()
+    reg_df["state"] = reg_df["f1"] // 5
+    staggered = _staggered_panel()
+    mobility = _mobility_graph()
+
+    cases = [
+        (reg_df, f"{OLS} | f1", "HC1", []),
+        (reg_df, f"{OLS} | f1 + f2", "CRV1", ["g"]),
+        (reg_df, f"{OLS} | f1 + f2 + g", "CRV1", ["h"]),
+        (reg_df, f"{OLS} | f1 %in% state + f2", "CRV1", ["g"]),
+        (reg_df, f"{OLS} | f1 + state + f2", "HC1", []),
+        (reg_df, IV.format("f1 + f2"), "CRV1", ["g"]),
+        (staggered, "y ~ x1 + x2 | u + t", "CRV1", ["g"]),
+        (mobility, "y ~ x1 + x2 | w + f + yr", "CRV1", ["g"]),
+    ]
+    for data, formula, vcov, clusters in cases:
+        spec = from_formula(FormulaParser().parse(formula), vcov=vcov, clusters=clusters)
+        got = fit(engine, data, spec, use_absorb=True)
+        reference = duckreg(formula, data=data, se_method={"CRV1": " + ".join(clusters)} if clusters else vcov).results
+        assert sorted(got.index) == sorted(reference.coef_names)
+        got = got.loc[reference.coef_names]
+        np.testing.assert_allclose(got.b, np.ravel(reference.coefficients), rtol=1e-8)
+        np.testing.assert_allclose(got.se, np.sqrt(np.diag(reference.vcov)), rtol=1e-8)
+
+
+def test_absorb_metadata_methods_and_error_takeover(engine):
+    staggered = _staggered_panel()
+    frame = prepare(engine, staggered, terms("y", "x1", "x2", "u", "t", "s", "g"),
+                    effects=["u", "t", "s"], keys=["x1", "g"])
+    ss_x1 = float(((staggered["x1"] - staggered["x1"].mean()) ** 2).sum())
+    # Staggered panel hits direct two-way solve when u and t are absorbed
+    res_direct = engine.engine.absorb(frame, ["u", "t"], ["y", "x1", "x2"])
+    assert res_direct.method == "direct"
+    assert res_direct.levels == {"u": 40, "t": 13}
+    assert res_direct.redundant == frozenset()
+    assert res_direct.ss_before["x1"] == pytest.approx(ss_x1, rel=1e-10)
+    # Numeric key x1 in cols: demeaned for gram, original identity kept for by
+    assert engine.engine.count_groups(res_direct.frame, ["x1"]) == staggered["x1"].nunique()
+    engine.engine.drop(res_direct.frame)
+
+    # 3 effects with s spanned by u (s = u % 5): s is reported redundant
+    f2 = prepare(engine, staggered, terms("y", "x1", "u", "t", "s"), effects=["u", "t", "s"])
+    res_nested = engine.engine.absorb(f2, ["u", "t", "s"], ["y", "x1"])
+    assert res_nested.levels == {"u": 40, "t": 13, "s": 5}
+    assert "s" in res_nested.redundant
+    engine.engine.drop(res_nested.frame)
+
+    # Mobility graph with 3 effects triggers PCG
+    mobility = _mobility_graph()
+    f3 = prepare(engine, mobility, terms("y", "x1", "w", "f", "yr"), effects=["w", "f", "yr"])
+    res_pcg = engine.engine.absorb(f3, ["w", "f", "yr"], ["y", "x1"])
+    assert res_pcg.method in ("pcg-memory", "pcg-sql")
+    assert res_pcg.levels == {"w": 120, "f": 30, "yr": 4}
+    engine.engine.drop(res_pcg.frame)
+
+    # On error, input frame is dropped too
+    f_err = prepare(engine, mobility, terms("y", "x1", "w", "f", "yr"), effects=["w", "f", "yr"])
+    with pytest.raises(Exception):
+        engine.engine.absorb(f_err, ["w", "f", "yr"], ["y", "x1"], max_iterations=1)
+    if isinstance(engine.engine, DuckDBEngine):
+        assert engine.conn.execute(
+            "SELECT table_name FROM duckdb_tables() WHERE table_name LIKE '_duckreg_%'"
+        ).fetchall() == []
+    else:
+        assert f_err.x == {}
+
 
 
 # -- specific engines ---------------------------------------------------------------

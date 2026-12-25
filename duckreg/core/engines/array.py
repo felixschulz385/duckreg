@@ -6,7 +6,8 @@ import numpy as np
 import pandas as pd
 
 from ..spec import columns
-from .contract import INTERCEPT, Frame, Gram, LevelTable, Meat, check_scores, check_tables
+from ..transformers.numpy_demean import absorb_arrays
+from .contract import INTERCEPT, Absorbed, Frame, Gram, LevelTable, Meat, check_scores, check_tables
 
 _ARITHMETIC = {"+": np.add, "-": np.subtract, "*": np.multiply, "/": np.divide, "^": np.power}
 _COMPARE = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le,
@@ -133,7 +134,7 @@ class _ArrayFrame(Frame):
 
 
 class ArrayEngine:
-    capabilities = frozenset({"compress"})
+    capabilities = frozenset({"compress", "absorb"})
 
     def prepare(self, relation, terms, sample, effects=(), keys=()):
         by_name = {}
@@ -341,6 +342,61 @@ class ArrayEngine:
                         for S, e, f in ((S1, e1, f1), (S2, e2, f2)))
                 out.append(Meat(A.T @ B, int(size)))
         return tuple(out)
+
+    def absorb(
+        self,
+        frame,
+        effects,
+        cols,
+        *,
+        max_iterations=1000,
+        tolerance=1e-8,
+        order="input",
+        drop_constant=False,
+    ):
+        try:
+            if frame.keys is not None:
+                raise ValueError("cannot absorb on a compressed frame")
+            effects = tuple(dict.fromkeys(effects))
+            cols = tuple(dict.fromkeys(cols))
+            frame.need(effects, group=True)
+            frame.need(cols, numeric=True)
+            n_obs = frame.n_obs
+            codes, counts = [], []
+            for e in effects:
+                if n_obs:
+                    c, lv = pd.factorize(frame.code(e), sort=False)
+                    c = c.astype(np.int32, copy=False)
+                    codes.append(c)
+                    counts.append(np.bincount(c, minlength=len(lv)).astype(np.float64))
+                else:
+                    codes.append(np.empty(0, dtype=np.int32))
+                    counts.append(np.empty(0, dtype=np.float64))
+            levels = {e: len(cnt) for e, cnt in zip(effects, counts)}
+            values = (
+                np.column_stack([frame.x[c] for c in cols]).astype(np.float64, copy=True)
+                if cols and n_obs
+                else np.empty((n_obs, len(cols)), dtype=np.float64)
+            )
+            values, ss_before, _, redundant, iterations, _, method = absorb_arrays(
+                values, codes, counts, list(effects), list(cols),
+                max_iterations=max_iterations, tolerance=tolerance,
+                order=order, drop_constant=drop_constant,
+            )
+            for k in frame.cols:
+                if k in cols and k in frame.group_keys:
+                    frame.code(k)
+            new_x = dict(frame.x)
+            for j, c in enumerate(cols):
+                new_x[c] = values[:, j]
+            out = _ArrayFrame(
+                frame.cols, n_obs, new_x, dict(frame.raw), dict(frame.codes),
+                group_keys=frame.group_keys, dropped=frame.dropped,
+                moved=frame.moved | (set(cols) & frame.group_keys),
+            )
+            return Absorbed(out, levels, redundant, ss_before, iterations, method)
+        finally:
+            self.drop(frame)
 
     def drop(self, frame):
         frame.x, frame.raw, frame.codes, frame.within = {}, {}, {}, None

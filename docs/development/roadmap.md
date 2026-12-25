@@ -26,9 +26,9 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 
 ## v0.7.0: release what is built
 
-- [ ] Merge pull requests #15, #16, #17, #18 and #19, in this order.
-- [ ] **Fix a wrong result:** `y ~ x + i(t)` is fitted with `t` as a number, without a warning. `i()` must raise an error until factor variables exist. (S)
-- [ ] Tag `v0.7.0`.
+- [x] Merge pull requests #15, #16, #17, #18 and #19, in this order.
+- [x] **Fix a wrong result:** `y ~ x + i(t)` was fitted with `t` as a number, without a warning. `i()` raises an error until factor variables exist. (S)
+- [x] Tag `v0.7.0`.
 
 ## v0.8.0: exchangeable engines
 

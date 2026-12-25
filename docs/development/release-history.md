@@ -2,7 +2,7 @@
 
 What each release did and why. Current plans are in the [roadmap](roadmap.md). What users must change is in the [migration notes](../guide/migration.md).
 
-## v0.7.0 (not tagged yet)
+## v0.7.0 (December 2026, PRs #9 to #20)
 
 **Statistics and accuracy** (PRs #9, #12)
 
@@ -19,13 +19,13 @@ What each release did and why. Current plans are in the [roadmap](roadmap.md). W
 
 **Benchmarks** (PR #14): four suites on sciCORE, see [benchmark results](benchmark-results.md).
 
-**Audit fixes** (PRs #15 to #18, open)
+**Audit fixes** (PRs #15 to #18)
 
-- Wrong or lost results: merged terms such as `x + log(x)`, wrong groups for `log(g)^t`, dropped user tables, `log()` of zero, and the missing covariance between the equations in clustered mediation.
+- Wrong or lost results: merged terms such as `x + log(x)`, wrong groups for `log(g)^t`, dropped user tables, `log()` of zero, `i(t)` read as a number, and the missing covariance between the equations in clustered mediation.
 - Inputs: `.feather`, `.arrow` and DuckDB relations. Compression also works with transformed columns.
 - DuckDB 1.1 or newer is required. CI runs the comparison with `pyfixest`.
 
-**Documentation** (PR #19, open): this structure, the feature survey and the design documents.
+**Documentation** (PR #19): this structure, the feature survey and the design documents.
 
 ## v0.6.0 (December 2026, PRs #1 to #8)
 

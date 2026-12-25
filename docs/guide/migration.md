@@ -9,6 +9,7 @@ What to check when you update. The full list of changes is in the [release histo
 - Rows where `log()` of a regressor or fixed effect is not defined are dropped with a warning. Before, the regressor was dropped or the fit returned `NaN`.
 - Clustered standard errors of indirect and total mediation effects change, because they now include the covariance between the equations.
 - `x + I(x)` drops one term with a collinearity warning. Before, the two were merged silently.
+- `i(t)` raises an error. Before, it was read as the numeric column `t` and gave one slope instead of one dummy per level.
 - Estimates with `x + log(x)` in the formula, or with an interacted fixed effect such as `log(g)^t` where both columns are integers, were wrong in 0.5.1 and 0.6.0. Run them again.
 
 ## 0.4.6

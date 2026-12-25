@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Optional, Dict, Any, Tuple
 
-from .._version import __version__, get_version_info
+from .._version import __version__
 
 
 def _get_timestamp() -> str:

@@ -4,11 +4,11 @@ import warnings
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any, List
 
+import duckdb
 import numpy as np
 
 from ..core.session import (
     build_where_clause_sql,
-    cleanup_internal_objects,
     close_estimator_resources,
     duckdb_memory_budget,
     get_column_names_by_type,
@@ -21,7 +21,6 @@ from ..core.transformers.fe_prep import (
     build_demean_transformer,
     compute_fe_nesting_for_table,
     remove_singleton_observations,
-    resolve_demean_backend,
 )
 
 logger = logging.getLogger(__name__)
@@ -246,19 +245,9 @@ class DuckEstimator(ABC):
                 self.conn = None
                 self._closed = True
 
-    def _cleanup_internal_objects(self):
-        """Drop scratch objects created by an estimator before closing."""
-        cleanup_internal_objects(self.conn, extra_names=self._scratch_object_names())
-
     def _init_connection(self):
         """Initialize DuckDB connection."""
         self.conn = open_connection(self.db_name, self.duckdb_kwargs)
-
-    def _apply_duckdb_config(self, config: Optional[Dict[str, Any]]):
-        """Apply DuckDB configuration settings."""
-        if config and self.conn is not None:
-            for key, value in config.items():
-                self.conn.execute(f"SET {key} = '{value}'")
 
     def _log_state(self, tag: str) -> None:
         """DEBUG-only: process RSS plus DuckDB memory and spill size at a pipeline stage."""
@@ -286,6 +275,7 @@ class DuckEstimator(ABC):
                 se_method=se_method,
                 has_fixef=has_fixef,
                 is_iv=is_iv,
+                has_cluster_col=bool(getattr(self, 'cluster_col', None)),
             )
 
         try:
@@ -375,7 +365,8 @@ class DuckEstimator(ABC):
             has_fixef = bool(getattr(self, 'fe_cols', None))
             is_iv     = bool(getattr(self, 'endogenous_vars', None))
             self.vcov_spec = VcovSpec.build(
-                effective, None, has_fixef=has_fixef, is_iv=is_iv
+                effective, None, has_fixef=has_fixef, is_iv=is_iv,
+                has_cluster_col=bool(getattr(self, 'cluster_col', None)),
             )
 
         if effective == SEMethod.NONE:
@@ -418,29 +409,6 @@ class DuckEstimator(ABC):
     def _duckdb_memory_budget(self) -> int:
         """Return forty percent of DuckDB's effective memory limit."""
         return duckdb_memory_budget(self.conn)
-
-    def _resolve_demean_backend(
-        self,
-        source_table: str,
-        fe_sql_names: List[str],
-        n_var_cols: int,
-        where_clause: str = "",
-        n_rows: Optional[int] = None,
-    ) -> str:
-        """Choose 'numpy' or 'duckdb' demean backend based on projected memory."""
-        backend, projected = resolve_demean_backend(
-            conn=self.conn,
-            source_table=source_table,
-            fe_sql_names=fe_sql_names,
-            n_var_cols=n_var_cols,
-            demean_backend=self.demean_backend,
-            where_clause=where_clause,
-            n_rows=n_rows,
-        )
-        if projected is not None:
-            self.estimated_memory = projected
-        self.resolved_demean_backend = backend
-        return backend
 
     def _build_demean_transformer(
         self,

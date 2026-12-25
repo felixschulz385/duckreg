@@ -146,17 +146,16 @@ def sample_distinct_ratio(
     seed: int,
     n_rows: Optional[int] = None,
 ) -> float:
-    """Return distinct-key ratio on a deterministic sample (block-level above 200k rows)."""
-    from ..utils.formula_parser import quote_identifier
+    """Return distinct-key ratio on a deterministic sample (block-level above 200k rows).
 
+    *keys* are SQL expressions.
+    """
     if n_rows is not None and n_rows <= 0:
         return 0.0
 
     keys = list(keys)
     aliases = [f"__k{i}" for i in range(len(keys))]
-    projection = ", ".join(
-        f"{quote_identifier(key)} AS {alias}" for key, alias in zip(keys, aliases)
-    )
+    projection = ", ".join(f"{key} AS {alias}" for key, alias in zip(keys, aliases))
     distinct = ", ".join(aliases)
 
     def _run_sample(proj_sql: str, from_sql: str, sample_clause: str):
@@ -199,7 +198,8 @@ def sample_distinct_ratio(
                 f"USING SAMPLE reservoir(100000 ROWS) REPEATABLE ({int(seed)})",
             )
         return float(distinct_n) / sample_n if sample_n else 0.0
-    except Exception:
+    except Exception as exc:
+        logger.debug("Compression sample failed, assuming no duplicates: %s", exc)
         return 1.0
 
 
@@ -256,6 +256,9 @@ def get_column_names_by_type(
 
 def resolve_auto_compression(estimator: Any) -> None:
     """Resolve ``compression='auto'`` from a bounded 100k-row deterministic sample."""
+    from ..utils.formula_parser import quote_identifier
+    from .sql_builders import build_strata_select_sql
+
     if estimator.compression != "auto":
         estimator.resolved_compression = estimator.compression
         return
@@ -276,16 +279,23 @@ def resolve_auto_compression(estimator: Any) -> None:
         keys.extend(getattr(transformer, "extra_regressors", []) or [])
         for idx, c in enumerate(eff_clusters):
             keys.append(getattr(transformer, "cluster_col", c) if idx == 0 else c)
+        keys = [quote_identifier(k) for k in keys]
         sample_source, where = result_table, ""
         t_n_obs = getattr(transformer, "_n_obs", None)
         n_rows = int(t_n_obs) if t_n_obs is not None else None
     else:
-        keys = (
+        # The expressions compress_data groups by: a transform has no column of its own
+        terms = (
             [v.sql_name for v in formula.covariates if not v.is_intercept()]
+            + [i.sql_name for i in formula.interactions]
             if formula is not None
             else []
         )
-        keys.extend(eff_clusters)
+        keys = (
+            build_strata_select_sql(formula, terms, estimator._get_boolean_columns())[1]
+            if terms else []
+        )
+        keys.extend(quote_identifier(c) for c in eff_clusters)
         sample_source = estimator.table_name
         where = estimator._build_where_clause(getattr(estimator, "subset", None))
         src_n_rows = getattr(estimator, "_source_n_rows", None)

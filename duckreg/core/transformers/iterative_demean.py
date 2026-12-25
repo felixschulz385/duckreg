@@ -252,7 +252,6 @@ class IterativeDemeanTransformer(FETransformer):
             )
             self._finalize_result_from_source(self._RESULT_TABLE)
             self._compute_fe_levels()
-            self._fitted = True
             logger.debug(
                 "Finished iterative demeaning: result_table=%s, n_obs=%d, iterations=%d",
                 self._RESULT_TABLE,
@@ -274,7 +273,6 @@ class IterativeDemeanTransformer(FETransformer):
             )
             self._finalize_result_from_source(self._RESULT_TABLE)
             self._compute_fe_levels()
-            self._fitted = True
             logger.debug(
                 "Finished iterative demeaning: result_table=%s, n_obs=%d, iterations=%d",
                 self._RESULT_TABLE,
@@ -292,7 +290,6 @@ class IterativeDemeanTransformer(FETransformer):
             logger.debug("All residual columns are constant; skipping MAP iterations")
             self._finalize_result_from_source(self._RESULT_TABLE)
             self._compute_fe_levels()
-            self._fitted = True
             logger.debug(
                 "Finished iterative demeaning: result_table=%s, n_obs=%d, iterations=%d",
                 self._RESULT_TABLE,
@@ -305,7 +302,6 @@ class IterativeDemeanTransformer(FETransformer):
         if len(order) == 1:
             self._run_oneway_exact(map_resid_cols)
             self._compute_fe_levels()
-            self._fitted = True
             logger.debug(
                 "Finished demeaning via one-way shortcut: "
                 "result_table=%s, n_obs=%d, iterations=%d",
@@ -318,7 +314,6 @@ class IterativeDemeanTransformer(FETransformer):
         if self._is_complete_cartesian_panel():
             self._run_balanced_cartesian_exact(map_resid_cols)
             self._compute_fe_levels()
-            self._fitted = True
             logger.debug(
                 "Finished demeaning via balanced Cartesian shortcut: "
                 "result_table=%s, n_obs=%d, iterations=%d",
@@ -351,7 +346,6 @@ class IterativeDemeanTransformer(FETransformer):
             self._fe_dicts_ready = False
             self._drop_tables_if_exist([spec["dict_table"] for spec in self._fe_code_map])
         self._compute_fe_levels()
-        self._fitted = True
         logger.debug(
             "Finished iterative demeaning: result_table=%s, n_obs=%d, iterations=%s",
             self._RESULT_TABLE,

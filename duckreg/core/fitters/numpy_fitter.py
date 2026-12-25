@@ -5,13 +5,11 @@ In-memory OLS estimation using numpy.
 import numpy as np
 import logging
 from functools import partial
-import warnings
 from typing import List, Sequence, Tuple, Optional, Dict, Any
 
 from ..linalg import safe_solve, safe_inv, solve_centered
 from ..vcov import VcovSpec
-from .. import compute_sufficient_stats_numpy, compute_residual_aggregates_numpy
-from ..suffstats import SuffStats
+from .. import compute_sufficient_stats_numpy
 from ..residual_aggregates import stratum_within_ss
 from .base import (
     DEFAULT_ALPHA,
@@ -113,7 +111,7 @@ class NumpyFitter(BaseFitter):
                 has_residual_X=residual_X is not None,
             )
 
-        XtX, Xty, n_obs, sum_y, sum_y_sq_total, coef_names_ss = compute_sufficient_stats_numpy(
+        XtX, Xty, n_obs, sum_y, _, coef_names_ss = compute_sufficient_stats_numpy(
             X=X, y=y, weights=weights, coef_names=coef_names, alpha=self.alpha,
             sum_y_sq=sum_y_sq,
         )
@@ -187,7 +185,6 @@ class NumpyFitter(BaseFitter):
     ) -> FitterResult:
         """Fit unpenalized WLS with intercept via shifted/centered normal equations."""
         k_full = Xf.shape[1]
-        p = k_full - 1
         m = yf.shape[1]
         if coef_names is None:
             coef_names = [f"x{i}" for i in range(k_full)]
@@ -351,7 +348,6 @@ class NumpyFitter(BaseFitter):
                 X = X[:, kept]
             if residual_X is not None and residual_X.shape[1] > len(kept):
                 residual_X = residual_X[:, kept]
-        n_features = X.shape[1]
 
         if coefficients is None:
             if result and result.coefficients is not None:

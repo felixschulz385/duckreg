@@ -468,7 +468,10 @@ def _count_rows(data: Any, table_name: str) -> Optional[int]:
             except Exception:
                 pass
         import duckdb
-        with duckdb.connect(":memory:", config={"threads": 1, "memory_limit": "256MB"}) as con:
+        from .utils.resources import available_cpus
+        threads = min(4, available_cpus())
+        config = {"threads": threads, "memory_limit": f"{256 * threads}MB"}
+        with duckdb.connect(":memory:", config=config) as con:
             return int(con.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0])
     except Exception:
         return None

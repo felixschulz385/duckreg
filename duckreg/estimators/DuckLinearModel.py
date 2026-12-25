@@ -16,7 +16,7 @@ import pandas as pd
 import logging
 from typing import Tuple, Optional, List, Dict, Any
 
-from .base import DuckEstimator, SEMethod
+from .base import DuckEstimator
 from ..core.fitters.base import FitterResult
 from ..core.fitters.numpy_fitter import NumpyFitter
 from ..core.fitters.duckdb_fitter import DuckDBFitter

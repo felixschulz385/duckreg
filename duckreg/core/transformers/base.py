@@ -49,7 +49,6 @@ class FETransformer(ABC):
         self.remove_singletons = remove_singletons
         self.n_rows_dropped_singletons: int = 0
         self._n_obs: Optional[int] = None
-        self._fitted: bool = False
 
     # -------------------------------------------------------------------------
     # Abstract interface

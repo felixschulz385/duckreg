@@ -3,7 +3,7 @@ Formula parsing with clean abstractions following software engineering principle
 """
 
 from collections import Counter
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Tuple, Set
 from enum import Enum
 import re
@@ -19,7 +19,6 @@ class VariableRole(Enum):
     OUTCOME = "outcome"
     COVARIATE = "covariate"
     FIXED_EFFECT = "fixed_effect"
-    CLUSTER = "cluster"
     ENDOGENOUS = "endogenous"
     INSTRUMENT = "instrument"
 
@@ -440,7 +439,6 @@ class Interaction:
     var2: Variable
     name: str
     sql_name: str  # Clean SQL-safe identifier
-    include_main_effects: bool = True
 
     def get_sql_expression(self, boolean_cols: Set[str] = None) -> str:
         """Generate SQL expression for interaction term."""
@@ -486,11 +484,6 @@ class MergedFixedEffect:
         """Generate SELECT clause fragment: expression AS sql_name"""
         return f"{self.get_sql_expression(boolean_cols)} AS {quote_identifier(self.sql_name)}"
 
-    def get_source_column_names(self) -> List[str]:
-        """Get the actual source column names (for NULL checks)"""
-        return [comp.name for comp in self.components]
-
-
 @dataclass(frozen=True)
 class NestedFixedEffect:
     """Immutable representation of a declared FE nesting relation."""
@@ -532,10 +525,6 @@ class Formula:
         """Get raw outcome variable names for internal logic"""
         return [var.name for var in self.outcomes]
     
-    def get_outcome_display_names(self) -> List[str]:
-        """Get display names for outcome variables (for user-facing output)"""
-        return [var.display_name for var in self.outcomes]
-    
     def get_outcome_sql_names(self) -> List[str]:
         """Get SQL-safe names for outcome variables (for SQL aliases)"""
         return [var.sql_name for var in self.outcomes]
@@ -552,25 +541,9 @@ class Formula:
         """Get all covariate SQL-safe names including interactions"""
         return [var.sql_name for var in self.covariates] + [i.sql_name for i in self.interactions]
     
-    def get_simple_covariate_names(self) -> List[str]:
-        """Get only simple covariate names (raw, no interactions)"""
-        return [var.name for var in self.covariates]
-    
-    def get_simple_covariate_display_names(self) -> List[str]:
-        """Get only simple covariate display names (no interactions)"""
-        return [var.display_name for var in self.covariates]
-    
-    def get_simple_covariate_sql_names(self) -> List[str]:
-        """Get only simple covariate SQL-safe names (no interactions)"""
-        return [var.sql_name for var in self.covariates]
-    
     def get_fe_names(self) -> List[str]:
         """Get all FE names (raw) including merged FEs"""
         return [var.name for var in self.fixed_effects] + [mfe.name for mfe in self.merged_fes]
-    
-    def get_fe_display_names(self) -> List[str]:
-        """Get all FE display names including merged FEs"""
-        return [var.display_name for var in self.fixed_effects] + [mfe.name for mfe in self.merged_fes]
     
     def get_fe_sql_names(self) -> List[str]:
         """Get all FE SQL-safe names including merged FEs"""
@@ -681,14 +654,6 @@ class Formula:
         """Check if formula has instrumental variables"""
         return len(self.instruments) > 0
 
-    def get_mediator_names(self) -> List[str]:
-        """Get raw mediator variable names (from via(...) syntax)"""
-        return [var.name for var in self.mediators]
-
-    def get_mediator_display_names(self) -> List[str]:
-        """Get display names for mediator variables"""
-        return [var.display_name for var in self.mediators]
-
     def has_mediators(self) -> bool:
         """Check if formula contains mediator variables (via(...) syntax)"""
         return len(self.mediators) > 0
@@ -696,9 +661,6 @@ class Formula:
     # -------------------------------------------------------------------------
     # Lookup methods (using generic helper)
     # -------------------------------------------------------------------------
-    
-    def get_interaction_by_name(self, name: str) -> Optional[Interaction]:
-        return self._find_in_tuple(self.interactions, name)
     
     def get_merged_fe_by_name(self, name: str) -> Optional[MergedFixedEffect]:
         return self._find_in_tuple(self.merged_fes, name)
@@ -785,13 +747,6 @@ class Formula:
         """Join non-empty SELECT parts with comma"""
         return ", ".join(p for p in parts if p)
     
-    def get_outcomes_select_sql(self, boolean_cols: Set[str] = None) -> str:
-        """Generate SELECT clause for outcome variables"""
-        return self._join_select_parts([
-            var.get_select_sql(boolean_cols)
-            for var in self.outcomes
-        ])
-    
     def get_covariates_select_sql(self, boolean_cols: Set[str] = None,
                                   include_interactions: bool = True) -> str:
         """Generate SELECT clause for covariates (optionally including interactions)"""
@@ -846,54 +801,6 @@ class Formula:
     # Expression lookup methods
     # -------------------------------------------------------------------------
     
-    def get_covariate_expression(self, cov_name: str,
-                                 boolean_cols: Set[str] = None) -> str:
-        """Get SQL expression for a covariate by name (handles interactions)"""
-        boolean_cols = boolean_cols or set()
-        
-        interaction = self.get_interaction_by_name(cov_name)
-        if interaction:
-            return interaction.get_sql_expression(boolean_cols)
-        
-        cov_var = self.get_covariate_by_name(cov_name)
-        if cov_var:
-            expr = cov_var.get_sql_expression()
-            return cast_if_boolean(expr, cov_var.name, boolean_cols)
-        
-        # Fallback: return quoted name
-        return quote_identifier(cov_name)
-    
-    def get_fe_expression(self, fe_name: str, boolean_cols: Set[str] = None) -> str:
-        """Get SQL expression for an FE by name (handles merged FEs)"""
-        boolean_cols = boolean_cols or set()
-        
-        mfe = self.get_merged_fe_by_name(fe_name)
-        if mfe:
-            return mfe.get_sql_expression(boolean_cols)
-        
-        fe_var = self.get_fe_by_name(fe_name)
-        if fe_var:
-            expr = fe_var.get_sql_expression()
-            return cast_if_boolean(expr, fe_var.name, boolean_cols)
-        
-        # Fallback: return quoted name
-        return quote_identifier(fe_name)
-    
-    def get_instruments_select_sql(self, boolean_cols: Set[str] = None) -> str:
-        """Generate SELECT clause for instrumental variables"""
-        return self._join_select_parts([
-            var.get_select_sql(boolean_cols)
-            for var in self.instruments
-        ])
-    
-    def get_endogenous_select_sql(self, boolean_cols: Set[str] = None) -> str:
-        """Generate SELECT clause for endogenous variables"""
-        return self._join_select_parts([
-            var.get_select_sql(boolean_cols)
-            for var in self.endogenous
-        ])
-
-
 class FormulaParser:
     """Parser for lfe-style regression formulas"""
     
@@ -1185,7 +1092,7 @@ class FormulaParser:
                 interaction_name = f"{var1.name}_x_{var2.name}"
                 interaction_sql_name = f"{var1.sql_name}_x_{var2.sql_name}"
                 interactions.append(Interaction(
-                    var1, var2, interaction_name, interaction_sql_name, include_main
+                    var1, var2, interaction_name, interaction_sql_name
                 ))
             else:
                 _add(self._parse_single_variable(term, VariableRole.COVARIATE), covariates)

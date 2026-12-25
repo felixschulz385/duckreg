@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from typing import List, Sequence, Tuple, Optional, Dict, Any
 from dataclasses import dataclass, field
 
-from ..linalg import DEFAULT_ALPHA, collinear_columns, safe_solve, safe_inv
+from ..linalg import DEFAULT_ALPHA, collinear_columns, safe_inv
 from ..vcov import (
     VcovContext,
     VcovSpec,
@@ -27,12 +27,8 @@ from ..vcov import (
     compute_twoway_cluster_vcov,
 )
 from .. import (
-    compute_sufficient_stats_numpy,
-    compute_sufficient_stats_sql,
     compute_residual_aggregates_numpy,
-    compute_residual_aggregates_sql,
 )
-from ..suffstats import SuffStats
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +52,7 @@ def _resolve_vcov_spec(
         return vcov_spec
     _vtype = vcov_type or 'HC1'
     if has_clusters and _vtype not in ('CRV1', 'CRV3'):
-        _base = VcovSpec.build('CRV1', ssc_config)
+        _base = VcovSpec.build('CRV1', ssc_config, has_cluster_col=True)
         return VcovSpec(
             vcov_type='CRV',
             vcov_detail='CRV1',
@@ -64,7 +60,7 @@ def _resolve_vcov_spec(
             cluster_vars=None,
             ssc=_base.ssc,
         )
-    return VcovSpec.build(_vtype, ssc_config)
+    return VcovSpec.build(_vtype, ssc_config, has_cluster_col=has_clusters)
 
 
 def _drop_collinear_columns(

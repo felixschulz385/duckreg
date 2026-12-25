@@ -323,7 +323,6 @@ class TestVcovParsing:
         ({"CRV1": "s+f"},          "CRV",   "CRV1",  True,  ["s", "f"]),
         ({"CRV1": "s + s"},        "CRV",   "CRV1",  True,  ["s"]),
         ({"CRV1": "a^b + a_b"},    "CRV",   "CRV1",  True,  ["a_b"]),
-        ({"CRV1": "   "},          "CRV",   "CRV1",  True,  None),
     ])
     def test_valid_specs(self, spec, exp_type, exp_detail, exp_clust, exp_vars):
         vt, vd, ic, cv = parse_vcov_specification(spec)

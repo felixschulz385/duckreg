@@ -5,7 +5,6 @@ Out-of-core OLS estimation using DuckDB sufficient statistics.
 import numpy as np
 import logging
 from functools import partial
-import warnings
 from typing import List, Sequence, Tuple, Optional, Dict, Any, Union
 
 import duckdb
@@ -23,7 +22,7 @@ from .. import (
     compute_sufficient_stats_sql,
     compute_residual_aggregates_sql,
 )
-from ..suffstats import SuffStats, compute_cross_sufficient_stats_sql
+from ..suffstats import compute_cross_sufficient_stats_sql
 from .base import (
     DEFAULT_ALPHA,
     BaseFitter,
@@ -326,7 +325,6 @@ class DuckDBFitter(BaseFitter):
         from ..sql_builders import build_within_ss_expr
         from ...utils.formula_parser import quote_identifier
 
-        p = len(x_cols)
         q_table = quote_identifier(table_name)
         q_y = quote_identifier(y_col)
         q_w = quote_identifier(weight_col)

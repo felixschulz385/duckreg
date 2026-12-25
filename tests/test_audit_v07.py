@@ -8,7 +8,9 @@ import pandas as pd
 import pytest
 
 from duckreg import duckreg
-from duckreg.utils.resources import detect_memory_cap
+from duckreg.core.fitters.base import _resolve_vcov_spec
+from duckreg.core.vcov import parse_vcov_specification
+from duckreg.utils.resources import available_cpus, detect_memory_cap
 
 FITTERS = ["numpy", "duckdb"]
 
@@ -476,3 +478,61 @@ def test_twoway_psd_warning_does_not_depend_on_units(fitter):
     assert any(base) and not all(base)
     for scale in (1e6, 1e-6):
         assert [_twoway_warns(s, scale, fitter) for s in seeds] == base
+
+
+# ---------------------------------------------------------------- F12: compression
+
+def _discrete_frame(n, seed=4):
+    r = np.random.default_rng(seed)
+    df = pd.DataFrame({
+        "q": r.integers(1, 6, n),
+        "d": r.integers(0, 2, n),
+        "c": r.uniform(1, 2, n),
+        "cl": r.integers(0, 30, n),
+    })
+    df["y"] = np.log(df.q) + df.d + r.normal(size=n)
+    return df
+
+
+@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("n", [2_000, 250_000])  # above 200k rows the sample is by block
+@pytest.mark.parametrize("formula", ["y ~ log(q) + d", "y ~ I(q == 3) + d", "y ~ q:d"])
+def test_discrete_transforms_are_compressed(formula, n, fitter):
+    df = _discrete_frame(n)
+    se = {"CRV1": "cl"}
+    model = duckreg(formula, df, se_method=se, fitter=fitter)
+    full = duckreg(formula, df, se_method=se, fitter=fitter, compression=-1)
+    assert model.resolved_compression is None
+    assert model.n_compressed_rows < 400
+    np.testing.assert_allclose(model.results.coefficients, full.results.coefficients, rtol=1e-10, atol=1e-10)
+    np.testing.assert_allclose(model.results.std_errors, full.results.std_errors, rtol=1e-10)
+
+
+@pytest.mark.parametrize("n", [2_000, 250_000])
+@pytest.mark.parametrize("formula", ["y ~ log(c) + d", "y ~ I(c * 2) + d", "y ~ c:d"])
+def test_continuous_transforms_are_not_compressed(formula, n):
+    df = _discrete_frame(n)
+    df["d"] = 1
+    model = duckreg(formula, df)
+    assert model.resolved_compression == -1
+
+
+# ---------------------------------------------------------------- F13: row count threads
+
+def test_available_cpus_respects_slurm():
+    assert available_cpus({"SLURM_CPUS_PER_TASK": "1"}) == 1
+    assert available_cpus({"SLURM_CPUS_PER_TASK": "100000"}) == available_cpus({})
+
+
+# ---------------------------------------------------------------- F14: bare CRV1
+
+@pytest.mark.parametrize("se", ["CRV1", {"CRV1": ""}, {"CRV1": "  "}])
+@pytest.mark.parametrize("formula", ["y ~ d", "y ~ d | q", "y ~ d + via(c)"])
+def test_bare_crv1_is_rejected_with_the_right_form(formula, se):
+    with pytest.raises(ValueError, match=r"\{'CRV1': 'cluster_col'\}"):
+        duckreg(formula, _discrete_frame(500), se_method=se)
+
+
+def test_bare_crv1_works_with_a_separate_cluster():
+    assert parse_vcov_specification("CRV1", has_cluster_col=True)[3] is None
+    assert _resolve_vcov_spec(None, "CRV1", None, has_clusters=True).is_clustered

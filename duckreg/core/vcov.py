@@ -156,6 +156,7 @@ class VcovSpec:
         ssc_config: Optional[Dict[str, Any]] = None,
         has_fixef: bool = False,
         is_iv: bool = False,
+        has_cluster_col: bool = False,
     ) -> "VcovSpec":
         """
         Parse se_method string into a validated VcovSpec.
@@ -168,7 +169,10 @@ class VcovSpec:
         legacy callers; the high-level ``duckreg()`` API no longer exposes it.
         """
         vcov_type, vcov_detail, is_clustered, cluster_vars = \
-            parse_vcov_specification(se_method, has_fixef=has_fixef, is_iv=is_iv)
+            parse_vcov_specification(
+                se_method, has_fixef=has_fixef, is_iv=is_iv,
+                has_cluster_col=has_cluster_col,
+            )
         if ssc_config is not None:
             ssc = SSCConfig.from_dict(ssc_config)
         else:
@@ -206,7 +210,8 @@ class VcovTypeNotSupportedError(Exception):
 def parse_vcov_specification(
     vcov: str | Dict[str, str],
     has_fixef: bool = False,
-    is_iv: bool = False
+    is_iv: bool = False,
+    has_cluster_col: bool = False,
 ) -> tuple[str, str | list[str], bool, List[str] | None]:
     """
     Deparse the vcov argument to extract standard error computation details.
@@ -221,6 +226,9 @@ def parse_vcov_specification(
         Whether the regression has fixed effects. Used for validation.
     is_iv : bool
         Whether the regression is an IV regression. Used for validation.
+    has_cluster_col : bool
+        Whether the caller supplies the cluster variable separately, so that
+        a bare "CRV1" is valid.
 
     Returns
     -------
@@ -241,6 +249,8 @@ def parse_vcov_specification(
         with non-clustering vcov types (e.g., {"HC1": "state"})
     TypeError
         If vcov is not a string or dict
+    ValueError
+        If the vcov type is unknown, or "CRV1" names no cluster variable
     """
     
     # Parse input
@@ -300,6 +310,10 @@ def parse_vcov_specification(
         vcov_type = "CRV"
         is_clustered = True
         clustervar = [v for v in deparse_vcov if v] or None
+        if not clustervar and not has_cluster_col:
+            raise ValueError(
+                "CRV1 needs a cluster variable, e.g. {'CRV1': 'cluster_col'}."
+            )
         if clustervar and any("^" in var for var in clustervar):
             clustervar = [var.replace("^", "_") for var in clustervar]
             warnings.warn(

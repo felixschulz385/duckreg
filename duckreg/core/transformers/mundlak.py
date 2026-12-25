@@ -102,7 +102,6 @@ class MundlakTransformer(FETransformer):
 
         self._n_obs = n_obs
         self.converged = True
-        self._fitted = True
         return self._RESULT_TABLE
 
     def _verify_balanced_and_count_levels(self, ftbl: str) -> int:

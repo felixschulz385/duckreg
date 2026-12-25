@@ -1,12 +1,14 @@
 """The engine contract. Its docstrings are the specification.
 
 Rows stay in the engine; matrices and one row per group leave it. Missing means
-NULL, None, NaN or NaT, everywhere. Operations never change their input frame.
+NULL, None, NaN or NaT, everywhere. Operations never change their input frame
+except ``absorb``, which takes over and drops its input frame.
 Columns are addressed by term name, and any name works.
 
 Each column has an *identity*, its value at ``prepare``, used wherever it is a
 key (``keys``, ``by``), and a current *value* used in arithmetic, which
-``subtract`` changes. Only numeric and boolean (0/1) columns have a value.
+``subtract`` and ``absorb`` change. Only numeric and boolean (0/1) columns have
+a value.
 """
 
 from dataclasses import dataclass, field
@@ -18,14 +20,21 @@ INTERCEPT = "_intercept"  # reserved score column: the constant 1
 
 
 class Frame:
-    """Opaque to everyone but its engine, except ``cols`` and ``n_obs``."""
+    """Opaque to everyone but its engine, except ``cols``, ``n_obs`` and ``dropped``."""
 
-    def __init__(self, cols, n_obs, numeric, keys=None):
-        self.cols, self.n_obs = tuple(cols), int(n_obs)
+    def __init__(self, cols, n_obs, numeric, keys=None, group_keys=(), dropped=None):
+        self.cols = tuple(cols)
+        self._n_obs = None if n_obs is None else int(n_obs)
         self.numeric = frozenset(numeric)
         self.keys = None if keys is None else tuple(keys)  # None: not compressed
+        self.group_keys = frozenset(group_keys)
+        self.dropped = {"nonfinite": 0, "singletons": 0} if dropped is None else dict(dropped)
 
-    def need(self, names, numeric=False, key=False):
+    @property
+    def n_obs(self):
+        return self._n_obs
+
+    def need(self, names, numeric=False, key=False, group=False):
         for name in names:
             if name not in self.cols:
                 raise ValueError(f"no column {name!r} in the frame")
@@ -33,6 +42,8 @@ class Frame:
                 raise ValueError(f"column {name!r} is not numeric")
             if key and self.keys is not None and name not in self.keys:
                 raise ValueError(f"column {name!r} is not a key of the compressed frame")
+            if group and name not in self.group_keys:
+                raise ValueError(f"column {name!r} is not a grouping key of the frame")
 
 
 @dataclass(frozen=True)
@@ -75,13 +86,16 @@ class Meat:
 
 
 def check_scores(frame, sides, by):
-    if len(by) > 2:
-        raise ValueError("at most two `by` columns")
-    frame.need(by, key=True)
+    by = tuple(tuple(g) for g in by)
+    for g in by:
+        if len(g) > 2:
+            raise ValueError("at most two `by` columns per grouping")
+        frame.need(g, group=True)
     for side in sides:
         score_cols = [c for c in side.cols if c != INTERCEPT]
         frame.need(score_cols, numeric=True, key=True)
         frame.need([c for c in side.resid if c != INTERCEPT], numeric=True)
+    return by
 
 
 def check_tables(frame, cols, tables):
@@ -89,7 +103,7 @@ def check_tables(frame, cols, tables):
         raise ValueError("cannot subtract from a compressed frame")
     frame.need(cols, numeric=True)
     for table in tables:
-        frame.need(table.keys)
+        frame.need(table.keys, group=True)
         rows = len(table.values)
         if table.values.shape != (rows, len(cols)) or any(len(lv) != rows for lv in table.levels):
             raise ValueError("table does not match the columns to subtract")
@@ -98,35 +112,52 @@ def check_tables(frame, cols, tables):
 
 
 class Engine(Protocol):
-    capabilities: frozenset  # from {"compress", "sql"}
+    capabilities: frozenset  # from {"compress", "sql", "absorb"}
 
-    def prepare(self, relation, terms, sample, effects=()) -> Frame:
+    def prepare(self, relation, terms, sample, effects=(), keys=()) -> Frame:
         """Evaluate ``terms`` on ``relation`` (native to the engine) and keep rows where:
-        ``sample.where`` is true (SQL three-valued logic), every column used by a
-        term is present, and every numeric term is finite. Then drop singletons
-        of ``effects`` (term names): ``iterative`` until nothing changes,
-        ``one_pass`` one pass over the effects in order.
+        ``sample.where`` is true (SQL three-valued logic), every source column used
+        by a term is present (and finite if float), and every numeric term is finite.
+        Then drop singletons of ``effects`` (term names): ``iterative`` repeats passes
+        until nothing changes; ``one_pass`` checks all effects together in one pass.
+
+        Only names declared in ``effects`` or ``keys`` can group rows later
+        (``group_sum``, ``count_groups``, ``subtract`` tables, ``meat(..., by=...)``,
+        ``compress(..., by=...)``); anything else raises ValueError. A term can be
+        a key and numeric at once. ``n_obs`` is found when first needed and kept.
+        ``frame.dropped`` holds ``{"nonfinite": ..., "singletons": ...}``; ``nonfinite``
+        counts rows passing ``where`` and source-column checks where a numeric term
+        is not finite (counted only when some numeric term is more than a plain column).
 
         ``/`` is real division. Arithmetic is float64. ``log`` of a number <= 0,
         ``sqrt`` of a negative one and division by zero are missing, never an
         error. A term used as a key may have any type, and int64 stays exact. A
-        ``sql`` node needs the ``sql`` capability (else NotImplementedError).
-        Columns that only ``sql`` text reads are not checked for presence.
+        ``sql`` node needs the ``sql`` capability (else NotImplementedError); any
+        columns listed on the ``sql`` node are checked for presence/finiteness.
         """
 
-    def compress(self, frame, keys, cols) -> Frame:
-        """One row per distinct pattern of ``keys`` (identity and value). For the
-        other ``cols`` it keeps group means and within-group cross-products,
-        computed stably under large offsets, without rounding. ``gram``,
-        ``group_sum`` and ``meat`` give the same answers as on ``frame``, counting
-        observations. ``subtract``, a compressed ``compress``, and keys, score
-        columns or ``by`` columns outside ``keys`` raise ValueError.
+    def compress(self, frame, keys, cols, by=(), digits=None) -> Frame:
+        """One row per distinct pattern of ``keys`` and ``by``. ``keys`` are grouped by
+        their current value, rounded to ``digits`` first if given (that rounded value
+        then becomes their value). ``by`` are grouped by identity, are never rounded,
+        and are the only names usable as ``by`` in ``meat``, ``group_sum`` and
+        ``count_groups`` afterwards. A name may be in both. For ``cols`` it keeps
+        group means and within-group cross-products, computed stably under large
+        offsets. ``gram``, ``group_sum`` and ``meat`` give the same answers as on
+        ``frame`` (when ``digits=None``), counting observations. ``subtract``, a
+        compressed ``compress``, and score columns outside ``keys`` raise ValueError.
         """
 
     def gram(self, frame, cols) -> Gram:
-        """Count, means and centred cross-products. Relative error at most 1e-10 on
-        the scale sqrt(cross_ii cross_jj), also for mean 1e8 and sd 1. No rows:
-        means are NaN, ``cross`` is zero.
+        """Count, means and centred cross-products; delivers ``n_obs`` without a
+        separate scan. Relative error at most 1e-10 on the scale sqrt(cross_ii cross_jj),
+        also for mean 1e8 and sd 1. Constant columns (MIN = MAX and zero within-group
+        spread) get exactly zero in ``cross``. No rows: means are NaN, ``cross`` is zero.
+        """
+
+    def count_groups(self, frame, keys) -> int:
+        """Number of observed combinations of ``keys``, computed in the engine without
+        returning levels to Python. ``keys=()`` returns 1 if ``n_obs > 0`` else 0.
         """
 
     def group_sum(self, frame, keys, cols) -> LevelTable:
@@ -141,10 +172,11 @@ class Engine(Protocol):
         missing from a table raises ValueError.
         """
 
-    def meat(self, frame, left, right=None, by=()) -> Meat:
-        """Sum of left_i right_i' over observations (``right=None``: ``left``). With
-        one or two ``by`` columns, scores are summed per group (combination)
-        first. ``n_groups`` is the number of groups, or of observations.
+    def meat(self, frame, left, right=None, by=((),)) -> tuple[Meat, ...]:
+        """Tuple of ``Meat``, one per grouping in ``by``. For each grouping,
+        sum of left_i right_i' over observations (``right=None``: ``left``), or with
+        ``by`` columns, scores summed per group (combination) first. ``n_groups`` is
+        the number of groups, or of observations for ``()``.
         """
 
     def drop(self, frame) -> None:

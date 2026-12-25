@@ -1,4 +1,4 @@
-"""DuckDB engine. A frame is a TEMP table with positional columns:
+"""DuckDB engine. A frame is a TEMP VIEW or TEMP TABLE with positional columns:
 ``k{i}`` identity, ``v{i}`` value and, if compressed, ``n`` and ``w{i}_{j}``.
 """
 
@@ -9,7 +9,7 @@ from contextlib import contextmanager
 import numpy as np
 import pandas as pd
 
-from ..spec import columns
+from ..spec import Term, columns
 from .contract import INTERCEPT, Frame, Gram, LevelTable, Meat, check_scores, check_tables
 
 _NUMERIC = re.compile(r"BOOLEAN|U?(TINY|SMALL|BIG|HUGE)?INT(EGER)?|FLOAT|DOUBLE|DECIMAL\(.*\)")
@@ -20,6 +20,15 @@ _DOMAIN = {"log": "CASE WHEN {a} > 0 THEN ln({a}) END", "log1p": "CASE WHEN {a} 
 
 def _quote(name):
     return '"' + name.replace('"', '""') + '"'
+
+
+def _source_relation_sql(relation: str) -> str:
+    stripped = relation.strip()
+    if "(" in stripped or stripped.startswith('"'):
+        return relation
+    if any(char.isspace() for char in stripped):
+        return _quote(stripped)
+    return relation
 
 
 def _literal(value):
@@ -61,15 +70,35 @@ def _sql(expr):
 
 
 class _DuckFrame(Frame):
-    def __init__(self, table, cols, n_obs, numeric, position, off=None, keys=None):
-        super().__init__(cols, n_obs, numeric, keys)
-        self.table, self.position, self.off = table, position, off or {}
+    def __init__(self, conn, table, cols, n_obs, numeric, position, k_col, v_col,
+                 off=None, keys=None, group_keys=(), dropped=None,
+                 is_view=False, cells=None, moved=frozenset()):
+        super().__init__(cols, n_obs, numeric, keys, group_keys, dropped)
+        self._conn = conn
+        self.table = table
+        self.position = dict(position)
+        self.k_col = dict(k_col)
+        self.v_col = dict(v_col)
+        self.off = off or {}
+        self.is_view = is_view
+        self.cells = dict(cells or {})
+        self.moved = frozenset(moved)
+
+    @property
+    def n_obs(self):
+        if self._n_obs is None:
+            q = (f"SELECT COALESCE(SUM(n), 0) FROM {self.table}"
+                 if self.keys is not None else f"SELECT COUNT(*) FROM {self.table}")
+            self._n_obs = int(self._conn.execute(q).fetchall()[0][0])
+        return self._n_obs
 
     def k(self, name):
-        return f"k{self.position[name]}"
+        return self.k_col[name]
 
     def v(self, name):
-        return f"v{self.position[name]}"
+        if name in self.v_col:
+            return self.v_col[name]
+        return f"CAST({self.k_col[name]} AS DOUBLE)"
 
     def centred(self, name, center=0.0):
         if name == INTERCEPT:
@@ -114,103 +143,231 @@ class DuckDBEngine:
         finally:
             self.conn.unregister(name)
 
-    def prepare(self, relation, terms, sample, effects=()):
+    def prepare(self, relation, terms, sample, effects=(), keys=()):
         by_name = {}
         for term in terms:
             if term.name == INTERCEPT or by_name.setdefault(term.name, term.expr) != term.expr:
                 raise ValueError(f"term name {term.name!r} is reserved or used for two expressions")
-        source = _quote(relation)
-        floats = [row[0] for row in self._rows(f"DESCRIBE SELECT * FROM {source}")
-                  if row[1] in ("FLOAT", "DOUBLE")]
+        effects = tuple(dict.fromkeys(effects))
+        keys = tuple(dict.fromkeys(keys))
+        group_keys = frozenset(effects) | frozenset(keys)
+        for name in group_keys:
+            if name not in by_name:
+                raise ValueError(f"no column {name!r} in terms")
+
+        source = _source_relation_sql(relation)
+        floats = {row[0] for row in self._rows(f"DESCRIBE SELECT * FROM {source}")
+                  if row[1] in ("FLOAT", "DOUBLE")}
         if floats:  # also for sql text, which reads the source columns directly
             clean = ", ".join(f"NULLIF({_quote(c)}, {_NAN}) AS {_quote(c)}" for c in floats)
             source = f"(SELECT * REPLACE ({clean}) FROM {source})"
-        where = [f"{_quote(c)} IS NOT NULL" for c in dict.fromkeys(
-            c for expr in by_name.values() for c in columns(expr))]
+
+        where_parts = [
+            f"isfinite({_quote(c)})" if c in floats else f"{_quote(c)} IS NOT NULL"
+            for c in dict.fromkeys(c for expr in by_name.values() for c in columns(expr))
+        ]
         if sample.where is not None:
-            where.append(_sql(sample.where))
-        where = f" WHERE {' AND '.join(where)}" if where else ""
-        selected = ", ".join(f"{_sql(e)} AS k{i}" for i, e in enumerate(by_name.values()))
-        evaluated = f"SELECT {selected} FROM {source}{where}"
-        types = [row[1] for row in self._rows(f"DESCRIBE {evaluated}")]
+            where_parts.append(_sql(sample.where))
+        base_where = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
+        selected = ", ".join(f"{_sql(e)} AS c{i}" for i, e in enumerate(by_name.values()))
+        evaluated = f"SELECT {selected} FROM {source}{base_where}" if selected else f"SELECT 1 AS _empty FROM {source}{base_where}"
+        types = [row[1] for row in self._rows(f"DESCRIBE {evaluated}")] if selected else []
         position = {name: i for i, name in enumerate(by_name)}
         numeric = {name for name, i in position.items() if _NUMERIC.fullmatch(types[i])}
-        keep = [f"k{i} IS NOT NULL" for i in position.values()]
-        keep += [f"isfinite(CAST(k{position[name]} AS DOUBLE))" for name in numeric]
-        values = "".join(f", CAST(k{position[c]} AS DOUBLE) AS v{position[c]}" for c in by_name if c in numeric)
-        table = self._create(f"SELECT *{values} FROM ({evaluated}) WHERE {' AND '.join(keep)}")
+
+        k_col, v_col, proj_parts, keep_parts = {}, {}, [], []
+        for name, i in position.items():
+            if name in numeric and name not in group_keys:
+                v_col[name] = f"v{i}"
+                proj_parts.append(f"CAST(c{i} AS DOUBLE) AS v{i}")
+            else:
+                k_col[name] = f"k{i}"
+                proj_parts.append(f"c{i} AS k{i}")
+            if name in numeric:
+                keep_parts.append(f"(c{i} IS NOT NULL AND isfinite(CAST(c{i} AS DOUBLE)))")
+            else:
+                keep_parts.append(f"c{i} IS NOT NULL")
+
+        numeric_expr_terms = [name for name in numeric if by_name[name][0] not in ("col", "num")]
+        nonfinite = 0
+        if numeric_expr_terms:
+            nf_cond = " AND ".join(
+                f"(c{position[n]} IS NOT NULL AND isfinite(CAST(c{position[n]} AS DOUBLE)))"
+                for n in numeric_expr_terms
+            )
+            nonfinite = int(self._rows(f"SELECT COUNT(*) FROM ({evaluated}) _e WHERE NOT ({nf_cond})")[0][0])
+
+        proj = ", ".join(proj_parts) if proj_parts else "1 AS _empty"
+        keep_sql = f" WHERE {' AND '.join(keep_parts)}" if keep_parts else ""
+        query = f"SELECT {proj} FROM ({evaluated}) _e{keep_sql}"
+        cells = {name: expr for name, expr in by_name.items() if expr[0] == "cell"}
+
+        obj_name = self._name()
+        has_singletons = bool(effects and sample.singletons != "keep")
+        singletons_dropped = 0
         try:
-            frame = _DuckFrame(table, by_name, 0, numeric, position)
-            if effects and sample.singletons != "keep":
-                frame.need(effects)
-                removed = 1
-                while removed:
-                    removed = 0
-                    for effect in effects:
-                        k = frame.k(effect)
-                        removed += self._rows(f"DELETE FROM {table} WHERE {k} IN "
-                                              f"(SELECT {k} FROM {table} GROUP BY {k} HAVING COUNT(*) < 2)")[0][0]
-                    if sample.singletons == "one_pass":
-                        break
-            frame.n_obs = self._rows(f"SELECT COUNT(*) FROM {table}")[0][0]
-            return frame
+            if not has_singletons:
+                self.conn.execute(f"CREATE TEMP VIEW {obj_name} AS {query}")
+                return _DuckFrame(
+                    self.conn, obj_name, by_name, None, numeric, position, k_col, v_col,
+                    group_keys=group_keys, dropped={"nonfinite": nonfinite, "singletons": 0},
+                    is_view=True, cells=cells,
+                )
+            self.conn.execute(f"CREATE TEMP TABLE {obj_name} AS {query}")
+            cond = " OR ".join(
+                f"{k_col[e]} IN (SELECT {k_col[e]} FROM {obj_name} GROUP BY {k_col[e]} HAVING COUNT(*) < 2)"
+                for e in effects
+            )
+            while True:
+                removed = int(self._rows(f"DELETE FROM {obj_name} WHERE {cond}")[0][0])
+                singletons_dropped += removed
+                if sample.singletons == "one_pass" or removed == 0:
+                    break
+            return _DuckFrame(
+                self.conn, obj_name, by_name, None, numeric, position, k_col, v_col,
+                group_keys=group_keys, dropped={"nonfinite": nonfinite, "singletons": singletons_dropped},
+                is_view=False, cells=cells,
+            )
         except Exception:
-            self.conn.execute(f"DROP TABLE IF EXISTS {table}")
+            self.conn.execute(f"DROP {'TABLE' if has_singletons else 'VIEW'} IF EXISTS {obj_name}")
             raise
 
-    def compress(self, frame, keys, cols):
+    def compress(self, frame, keys, cols, by=(), digits=None):
         if frame.keys is not None:
             raise ValueError("the frame is already compressed")
         keys = tuple(dict.fromkeys(keys))
+        by = tuple(dict.fromkeys(by))
         cols = sorted((c for c in dict.fromkeys(cols) if c not in keys), key=frame.position.get)
-        frame.need(keys)
+        frame.need(keys, numeric=True)
+        frame.need(by, group=True)
         frame.need(cols, numeric=True)
-        groups = [frame.k(k) for k in keys] + [frame.v(k) for k in keys if k in frame.numeric]
-        by = ", ".join(groups)
-        over = f"PARTITION BY {by}" if by else ""
+        if digits is not None and (isinstance(digits, bool) or not isinstance(digits, int)):
+            raise ValueError(f"digits must be an int or None, got {digits!r}")
+
         off = {}
         if cols:
             means = self._rows(f"SELECT {', '.join(f'AVG({frame.v(c)})' for c in cols)} FROM {frame.table}")[0]
-            off = {c: m or 0.0 for c, m in zip(cols, means)}
-        # offset first: group means of small numbers keep their precision
-        z = [f"{frame.v(c)} - {_literal(off[c])} AS {frame.v(c)}" for c in cols]
-        inner = f"SELECT {', '.join([*groups, *z]) or '1 AS _'} FROM {frame.table}"
-        group_means = [f"AVG({frame.v(c)}) OVER ({over}) AS m{frame.position[c]}" for c in cols]
-        middle = f"SELECT *{''.join(', ' + m for m in group_means)} FROM ({inner})"
-        select = [*groups, "COUNT(*) AS n", *(f"AVG({frame.v(c)}) AS {frame.v(c)}" for c in cols)]
+            off = {c: float(m) if m is not None else 0.0 for c, m in zip(cols, means)}
+
+        k_col, v_col, group_exprs, select = {}, {}, [], []
+        for b in by:
+            pos = frame.position[b]
+            k_col[b] = f"k{pos}"
+            group_exprs.append(frame.k(b))
+            select.append(f"{frame.k(b)} AS k{pos}")
+        for k in keys:
+            pos = frame.position[k]
+            v_col[k] = f"v{pos}"
+            k_expr = f"(ROUND({frame.v(k)}, {digits}) + 0.0)" if digits is not None else frame.v(k)
+            group_exprs.append(k_expr)
+            select.append(f"{k_expr} AS v{pos}")
+        select.append("COUNT(*) AS n")
+        for c in cols:
+            pos = frame.position[c]
+            v_col[c] = f"v{pos}"
+            z = f"({frame.v(c)} - {_literal(off[c])})"
+            select.append(f"AVG({z}) AS v{pos}")
         for a, ca in enumerate(cols):
+            za = f"({frame.v(ca)} - {_literal(off[ca])})"
             for cb in cols[a:]:
                 i, j = frame.position[ca], frame.position[cb]
-                select.append(f"SUM((v{i} - m{i}) * (v{j} - m{j})) AS w{i}_{j}")
-        group = f"GROUP BY {by}" if by else ""
-        table = self._create(f"SELECT {', '.join(select)} FROM ({middle}) {group} HAVING COUNT(*) > 0")
+                zb = f"({frame.v(cb)} - {_literal(off[cb])})"
+                cov = f"VAR_POP({za})" if i == j else f"COVAR_POP({za}, {zb})"
+                select.append(f"COUNT(*) * {cov} AS w{i}_{j}")
+
+        group = f"GROUP BY {', '.join(group_exprs)}" if group_exprs else ""
+        table = self._create(f"SELECT {', '.join(select)} FROM {frame.table} {group} HAVING COUNT(*) > 0")
+        try:
+            if frame._n_obs is None:
+                frame._n_obs = int(self._rows(f"SELECT COALESCE(SUM(n), 0) FROM {table}")[0][0])
+        except Exception:
+            self.conn.execute(f"DROP TABLE IF EXISTS {table}")
+            raise
+        out_cols = tuple(dict.fromkeys((*keys, *by, *cols)))
         total = {c: off[c] + frame.off.get(c, 0.0) for c in cols}
-        return _DuckFrame(table, (*keys, *cols), frame.n_obs, {*cols, *keys} & frame.numeric,
-                          frame.position, total, keys)
+        return _DuckFrame(
+            self.conn, table, out_cols, frame.n_obs, frozenset((*keys, *cols)) & frame.numeric,
+            frame.position, k_col, v_col, off=total, keys=keys, group_keys=frozenset(by), is_view=False,
+        )
 
     def gram(self, frame, cols):
         frame.need(cols, numeric=True)
-        n, k = frame.n_obs, len(cols)
-        if not n or not k:
-            return Gram(n, np.full(k, np.nan), np.zeros((k, k)))
-        w, v = frame.weight(), [frame.v(c) for c in cols]
-        mean = np.array(self._rows(
-            f"SELECT {', '.join(f'SUM({w} * {x})' for x in v)} FROM {frame.table}")[0]) / n
-        d = [f"({x} - {_literal(float(m))})" for x, m in zip(v, mean)]
+        k = len(cols)
+        if not k:
+            n = frame.n_obs
+            return Gram(n, np.empty(0), np.empty((0, 0)))
+
+        w = frame.weight()
+        v = [frame.v(c) for c in cols]
+        n_expr = "COUNT(*)" if frame.keys is None else "COALESCE(SUM(n), 0)"
         pairs = [(i, j) for i in range(k) for j in range(i, k)]
-        select = [f"SUM({w} * {x})" for x in d]
+        within_cols = [i for i in range(k) if frame.within(cols[i], cols[i]) is not None]
+
+        select = [n_expr]
+        select += [f"SUM({w} * {x})" for x in v]
+        select += [f"MIN({x})" for x in v]
+        select += [f"MAX({x})" for x in v]
         for i, j in pairs:
             within = frame.within(cols[i], cols[j])
-            select.append(f"SUM({w} * {d[i]} * {d[j]}{'' if within is None else ' + ' + within})")
-        row = np.array(self._rows(f"SELECT {', '.join(select)} FROM {frame.table}")[0], dtype=float)
-        rest, cross = row[:k], np.empty((k, k))  # rest corrects the rounding of the mean
-        for (i, j), value in zip(pairs, row[k:]):
-            cross[i, j] = cross[j, i] = value - rest[i] * rest[j] / n
-        means = mean + rest / n + np.array([frame.off.get(c, 0.0) for c in cols])
+            select.append(f"SUM({w} * {v[i]} * {v[j]}{'' if within is None else ' + ' + within})")
+        for i in within_cols:
+            select.append(f"SUM({frame.within(cols[i], cols[i])})")
+
+        row = self._rows(f"SELECT {', '.join(select)} FROM {frame.table}")[0]
+        n = int(row[0] or 0)
+        frame._n_obs = n
+        if not n:
+            return Gram(0, np.full(k, np.nan), np.zeros((k, k)))
+
+        sums = np.array(row[1:1 + k], dtype=float)
+        mins = np.array(row[1 + k:1 + 2 * k], dtype=float)
+        maxs = np.array(row[1 + 2 * k:1 + 3 * k], dtype=float)
+        raw_vals = row[1 + 3 * k:1 + 3 * k + len(pairs)]
+        within_diags = dict(zip(within_cols, row[1 + 3 * k + len(pairs):]))
+
+        raw_cross = np.empty((k, k), dtype=float)
+        for (i, j), val in zip(pairs, raw_vals):
+            raw_cross[i, j] = raw_cross[j, i] = float(val)
+
+        mean = sums / n
+        is_const = [(mins[i] == maxs[i]) and (within_diags.get(i, 0.0) == 0.0) for i in range(k)]
+        diag_raw = np.diag(raw_cross)
+        need_centered = any(
+            not is_const[i] and diag_raw[i] > 0.0 and n * (mean[i] ** 2) > 0.99 * diag_raw[i]
+            for i in range(k)
+        )
+
+        if not need_centered:
+            cross = raw_cross - n * np.outer(mean, mean)
+            means = mean + np.array([frame.off.get(c, 0.0) for c in cols])
+        else:
+            d = [f"({x} - {_literal(float(m))})" for x, m in zip(v, mean)]
+            sel2 = [f"SUM({w} * {x})" for x in d]
+            for i, j in pairs:
+                within = frame.within(cols[i], cols[j])
+                sel2.append(f"SUM({w} * {d[i]} * {d[j]}{'' if within is None else ' + ' + within})")
+            row2 = np.array(self._rows(f"SELECT {', '.join(sel2)} FROM {frame.table}")[0], dtype=float)
+            rest = row2[:k]
+            cross = np.empty((k, k), dtype=float)
+            for (i, j), val in zip(pairs, row2[k:]):
+                cross[i, j] = cross[j, i] = val - rest[i] * rest[j] / n
+            means = mean + rest / n + np.array([frame.off.get(c, 0.0) for c in cols])
+
+        for i in range(k):
+            if is_const[i]:
+                cross[i, :] = 0.0
+                cross[:, i] = 0.0
         return Gram(n, means, cross)
 
+    def count_groups(self, frame, keys) -> int:
+        frame.need(keys, group=True)
+        if not keys:
+            return 1 if frame.n_obs else 0
+        cols = ", ".join(frame.k(k) for k in keys)
+        return int(self._rows(f"SELECT COUNT(*) FROM (SELECT 1 FROM {frame.table} GROUP BY {cols}) _g")[0][0])
+
     def group_sum(self, frame, keys, cols):
-        frame.need(keys, key=True)
+        frame.need(keys, group=True)
         frame.need(cols, numeric=True)
         w = frame.weight()
         # the rank of a key among its distinct values is the same on every frame of one prepare
@@ -256,18 +413,38 @@ class DuckDBEngine:
                 joins += own
                 for j, c in enumerate(cols):
                     terms[c] += f" - g{t}.s{j}"
-            changed = ", ".join(f"f.{frame.v(c)}{terms[c]} AS {frame.v(c)}" for c in cols)
-            replace = f" REPLACE ({changed})" if cols else ""
+
+            new_v_col = dict(frame.v_col)
+            replace_parts, add_parts = [], []
+            for c in cols:
+                v_name = f"v{frame.position[c]}"
+                base_expr = f"f.{frame.v_col[c]}" if c in frame.v_col else f"CAST(f.{frame.k(c)} AS DOUBLE)"
+                expr = f"{base_expr}{terms[c]}"
+                if c in frame.v_col:
+                    replace_parts.append(f"{expr} AS {v_name}")
+                else:
+                    # numeric key modified for the first time: add v{i}, keeping k{i} intact
+                    new_v_col[c] = v_name
+                    add_parts.append(f", {expr} AS {v_name}")
+            replace = f" REPLACE ({', '.join(replace_parts)})" if replace_parts else ""
+            extra = "".join(add_parts)
             # the outer SELECT keeps only the frame's own columns
-            table = self._create(f"SELECT f.*{replace} FROM {frame.table} f {' '.join(joins)}")
+            table = self._create(f"SELECT f.*{replace}{extra} FROM {frame.table} f {' '.join(joins)}")
         finally:
             for name in names:
                 self.conn.unregister(name)
-        return _DuckFrame(table, frame.cols, frame.n_obs, frame.numeric, frame.position)
+        return _DuckFrame(
+            self.conn, table, frame.cols, frame._n_obs, frame.numeric, frame.position,
+            frame.k_col, new_v_col, group_keys=frame.group_keys, is_view=False,
+            cells=frame.cells, moved=frame.moved | (set(cols) & frame.group_keys),
+        )
 
-    def meat(self, frame, left, right=None, by=()):
+    def meat(self, frame, left, right=None, by=((),)):
+        same_side = right is None
         right = left if right is None else right
-        check_scores(frame, (left, right), by)
+        by = check_scores(frame, (left, right), by)
+        if not by:
+            return ()
 
         def side(scores):
             s = [frame.centred(c, scores.centers.get(c, 0.0)) for c in scores.cols]
@@ -283,25 +460,119 @@ class DuckDBEngine:
         (s1, e1, f1), (s2, e2, f2) = side(left), side(right)
         w = frame.weight()
         a = [f"a{i}" for i in range(len(s1))]
-        b = [f"b{j}" for j in range(len(s2))]
-        if not by:
+        b = a if same_side else [f"b{j}" for j in range(len(s2))]
+
+        def ungrouped():
             within = [f"{_literal(float(x * y))} * {frame.within(c, d)}"
                       for c, x in left.resid.items() if c != INTERCEPT
                       for d, y in right.resid.items() if d != INTERCEPT and frame.within(c, d)]
             q = f"({' + '.join([f'{w} * {e1} * {e2}', *within])}) * {f1} * {f2} AS q"
-            inner = [f"{s} AS {n}" for s, n in zip([*s1, *s2], [*a, *b])] + [q]
-            outer = [f"SUM({i} * {j} * q)" for i in a for j in b]
-            query = f"SELECT {', '.join(outer)} FROM (SELECT {', '.join(inner)} FROM {frame.table})"
-            row, groups = self._rows(query)[0], frame.n_obs
-        else:
+            if same_side:
+                inner = [f"{s} AS {n}" for s, n in zip(s1, a)] + [q]
+                pairs = [(i, j) for i in range(len(a)) for j in range(i, len(a))]
+                outer = [f"SUM({a[i]} * {a[j]} * q)" for i, j in pairs]
+            else:
+                inner = [f"{s} AS {n}" for s, n in zip([*s1, *s2], [*a, *b])] + [q]
+                outer = [f"SUM({i} * {j} * q)" for i in a for j in b]
+            if frame._n_obs is None:
+                n_expr = "COUNT(*)" if frame.keys is None else "COALESCE(SUM(n), 0)"
+                inner_n = "" if frame.keys is None else ", n"
+                query = f"SELECT {n_expr}, {', '.join(outer)} FROM (SELECT {', '.join(inner)}{inner_n} FROM {frame.table})"
+                row = self._rows(query)[0]
+                frame._n_obs = int(row[0] or 0)
+                vals = row[1:]
+            else:
+                query = f"SELECT {', '.join(outer)} FROM (SELECT {', '.join(inner)} FROM {frame.table})"
+                vals = self._rows(query)[0]
+            if same_side:
+                mat = np.zeros((len(a), len(a)), dtype=float)
+                for (i, j), v in zip(pairs, vals):
+                    mat[i, j] = mat[j, i] = 0.0 if v is None else float(v)
+            else:
+                mat = np.array([0.0 if x is None else x for x in vals], dtype=float).reshape(len(a), len(b))
+            return Meat(mat, frame.n_obs)
+
+        def grouped_many(groupings):
+            unique_sets = list(dict.fromkeys(frozenset(g) for g in groupings))
             inner = [f"SUM({s} * {w} * {e1} * {f1}) AS {n}" for s, n in zip(s1, a)]
-            inner += [f"SUM({s} * {w} * {e2} * {f2}) AS {n}" for s, n in zip(s2, b)]
-            outer = [f"SUM({i} * {j})" for i in a for j in b] + ["COUNT(*)"]
-            query = (f"SELECT {', '.join(outer)} FROM (SELECT {', '.join(inner)} FROM {frame.table} "
-                     f"GROUP BY {', '.join(frame.k(k) for k in by)})")
-            *row, groups = self._rows(query)[0]
-        matrix = np.array([0.0 if x is None else x for x in row]).reshape(len(a), len(b))
-        return Meat(matrix, int(groups))
+            if not same_side:
+                inner += [f"SUM({s} * {w} * {e2} * {f2}) AS {n}" for s, n in zip(s2, b)]
+            if same_side:
+                pairs = [(i, j) for i in range(len(a)) for j in range(i, len(a))]
+                outer = [f"SUM({a[i]} * {a[j]})" for i, j in pairs]
+            else:
+                outer = [f"SUM({i} * {j})" for i in a for j in b]
+
+            def unpack(vals):
+                if same_side:
+                    mat = np.zeros((len(a), len(a)), dtype=float)
+                    for (i, j), v in zip(pairs, vals):
+                        mat[i, j] = mat[j, i] = 0.0 if v is None else float(v)
+                    return mat
+                return np.array([0.0 if x is None else x for x in vals], dtype=float).reshape(len(a), len(b))
+
+            if len(unique_sets) == 1:
+                gcols = ", ".join(frame.k(k) for k in next(iter(unique_sets)))
+                query = (f"SELECT COUNT(*), {', '.join(outer)} FROM ("
+                         f"SELECT {', '.join(inner)} FROM {frame.table} GROUP BY {gcols})")
+                row = self._rows(query)[0]
+                return {next(iter(unique_sets)): Meat(unpack(row[1:]), int(row[0] or 0))}
+
+            all_keys = list(dict.fromkeys(k for g in groupings for k in g))
+            k_cols = [frame.k(k) for k in all_keys]
+            gsets_sql = ", ".join(
+                f"({', '.join(frame.k(k) for k in all_keys if k in s)})" for s in unique_sets
+            )
+            query = (
+                f"WITH scores AS ("
+                f"SELECT GROUPING({', '.join(k_cols)}) AS _gid, {', '.join(inner)} "
+                f"FROM {frame.table} GROUP BY GROUPING SETS ({gsets_sql})"
+                f") SELECT _gid, COUNT(*), {', '.join(outer)} FROM scores GROUP BY _gid"
+            )
+            by_gid = {
+                sum(1 << (len(all_keys) - 1 - idx) for idx, k in enumerate(all_keys) if k not in s): s
+                for s in unique_sets
+            }
+            res = {s: Meat(np.zeros((len(a), len(b)), dtype=float), 0) for s in unique_sets}
+            for row in self._rows(query):
+                s = by_gid[int(row[0])]
+                res[s] = Meat(unpack(row[2:]), int(row[1] or 0))
+            return res
+
+        non_empty = [tuple(dict.fromkeys(g)) for g in by if g]
+        grouped_res = grouped_many(non_empty) if non_empty else {}
+        empty_res = ungrouped() if any(not g for g in by) else None
+        return tuple(empty_res if not g else grouped_res[frozenset(g)] for g in by)
+
+    def fetch(self, frame):
+        if frame.keys is not None:
+            raise ValueError("cannot fetch a compressed frame")
+        taken = set(frame.cols)
+        select_parts = []
+        plain_terms = []
+
+        def unpack_cell(expr, src_prefix, idx):
+            if expr[0] != "cell":
+                alias = f"_cell_{idx}_{len(select_parts)}"
+                while alias in taken:
+                    alias = f"_{alias}"
+                taken.add(alias)
+                select_parts.append(f"{src_prefix} AS {_quote(alias)}")
+                return ("col", alias)
+            return ("cell", *(unpack_cell(arg, f"{src_prefix}.f{p}", idx) for p, arg in enumerate(expr[1:])))
+
+        for idx, name in enumerate(frame.cols):
+            src = frame.k(name) if (name in frame.k_col and name not in frame.moved) else frame.v(name)
+            if name in frame.cells:
+                plain_terms.append(Term(name, unpack_cell(frame.cells[name], src, idx)))
+            else:
+                select_parts.append(f"{src} AS {_quote(name)}")
+                plain_terms.append(Term(name, ("col", name)))
+        if not select_parts:
+            return {}, []
+        data = self.conn.execute(f"SELECT {', '.join(select_parts)} FROM {frame.table}").fetchnumpy()
+        return data, plain_terms
 
     def drop(self, frame):
-        self.conn.execute(f"DROP TABLE IF EXISTS {frame.table}")
+        kind = "VIEW" if frame.is_view else "TABLE"
+        self.conn.execute(f"DROP {kind} IF EXISTS {frame.table}")

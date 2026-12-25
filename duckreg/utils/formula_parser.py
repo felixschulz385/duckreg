@@ -2,7 +2,8 @@
 Formula parsing with clean abstractions following software engineering principles.
 """
 
-from dataclasses import dataclass, field
+from collections import Counter
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple, Set
 from enum import Enum
 import re
@@ -425,6 +426,11 @@ class Variable:
     def needs_select_alias(self) -> bool:
         """Whether this variable must be materialised before alias-based use."""
         return self.is_expression or self.transform != TransformType.NONE
+
+
+def _term_key(var: Variable) -> Tuple:
+    """Identity of a term: column, transform, shift (``x`` and ``log(x)`` differ)."""
+    return (var.name, var.transform, var.transform_shift, var.is_expr())
 
 
 @dataclass(frozen=True)
@@ -1001,8 +1007,6 @@ class FormulaParser:
     @staticmethod
     def _deduplicate_sql_names(formula: Formula) -> Formula:
         """Ensure distinct formula terms never collide on sql_name."""
-        from dataclasses import replace
-
         assigned_sql: Dict[Tuple, str] = {}
         used_sql_names: Set[str] = set()
 
@@ -1019,7 +1023,7 @@ class FormulaParser:
             return candidate
 
         def _dedup_var(var: Variable) -> Variable:
-            key = ("var", var.name, var.transform, var.transform_shift, var.is_expr())
+            key = ("var", *_term_key(var))
             new_sql = _alloc(key, var.sql_name)
             return var if new_sql == var.sql_name else replace(var, sql_name=new_sql)
 
@@ -1115,7 +1119,13 @@ class FormulaParser:
             before.
         """
         covariates, interactions, mediators = [], [], []
-        seen_names: set = set()
+        seen_terms: set = set()
+        seen_interactions: set = set()
+
+        def _add(var: Variable, target: List[Variable]) -> None:
+            if _term_key(var) not in seen_terms:
+                target.append(var)
+                seen_terms.add(_term_key(var))
 
         for term in self._split_terms(cov_string):
             term = term.strip()
@@ -1129,10 +1139,7 @@ class FormulaParser:
                 # Split on commas that are NOT inside nested parentheses so
                 # that expressions like (lccs_class == 190) are kept intact.
                 for med_name in self._split_comma_aware(inner):
-                    med_var = self._parse_single_variable(med_name, VariableRole.COVARIATE)
-                    if med_var.name not in seen_names:
-                        mediators.append(med_var)
-                        seen_names.add(med_var.name)
+                    _add(self._parse_single_variable(med_name, VariableRole.COVARIATE), mediators)
                 continue
 
             # ── interaction terms ─────────────────────────────────────
@@ -1150,9 +1157,12 @@ class FormulaParser:
 
                 if include_main:
                     for var in (var1, var2):
-                        if var.name not in seen_names:
-                            covariates.append(var)
-                            seen_names.add(var.name)
+                        _add(var, covariates)
+
+                pair = (_term_key(var1), _term_key(var2))
+                if pair in seen_interactions:
+                    continue
+                seen_interactions.add(pair)
 
                 interaction_name = f"{var1.name}_x_{var2.name}"
                 interaction_sql_name = f"{var1.sql_name}_x_{var2.sql_name}"
@@ -1160,12 +1170,26 @@ class FormulaParser:
                     var1, var2, interaction_name, interaction_sql_name, include_main
                 ))
             else:
-                var = self._parse_single_variable(term, VariableRole.COVARIATE)
-                if var.name not in seen_names:
-                    covariates.append(var)
-                    seen_names.add(var.name)
+                _add(self._parse_single_variable(term, VariableRole.COVARIATE), covariates)
 
-        return covariates, interactions, mediators
+        return covariates, self._unique_interaction_names(interactions), mediators
+
+    @staticmethod
+    def _unique_interaction_names(interactions: List[Interaction]) -> List[Interaction]:
+        """Spell out transforms where ``<column>_x_<column>`` would name two terms."""
+        shared = Counter(i.name for i in interactions)
+        used: Set[str] = set()
+        result = []
+        for inter in interactions:
+            base = inter.name
+            if shared[base] > 1:
+                base = f"{inter.var1.display_name}_x_{inter.var2.display_name}"
+            name, suffix = base, 2
+            while name in used:
+                name, suffix = f"{base}_{suffix}", suffix + 1
+            used.add(name)
+            result.append(replace(inter, name=name))
+        return result
     
     @staticmethod
     def _split_top_level(s: str, sep: str) -> List[str]:

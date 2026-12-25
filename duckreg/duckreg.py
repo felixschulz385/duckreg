@@ -355,8 +355,7 @@ def duckreg(
         med_vars = list(parsed_formula.mediators)
         med_names = [v.name for v in med_vars]
         exposure_names = [
-            v.name for v in parsed_formula.covariates
-            if not v.is_intercept() and v.name not in med_names
+            v.name for v in parsed_formula.covariates if not v.is_intercept()
         ] + [i.name for i in parsed_formula.interactions]
 
         # Resolve single cluster_col only for 1-way clustering; 2-way reads vcov_spec.cluster_vars.

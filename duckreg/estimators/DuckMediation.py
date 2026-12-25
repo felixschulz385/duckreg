@@ -248,11 +248,8 @@ class DuckMediation(DuckEstimator):
             out_var = self._formula.outcomes[0]
             self.outcome_col = out_var.sql_name
             self._display_map[out_var.sql_name] = out_var.display_name
-            med_names_set = {v.name for v in self._formula.mediators}
-            exp_vars = [
-                v for v in self._formula.covariates
-                if not v.is_intercept() and v.name not in med_names_set
-            ]
+            # the parser never puts the same term in both covariates and mediators
+            exp_vars = [v for v in self._formula.covariates if not v.is_intercept()]
             self.exposures_sql = [v.sql_name for v in exp_vars] + [
                 inter.sql_name for inter in self._formula.interactions
             ]
@@ -437,12 +434,11 @@ class DuckMediation(DuckEstimator):
 
         select_parts = []
         if self._formula is not None:
-            med_names_set = {v.name for v in self._formula.mediators}
             select_parts.append(
                 self._formula.outcomes[0].get_select_sql(bool_cols)
             )
             for v in self._formula.covariates:
-                if not v.is_intercept() and v.name not in med_names_set:
+                if not v.is_intercept():
                     select_parts.append(v.get_select_sql(bool_cols))
             for inter in self._formula.interactions:
                 select_parts.append(inter.get_select_sql(bool_cols))

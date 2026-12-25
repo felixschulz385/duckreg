@@ -25,7 +25,6 @@ import numpy as np
 import pandas as pd
 
 from .DuckLinearModel import DuckLinearModel
-from ..core.transformers import IterativeDemeanTransformer
 from ..utils.formula_parser import TransformType, quote_identifier
 
 logger = logging.getLogger(__name__)
@@ -299,10 +298,8 @@ class DuckFE(DuckLinearModel):
                 cluster_out_cols.append(eff_c)
                 cluster_part_selects.append(f", {quote_identifier(eff_c)}")
         self._cluster_compressed_cols = list(cluster_out_cols)
-        self._cluster_compressed_col = cluster_out_cols[0] if cluster_out_cols else None
         cluster_part_select = "".join(cluster_part_selects)
         self.strata_cols = list(rhs_cols)
-        self._rhs_cols = list(rhs_cols)
 
         if self.compression_disabled:
             outcome_select = []

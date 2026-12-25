@@ -1,7 +1,7 @@
 import numpy as np
 import pandas as pd
 import logging
-from typing import Tuple, Optional, List
+from typing import Tuple, List
 
 from ..utils.formula_parser import quote_identifier, cast_if_boolean
 from .DuckLinearModel import DuckLinearModel

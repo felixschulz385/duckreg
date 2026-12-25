@@ -17,7 +17,7 @@ from abc import ABC, abstractmethod
 from typing import List, Sequence, Tuple, Optional, Dict, Any
 from dataclasses import dataclass, field
 
-from ..linalg import DEFAULT_ALPHA, collinear_columns, safe_solve, safe_inv
+from ..linalg import DEFAULT_ALPHA, collinear_columns, safe_inv
 from ..vcov import (
     VcovContext,
     VcovSpec,
@@ -27,12 +27,8 @@ from ..vcov import (
     compute_twoway_cluster_vcov,
 )
 from .. import (
-    compute_sufficient_stats_numpy,
-    compute_sufficient_stats_sql,
     compute_residual_aggregates_numpy,
-    compute_residual_aggregates_sql,
 )
-from ..suffstats import SuffStats
 
 logger = logging.getLogger(__name__)
 

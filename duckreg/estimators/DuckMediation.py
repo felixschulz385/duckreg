@@ -26,13 +26,13 @@ multi-equation mediation).
 import logging
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 
 from .base import DuckEstimator, SEMethod
-from ..core.linalg import safe_inv, safe_solve, select_full_rank_columns
+from ..core.linalg import safe_inv
 from ..core.fitters.numpy_fitter import NumpyFitter
 from ..core.fitters.base import FitterResult
 from ..core.transformers import IterativeDemeanTransformer
@@ -348,12 +348,6 @@ class DuckMediation(DuckEstimator):
                 result.append(self._CLUSTER_ALIAS if idx == 0 else f"__cluster_{idx}__")
         return result
 
-    @property
-    def _cluster_staging_col(self) -> Optional[str]:
-        """Name of the primary cluster column in the staging / transformed table."""
-        cols = self._cluster_staging_cols
-        return cols[0] if cols else None
-
     def _cluster_fitter_arg(self):
         """Return None, str, or List[str] for DuckDBFitter."""
         cols = self._cluster_staging_cols
@@ -408,15 +402,6 @@ class DuckMediation(DuckEstimator):
             + self._mediators_raw
             + self._controls_raw
         )
-        # SQL-safe aliases (used for singleton removal, NULL checks, etc.)
-        all_cols = (
-            [self.outcome_col]
-            + self.exposures_sql
-            + self.mediators_sql
-            + self.controls_sql
-            + self.fe_cols
-        )
-
         # Detect boolean columns in source table
         try:
             desc = self.conn.execute(

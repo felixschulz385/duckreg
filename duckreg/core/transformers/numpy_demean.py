@@ -281,7 +281,6 @@ class NumpyDemeanTransformer(FETransformer):
         except Exception:
             pass
         self.conn.register(self._RESULT_TABLE, result)
-        self._fitted = True
         return self._RESULT_TABLE
 
     def transform_query(self, variables: List[str]) -> str:

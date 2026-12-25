@@ -288,12 +288,6 @@ class Duck2SLS(DuckEstimator):
                 result.append(self._CLUSTER_ALIAS if idx == 0 else f"__cluster_{idx}__")
         return result
 
-    @property
-    def _cluster_staging_col(self) -> Optional[str]:
-        """Primary cluster column name in the staging table."""
-        cols = self._cluster_staging_cols
-        return cols[0] if cols else None
-
     def _cluster_fitter_arg(self):
         """Return None, str, or List[str] for DuckDBFitter.fit_vcov."""
         cols = self._cluster_staging_cols
@@ -1544,7 +1538,6 @@ class Duck2SLS(DuckEstimator):
         self.vcov_meta   = vcov_meta
         self.ssc_config  = vcov_spec.ssc.to_dict()
         self._se_type    = vcov_meta["vcov_type_detail"]
-        self._n_clusters = vcov_meta.get("n_clusters")
         self._results    = None
 
     def _add_fitted_column_demean(
@@ -1805,7 +1798,6 @@ class Duck2SLS(DuckEstimator):
         self.vcov_meta   = vcov_meta
         self.ssc_config  = vcov_spec.ssc.to_dict()
         self._se_type    = vcov_meta["vcov_type_detail"]
-        self._n_clusters = vcov_meta.get("n_clusters")
         self._results    = None
 
     def _fit_vcov_duckdb(self, vcov_spec: VcovSpec = None):
@@ -1839,7 +1831,6 @@ class Duck2SLS(DuckEstimator):
         self.vcov_meta   = vcov_meta
         self.ssc_config  = vcov_spec.ssc.to_dict()
         self._se_type    = vcov_meta["vcov_type_detail"]
-        self._n_clusters = vcov_meta.get("n_clusters")
         self._results    = None
 
     # =========================================================================

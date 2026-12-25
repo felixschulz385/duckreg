@@ -84,6 +84,15 @@ def _free(path: Path) -> int:
     return st.f_bavail * st.f_frsize
 
 
+def available_cpus(env: Optional[dict] = None) -> int:
+    """CPUs this process may use: its affinity mask, capped by Slurm's request."""
+    env = os.environ if env is None else env
+    n = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+    if env.get("SLURM_CPUS_PER_TASK"):
+        n = min(n, int(env["SLURM_CPUS_PER_TASK"]))
+    return max(1, n)
+
+
 def scratch_candidates(env: Optional[dict] = None) -> list[Path]:
     env = os.environ if env is None else env
     names = [env.get("DUCKREG_SCRATCH"), env.get("SLURM_TMPDIR"), env.get("TMPDIR"), tempfile.gettempdir()]
@@ -142,7 +151,7 @@ def plan_resources(
             max_temp = f"{max(room, 0) // MB}MB"
     threads = None
     if user_threads is None:
-        n = cpus or len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (cpus or os.cpu_count() or 1)
+        n = cpus or available_cpus(env)
         if env.get("SLURM_CPUS_PER_TASK"):
             n = min(n, int(env["SLURM_CPUS_PER_TASK"]))
         threads = max(1, min(n, duck_eff // (512 * MB)))

@@ -8,7 +8,7 @@ import pandas as pd
 import pytest
 
 from duckreg import duckreg
-from duckreg.utils.resources import detect_memory_cap
+from duckreg.utils.resources import available_cpus, detect_memory_cap
 
 FITTERS = ["numpy", "duckdb"]
 
@@ -513,3 +513,10 @@ def test_continuous_transforms_are_not_compressed(formula, n):
     df["d"] = 1
     model = duckreg(formula, df)
     assert model.resolved_compression == -1
+
+
+# ---------------------------------------------------------------- F13: row count threads
+
+def test_available_cpus_respects_slurm():
+    assert available_cpus({"SLURM_CPUS_PER_TASK": "1"}) == 1
+    assert available_cpus({"SLURM_CPUS_PER_TASK": "100000"}) == available_cpus({})

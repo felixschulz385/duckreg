@@ -1,0 +1,82 @@
+# Variance of OLS estimates
+
+Status: built (on the engine core since v0.8.0).
+Last checked against the code: 2026-12-26.
+References: MacKinnon and White (1985) for HC2 and HC3; Cameron, Gelbach and Miller (2011) for two-way clustering. The small-sample corrections follow `fixest` and `pyfixest`.
+
+## 1. Purpose
+
+Standard errors for OLS, with and without absorbed fixed effects: homoskedastic, robust to heteroskedasticity, and clustered one or two ways.
+
+## 2. Definition
+
+`X` is the N x k matrix of regressors after [absorption](absorption.md) and after dropping collinear columns, `e` the residuals, `B = (X'X)^-1`.
+
+```
+V = c * B M B
+```
+
+| `se_method` | M | c |
+|---|---|---|
+| `"iid"` | `e'e / (N-1) * X'X` | `(N-1) / (N-K)` |
+| `"HC1"`, `"hetero"` | `sum_i e_i^2 x_i x_i'` | `N / (N-K)` |
+| `"HC2"` | `sum_i e_i^2 / (1-h_i) x_i x_i'` | `N / (N-K)` |
+| `"HC3"` | `sum_i e_i^2 / (1-h_i)^2 x_i x_i'` | `N / (N-K)` |
+| `{"CRV1": "g"}` | `sum_g s_g s_g'`, with `s_g = sum_(i in g) e_i x_i` | `(N-1) / (N-K) * G / (G-1)` |
+| `{"CRV1": "g + h"}` | `M_g + M_h - M_gh` | as CRV1, with `G = min(G_g, G_h)` in all three parts |
+
+`h_i = x_i' B x_i` is the leverage, `G` the number of clusters, `gh` the combinations of both cluster variables that occur, and `K` the number of parameters from section 5. For `iid` the two factors give the usual `e'e / (N-K)`.
+
+## 3. Sample
+
+The estimation sample. Rows with a missing cluster are not part of it. `N` counts observations, also when the data are [compressed](compression.md).
+
+## 4. Algorithm
+
+1. Compute the cross-products and solve for the coefficients.
+2. Make one pass over the data for `M`. The two-way case gets its three sums from the same call.
+3. Compute `V` and average it with its transpose.
+
+With an intercept, steps 1 and 2 use regressors minus their means. A linear map then gives the variance of the original intercept. Without an intercept, and after absorption, plain cross-products are used.
+
+## 5. Degrees of freedom
+
+```
+K = k + sum_j L_j - (m-1) - sum_(j in S) (L_j - 1)
+```
+
+`m` is the number of effects, `L_j` the number of levels of effect j. Without fixed effects `K = k`. `k` includes the intercept, if there is one. `S` contains the effects that cost no additional degrees of freedom. Each counts once:
+
+- effects nested in another effect of the model, for every variance type;
+- effects nested in a cluster variable, for clustered variances. This includes an effect that is the cluster.
+
+t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `G - 1` (two-way: the smaller `G`).
+
+## 6. Special cases
+
+| Case | Result |
+|---|---|
+| `N <= K` | warning; standard errors are `NaN` |
+| Fewer than two clusters in a cluster variable | error |
+| HC2 or HC3 with fixed effects | error |
+| More than two cluster variables | error |
+| Same variable named twice as cluster | one-way clustering |
+| Cluster is also a regressor | grouped by the original value, never by a rounded or demeaned one |
+| Leverage of 1 | `1 - h_i` is set to at least 1e-10 |
+| Two-way matrix with negative eigenvalues | set to zero, with a warning if they exceed rounding error. The warning does not depend on the units of the regressors |
+| `se_method="none"` | no variance is computed |
+
+## 7. Differences
+
+- HC2 and HC3 keep the factor `N / (N-K)`, as in `pyfixest`. R `sandwich` and `statsmodels` leave it out.
+- More than two effects: `K` subtracts one level per additional effect, as `fixest` does. The exact number can be smaller when the effects fall into separate groups.
+
+## 8. Checks
+
+- `pyfixest`: `test_vcov.py`, `test_pooled_ols.py`, `test_fe_demean.py`, `test_two_way_solve.py::test_staggered_panel_matches_pyfixest`
+- Closed form, both engines: `test_engine_contract.py::test_meat`, `test_econ_audit_batch4.py::test_e4_pooled_ols_no_intercept_matches_closed_form`
+- Nested effects: `test_audit_v06.py::test_fe_nesting_detected_in_either_fe_order`, `test_linear_engines.py::test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted`
+- Special cases: `test_econ_audit_batch1.py::test_single_cluster_raises_value_error`, `::test_saturated_n_le_dfk_warns_and_returns_nan_inference`, `test_engine_contract.py::test_leverage_is_floored`, `test_audit_v07.py::test_twoway_psd_warning_does_not_depend_on_units`
+- Cluster as regressor: `test_linear_engines.py::test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters`
+
+Code: the formulas are in `duckreg/core/vcov.py`; `M` comes from `meat` of each engine; `fit_linear` in `duckreg/estimators/linear.py` puts them together. 2SLS and mediation still have their own code.

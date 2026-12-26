@@ -1,6 +1,6 @@
 # Should we keep a library of algorithm definitions?
 
-Date: 2026-12-25. Status: **decided, no page written yet.**
+Date: 2026-12-25. Status: **decided.** The three pages of priority 1 are in [docs/algorithms/](../../algorithms/).
 
 ## Answer
 
@@ -26,20 +26,20 @@ It cannot be the only basis: rounding behaviour and speed depend on the implemen
 
 ## Proposed pages
 
-They would live in `docs/algorithms/`, as a third part next to `guide/` and `development/`.
+They live in `docs/algorithms/`, as a third part next to `guide/` and `development/`.
 
 | Page | Implemented in | Priority |
 |---|---|---|
-| Absorbing fixed effects | NumPy, SQL | 1: the solver changes next |
-| Variance: iid, HC, clustered, corrections | NumPy, SQL | 1: weights change it |
-| Compression and sufficient statistics | SQL | 1: weights change it |
+| [Absorbing fixed effects](../../algorithms/absorption.md) | NumPy, SQL | written |
+| [Variance: iid, HC, clustered, corrections](../../algorithms/variance.md) | NumPy, SQL | written |
+| [Compression and sufficient statistics](../../algorithms/compression.md) | NumPy, SQL | written |
 | Centred least squares | NumPy, SQL | 2 |
 | Dropping collinear regressors | shared | 2 |
 | 2SLS and first-stage tests | NumPy, SQL | 2 |
 | Mediation effects and their variance | NumPy, SQL | 3 |
 | Balanced-panel Mundlak | shared | 3 |
 
-New estimators get their page first, then the code. The page on absorbing fixed effects replaces [fixed-effects-solvers.md](fixed-effects-solvers.md), so that the method is described once.
+New estimators get their page first, then the code. The page on absorbing fixed effects replaced the older solver page, so that the method is described once.
 
 ## Template
 
@@ -56,4 +56,4 @@ Status, date, references (paper, equation numbers)
 8. Checks             tests, reference packages
 ```
 
-The pseudo-logic in [fixed-effects-solvers.md](fixed-effects-solvers.md#next-solver) shows the intended level of detail.
+The pseudo-logic of the [next solver](../../algorithms/absorption.md#next-solver) shows the intended level of detail.

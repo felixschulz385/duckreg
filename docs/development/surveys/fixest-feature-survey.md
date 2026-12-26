@@ -67,7 +67,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Any number of fixed effects | ● | ● | ● | | | done |
 | Singleton removal | ● | ● | ● iterative | | | done |
 | Exact two-way solution | – | – | ● up to 2,000 levels in the smaller one | | | done |
-| Exact solution for three or more | – | – | – | Very good, see [next solver](../design/fixed-effects-solvers.md#next-solver) | S–M | planned |
+| Exact solution for three or more | – | – | – | Very good, see [next solver](../../algorithms/absorption.md#next-solver) | S–M | planned |
 | Preconditioned solver for sparse networks | – | ● | ◐ simpler preconditioner | | | done |
 | Varying slopes `f[x]` | ● | ◐ no `predict()` | – | Possible: small blocks per level in place of means | L | later |
 | Estimated effects `fixef()` | ● | ● | – | Good: the solvers already compute them, then discard them | M | planned |

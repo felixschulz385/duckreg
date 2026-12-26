@@ -34,10 +34,16 @@ Rounding can materially reduce the number of unique strata in continuous-data se
 
 ## Backends
 
-Two fitting paths are exposed:
+**OLS and fixed effects** run on one engine from start to end, NumPy (in memory) or DuckDB (out of core). `model.resolved_fitter` tells which one was used.
 
-- `fitter="auto"` routes large uncompressed linear/2SLS fits (`≥ 50,000` rows) directly to DuckDB, selects NumPy otherwise when its conservative peak-memory estimate fits the configured budget, and safely retries with DuckDB after a `MemoryError`.
-- `fitter="numpy"` performs the final weighted least squares step in memory.
-- `fitter="duckdb"` keeps more of the workflow inside DuckDB and is the more relevant option for out-of-core use cases.
+| `fitter` and `demean_backend` | Engine |
+|---|---|
+| either is `"duckdb"` | DuckDB |
+| otherwise, either is `"numpy"` | NumPy, for all rows. A `MemoryError` is not caught |
+| both `"auto"` (default) | chosen as below |
 
-The project also uses DuckDB throughout the preprocessing pipeline even when the final fit is done with NumPy.
+The automatic choice is NumPy if its estimated memory fits the budget, which is at most 2 GB. Without fixed effects, NumPy also needs a source with fewer than 50,000 rows. If NumPy runs out of memory, the fit is repeated with DuckDB.
+
+DuckDB always reads the data and applies `subset`, also when the fit is done with NumPy.
+
+**2SLS and mediation** still choose the two backends separately: `demean_backend` for the fixed effects and `fitter` for the estimation.

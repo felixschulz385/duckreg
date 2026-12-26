@@ -108,7 +108,7 @@ Planner -> Plan(engine, solver, compression)
 Result
 ```
 
-Estimators do not inherit from each other. Today's chain `DuckEstimator` → `DuckLinearModel` → `DuckFE` mixes connection, staging, estimation and results in one object. Here these are separate parts that are passed in.
+Estimators do not inherit from each other. OLS and fixed effects now share one estimator, `duckreg/estimators/linear.py`; its numerical part (`fit_linear`) uses only engine operations. `DuckEstimator` still mixes connection, options and results for all models, until 2SLS and mediation have moved.
 
 NumPy and SciPy form **one** engine. SciPy has no tables or grouping of its own; it supplies sparse matrices and factorizations.
 
@@ -151,7 +151,7 @@ It implements `load`, `gram`, `group_sum`, `subtract` and `meat` for three engin
 | Three effects, clustered | NumPy | 1.70 | 13.65 |
 | Three effects, clustered | DuckDB | 3.77 | 8.21 |
 
-The comparison favours the prototype: it skips checks for missing values, singletons and collinearity. Much of its gain comes from the [better solver](fixed-effects-solvers.md#next-solver), not from the structure.
+The comparison favours the prototype: it skips checks for missing values, singletons and collinearity. Much of its gain comes from the [better solver](../../algorithms/absorption.md#next-solver), not from the structure.
 
 **Not tested, and where the design could still fail:**
 

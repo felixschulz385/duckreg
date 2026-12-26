@@ -2,6 +2,13 @@
 
 What to check when you update. The full list of changes is in the [release history](../development/release-history.md).
 
+## 0.8.0 (not released)
+
+- OLS and fixed effects use one engine per fit. If `fitter` or `demean_backend` is `"duckdb"`, both steps run in DuckDB. `fitter="numpy"` loads all rows into memory; before, DuckDB could compress them first. See [backends](options.md#backends).
+- `I(-x^2)` had the wrong sign. It was computed as `(-x)^2`.
+- `compression=<digits>` without fixed effects: a cluster variable that is also a regressor is no longer rounded before clustering. The number of clusters and the standard errors were wrong.
+- `model.agg_query` is gone, and so is the class `DuckLinearModel`.
+
 ## 0.7.0
 
 - DuckDB 1.1 or newer is required.

@@ -109,7 +109,9 @@ def duckreg(
             temporary database next to it, deleted afterwards.
         fitter: Estimation backend – ``'auto'`` (default; selects ``'numpy'`` when
             it fits the memory budget and falls back to ``'duckdb'``),
-            ``'numpy'`` (in-memory), or ``'duckdb'`` (out-of-core).
+            ``'numpy'`` (in-memory), or ``'duckdb'`` (out-of-core).  OLS and
+            fixed-effects fits run on one engine: DuckDB if ``fitter`` or
+            ``demean_backend`` is ``'duckdb'``, else NumPy if either is ``'numpy'``.
         compression: Compression setting for grouping duplicate strata:
             ``'auto'`` (default; samples up to 100k rows and chooses exact
             grouping vs no grouping without rounding), ``None`` (exact

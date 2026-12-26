@@ -25,7 +25,7 @@ I timed that solver on three difficult panels: 1M rows, 200,000 units, 7 columns
 
 **Limits.** This is one laptop, one size and three panels. The prototype has not been tested on 10M rows, on weights or in the test suite.
 
-The prototype uses the [next solver](fixed-effects-solvers.md#next-solver): an exact solution for three or more effects, and small sparse products in place of passes over all rows.
+The prototype uses the [next solver](../../algorithms/absorption.md#next-solver): an exact solution for three or more effects, and small sparse products in place of passes over all rows.
 
 This note is about speed only. Sharing one core between Python, R and Julia is a separate argument for Rust, see [architecture.md](architecture.md#languages).
 

@@ -1,13 +1,16 @@
 """Tests for the engine-backed OLS/FE pipeline (linear.py)."""
 
+import re
+
 import duckdb
 import numpy as np
 import pandas as pd
 import pytest
 
 from duckreg import duckreg
-from duckreg.core.engines.array import ArrayEngine
+from duckreg.core.engines.array import ArrayEngine, _combine, _round
 from duckreg.core.engines.duckdb_engine import DuckDBEngine
+from duckreg.core.transformers.iterative_demean import IterativeDemeanTransformer
 from duckreg.estimators import DuckFE, DuckRegression
 from duckreg.utils.formula_parser import FormulaParser
 
@@ -197,7 +200,7 @@ def test_no_scratch_objects_left_in_user_db_on_success(tmp_path, formula, fe_met
         assert _leftover_objects(con) == []
 
 
-@pytest.mark.parametrize("stage", ["prepare", "nested", "absorb", "compress", "gram", "meat", "mundlak"])
+@pytest.mark.parametrize("stage", ["prepare", "nested", "absorb", "absorb_inner", "compress", "gram", "meat", "mundlak"])
 def test_no_scratch_objects_left_after_error_at_each_stage(tmp_path, monkeypatch, stage):
     db_path = tmp_path / "err_user.db"
     df = _sample_df(240)
@@ -215,6 +218,12 @@ def test_no_scratch_objects_left_after_error_at_each_stage(tmp_path, monkeypatch
         formula = "y ~ x1 + x2 | state %in% f1"
     elif stage == "absorb":
         monkeypatch.setattr(DuckDBEngine, "absorb", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    elif stage == "absorb_inner":
+        monkeypatch.setattr(
+            IterativeDemeanTransformer,
+            "_configure_map_fe_order",
+            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")),
+        )
     elif stage == "compress":
         monkeypatch.setattr(DuckDBEngine, "compress", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
     elif stage == "gram":
@@ -261,21 +270,31 @@ def test_parquet_source_scans_per_fit(tmp_path):
         def __init__(self, inner):
             self._inner = inner
             self.scans = 0
+            self.full_scans = 0
+            self.parquet_views = set()
 
         def execute(self, sql, *args, **kwargs):
             upper = sql.strip().upper()
-            if "READ_PARQUET" in upper and not upper.startswith(("DESCRIBE ", "CREATE TEMP VIEW ")):
-                self.scans += 1
+            if upper.startswith("CREATE TEMP VIEW "):
+                m = re.match(r'CREATE\s+TEMP\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([^"\s(]+)"?', upper)
+                if m and ("READ_PARQUET" in upper or any(v in upper for v in self.parquet_views)):
+                    self.parquet_views.add(m.group(1))
+            elif not upper.startswith("DROP ") and "DESCRIBE " not in upper:
+                if "READ_PARQUET" in upper or any(v in upper for v in self.parquet_views):
+                    self.scans += 1
+                    if "LIMIT 2048" not in upper and "USING SAMPLE" not in upper:
+                        self.full_scans += 1
             return self._inner.execute(sql, *args, **kwargs)
 
         def __getattr__(self, name):
             return getattr(self._inner, name)
 
-    for formula, se, comp, max_scans in [
-        ("y ~ x1 + x2", "HC1", -1, 2),
-        ("y ~ x1 + x2", {"CRV1": "g + f2"}, -1, 2),
-        ("y ~ x2", "HC1", None, 1),
-        ("y ~ x1 + x2 | f1 + f2", "HC1", -1, 1),
+    for formula, se, comp, max_full, max_total in [
+        ("y ~ x1 + x2", "HC1", -1, 2, 2),
+        ("y ~ x1 + x2", {"CRV1": "g + f2"}, -1, 2, 2),
+        ("y ~ x2", "HC1", None, 1, 2),
+        ("y ~ x2", "HC1", "auto", 1, 3),
+        ("y ~ x1 + x2 | f1 + f2", "HC1", -1, 1, 1),
     ]:
         parsed = FormulaParser().parse(formula)
         cls = DuckFE if parsed.get_fe_names() else DuckRegression
@@ -292,12 +311,17 @@ def test_parquet_source_scans_per_fit(tmp_path):
         est.conn = counter
         try:
             est.fit(se_method=se)
-            scan_counts.append((formula, comp, counter.scans, max_scans))
-            assert counter.scans <= max_scans
+            scan_counts.append((formula, comp, counter.full_scans, counter.scans))
+            assert 1 <= counter.full_scans <= max_full, (
+                f"{formula} (comp={comp}): expected 1..{max_full} full scans, got {counter.full_scans}"
+            )
+            assert counter.scans <= max_total, (
+                f"{formula} (comp={comp}): expected <= {max_total} total scans, got {counter.scans}"
+            )
         finally:
             est.conn = counter._inner
             est.close()
-    assert len(scan_counts) == 4
+    assert len(scan_counts) == 5
 
 
 # ---------------------------------------------------------------------------
@@ -339,3 +363,117 @@ def test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted(fitter):
     assert m.get_vcov_fe_params() == (40 + 10 + 6, 3, 40 + 10, 2)
     assert m.vcov_meta["dfk"] == m_no_ind.vcov_meta["dfk"]
     np.testing.assert_allclose(m.se().to_numpy(), m_no_ind.se().to_numpy(), rtol=1e-10)
+
+
+def test_numpy_rounds_ties_like_duckdb():
+    rng = np.random.default_rng(1)
+    v = np.concatenate([
+        np.arange(-400, 401) / 8,  # ties that binary floats hold exactly
+        rng.normal(size=2000), [-0.004, 1e17, 1e300],
+    ])
+    con = duckdb.connect()
+    con.register("t", pd.DataFrame({"i": np.arange(len(v)), "v": v}))
+    for digits in range(4):
+        expected = con.execute(f"SELECT ROUND(v, {digits}) AS r FROM t ORDER BY i").fetchnumpy()["r"]
+        np.testing.assert_array_equal(_round(v, digits), expected)
+
+
+@pytest.mark.parametrize("fe", ["d^b", "d^b + t"])
+def test_mundlak_merged_effect_with_a_comma_in_its_type(tmp_path, fe):
+    """DECIMAL(10,2) inside a merged effect must not be read as two fields."""
+    path = str(tmp_path / "dec.parquet")
+    duckdb.execute(f"""COPY (SELECT t, (u % 4)::DECIMAL(10,2) AS d, u // 4 AS b,
+        sin(u * 7.1 + t * 3.3) AS x, 2 * x + 0.3 * u + cos(u * t * 1.7) AS y
+        FROM range(16) a(u), range(10) c(t)) TO '{path}' (FORMAT PARQUET)""")
+    a, b = (duckreg(f"y ~ x | {fe}", path, se_method="HC1", fe_method="mundlak", fitter=f)
+            for f in ("numpy", "duckdb"))
+    np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-9)
+    np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-8)
+
+
+def test_array_combine_large_product_no_int32_overflow():
+    """Combining two int32 code arrays whose level product > 2^31 must not collide."""
+    a = np.array([0, 1, 50_000], dtype=np.int32)
+    b = np.array([0, 50_000, 1], dtype=np.int32)
+    # 50_000 * 50_001 + 1 = 2_500_050_001 > 2^31 - 1; must stay distinct from (1, 0) / (0, 50_000)
+    c = _combine([a, b])
+    assert len(set(c.tolist())) == 3
+    a2 = np.array([0, 50_000, 0, 50_000], dtype=np.int32)
+    b2 = np.array([0, 0, 50_000, 50_000], dtype=np.int32)
+    c2 = _combine([a2, b2])
+    assert len(set(c2.tolist())) == 4
+
+
+def test_duckreg_twoway_cluster_large_product_no_int32_overflow():
+    """Public duckreg(fitter='numpy', CRV1='a + b') with level product > 2^32 matches duckdb."""
+    rng = np.random.default_rng(12)
+    n = 65_537
+    # Factorize preserves first-seen order -> code 0 and code 65536 on `a`, stride 65536 on `b`.
+    # With int32 wraparound, (code_a=65536, code_b=1) collides with (code_a=0, code_b=1).
+    a = np.arange(n, dtype=np.int64)
+    b = np.concatenate([[1, 1], np.arange(n - 2, dtype=np.int64)])
+    x = rng.normal(size=n)
+    y = 1.0 + 2.0 * x + rng.normal(size=n)
+    df = pd.DataFrame({"y": y, "x": x, "a": a, "b": b})
+
+    m_np = duckreg("y ~ x", data=df, se_method={"CRV1": "a + b"}, fitter="numpy", compression=-1)
+    m_db = duckreg("y ~ x", data=df, se_method={"CRV1": "a + b"}, fitter="duckdb", compression=-1)
+    np.testing.assert_allclose(m_np.vcov, m_db.vcov, rtol=1e-10, atol=1e-12)
+    np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-10, atol=1e-12)
+
+
+def test_duckreg_fe_nesting_large_product_no_int32_overflow():
+    """Large-product int32 wraparound in _combine must not corrupt count_groups or duckreg FE/CRV1."""
+    from duckreg.core.spec import SampleSpec, Term
+
+    rng = np.random.default_rng(13)
+    # 65536 levels of f1 (0..65535) and 65538 levels of f2 (0..65537).
+    # (f1=65534, f2=4) -> 65534 * 65538 + 4 = 2^32, colliding with (0, 0) in int32.
+    f1_base = np.concatenate([np.arange(65_536, dtype=np.int64), [0, 1, 65_534]])
+    f2_base = np.concatenate([np.arange(65_536, dtype=np.int64), [65_536, 65_537, 4]])
+    f1 = np.repeat(f1_base, 2)
+    f2 = np.repeat(f2_base, 2)
+    x = rng.normal(size=len(f1))
+    y = 1.5 * x + 0.01 * (f1 % 10) + 0.01 * (f2 % 7) + rng.normal(0, 0.2, size=len(f1))
+    df = pd.DataFrame({"y": y, "x": x, "f1": f1, "f2": f2})
+
+    arr_eng = ArrayEngine()
+    af = arr_eng.prepare(
+        df, [Term("y", ("col", "y")), Term("f1", ("col", "f1")), Term("f2", ("col", "f2"))],
+        SampleSpec(), effects=["f1", "f2"],
+    )
+    assert arr_eng.count_groups(af, ["f1", "f2"]) == 65_539
+
+    m_np = duckreg("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, fitter="numpy")
+    m_db = duckreg("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, fitter="duckdb")
+    assert m_np.get_vcov_fe_params() == m_db.get_vcov_fe_params()
+    np.testing.assert_allclose(m_np.vcov, m_db.vcov, rtol=1e-7, atol=1e-9)
+
+
+def test_array_count_groups_matches_duckdb_in_both_branches():
+    """ArrayEngine.count_groups matches DuckDBEngine for both small-product (bool) and large-product (factorize)."""
+    from duckreg.core.spec import SampleSpec, Term
+
+    # Case 1: product <= 4 * rows (20 * 10 = 200 <= 4 * 120) -> boolean array path (with gaps after filter)
+    # Case 2: product > 4 * rows (60 * 60 = 3600 > 4 * 120) -> _combine + factorize fallback
+    rng = np.random.default_rng(9)
+    n = 150
+    df = pd.DataFrame({
+        "y": rng.normal(size=n),
+        "small_a": np.repeat(np.arange(20), 8)[:n],
+        "small_b": np.tile(np.arange(10), 15),
+        "big_a": rng.integers(0, 60, size=n),
+        "big_b": rng.integers(0, 60, size=n),
+        "flag": np.where(np.arange(n) < 120, 1, 0),
+    })
+    arr_eng, db_eng = ArrayEngine(), DuckDBEngine(duckdb.connect(":memory:"))
+    try:
+        db_eng.conn.register("t", df)
+        t_list = [Term(c, ("col", c)) for c in ("y", "small_a", "small_b", "big_a", "big_b", "flag")]
+        sample = SampleSpec(where=("==", ("col", "flag"), ("num", 1)))
+        af = arr_eng.prepare(df, t_list, sample, keys=["small_a", "small_b", "big_a", "big_b"])
+        df_f = db_eng.prepare("t", t_list, sample, keys=["small_a", "small_b", "big_a", "big_b"])
+        for keys in [("small_a",), ("small_a", "small_b"), ("big_a",), ("big_a", "big_b")]:
+            assert arr_eng.count_groups(af, keys) == db_eng.count_groups(df_f, keys)
+    finally:
+        db_eng.conn.close()

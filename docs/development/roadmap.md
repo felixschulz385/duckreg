@@ -41,7 +41,7 @@ The [architecture](design/architecture.md) document describes the target. Each s
   - Before the stop rule, reduce what a DuckDB frame stores. Today each numeric column is kept twice, as the original value for grouping and as the current value.
   - DuckDB needs its own absorption for very large effects. `group_sum` returns one row per level to Python, and `subtract` checks all levels on each call.
 - [ ] 3. Apply the stop rule below.
-- [ ] 4. Add the [faster solver](../algorithms/absorption.md#next-solver), after the stop rule so that its gain does not hide a loss elsewhere.
+- [ ] 4. Add the [faster solver](../algorithms/absorption.md#next-solver), after the stop rule so that its gain does not hide a loss elsewhere. [Plan](design/faster-solver.md).
 - [ ] 5. Move 2SLS, then mediation. Delete each old version in the same pull request.
 - [ ] 6. Add the loader registry. NumPy then no longer needs DuckDB to read its data.
 - [ ] 7. Run the engine tests on SQLite, in the test suite only.

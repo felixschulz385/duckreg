@@ -13,11 +13,10 @@ import pandas as pd
 
 from ..core.engines.array import ArrayEngine
 from ..core.engines.contract import INTERCEPT, Scores
-from ..core.engines.duckdb_engine import DuckDBEngine, _source_relation_sql
+from ..core.engines.duckdb_engine import DuckDBEngine, _source_relation_sql, _sql
 from ..core.linalg import drop_collinear_columns, safe_inv, safe_solve, solve_centered
 from ..core.session import duckdb_memory_budget, sample_distinct_ratio
-from ..core.spec import ModelSpec, SampleSpec, Term, from_formula
-from ..core.sql_builders import build_strata_select_sql
+from ..core.spec import ModelSpec, SampleSpec, Term, columns, from_formula
 from ..core.transformers.mundlak import MundlakTransformer
 from ..core.vcov import (
     VcovContext,
@@ -457,6 +456,23 @@ class _LinearEstimator(DuckEstimator):
         budget = min(2 * 1024**3, duckdb_memory_budget(self.conn))
         return "numpy" if self.estimated_memory < budget else "duckdb"
 
+    def _sample_filter(self, spec: ModelSpec) -> str:
+        """WHERE clause of a pooled fit on the raw source, so that sampling reaches the scan."""
+        terms = (*spec.outcomes, *spec.exogenous, *spec.clusters)
+        floats = self._get_float_columns()
+        parts = [
+            f"isfinite({quote_identifier(c)})" if c in floats else f"{quote_identifier(c)} IS NOT NULL"
+            for c in dict.fromkeys(c for t in terms for c in columns(t.expr))
+        ]
+        parts += [
+            f"isfinite(CAST({_sql(t.expr)} AS DOUBLE))"
+            for t in (*spec.outcomes, *spec.exogenous)
+            if t.expr[0] != "col"
+        ]
+        if spec.sample.where is not None:
+            parts.append(_sql(spec.sample.where))
+        return f"WHERE {' AND '.join(parts)}" if parts else ""
+
     def _resolve_compression_setting(
         self,
         spec: ModelSpec,
@@ -470,19 +486,11 @@ class _LinearEstimator(DuckEstimator):
             return self.compression
 
         if not spec.effects:
-            terms = [
-                v.sql_name for v in self.formula.covariates if not v.is_intercept()
-            ] + [i.sql_name for i in self.formula.interactions]
-            keys = (
-                build_strata_select_sql(self.formula, terms, self._get_boolean_columns())[1]
-                if terms
-                else []
-            )
-            keys.extend(quote_identifier(c) for c in clusters)
+            keys = [_sql(t.expr) for t in (*spec.exogenous, *spec.clusters)]
             if not keys:
                 resolved, ratio = None, 0.0
             else:
-                where = self._build_where_clause(self.subset)
+                where = self._sample_filter(spec)
                 n_rows = getattr(self, "_source_n_rows", None)
                 ratio = sample_distinct_ratio(
                     self.conn, self.table_name, keys, where, int(self.seed), n_rows=n_rows

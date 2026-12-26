@@ -908,8 +908,14 @@ def _extract_result(package: str, model: Any) -> tuple[dict[str, float], dict[st
             "n_compressed_rows": getattr(model, "n_compressed_rows", None),
             "resolved_demean_backend": getattr(model, "resolved_demean_backend", None),
             "demean_method": getattr(
-                getattr(model, "_transformer", None) or getattr(model, "_demean_transformer", None),
-                "demean_method", None),
+                model,
+                "demean_method",
+                getattr(
+                    getattr(model, "_transformer", None) or getattr(model, "_demean_transformer", None),
+                    "demean_method",
+                    None,
+                ),
+            ),
             "resource_plan": (getattr(model, "metadata", None) or {}).get("resource_plan"),
         }
     else:

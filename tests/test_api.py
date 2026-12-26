@@ -419,13 +419,14 @@ class TestDuckregBadInputs:
             "y ~ x1 | fe1 + fe2", data=small_df, se_method="none",
             demean_kwargs={"tolerance": 1e-6, "max_iterations": 200},
         )
-        assert m._transformer.tolerance == 1e-6
-        assert m._transformer.max_iterations == 200
+        info = m.as_dict()["estimation_info"]
+        assert info["tolerance"] == 1e-6
+        assert info["max_iterations"] == 200
         with pytest.raises(TypeError, match="unexpected demean_kwargs"):
             duckreg("y ~ x1 | fe1", data=small_df, demean_kwargs={"bad_key": 1})
         with pytest.warns(DeprecationWarning, match="demean_kwargs"):
             m_dep = duckreg("y ~ x1 | fe1", data=small_df, se_method="none", tolerance=1e-6)
-            assert m_dep._transformer.tolerance == 1e-6
+            assert m_dep.as_dict()["estimation_info"]["tolerance"] == 1e-6
 
 
 # ============================================================================

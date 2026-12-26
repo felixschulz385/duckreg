@@ -48,6 +48,14 @@ def _has_sql(expr) -> bool:
     return any(_has_sql(a) for a in expr[1:])
 
 
+def _has_expr(expr) -> bool:
+    if expr[0] in ("col", "num", "str"):
+        return False
+    if expr[0] == "cell":
+        return any(_has_expr(a) for a in expr[1:])
+    return True
+
+
 def _sql(expr):
     op, *args = expr
     if op == "col":
@@ -234,12 +242,17 @@ class DuckDBEngine:
                 else:
                     keep_parts.append(f"c{i} IS NOT NULL")
 
-            numeric_expr_terms = [name for name in numeric if by_name[name][0] not in ("col", "num")]
+            expr_terms = [
+                name for name in by_name
+                if (name in numeric or by_name[name][0] == "cell") and _has_expr(by_name[name])
+            ]
             nonfinite = 0
-            if numeric_expr_terms:
+            if expr_terms:
                 nf_cond = " AND ".join(
                     f"(c{position[n]} IS NOT NULL AND isfinite(CAST(c{position[n]} AS DOUBLE)))"
-                    for n in numeric_expr_terms
+                    if n in numeric
+                    else f"c{position[n]} IS NOT NULL"
+                    for n in expr_terms
                 )
                 nonfinite = int(self._rows(f"SELECT COUNT(*) FROM ({evaluated}) _e WHERE NOT ({nf_cond})")[0][0])
 

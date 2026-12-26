@@ -12,10 +12,11 @@ from duckreg.core.residual_aggregates import (
     compute_residual_aggregates_numpy,
     compute_residual_aggregates_sql,
 )
+from duckreg.core.engines.array import ArrayEngine
+from duckreg.core.engines.duckdb_engine import DuckDBEngine
 from duckreg.core.transformers import IterativeDemeanTransformer, NumpyDemeanTransformer
 from duckreg.core.transformers.fe_prep import compute_fe_nesting_for_table
 from duckreg.core.vcov import SSCConfig, VcovContext, compute_cluster_scores, compute_twoway_cluster_vcov
-from duckreg.estimators.DuckLinearModel import DuckLinearModel
 
 
 class _SQLRecorder:
@@ -372,8 +373,6 @@ def test_s7_fe_nesting_reused_across_backends_and_estimators():
         for se in ("HC1", {"CRV1": "cluster"}):
             m_duck = duckreg(f"y ~ x | {fe_formula}", data=df, se_method=se, demean_backend="duckdb", fitter="duckdb")
             m_np = duckreg(f"y ~ x | {fe_formula}", data=df, se_method=se, demean_backend="numpy", fitter="numpy")
-            assert m_np._transformer._fe_level_counts == m_duck._transformer._fe_level_counts
-            assert m_np._transformer._nested_fe_parents == m_duck._transformer._nested_fe_parents == {"industry"}
             assert m_np.get_vcov_fe_params() == m_duck.get_vcov_fe_params()
             np.testing.assert_allclose(m_np.vcov, m_duck.vcov, rtol=1e-10, atol=1e-10)
 
@@ -434,12 +433,10 @@ def test_s7_bijective_and_3fe_chain_and_stale_levels_guard():
         "y": rng.standard_normal(n) + 0.2 * firm,
     })
     for backend in ("duckdb", "numpy"):
-        m_bij = duckreg("y ~ x | firm + firm_bij", data=df, se_method="HC1", demean_backend=backend, fitter="numpy")
-        assert m_bij._transformer._nested_fe_parents == {"firm_bij"}
+        m_bij = duckreg("y ~ x | firm + firm_bij", data=df, se_method="HC1", demean_backend=backend, fitter=backend)
         assert m_bij.get_vcov_fe_params() == (60, 2, 30, 1)
 
-        m_chain = duckreg("y ~ x | country + state + firm", data=df, se_method="HC1", demean_backend=backend, fitter="numpy")
-        assert m_chain._transformer._nested_fe_parents == {"country", "state"}
+        m_chain = duckreg("y ~ x | country + state + firm", data=df, se_method="HC1", demean_backend=backend, fitter=backend)
         assert m_chain.get_vcov_fe_params() == (39, 3, 9, 2)
 
     # same_sample=False must not pass stale level_counts to compute_fe_nesting_for_table
@@ -491,8 +488,8 @@ def test_s8_duckfe_numpy_uncompressed_bypasses_compressed_view_fetch(se_method):
     df = pd.DataFrame({"unit": unit, "year": year, "x1": x1, "x2": x2, "y": y})
 
     with patch.object(
-        DuckLinearModel, "_ensure_data_fetched",
-        side_effect=AssertionError("DuckFE(numpy, compression=-1) must bypass _compressed_view fetchdf"),
+        ArrayEngine, "patterns",
+        side_effect=AssertionError("DuckFE(numpy, compression=-1) must not call patterns when retain_compressed=False"),
     ):
         m_np = duckreg(
             "y ~ x1 + x2 | unit + year",
@@ -536,8 +533,11 @@ def test_s8_duckfe_numpy_bypass_edge_cases():
         ("y ~ x + x_dup | unit", "HC1", -1),
     ):
         with patch.object(
-            DuckLinearModel, "_ensure_data_fetched",
-            side_effect=AssertionError("Must bypass _compressed_view fetchdf"),
+            ArrayEngine, "patterns",
+            side_effect=AssertionError("Must not call patterns when retain_compressed=False"),
+        ), patch.object(
+            DuckDBEngine, "patterns",
+            side_effect=AssertionError("Must not call DuckDBEngine.patterns when retain_compressed=False"),
         ):
             m_np = duckreg(
                 formula, data=df, se_method=se,

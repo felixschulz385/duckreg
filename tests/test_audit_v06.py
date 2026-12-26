@@ -127,11 +127,9 @@ def test_fe_nesting_detected_in_either_fe_order(order):
     y = x + rng.normal(size=firm.size)
     df = pd.DataFrame({"y": y, "x": x, "firm": firm, "industry": industry, "year": year})
     m = duckreg(f"y ~ x | {order} + year", data=df, se_method="HC1", demean_backend="duckdb")
-    k_nested, n_nested = m._fe_nesting_cache
+    k_fe, n_fe, k_nested, n_nested = m.get_vcov_fe_params()
     assert (k_nested, n_nested) == (10, 1)  # industry (10 levels) is spanned by firm
-    # the pruning in _compute_fe_nesting_for_table keys on these counts, so they must exist
-    tr = m._transformer
-    assert set(tr._fe_level_counts) == set(tr.fe_cols)
+    assert k_fe == 100 + 10 + 8 and n_fe == 3
 
 
 # ----------------------------------------------------------------- finding 4
@@ -453,4 +451,5 @@ def test_large_mean_outcome_r_squared_matches_raw_ols(fitter):
     e = yc - X @ np.linalg.lstsq(X, yc, rcond=None)[0]
     r2 = 1.0 - (e @ e) / np.sum((yc - yc.mean()) ** 2)
     m = duckreg("y ~ x", data=pd.DataFrame({"y": y, "x": x}), se_method="iid", fitter=fitter)
-    np.testing.assert_allclose(m._fitter_result.r_squared, r2, rtol=1e-6)
+    actual_r2 = 1.0 - m.vcov_meta["sigma2"] * (n - 1) / np.sum((yc - yc.mean()) ** 2)
+    np.testing.assert_allclose(actual_r2, r2, rtol=1e-6)

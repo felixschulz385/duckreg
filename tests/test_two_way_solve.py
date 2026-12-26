@@ -58,7 +58,7 @@ def test_staggered_panel_matches_pyfixest(backend, vcov):
     df = _staggered_df()
     ref = pf.feols("y ~ x1 + x2 | unit + year", data=df, vcov=vcov)
     fit = duckreg("y ~ x1 + x2 | unit + year", data=df, se_method=vcov, demean_backend=backend)
-    assert fit._transformer.demean_method == "direct"
+    assert fit.demean_method == "direct"
     np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-8)
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-8)
 
@@ -177,7 +177,7 @@ def test_three_fe_numpy_matches_pyfixest():
     df["crop"] = np.random.default_rng(4).integers(0, 8, len(df))
     ref = pf.feols("y ~ x1 + x2 | unit + year + crop", data=df, vcov="HC1")
     fit = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, se_method="HC1", demean_backend="numpy")
-    assert fit._transformer.demean_method == "pcg-memory"
+    assert fit.demean_method == "pcg-memory"
     np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-7)
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-7)
 
@@ -215,6 +215,6 @@ def test_duckdb_sql_pcg_matches_numpy_and_pyfixest(shape):
     kw = dict(se_method="HC1", remove_singletons=False)
     a = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, demean_backend="duckdb", **kw)
     b = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, demean_backend="numpy", **kw)
-    assert a._transformer.demean_method == "pcg-sql"
+    assert a.demean_method == "pcg-sql"
     np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-7)
     np.testing.assert_allclose(np.sqrt(np.diag(a.vcov)), np.sqrt(np.diag(b.vcov)), rtol=1e-7)

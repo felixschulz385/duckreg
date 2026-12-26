@@ -52,6 +52,14 @@ def _number(values):
     return values.astype(np.float64)
 
 
+def _has_expr(expr) -> bool:
+    if expr[0] in ("col", "num", "str"):
+        return False
+    if expr[0] == "cell":
+        return any(_has_expr(a) for a in expr[1:])
+    return True
+
+
 def _evaluate(expr, relation, n):
     """(values, missing) of an expression over ``n`` rows."""
     op, *args = expr
@@ -173,7 +181,8 @@ class ArrayEngine:
                 keep &= np.isfinite(x[name])
 
         nonfinite = int((base_keep & ~keep).sum()) if any(
-            name in x and by_name[name][0] not in ("col", "num") for name in by_name
+            (name in x or by_name[name][0] == "cell") and _has_expr(by_name[name])
+            for name in by_name
         ) else 0
 
         raw = {k: v[keep] for k, v in raw.items()}

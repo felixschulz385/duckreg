@@ -446,18 +446,17 @@ def test_direct_duckdb_estimator_closes_connection_and_respects_autofetch_cap(tm
     fe_model.fit(se_method="HC1")
     assert fe_model.conn is None and fe_model._closed
 
-    # Item 11: DuckRegression._ensure_data_fetched() respects auto-fetch cap
+    # Item 11: DuckRegression keeps df_compressed lazy when keep_connection_open=True
     reg_model = DuckRegression(
         db_name=":memory:", table_name=table, seed=42,
         formula=FormulaParser().parse("y ~ x"), fitter="duckdb",
         keep_connection_open=True,
     )
     try:
-        reg_model._DUCKDB_AUTO_FETCH_MAX_ROWS = 5
         reg_model.fit(se_method="HC1")
-        reg_model._ensure_data_fetched(force=False)
         assert reg_model._df_compressed is None
         assert not reg_model._data_fetched
+        assert len(reg_model.df_compressed) > 0
     finally:
         reg_model.close()
 
@@ -979,9 +978,11 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path):
     assert m_explicit._closed is True
     assert explicit_db.exists()
 
-    # Post-fit release of _frame and _eq_data arrays (keeping eq_spec & XtX_inv intact)
+    # Post-fit release of working state (retained=False releases df_compressed)
     m_fe = duckreg("y ~ x | fe", data=df, demean_backend="numpy")
-    assert m_fe._transformer._frame is None
+    assert m_fe._retained_state is None and m_fe._df_compressed is None
+    with pytest.raises(RuntimeError, match="retain_compressed=True"):
+        _ = m_fe.df_compressed
 
     m_med = duckreg(
         "y ~ x + via(m1) | fe", data=df, demean_backend="duckdb",

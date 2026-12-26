@@ -170,7 +170,7 @@ def sample_distinct_ratio(
                 GROUP BY {distinct}
             ) _g
         """
-        return conn.execute(query).fetchone()
+        return conn.execute(query).fetchall()[0]
 
     try:
         if n_rows is not None and n_rows > 200_000:

@@ -197,7 +197,7 @@ def test_e2_all_slopes_constant_keeps_only_intercept(fitter):
     with pytest.warns(UserWarning, match="c1"):
         m = duckreg("y ~ c1 + c2", data=df, se_method="HC1", fitter=fitter, compression=-1)
 
-    assert m._fitter_result.kept_indices == [0]
+    assert len(m.point_estimate) == 1
     assert list(m.coef_names_) == ["Intercept"]
     assert set(m.results.dropped_collinear) == {"c1", "c2"}
     np.testing.assert_allclose(m.coef()["Intercept"], float(np.mean(y)), rtol=1e-12)

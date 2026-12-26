@@ -50,7 +50,8 @@ def test_near_balanced_2fe_probe_drops_absorbed_sum(demean_backend, fitter):
         fitter=fitter,
         demean_backend=demean_backend,
     )
-    assert m.metadata["resolved_demean_backend"] == demean_backend
+    expected_engine = "duckdb" if (fitter == "duckdb" or demean_backend == "duckdb") else "numpy"
+    assert m.metadata["resolved_demean_backend"] == expected_engine
     assert m.as_dict()["estimation_info"]["demean_method"] == "probe"
     assert m.results.dropped_collinear == ["ab"]
     assert list(m.coef_names_) == ["x"]
@@ -93,8 +94,9 @@ def test_3fe_pcg_drops_absorbed_sum(demean_backend, fitter):
         fitter=fitter,
         demean_backend=demean_backend,
     )
-    expected_method = "pcg-memory" if demean_backend == "numpy" else "pcg-sql"
-    assert m.metadata["resolved_demean_backend"] == demean_backend
+    expected_engine = "duckdb" if (fitter == "duckdb" or demean_backend == "duckdb") else "numpy"
+    expected_method = "pcg-memory" if expected_engine == "numpy" else "pcg-sql"
+    assert m.metadata["resolved_demean_backend"] == expected_engine
     assert m.as_dict()["estimation_info"]["demean_method"] == expected_method
     assert m.results.dropped_collinear == ["abc"]
     assert list(m.coef_names_) == ["x"]

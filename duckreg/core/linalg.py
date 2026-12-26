@@ -7,6 +7,7 @@ Extracted from LinAlgHelper for reuse across modules.
 from typing import List, Optional, Sequence, Tuple
 import numpy as np
 import logging
+import warnings
 
 logger = logging.getLogger(__name__)
 
@@ -108,6 +109,40 @@ def select_full_rank_columns(
         for i in sorted(bad)
     ]
     return kept, dropped
+
+
+def drop_collinear_columns(
+    XtX: np.ndarray,
+    Xty: np.ndarray,
+    coef_names: Sequence[str],
+    tol: float,
+    allow_collinear_drop: bool = True,
+    nuisance_prefix_len: int = 0,
+    pre_demean_ss: Optional[Sequence[Optional[float]]] = None,
+) -> Tuple[np.ndarray, np.ndarray, List[str], List[int], List[str]]:
+    """Drop rank-deficient columns left-to-right, ignoring leading nuisance columns in warnings."""
+    n_cols = int(XtX.shape[0])
+    bad = set(collinear_columns(XtX, tol=tol, pre_demean_ss=pre_demean_ss))
+    kept = [i for i in range(n_cols) if i not in bad]
+    if not kept or (n_cols > nuisance_prefix_len and not any(i >= nuisance_prefix_len for i in kept)):
+        struct_names = [coef_names[i] for i in range(nuisance_prefix_len, n_cols)]
+        raise ValueError(
+            f"All regressors are perfectly collinear or absorbed by fixed effects: {struct_names or list(coef_names)}."
+        )
+    dropped_user = [coef_names[i] for i in sorted(bad) if i >= nuisance_prefix_len]
+    if dropped_user:
+        if not allow_collinear_drop:
+            raise ValueError(f"Perfectly collinear regressors: {dropped_user}.")
+        warnings.warn(
+            f"The following collinear variable(s) have been dropped: {dropped_user}",
+            UserWarning,
+            stacklevel=3,
+        )
+    if bad:
+        XtX = XtX[np.ix_(kept, kept)]
+        Xty = Xty[kept]
+        coef_names = [coef_names[i] for i in kept]
+    return XtX, Xty, list(coef_names), kept, dropped_user
 
 
 def raise_if_collinear(

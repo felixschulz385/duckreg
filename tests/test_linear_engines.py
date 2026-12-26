@@ -298,3 +298,44 @@ def test_parquet_source_scans_per_fit(tmp_path):
             est.conn = counter._inner
             est.close()
     assert len(scan_counts) == 4
+
+
+# ---------------------------------------------------------------------------
+# 5. Survivors from deliberate mistakes
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("formula", ["y ~ x + z", "y ~ x + z | f"])
+def test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters(fitter, formula):
+    rng = np.random.default_rng(88)
+    n = 200
+    x = rng.normal(size=n)
+    z = rng.normal(size=n)
+    f = rng.integers(0, 8, size=n)
+    y = 1.0 + 1.5 * x - 0.8 * z + 0.2 * f + rng.normal(0, 0.3, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "z": z, "f": f})
+
+    m_comp = duckreg(formula, data=df, se_method={"CRV1": "x"}, fitter=fitter, compression=1)
+    m_raw = duckreg(formula, data=df, se_method={"CRV1": "x"}, fitter=fitter, compression=-1)
+    assert m_comp.vcov_meta["n_clusters"] == n
+    assert m_comp.vcov_meta["dft"] == n - 1
+    assert m_raw.vcov_meta["n_clusters"] == n
+
+
+@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+def test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted(fitter):
+    rng = np.random.default_rng(99)
+    n_firms, n_t = 40, 6
+    firm = np.repeat(np.arange(n_firms), n_t)
+    industry = firm // 4  # 10 levels, nested in firm
+    cluster = industry // 2  # 5 levels, industry is nested in BOTH firm and cluster
+    year = np.tile(np.arange(n_t), n_firms)
+    x = rng.normal(size=len(firm))
+    y = 2.0 * x + 0.1 * firm + 0.2 * year + rng.normal(0, 0.3, size=len(firm))
+    df = pd.DataFrame({"y": y, "x": x, "firm": firm, "industry": industry, "year": year, "cluster": cluster})
+
+    m = duckreg("y ~ x | firm + industry + year", data=df, se_method={"CRV1": "cluster"}, fitter=fitter)
+    m_no_ind = duckreg("y ~ x | firm + year", data=df, se_method={"CRV1": "cluster"}, fitter=fitter)
+    assert m.get_vcov_fe_params() == (40 + 10 + 6, 3, 40 + 10, 2)
+    assert m.vcov_meta["dfk"] == m_no_ind.vcov_meta["dfk"]
+    np.testing.assert_allclose(m.se().to_numpy(), m_no_ind.se().to_numpy(), rtol=1e-10)

@@ -665,9 +665,9 @@ class DuckDBEngine:
                 return ("col", alias)
             return ("cell", *(unpack_cell(arg, f"{src_prefix}.f{p}", idx) for p, arg in enumerate(expr[1:])))
 
-        def unpack_struct(col_type, src_prefix, idx):
+        def unpack_struct(src_prefix, idx):
             # Unpack DuckDB STRUCT(f0 T0, f1 T1, ...) produced by upstream cell columns (e.g. Mundlak).
-            n_fields = col_type.count(",") + 1
+            n_fields = len(self._rows(f"DESCRIBE SELECT UNNEST({src_prefix}) FROM {frame.table}"))
             parts = []
             for p in range(n_fields):
                 alias = f"_cell_{idx}_{len(select_parts)}"
@@ -683,7 +683,7 @@ class DuckDBEngine:
             if name in frame.cells:
                 plain_terms.append(Term(name, unpack_cell(frame.cells[name], src, idx)))
             elif name in frame.k_col and name not in frame.moved and col_types.get(src, "").upper().startswith("STRUCT("):
-                plain_terms.append(Term(name, unpack_struct(col_types[src], src, idx)))
+                plain_terms.append(Term(name, unpack_struct(src, idx)))
             else:
                 select_parts.append(f"{src} AS {_quote(name)}")
                 plain_terms.append(Term(name, ("col", name)))
@@ -802,7 +802,9 @@ class DuckDBEngine:
             )
         except Exception:
             if transformer is not None:
-                self.conn.execute(f"DROP TABLE IF EXISTS {transformer._RESULT_TABLE}")
+                transformer._drop_tables_if_exist(
+                    [*transformer._known_tables(), transformer._RESULT_TABLE]
+                )
             raise
         finally:
             self.drop(frame)

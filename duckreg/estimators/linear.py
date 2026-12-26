@@ -1127,6 +1127,7 @@ class _LinearEstimator(DuckEstimator):
             *(Term(p, ("col", p)) for p in nested_parents),
         ])
 
+        initial_compression = self.compression
         n_rows = int(transformer.n_obs)
         engine_name = (
             explicit
@@ -1157,6 +1158,7 @@ class _LinearEstimator(DuckEstimator):
                 if not was_auto:
                     raise
                 self.metadata["numpy_memory_fallback"] = True
+                self.compression = initial_compression
                 self._cleanup_mundlak_frames_only(db_engine, arr_engine)
                 engine_name = "duckdb"
 

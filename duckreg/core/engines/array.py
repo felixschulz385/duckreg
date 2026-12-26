@@ -18,15 +18,15 @@ _DOMAIN = {"log": (np.log, lambda a: a > 0), "log1p": (np.log1p, lambda a: a > -
 
 def _combine(codes):
     """One dense group id per distinct combination of integer code arrays."""
-    ids = codes[0]
+    ids = np.asarray(codes[0], dtype=np.int64)
     for other in codes[1:]:
-        ids = pd.factorize(ids * (other.max(initial=0) + 1) + other)[0]
+        ids = pd.factorize(ids * (int(other.max(initial=0)) + 1) + other)[0]
     return ids
 
 
 def _column(data):
     """A source column as (plain NumPy array, missing mask)."""
-    if isinstance(data, np.ndarray) and data.dtype != object:
+    if type(data) is np.ndarray and data.dtype != object:
         if data.dtype.kind == "f":
             return data, ~np.isfinite(data)
         if data.dtype.kind in "biu":
@@ -57,6 +57,21 @@ def _number(values):
     if values.dtype.kind not in "biuf":
         raise TypeError("arithmetic needs numeric columns")
     return values.astype(np.float64)
+
+
+def _round(values, digits):
+    """Round half away from zero like DuckDB's ROUND (NumPy rounds half to even).
+
+    Decimals that binary floats cannot hold exactly, such as 2.65, may still differ:
+    DuckDB 1.1 scales first as here, DuckDB 2 rounds the exact binary value.
+    """
+    scale = 10.0 ** digits
+    with np.errstate(over="ignore", invalid="ignore"):
+        scaled = values * scale
+        whole = np.trunc(scaled)
+        whole += np.where(np.abs(scaled - whole) >= 0.5, np.sign(scaled), 0.0)
+        out = whole / scale + 0.0  # no negative zero
+    return np.where(np.isfinite(out), out, values)
 
 
 def _has_expr(expr) -> bool:
@@ -125,7 +140,9 @@ class _ArrayFrame(Frame):
 
     def code(self, name):
         if name not in self.codes:
-            self.codes[name] = pd.factorize(self.raw[name])[0].astype(np.int64)
+            c, lv = pd.factorize(self.raw[name], sort=False)
+            dtype = np.int32 if len(lv) < 2**31 else np.int64
+            self.codes[name] = c.astype(dtype, copy=False)
         return self.codes[name]
 
     def rows(self):
@@ -172,20 +189,34 @@ class ArrayEngine:
         if sample.where is not None:
             values, missing = _evaluate(sample.where, relation, n)
             base_keep &= (_number(values) != 0) & ~missing
+        raw_cols = {}
         for column in dict.fromkeys(c for expr in by_name.values() for c in columns(expr)):
-            vals, missing = _column(relation[column])
-            base_keep &= ~missing
-            if vals.dtype.kind == "f":
-                base_keep &= np.isfinite(vals)
+            src = relation[column]
+            if type(src) is np.ndarray and src.dtype != object and src.dtype.kind in "biuf":
+                raw_cols[column] = src
+                if src.dtype.kind == "f":
+                    base_keep &= np.isfinite(src)
+            else:
+                vals, missing = _column(src)
+                raw_cols[column] = vals
+                base_keep &= ~missing
+                if vals.dtype.kind == "f":
+                    base_keep &= np.isfinite(vals)
 
-        keep = base_keep.copy()
+        keep = base_keep.copy() if any(expr[0] != "col" for expr in by_name.values()) else base_keep
         raw, x = {}, {}
         for name, expr in by_name.items():
+            if expr[0] == "col":
+                raw[name] = raw_cols[expr[1]]
+                if raw[name].dtype.kind in "biuf":
+                    x[name] = raw[name].astype(np.float64, copy=False)
+                continue
             raw[name], missing = _evaluate(expr, relation, n)
             keep &= ~missing
             if raw[name].dtype.kind in "biuf":
                 x[name] = raw[name].astype(np.float64, copy=False)
                 keep &= np.isfinite(x[name])
+        del raw_cols
 
         nonfinite = int((base_keep & ~keep).sum()) if any(
             (name in x or by_name[name][0] == "cell") and _has_expr(by_name[name])
@@ -201,13 +232,21 @@ class ArrayEngine:
         singletons = 0
         codes_dict = {}
         if effects and sample.singletons != "keep":
-            codes = [pd.factorize(raw[e], sort=False)[0].astype(np.int32, copy=False) for e in effects]
+            codes = []
+            max_levels = []
+            for e in effects:
+                c, lv = pd.factorize(raw[e], sort=False)
+                codes.append(c.astype(np.int32, copy=False))
+                max_levels.append(len(lv))
             s_keep = np.ones(n_before, bool)
+            all_active = True
             while n_before:
-                prev = s_keep.copy()
-                before_pass = int(prev.sum())
-                for code in codes:
-                    s_keep &= np.bincount(code[prev], minlength=n_before)[code] >= 2
+                prev = None if all_active else s_keep.copy()
+                before_pass = n_before if all_active else int(prev.sum())
+                for code, ml in zip(codes, max_levels):
+                    active_code = code if all_active else code[prev]
+                    s_keep &= np.bincount(active_code, minlength=ml)[code] >= 2
+                all_active = False
                 if sample.singletons == "one_pass" or int(s_keep.sum()) == before_pass:
                     break
             singletons = n_before - int(s_keep.sum())
@@ -239,7 +278,7 @@ class ArrayEngine:
             raise ValueError(f"digits must be an int or None, got {digits!r}")
 
         key_vals = {
-            k: (np.round(frame.x[k], digits) + 0.0 if digits is not None else frame.x[k])
+            k: (_round(frame.x[k], digits) if digits is not None else frame.x[k])
             for k in keys
         }
         codes = [pd.factorize(key_vals[k])[0] for k in keys] + [frame.code(b) for b in by]
@@ -303,9 +342,27 @@ class ArrayEngine:
             return 1 if frame.n_obs else 0
         if not frame.rows():
             return 0
+        codes = [frame.code(k) for k in keys]
+        strides = [int(c.max(initial=-1)) + 1 for c in codes]
+        if any(s <= 0 for s in strides):
+            return 0
+        prod = 1
+        for s in strides:
+            prod *= s
+        if prod <= 4 * frame.rows() and all(int(c.min(initial=0)) >= 0 for c in codes):
+            if len(codes) == 1:
+                flat = codes[0]
+            else:
+                flat = codes[0].astype(np.int32 if prod < 2**31 else np.int64, copy=True)
+                for c, s in zip(codes[1:], strides[1:]):
+                    flat *= s
+                    flat += c
+            seen = np.zeros(prod, dtype=bool)
+            seen[flat] = True
+            return int(seen.sum())
         if len(keys) == 1:
-            return int(len(np.unique(frame.code(keys[0]))))
-        return int(pd.factorize(_combine([frame.code(k) for k in keys]))[0].max(initial=-1) + 1)
+            return int(len(np.unique(codes[0])))
+        return int(pd.factorize(_combine(codes))[0].max(initial=-1) + 1)
 
     def group_sum(self, frame, keys, cols):
         frame.need(keys, group=True)
@@ -351,9 +408,10 @@ class ArrayEngine:
     def meat(self, frame, left, right=None, by=((),)):
         right = left if right is None else right
         by = check_scores(frame, (left, right), by)
+        rows = frame.rows()
+        buf = np.empty(rows, dtype=np.float64)
 
         def side(scores):
-            rows = frame.rows()
             cols_list = [
                 frame.x[c] if (c != INTERCEPT and scores.centers.get(c, 0.0) == 0.0 and frame.off.get(c, 0.0) == 0.0)
                 else frame.centred(c, scores.centers.get(c, 0.0))
@@ -365,7 +423,13 @@ class ArrayEngine:
                     frame.x[c] if (c != INTERCEPT and scores.centers.get(c, 0.0) == 0.0 and frame.off.get(c, 0.0) == 0.0)
                     else frame.centred(c, scores.centers.get(c, 0.0))
                 )
-                e += b * col_arr
+                if b == 1.0:
+                    e += col_arr
+                elif b == -1.0:
+                    e -= col_arr
+                else:
+                    np.multiply(col_arr, b, out=buf)
+                    e += buf
             f = 1.0
             if scores.leverage is not None:
                 S = np.column_stack(cols_list)
@@ -375,7 +439,13 @@ class ArrayEngine:
 
         (S1_cols, e1, f1), (S2_cols, e2, f2) = side(left), side(right)
         w = 1.0 if frame.weight is None else frame.weight
-        rows = frame.rows()
+        w_unit = isinstance(w, (int, float)) and w == 1.0
+
+        def _scale(e, f):
+            if w_unit and isinstance(f, (int, float)) and f == 1.0:
+                return e
+            return w * e * f
+
         out = []
         for g in by:
             if not g:
@@ -386,8 +456,7 @@ class ArrayEngine:
             else:
                 ids = frame.code(g[0]) if len(g) == 1 else pd.factorize(_combine([frame.code(k) for k in g]))[0]
                 size = int(ids.max(initial=-1) + 1)
-                buf = np.empty(rows, dtype=np.float64)
-                wef1 = w * e1 * f1
+                wef1 = _scale(e1, f1)
                 A = np.empty((size, len(S1_cols)), dtype=np.float64)
                 for j, col in enumerate(S1_cols):
                     np.multiply(col, wef1, out=buf)
@@ -395,7 +464,7 @@ class ArrayEngine:
                 if right is left:
                     B = A
                 else:
-                    wef2 = w * e2 * f2
+                    wef2 = _scale(e2, f2)
                     B = np.empty((size, len(S2_cols)), dtype=np.float64)
                     for j, col in enumerate(S2_cols):
                         np.multiply(col, wef2, out=buf)

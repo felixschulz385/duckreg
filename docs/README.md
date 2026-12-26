@@ -35,6 +35,7 @@ Design documents:
 
 - [design/architecture.md](development/design/architecture.md): exchangeable languages, engines and data sources
 - [design/rust-backend.md](development/design/rust-backend.md): why we write no Rust code for now
+- [design/faster-solver.md](development/design/faster-solver.md): plan for the next solver for fixed effects
 - [design/algorithm-specs.md](development/design/algorithm-specs.md): which algorithm definitions we will write, and the template
 
 Archive:

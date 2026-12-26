@@ -144,19 +144,14 @@ def _parse(text: str, sql: str, is_subset: bool = False) -> Expr:
             case ast.Constant(value=int() | float() as value) if _NUMBER.fullmatch(segment) and math.isfinite(value):
                 return ("num", value)
             case ast.BinOp(left=left, op=op, right=right) if type(op) in _BINARY:
-                if is_subset and isinstance(op, ast.Pow) and (
-                    (isinstance(left, ast.BinOp) and isinstance(left.op, ast.Pow)
-                     and not ast.get_source_segment(source, left).startswith("("))
-                    or (isinstance(right, ast.BinOp) and isinstance(right.op, ast.Pow)
-                        and not ast.get_source_segment(source, right).startswith("("))
-                ):
+                if is_subset and isinstance(op, ast.Pow) and any(
+                        isinstance(a, ast.BinOp) and isinstance(a.op, ast.Pow) for a in (left, right)):
                     raise _Unsupported
                 return (_BINARY[type(op)], walk(left), walk(right))
             case ast.Compare(left=left, ops=[op], comparators=[right]) if type(op) in _BINARY:
                 return (_BINARY[type(op)], walk(left), walk(right))
             case ast.UnaryOp(op=ast.USub(), operand=arg):
-                if is_subset and isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Pow) \
-                        and not ast.get_source_segment(source, arg).startswith("("):
+                if is_subset and isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Pow):
                     raise _Unsupported
                 return ("neg", walk(arg))
             case ast.UnaryOp(op=ast.Not(), operand=arg):

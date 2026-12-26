@@ -83,7 +83,7 @@ def test_subset():
     assert spec("y ~ x", subset="log(x) > 1").sample.where == ("sql", "log(x) > 1")
     assert spec("y ~ log(x)").exogenous[0].expr == ("log", col("x"))
     # minus in front of power and power chains stay SQL in subset only
-    for expr in ("-x^2 > 0", "-x^2", "2^3^2 > 1", "2^3^2", "2^-x^2 > 0"):
+    for expr in ("-x^2 > 0", "-x^2", "2^3^2 > 1", "2^3^2", "2^-x^2 > 0", "-(x+1)^2 > 0", "x^(x+1)^2 > 1"):
         assert spec("y ~ x", subset=expr).sample.where == ("sql", expr)
     assert spec("y ~ I(-x^2)").exogenous[0].expr == ("neg", ("^", col("x"), num(2)))
     assert spec("y ~ I(2^3^2)").exogenous[0].expr == ("^", num(2), ("^", num(3), num(2)))

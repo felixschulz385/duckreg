@@ -328,7 +328,8 @@ class DuckDBEngine:
         total = {c: off[c] + frame.off.get(c, 0.0) for c in cols}
         return _DuckFrame(
             self.conn, table, out_cols, frame.n_obs, frozenset((*keys, *cols)) & frame.numeric,
-            frame.position, k_col, v_col, off=total, keys=keys, group_keys=frozenset(by), is_view=False,
+            frame.position, k_col, v_col, off=total, keys=keys, group_keys=frozenset(by),
+            dropped=frame.dropped, is_view=False,
         )
 
     def gram(self, frame, cols):
@@ -476,7 +477,7 @@ class DuckDBEngine:
                 self.conn.unregister(name)
         return _DuckFrame(
             self.conn, table, frame.cols, frame._n_obs, frame.numeric, frame.position,
-            frame.k_col, new_v_col, group_keys=frame.group_keys, is_view=False,
+            frame.k_col, new_v_col, group_keys=frame.group_keys, dropped=frame.dropped, is_view=False,
             cells=frame.cells, moved=frame.moved | (set(cols) & frame.group_keys),
         )
 

@@ -217,6 +217,9 @@ def test_dropped_counts_nonfinite_and_singletons(engine):
     both = prepare(engine, data2, terms("f", lx=("log", col("x"))), effects=["f"])
     assert both.n_obs == 2
     assert both.dropped == {"nonfinite": 1, "singletons": 1}
+    totals = engine.engine.group_sum(both, (), both.cols[:1])
+    assert engine.engine.subtract(both, both.cols[:1], [totals]).dropped == both.dropped
+    assert engine.engine.compress(both, both.cols[:1], ()).dropped == both.dropped
 
 
 MISSING = {

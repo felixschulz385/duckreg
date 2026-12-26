@@ -235,7 +235,7 @@ class ArrayEngine:
         out_codes = {b: frame.code(b)[first] for b in by}
         return _ArrayFrame(
             out_cols, frame.n_obs, x, {}, out_codes, off, n, within, tuple(cols),
-            keys=keys, group_keys=frozenset(by),
+            keys=keys, group_keys=frozenset(by), dropped=frame.dropped,
         )
 
     def gram(self, frame, cols):
@@ -310,7 +310,8 @@ class ArrayEngine:
                 frame.code(k)
         return _ArrayFrame(
             frame.cols, frame.n_obs, x, frame.raw, frame.codes,
-            group_keys=frame.group_keys, moved=frame.moved | (set(cols) & frame.group_keys),
+            group_keys=frame.group_keys, dropped=frame.dropped,
+            moved=frame.moved | (set(cols) & frame.group_keys),
         )
 
     def meat(self, frame, left, right=None, by=((),)):

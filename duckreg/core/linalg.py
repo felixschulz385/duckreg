@@ -145,22 +145,6 @@ def drop_collinear_columns(
     return XtX, Xty, list(coef_names), kept, dropped_user
 
 
-def raise_if_collinear(
-    XtX: np.ndarray,
-    coef_names=None,
-    tol: float = 1e-12,
-    pre_demean_ss: Optional[Sequence[Optional[float]]] = None,
-) -> None:
-    """Raise ValueError naming collinear columns of ``XtX`` (no silent ridge/pinv)."""
-    bad = collinear_columns(XtX, tol=tol, pre_demean_ss=pre_demean_ss)
-    if bad:
-        names = [coef_names[i] if coef_names else f"column {i}" for i in bad]
-        raise ValueError(
-            f"Perfectly collinear regressors: {names}. Drop them, e.g. the redundant "
-            "dummy, or a variable that is constant within the fixed effects."
-        )
-
-
 def safe_inv(A: np.ndarray, use_pinv: bool = False) -> np.ndarray:
     """
     Safely invert matrix with fallback to pseudo-inverse.

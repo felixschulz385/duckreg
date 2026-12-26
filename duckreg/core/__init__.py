@@ -16,7 +16,6 @@ from .sql_builders import (
     build_residual_expr,
     build_leverage_expr,
     # Query builders
-    build_agg_columns,
     build_strata_select_sql,
     build_cross_xtz_query,
     build_meat_query,
@@ -56,7 +55,6 @@ __all__ = [
     'build_residual_expr',
     'build_leverage_expr',
     # SQL builders - queries
-    'build_agg_columns',
     'build_strata_select_sql',
     'build_cross_xtz_query',
     'build_meat_query',

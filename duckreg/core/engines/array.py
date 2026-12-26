@@ -26,6 +26,13 @@ def _combine(codes):
 
 def _column(data):
     """A source column as (plain NumPy array, missing mask)."""
+    if isinstance(data, np.ndarray) and data.dtype != object:
+        if data.dtype.kind == "f":
+            return data, ~np.isfinite(data)
+        if data.dtype.kind in "biu":
+            return data, np.zeros(len(data), dtype=bool)
+        if data.dtype.kind == "M":
+            return data, np.isnat(data)
     series = pd.Series(data)
     if isinstance(series.dtype, pd.CategoricalDtype):
         series = series.astype(object)
@@ -177,7 +184,7 @@ class ArrayEngine:
             raw[name], missing = _evaluate(expr, relation, n)
             keep &= ~missing
             if raw[name].dtype.kind in "biuf":
-                x[name] = raw[name].astype(np.float64)
+                x[name] = raw[name].astype(np.float64, copy=False)
                 keep &= np.isfinite(x[name])
 
         nonfinite = int((base_keep & ~keep).sum()) if any(
@@ -185,13 +192,16 @@ class ArrayEngine:
             for name in by_name
         ) else 0
 
-        raw = {k: v[keep] for k, v in raw.items()}
-        x = {k: v[keep] for k, v in x.items()}
+        if not keep.all():
+            for k in list(raw):
+                raw[k] = raw[k][keep]
+            for k in list(x):
+                x[k] = x[k][keep]
         n_before = int(keep.sum())
         singletons = 0
         codes_dict = {}
         if effects and sample.singletons != "keep":
-            codes = [pd.factorize(raw[e])[0].astype(np.int64) for e in effects]
+            codes = [pd.factorize(raw[e], sort=False)[0].astype(np.int32, copy=False) for e in effects]
             s_keep = np.ones(n_before, bool)
             while n_before:
                 prev = s_keep.copy()
@@ -201,10 +211,15 @@ class ArrayEngine:
                 if sample.singletons == "one_pass" or int(s_keep.sum()) == before_pass:
                     break
             singletons = n_before - int(s_keep.sum())
-            raw = {k: v[s_keep] for k, v in raw.items()}
-            x = {k: v[s_keep] for k, v in x.items()}
-            codes_dict = {e: c[s_keep] for e, c in zip(effects, codes)}
-            n_before = int(s_keep.sum())
+            if singletons:
+                for k in list(raw):
+                    raw[k] = raw[k][s_keep]
+                for k in list(x):
+                    x[k] = x[k][s_keep]
+                codes_dict = {e: pd.factorize(c[s_keep], sort=False)[0].astype(np.int32, copy=False) for e, c in zip(effects, codes)}
+                n_before = int(s_keep.sum())
+            else:
+                codes_dict = dict(zip(effects, codes))
 
         return _ArrayFrame(
             by_name, n_before, x, raw, codes_dict, group_keys=group_keys,
@@ -257,8 +272,13 @@ class ArrayEngine:
         n, k = frame.n_obs, len(cols)
         if not n:
             return Gram(0, np.full(k, np.nan), np.zeros((k, k)))
-        mean = np.array([frame.total(frame.x[c]) / n for c in cols])
-        D = np.column_stack([frame.x[c] - m for c, m in zip(cols, mean)]).reshape(frame.rows(), k)
+        if not frame.weight is None or k == 0:
+            mean = np.array([frame.total(frame.x[c]) / n for c in cols])
+        else:
+            mean = np.array([frame.x[c].mean() for c in cols])
+        D = np.empty((frame.rows(), k), dtype=np.float64, order="F")
+        for j, (c, m) in enumerate(zip(cols, mean)):
+            np.subtract(frame.x[c], m, out=D[:, j])
         weighted = D if frame.weight is None else D * frame.weight[:, None]
         rest = weighted.sum(axis=0)  # corrects the rounding of the mean
         cross = weighted.T @ D - np.outer(rest, rest) / n
@@ -333,29 +353,54 @@ class ArrayEngine:
         by = check_scores(frame, (left, right), by)
 
         def side(scores):
-            S = np.column_stack([frame.centred(c, scores.centers.get(c, 0.0)) for c in scores.cols])
-            e = np.zeros(frame.rows())
+            rows = frame.rows()
+            cols_list = [
+                frame.x[c] if (c != INTERCEPT and scores.centers.get(c, 0.0) == 0.0 and frame.off.get(c, 0.0) == 0.0)
+                else frame.centred(c, scores.centers.get(c, 0.0))
+                for c in scores.cols
+            ]
+            e = np.zeros(rows, dtype=np.float64)
             for c, b in scores.resid.items():
-                e += b * frame.centred(c, scores.centers.get(c, 0.0))
+                col_arr = (
+                    frame.x[c] if (c != INTERCEPT and scores.centers.get(c, 0.0) == 0.0 and frame.off.get(c, 0.0) == 0.0)
+                    else frame.centred(c, scores.centers.get(c, 0.0))
+                )
+                e += b * col_arr
             f = 1.0
             if scores.leverage is not None:
+                S = np.column_stack(cols_list)
                 h = np.einsum("ij,jk,ik->i", S, scores.leverage, S)
                 f = np.maximum(1.0 - h, 1e-10) ** -scores.power
-            return S, e, f
+            return cols_list, e, f
 
-        (S1, e1, f1), (S2, e2, f2) = side(left), side(right)
+        (S1_cols, e1, f1), (S2_cols, e2, f2) = side(left), side(right)
         w = 1.0 if frame.weight is None else frame.weight
+        rows = frame.rows()
         out = []
         for g in by:
             if not g:
+                S1 = np.column_stack(S1_cols)
+                S2 = S1 if right is left else np.column_stack(S2_cols)
                 q = (w * e1 * e2 + frame.within_product(left.resid, right.resid)) * f1 * f2
                 out.append(Meat((S1 * np.reshape(q, (-1, 1))).T @ S2, frame.n_obs))
             else:
-                ids = pd.factorize(_combine([frame.code(k) for k in g]))[0]
-                size = ids.max(initial=-1) + 1
-                A, B = (np.column_stack([np.bincount(ids, column * (w * e * f), size) for column in S.T])
-                        for S, e, f in ((S1, e1, f1), (S2, e2, f2)))
-                out.append(Meat(A.T @ B, int(size)))
+                ids = frame.code(g[0]) if len(g) == 1 else pd.factorize(_combine([frame.code(k) for k in g]))[0]
+                size = int(ids.max(initial=-1) + 1)
+                buf = np.empty(rows, dtype=np.float64)
+                wef1 = w * e1 * f1
+                A = np.empty((size, len(S1_cols)), dtype=np.float64)
+                for j, col in enumerate(S1_cols):
+                    np.multiply(col, wef1, out=buf)
+                    A[:, j] = np.bincount(ids, buf, size)
+                if right is left:
+                    B = A
+                else:
+                    wef2 = w * e2 * f2
+                    B = np.empty((size, len(S2_cols)), dtype=np.float64)
+                    for j, col in enumerate(S2_cols):
+                        np.multiply(col, wef2, out=buf)
+                        B[:, j] = np.bincount(ids, buf, size)
+                out.append(Meat(A.T @ B, size))
         return tuple(out)
 
     def absorb(
@@ -380,19 +425,25 @@ class ArrayEngine:
             codes, counts = [], []
             for e in effects:
                 if n_obs:
-                    c, lv = pd.factorize(frame.code(e), sort=False)
-                    c = c.astype(np.int32, copy=False)
+                    if e in frame.codes:
+                        c = frame.codes[e].astype(np.int32, copy=False)
+                        cnt = np.bincount(c).astype(np.float64)
+                    else:
+                        c, lv = pd.factorize(frame.code(e), sort=False)
+                        c = c.astype(np.int32, copy=False)
+                        cnt = np.bincount(c, minlength=len(lv)).astype(np.float64)
                     codes.append(c)
-                    counts.append(np.bincount(c, minlength=len(lv)).astype(np.float64))
+                    counts.append(cnt)
                 else:
                     codes.append(np.empty(0, dtype=np.int32))
                     counts.append(np.empty(0, dtype=np.float64))
             levels = {e: len(cnt) for e, cnt in zip(effects, counts)}
-            values = (
-                np.column_stack([frame.x[c] for c in cols]).astype(np.float64, copy=True)
-                if cols and n_obs
-                else np.empty((n_obs, len(cols)), dtype=np.float64)
-            )
+            if cols and n_obs:
+                values = np.empty((n_obs, len(cols)), dtype=np.float64, order="F")
+                for j, c in enumerate(cols):
+                    values[:, j] = frame.x.pop(c) if c not in frame.group_keys else frame.x[c]
+            else:
+                values = np.empty((n_obs, len(cols)), dtype=np.float64)
             values, ss_before, _, redundant, iterations, converged, method = absorb_arrays(
                 values, codes, counts, list(effects), list(cols),
                 max_iterations=max_iterations, tolerance=tolerance,

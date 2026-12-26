@@ -67,6 +67,7 @@ class Engine(Protocol):
     def meat(self, frame, left, right=None, by=((),)) -> tuple[Meat, ...]: ...  # cross-products of scores
     def absorb(self, frame, effects, cols, *, max_iterations=1000, tolerance=1e-8,
                order="input", drop_constant=False) -> Absorbed: ...  # optional: absorb FEs (drops input frame)
+    def patterns(self, frame) -> dict: ...                    # pattern counts, values, by-identities, within SS
     def drop(self, frame) -> None: ...                        # free a frame
 ```
 

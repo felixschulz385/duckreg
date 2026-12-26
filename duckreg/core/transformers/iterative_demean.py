@@ -85,6 +85,7 @@ class IterativeDemeanTransformer(FETransformer):
         duckdb_memory_limit: Optional[str] = None,
         duckdb_threads: Optional[int] = None,
         prepared: bool = False,
+        on_source_copied=None,
         **kwargs,
     ):
         super().__init__(
@@ -115,6 +116,7 @@ class IterativeDemeanTransformer(FETransformer):
         self.duckdb_memory_limit = duckdb_memory_limit
         self.duckdb_threads = duckdb_threads
         self.prepared = prepared
+        self._on_source_copied = on_source_copied
         self._tmp_prefix = f"_duckreg_{uuid.uuid4().hex[:12]}_" if prepared else ""
         self._RESULT_TABLE = f"{self._tmp_prefix}demeaned" if prepared else "_duckreg_demeaned_data"
         self.n_iterations: Optional[int] = None
@@ -436,6 +438,8 @@ class IterativeDemeanTransformer(FETransformer):
                 FROM {source_table_sql}
                 """
             )
+            if self._on_source_copied is not None:
+                self._on_source_copied()
             self._n_obs = self.conn.execute(
                 f"SELECT COUNT(*) FROM {result_table_sql}"
             ).fetchall()[0][0]

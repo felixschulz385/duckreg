@@ -116,6 +116,10 @@ class _ArrayFrame(Frame):
     def rows(self):
         return self.n_obs if self.weight is None else len(self.weight)
 
+    @property
+    def n_patterns(self):
+        return self.rows()
+
     def total(self, values):
         """Sum over observations of a per-row value."""
         return (values if self.weight is None else values * self.weight).sum()
@@ -232,9 +236,10 @@ class ArrayEngine:
             for j, dj in enumerate(deviations):
                 within[:, i, j] = np.bincount(ids, di * dj, len(first))
         out_cols = tuple(dict.fromkeys((*keys, *by, *cols)))
+        out_raw = {b: frame.raw[b][first] for b in by}
         out_codes = {b: frame.code(b)[first] for b in by}
         return _ArrayFrame(
-            out_cols, frame.n_obs, x, {}, out_codes, off, n, within, tuple(cols),
+            out_cols, frame.n_obs, x, out_raw, out_codes, off, n, within, tuple(cols),
             keys=keys, group_keys=frozenset(by), dropped=frame.dropped,
         )
 
@@ -379,7 +384,7 @@ class ArrayEngine:
                 if cols and n_obs
                 else np.empty((n_obs, len(cols)), dtype=np.float64)
             )
-            values, ss_before, _, redundant, iterations, _, method = absorb_arrays(
+            values, ss_before, _, redundant, iterations, converged, method = absorb_arrays(
                 values, codes, counts, list(effects), list(cols),
                 max_iterations=max_iterations, tolerance=tolerance,
                 order=order, drop_constant=drop_constant,
@@ -395,9 +400,30 @@ class ArrayEngine:
                 group_keys=frame.group_keys, dropped=frame.dropped,
                 moved=frame.moved | (set(cols) & frame.group_keys),
             )
-            return Absorbed(out, levels, redundant, ss_before, iterations, method)
+            return Absorbed(out, levels, redundant, ss_before, iterations, method, bool(converged))
         finally:
             self.drop(frame)
+
+    def patterns(self, frame) -> dict:
+        rows = frame.rows()
+        n = np.ones(rows, dtype=np.int64) if frame.weight is None else frame.weight.astype(np.int64, copy=False)
+        values = {
+            c: (frame.x[c] + frame.off.get(c, 0.0) if c in frame.numeric else frame.raw[c])
+            for c in frame.cols
+        }
+        by = {b: frame.raw[b] for b in sorted(frame.group_keys)}
+        keys_set = set(frame.keys or ())
+        pos = {c: i for i, c in enumerate(frame.within_cols)}
+        within = {
+            c: (
+                frame.within[:, pos[c], pos[c]].copy()
+                if frame.within is not None and c in pos
+                else np.zeros(rows, dtype=np.float64)
+            )
+            for c in frame.numeric
+            if c not in keys_set
+        }
+        return {"n": n, "values": values, "by": by, "within": within}
 
     def drop(self, frame):
         frame.x, frame.raw, frame.codes, frame.within = {}, {}, {}, None

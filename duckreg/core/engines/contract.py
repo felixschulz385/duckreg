@@ -34,6 +34,10 @@ class Frame:
     def n_obs(self):
         return self._n_obs
 
+    @property
+    def n_patterns(self):
+        return self.n_obs
+
     def need(self, names, numeric=False, key=False, group=False):
         for name in names:
             if name not in self.cols:
@@ -95,6 +99,7 @@ class Absorbed:
     ss_before: dict
     iterations: int
     method: str
+    converged: bool = True
 
 
 def check_scores(frame, sides, by):
@@ -193,6 +198,14 @@ class Engine(Protocol):
 
     def drop(self, frame) -> None:
         """Free a frame; may be called twice."""
+
+    def patterns(self, frame) -> dict:
+        """Return pattern arrays for a compressed or uncompressed frame:
+        ``{"n": int64 array, "values": {col: array}, "by": {key: array}, "within": {col: float64 array}}``.
+        ``values`` holds current values (group means for non-key numeric columns when compressed);
+        ``by`` holds original identity arrays for ``frame.group_keys``; ``within`` holds
+        within-pattern sums of squares for non-key numeric columns (zeros when uncompressed).
+        """
 
     def absorb(
         self,

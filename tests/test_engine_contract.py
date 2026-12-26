@@ -881,6 +881,7 @@ def test_absorb_metadata_methods_and_error_takeover(engine):
     # Staggered panel hits direct two-way solve when u and t are absorbed
     res_direct = engine.engine.absorb(frame, ["u", "t"], ["y", "x1", "x2"])
     assert res_direct.method == "direct"
+    assert res_direct.converged is True
     assert res_direct.levels == {"u": 40, "t": 13}
     assert res_direct.redundant == frozenset()
     assert res_direct.ss_before["x1"] == pytest.approx(ss_x1, rel=1e-10)
@@ -891,6 +892,7 @@ def test_absorb_metadata_methods_and_error_takeover(engine):
     # 3 effects with s spanned by u (s = u % 5): s is reported redundant
     f2 = prepare(engine, staggered, terms("y", "x1", "u", "t", "s"), effects=["u", "t", "s"])
     res_nested = engine.engine.absorb(f2, ["u", "t", "s"], ["y", "x1"])
+    assert res_nested.converged is True
     assert res_nested.levels == {"u": 40, "t": 13, "s": 5}
     assert "s" in res_nested.redundant
     engine.engine.drop(res_nested.frame)
@@ -1046,7 +1048,64 @@ def test_duckdb_fetch_to_numpy():
     built.close()
 
 
+def test_patterns_compressed_uncompressed_and_empty(engine):
+    data = pd.DataFrame({
+        "x": [1.01, 1.02, 2.01, 2.02],
+        "y": [10.0, 20.0, 30.0, 40.0],
+        "h": ["u", "u", "v", "v"],
+    })
+    frame = prepare(engine, data, terms("x", "y", "h"), singletons="keep", keys=["x", "h"])
+    raw_p = engine.engine.patterns(frame)
+    assert frame.n_patterns == 4
+    assert raw_p["n"].tolist() == [1, 1, 1, 1]
+    np.testing.assert_allclose(raw_p["values"]["x"], data["x"])
+    np.testing.assert_allclose(raw_p["values"]["y"], data["y"])
+    assert raw_p["by"]["h"].tolist() == ["u", "u", "v", "v"]
+    np.testing.assert_allclose(raw_p["within"]["y"], np.zeros(4))
+
+    if "compress" in engine.engine.capabilities:
+        small = engine.engine.compress(frame, ["x"], ["y"], by=["x", "h"], digits=1)
+        assert small.n_patterns == 4
+        comp_p = engine.engine.patterns(small)
+        s_order = np.argsort(comp_p["by"]["x"])
+        assert comp_p["n"][s_order].tolist() == [1, 1, 1, 1]
+        np.testing.assert_allclose(comp_p["values"]["x"][s_order], [1.0, 1.0, 2.0, 2.0])
+        np.testing.assert_allclose(comp_p["by"]["x"][s_order], data["x"])
+        assert comp_p["by"]["h"][s_order].tolist() == ["u", "u", "v", "v"]
+
+        agg = engine.engine.compress(frame, ["x"], ["y"], by=["h"], digits=1)
+        assert agg.n_patterns == 2
+        agg_p = engine.engine.patterns(agg)
+        order = np.argsort(agg_p["values"]["x"])
+        assert agg_p["n"][order].tolist() == [2, 2]
+        np.testing.assert_allclose(agg_p["values"]["x"][order], [1.0, 2.0])
+        np.testing.assert_allclose(agg_p["values"]["y"][order], [15.0, 35.0])
+        assert agg_p["by"]["h"][order].tolist() == ["u", "v"]
+        np.testing.assert_allclose(agg_p["within"]["y"][order], [50.0, 50.0])
+
+    empty = prepare(engine, {"x": [], "y": [], "h": []}, terms("x", "y", "h"), singletons="keep", keys=["h"])
+    ep = engine.engine.patterns(empty)
+    assert empty.n_patterns == 0 and len(ep["n"]) == 0
+    assert len(ep["values"]["y"]) == 0 and len(ep["by"]["h"]) == 0 and len(ep["within"]["y"]) == 0
+
+
 def test_array_engine_reads_a_dict_of_arrays():
     E = ArrayEngine()
     frame = E.prepare({"x": np.array([1.0, 2.0, np.nan])}, terms("x"), SampleSpec())
     assert_gram(E.gram(frame, ["x"]), [[1.0], [2.0]])
+
+
+def test_duckdb_fetch_unpacks_struct_without_cells_metadata():
+    built = _duckdb()
+    data = pd.DataFrame({"a": [1, 2, 1, 2], "b": ["u", "v", "u", "v"], "y": [1.0, 2.0, 4.0, 8.0]})
+    rel = built.load(data)
+    d1 = built.engine.prepare(rel, terms("a", "b", "y", ab=("cell", col("a"), col("b"))), SampleSpec(singletons="keep"), effects=["ab"])
+    built.conn.execute(f"CREATE TEMP TABLE _plain_src AS SELECT {d1.k('ab')} AS ab, {d1.v('y')} AS y FROM {d1.table}")
+    built.engine.drop(d1)
+    d2 = built.engine.prepare("_plain_src", terms("ab", "y"), SampleSpec(singletons="keep"), effects=["ab"])
+    fetched, plain_terms = built.engine.fetch(d2)
+    built.engine.drop(d2)
+    arr = ArrayEngine()
+    a2 = arr.prepare(fetched, plain_terms, SampleSpec(), effects=["ab"])
+    assert arr.count_groups(a2, ["ab"]) == 2
+    built.close()

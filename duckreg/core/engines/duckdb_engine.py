@@ -81,7 +81,7 @@ def _sql(expr):
 class _DuckFrame(Frame):
     def __init__(self, conn, table, cols, n_obs, numeric, position, k_col, v_col,
                  off=None, keys=None, group_keys=(), dropped=None,
-                 is_view=False, cells=None, moved=frozenset()):
+                 is_view=False, cells=None, moved=frozenset(), n_patterns=None):
         super().__init__(cols, n_obs, numeric, keys, group_keys, dropped)
         self._conn = conn
         self.table = table
@@ -92,6 +92,7 @@ class _DuckFrame(Frame):
         self.is_view = is_view
         self.cells = dict(cells or {})
         self.moved = frozenset(moved)
+        self._n_patterns = n_patterns
 
     @property
     def n_obs(self):
@@ -100,6 +101,14 @@ class _DuckFrame(Frame):
                  if self.keys is not None else f"SELECT COUNT(*) FROM {self.table}")
             self._n_obs = int(self._conn.execute(q).fetchall()[0][0])
         return self._n_obs
+
+    @property
+    def n_patterns(self):
+        if self.keys is None:
+            return self.n_obs
+        if self._n_patterns is None:
+            self._n_patterns = int(self._conn.execute(f"SELECT COUNT(*) FROM {self.table}").fetchall()[0][0])
+        return self._n_patterns
 
     def k(self, name):
         return self.k_col[name]
@@ -318,9 +327,12 @@ class DuckDBEngine:
 
         group = f"GROUP BY {', '.join(group_exprs)}" if group_exprs else ""
         table = self._create(f"SELECT {', '.join(select)} FROM {frame.table} {group} HAVING COUNT(*) > 0")
+        n_patterns = None
         try:
             if frame._n_obs is None:
-                frame._n_obs = int(self._rows(f"SELECT COALESCE(SUM(n), 0) FROM {table}")[0][0])
+                row = self._rows(f"SELECT COUNT(*), COALESCE(SUM(n), 0) FROM {table}")[0]
+                n_patterns = int(row[0])
+                frame._n_obs = int(row[1])
         except Exception:
             self.conn.execute(f"DROP TABLE IF EXISTS {table}")
             raise
@@ -329,7 +341,7 @@ class DuckDBEngine:
         return _DuckFrame(
             self.conn, table, out_cols, frame.n_obs, frozenset((*keys, *cols)) & frame.numeric,
             frame.position, k_col, v_col, off=total, keys=keys, group_keys=frozenset(by),
-            dropped=frame.dropped, is_view=False,
+            dropped=frame.dropped, is_view=False, n_patterns=n_patterns,
         )
 
     def gram(self, frame, cols):
@@ -626,6 +638,9 @@ class DuckDBEngine:
         taken = set(frame.cols)
         select_parts = []
         plain_terms = []
+        col_types = {}
+        if any(name in frame.k_col and name not in frame.cells for name in frame.cols):
+            col_types = {row[0]: row[1] for row in self._rows(f"DESCRIBE {frame.table}")}
 
         def unpack_cell(expr, src_prefix, idx):
             if expr[0] != "cell":
@@ -637,10 +652,25 @@ class DuckDBEngine:
                 return ("col", alias)
             return ("cell", *(unpack_cell(arg, f"{src_prefix}.f{p}", idx) for p, arg in enumerate(expr[1:])))
 
+        def unpack_struct(col_type, src_prefix, idx):
+            # Unpack DuckDB STRUCT(f0 T0, f1 T1, ...) produced by upstream cell columns (e.g. Mundlak).
+            n_fields = col_type.count(",") + 1
+            parts = []
+            for p in range(n_fields):
+                alias = f"_cell_{idx}_{len(select_parts)}"
+                while alias in taken:
+                    alias = f"_{alias}"
+                taken.add(alias)
+                select_parts.append(f"{src_prefix}.f{p} AS {_quote(alias)}")
+                parts.append(("col", alias))
+            return ("cell", *parts)
+
         for idx, name in enumerate(frame.cols):
             src = frame.k(name) if (name in frame.k_col and name not in frame.moved) else frame.v(name)
             if name in frame.cells:
                 plain_terms.append(Term(name, unpack_cell(frame.cells[name], src, idx)))
+            elif name in frame.k_col and name not in frame.moved and col_types.get(src, "").upper().startswith("STRUCT("):
+                plain_terms.append(Term(name, unpack_struct(col_types[src], src, idx)))
             else:
                 select_parts.append(f"{src} AS {_quote(name)}")
                 plain_terms.append(Term(name, ("col", name)))
@@ -648,6 +678,36 @@ class DuckDBEngine:
             return {}, []
         data = self.conn.execute(f"SELECT {', '.join(select_parts)} FROM {frame.table}").fetchnumpy()
         return data, plain_terms
+
+    def patterns(self, frame) -> dict:
+        select = ["CAST(1 AS BIGINT) AS _p_n" if frame.keys is None else "CAST(n AS BIGINT) AS _p_n"]
+        val_aliases = {}
+        for i, c in enumerate(frame.cols):
+            alias = f"_p_v{i}"
+            val_aliases[c] = alias
+            expr = frame.centred(c, 0.0) if c in frame.numeric else frame.k(c)
+            select.append(f"{expr} AS {alias}")
+        by_aliases = {}
+        sorted_by = sorted(frame.group_keys)
+        for i, b in enumerate(sorted_by):
+            alias = f"_p_b{i}"
+            by_aliases[b] = alias
+            select.append(f"{frame.k(b)} AS {alias}")
+        keys_set = set(frame.keys or ())
+        within_cols = [c for c in frame.numeric if c not in keys_set]
+        within_aliases = {}
+        for i, c in enumerate(within_cols):
+            alias = f"_p_w{i}"
+            within_aliases[c] = alias
+            w_expr = frame.within(c, c)
+            select.append(f"{'CAST(0.0 AS DOUBLE)' if w_expr is None else f'CAST({w_expr} AS DOUBLE)'} AS {alias}")
+        out = self.conn.execute(f"SELECT {', '.join(select)} FROM {frame.table}").fetchnumpy()
+        return {
+            "n": np.asarray(out["_p_n"], dtype=np.int64),
+            "values": {c: np.asarray(out[val_aliases[c]]) for c in frame.cols},
+            "by": {b: np.asarray(out[by_aliases[b]]) for b in sorted_by},
+            "within": {c: np.asarray(out[within_aliases[c]], dtype=np.float64) for c in within_cols},
+        }
 
     def drop(self, frame):
         kind = "VIEW" if frame.is_view else "TABLE"
@@ -696,6 +756,7 @@ class DuckDBEngine:
                 fe_order=order,
                 drop_constant_variables=drop_constant,
                 prepared=True,
+                on_source_copied=lambda: self.drop(frame),
             )
             result_table = transformer.fit_transform(var_sql)
             k_to_term = {frame.k(e): e for e in effects}
@@ -724,6 +785,7 @@ class DuckDBEngine:
             return Absorbed(
                 out, levels, redundant, ss_before,
                 int(transformer.n_iterations or 0), transformer.demean_method,
+                bool(transformer.converged),
             )
         except Exception:
             if transformer is not None:

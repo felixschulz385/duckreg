@@ -6,8 +6,7 @@ Architecture follows OOP best practices:
 - core/vcov.py: Bootstrap and variance-covariance computation (DRY)
 - core/sql_builders.py: SQL query construction utilities (DRY)
 - utils/summary.py: Unified formatting for regression and 2SLS results
-- utils/name_utils.py: Coefficient naming utilities
-- DuckLinearModel.py: Base class for OLS estimators
+- linear.py: Engine-backed OLS and fixed-effects estimator
 - Duck2SLS.py: IV/2SLS estimator (self-contained)
 """
 
@@ -19,9 +18,6 @@ from ..core.results import RegressionResults, FirstStageResults, ModelSummary
 
 # Unified summary formatting
 from ..utils.summary import format_summary
-
-# Base class
-from .DuckLinearModel import DuckLinearModel
 
 # Concrete estimators
 from .DuckRegression import DuckRegression
@@ -39,8 +35,6 @@ __all__ = [
     'ModelSummary',
     # Summary utilities
     'format_summary',
-    # Base
-    'DuckLinearModel',
     # Estimators
     'DuckRegression',
     'Duck2SLS',

@@ -161,40 +161,6 @@ def build_residual_expr(
 # These functions return complete SQL queries with consistent signatures.
 # Standard parameters: table_name, cols, weight_col, where_clause, add_intercept
 
-def build_agg_columns(
-    outcome_vars: List,
-    boolean_cols: Set[str],
-    weight_col: str = "count",
-) -> List[str]:
-    """
-    Build aggregation column expressions for outcomes.
-    
-    Creates COUNT(*), SUM(y), SUM(y²) and the within-stratum SS columns for each outcome variable.
-    This is used for data compression and sufficient statistics computation.
-    """
-    if not outcome_vars:
-        raise ValueError("outcome_vars cannot be empty")
-    
-    from ..utils.formula_parser import cast_if_boolean, quote_identifier
-    
-    agg_parts = [f"COUNT(*) as {quote_identifier(weight_col)}"]
-    for var in outcome_vars:
-        col_expr = var.get_sql_expression()
-        col_expr = cast_if_boolean(col_expr, var.name, boolean_cols)
-        agg_parts.append(f"SUM({col_expr}) as {quote_identifier(f'sum_{var.sql_name}')}")
-        agg_parts.append(
-            f"SUM(CAST(({col_expr}) AS DOUBLE) * CAST(({col_expr}) AS DOUBLE)) "
-            f"as {quote_identifier(f'sum_{var.sql_name}_sq')}"
-        )
-        # Within-stratum sum of squared deviations. VAR_POP is computed stably, unlike
-        # sum(y^2) - sum(y)^2/n, which loses all precision when mean(y) >> sd(y).
-        agg_parts.append(
-            f"COUNT(*) * VAR_POP(CAST(({col_expr}) AS DOUBLE)) "
-            f"as {quote_identifier(f'sum_{var.sql_name}_wss')}"
-        )
-    return agg_parts
-
-
 def build_strata_select_sql(
     formula,
     strata_cols: List[str],
@@ -511,7 +477,6 @@ __all__ = [
     'build_leverage_expr',
 
     # Query Builders
-    'build_agg_columns',
     'build_strata_select_sql',
     'build_cross_xtz_query',
     'build_meat_query',

@@ -3,10 +3,10 @@ import pandas as pd
 import pytest
 
 from duckreg import duckreg
+from duckreg.core.engines.array import ArrayEngine
 from duckreg.core.fitters.duckdb_fitter import ridge_closed_form, ridge_closed_form_batch
 from duckreg.core.fitters.numpy_fitter import NumpyFitter
 from duckreg.core.vcov import compute_cluster_scores
-from duckreg.estimators.DuckLinearModel import DuckLinearModel
 
 
 @pytest.fixture
@@ -65,10 +65,10 @@ def test_automatic_numpy_memory_fallback(upgrade_data, monkeypatch):
         "y ~ x", upgrade_data, se_method="none", fitter="duckdb", compression=-1
     ).point_estimate
 
-    def out_of_memory(self):
+    def out_of_memory(self, *args, **kwargs):
         raise MemoryError
 
-    monkeypatch.setattr(DuckLinearModel, "_estimate_numpy", out_of_memory)
+    monkeypatch.setattr(ArrayEngine, "gram", out_of_memory)
     actual = duckreg(
         "y ~ x", upgrade_data, se_method="none", fitter="auto", compression=-1
     )

@@ -69,8 +69,8 @@ def test_max_dense_levels_and_pcg_routing():
         "y ~ x | u + t", data=df, se_method="HC1",
         demean_backend="numpy",
     )
-    assert m_duck._transformer.demean_method == "pcg-sql"
-    assert m_np._transformer.demean_method == "pcg-memory"
+    assert m_duck.demean_method == "pcg-sql"
+    assert m_np.demean_method == "pcg-memory"
     np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-7)
     np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-6)
 
@@ -97,7 +97,7 @@ def test_iterative_demean_memory_guard_accounts_for_dense_matrix():
         memory_limit="64MB",
         resources="off",
     )
-    assert m._transformer.demean_method == "pcg-sql"
+    assert m.demean_method == "pcg-sql"
 
 
 # --------------------------------------------------------------------------- S3
@@ -124,14 +124,16 @@ def test_duckdb_fitter_compute_fit_stats_flag():
 
 
 def test_non_iid_duckdb_skips_ss_scan_and_matches_numpy(monkeypatch):
-    calls = []
-    orig_resolve = DuckDBFitter._resolve_ss_cols
+    from duckreg.core.engines.duckdb_engine import DuckDBEngine
 
-    def spy_resolve(self, table_name, y_col, weight_col):
-        calls.append((table_name, y_col))
-        return orig_resolve(self, table_name, y_col, weight_col)
+    meat_calls = []
+    orig_meat = DuckDBEngine.meat
 
-    monkeypatch.setattr(DuckDBFitter, "_resolve_ss_cols", spy_resolve)
+    def spy_meat(self, frame, left, right=None, by=((),)):
+        meat_calls.append((left.cols, by, left.leverage is not None))
+        return orig_meat(self, frame, left, right=right, by=by)
+
+    monkeypatch.setattr(DuckDBEngine, "meat", spy_meat)
 
     rng = np.random.default_rng(14)
     n = 600
@@ -146,23 +148,21 @@ def test_non_iid_duckdb_skips_ss_scan_and_matches_numpy(monkeypatch):
         ("y ~ x | fe", "HC1"),
         ("y ~ x | fe", {"CRV1": "fe"}),
     ):
-        calls.clear()
+        meat_calls.clear()
         m_duck = duckreg(formula, data=df, se_method=se, fitter="duckdb", compression=-1)
         m_np = duckreg(formula, data=df, se_method=se, fitter="numpy", compression=-1)
-        assert m_duck._fitter_result.rss is None
-        assert m_duck._fitter_result.r_squared is None
-        # CRV1 never calls _resolve_ss_cols at all; HC1 calls it once in fit_vcov, zero times in fit()
-        expected_calls = 0 if isinstance(se, dict) else 1
-        assert len(calls) == expected_calls
+        assert len(meat_calls) == 1
+        assert meat_calls[0][2] is False
         np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-10)
         np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-10)
 
-    # IID still populates rss / r_squared
-    calls.clear()
+    # se_method="none" skips meat entirely; iid computes meat once on intercept score
+    meat_calls.clear()
+    duckreg("y ~ x", data=df, se_method="none", fitter="duckdb", compression=-1)
+    assert meat_calls == []
     m_iid = duckreg("y ~ x", data=df, se_method="iid", fitter="duckdb", compression=-1)
-    assert m_iid._fitter_result.rss is not None
-    assert m_iid._fitter_result.r_squared is not None
-    assert len(calls) == 1
+    assert len(meat_calls) == 1
+    assert m_iid.vcov_meta["sigma2"] > 0
 
 
 def test_2sls_and_mediation_compute_fit_stats_wiring(monkeypatch):
@@ -207,22 +207,24 @@ def test_2sls_and_mediation_compute_fit_stats_wiring(monkeypatch):
 
 # --------------------------------------------------------------------------- S4
 def test_uncompressed_creates_view_and_retain_compressed(monkeypatch):
-    from duckreg.estimators.DuckLinearModel import DuckLinearModel
+    from duckreg.core.engines.duckdb_engine import DuckDBEngine
 
-    observed_types = []
-    orig_create = DuckLinearModel._create_compressed_view
+    observed_frames = []
+    orig_prepare = DuckDBEngine.prepare
+    orig_compress = DuckDBEngine.compress
 
-    def spy_create(self):
-        orig_create(self)
-        row = self.conn.execute(
-            "SELECT table_type FROM information_schema.tables "
-            "WHERE table_catalog = current_database() "
-            "AND table_schema = current_schema() "
-            f"AND table_name = '{self._COMPRESSED_VIEW}'"
-        ).fetchone()
-        observed_types.append((type(self).__name__, self.compression_disabled, row[0] if row else None))
+    def spy_prepare(self, relation, terms, sample, effects=(), keys=()):
+        frame = orig_prepare(self, relation, terms, sample, effects=effects, keys=keys)
+        observed_frames.append(("prepare", frame.is_view, frame.keys is not None))
+        return frame
 
-    monkeypatch.setattr(DuckLinearModel, "_create_compressed_view", spy_create)
+    def spy_compress(self, frame, keys, cols, by=(), digits=None):
+        out = orig_compress(self, frame, keys, cols, by=by, digits=digits)
+        observed_frames.append(("compress", out.is_view, out.keys is not None))
+        return out
+
+    monkeypatch.setattr(DuckDBEngine, "prepare", spy_prepare)
+    monkeypatch.setattr(DuckDBEngine, "compress", spy_compress)
 
     rng = np.random.default_rng(15)
     n = 400
@@ -232,20 +234,21 @@ def test_uncompressed_creates_view_and_retain_compressed(monkeypatch):
     y = 1.0 + 2.0 * x + 0.5 * g + 0.2 * fe + rng.normal(0, 0.2, size=n)
     df = pd.DataFrame({"y": y, "x": x, "g": g, "fe": fe})
 
-    m_ols = duckreg("y ~ x", data=df, se_method="HC1", compression=-1, retain_compressed=True)
-    m_fe = duckreg("y ~ x | fe", data=df, se_method="HC1", compression=-1, retain_compressed=True)
-    m_cmp = duckreg("y ~ g", data=df, se_method="HC1", compression=None)
+    m_ols = duckreg("y ~ x", data=df, se_method="HC1", fitter="duckdb", compression=-1, retain_compressed=True)
+    m_fe = duckreg("y ~ x | fe", data=df, se_method="HC1", fitter="duckdb", compression=-1, retain_compressed=True)
+    m_cmp = duckreg("y ~ g", data=df, se_method="HC1", fitter="duckdb", compression=None)
 
-    assert observed_types == [
-        ("DuckRegression", True, "VIEW"),
-        ("DuckFE", True, "VIEW"),
-        ("DuckRegression", False, "BASE TABLE"),
+    assert observed_frames == [
+        ("prepare", True, False),   # pooled OLS uncompressed -> TEMP VIEW, no compress
+        ("prepare", False, False),  # FE uncompressed -> TEMP TABLE (singletons), no compress
+        ("prepare", True, False),   # pooled OLS compressed -> TEMP VIEW
+        ("compress", False, True),  # -> compressed TEMP TABLE
     ]
     assert len(m_ols.df_compressed) == n
     assert len(m_fe.df_compressed) == n
     assert m_ols.n_obs == m_ols.n_compressed_rows == n
     assert m_fe.n_obs == m_fe.n_compressed_rows == n
-    assert m_ols.metadata["estimated_memory"] is not None
+    assert m_cmp.n_compressed_rows == 4
 
 
 def test_auto_fitter_routes_large_uncompressed_to_duckdb():
@@ -261,7 +264,7 @@ def test_auto_fitter_routes_large_uncompressed_to_duckdb():
     assert m_uncomp.metadata["estimated_memory"] is not None
 
     m_comp = duckreg("y ~ g", data=df, se_method="HC1", fitter="auto", compression=None)
-    assert m_comp.resolved_fitter == "numpy"
+    assert m_comp.resolved_fitter == "duckdb"
 
     m_small = duckreg("y ~ x", data=df.iloc[:1_000], se_method="HC1", fitter="auto", compression=-1)
     assert m_small.resolved_fitter == "numpy"

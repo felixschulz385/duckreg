@@ -204,12 +204,28 @@ def _is_boolean_expression(expr: str) -> bool:
     return bool(_BOOLEAN_EXPR_RE.search(expr))
 
 
+def _rfind_power(expr: str) -> int:
+    """Index of the rightmost ``^`` outside single-quoted string literals, or -1."""
+    last, i, n, in_quote = -1, 0, len(expr), False
+    while i < n:
+        ch = expr[i]
+        if ch == "'":
+            if in_quote and i + 1 < n and expr[i + 1] == "'":
+                i += 2
+                continue
+            in_quote = not in_quote
+        elif ch == "^" and not in_quote:
+            last = i
+        i += 1
+    return last
+
+
 def _translate_formula_expression_to_sql(expr: str) -> str:
     """Translate formula expression syntax into DuckDB SQL."""
     sql = _translate_supported_functions(expr)
     sql = re.sub(r'(?<![!<>=])={2}(?!=)', '=', sql)
-    while '^' in sql:
-        sql = _replace_power_operator(sql)
+    while (idx := _rfind_power(sql)) != -1:
+        sql = _replace_power_operator(sql, idx)
     return sql
 
 
@@ -271,9 +287,10 @@ def _find_matching_paren(expr: str, open_idx: int) -> int:
     return -1
 
 
-def _replace_power_operator(expr: str) -> str:
-    """Replace the next ``^`` infix power operator with ``POW(left, right)``."""
-    idx = expr.find('^')
+def _replace_power_operator(expr: str, idx: Optional[int] = None) -> str:
+    """Replace the ``^`` infix power operator at *idx* (rightmost by default) with ``POW(left, right)``."""
+    if idx is None:
+        idx = _rfind_power(expr)
     if idx == -1:
         return expr
 
@@ -311,8 +328,6 @@ def _find_power_operand_start(expr: str, pos: int) -> int:
 
     while pos >= 0 and (expr[pos].isalnum() or expr[pos] in '._'):
         pos -= 1
-    if pos >= 0 and expr[pos] == '-' and (pos == 0 or expr[pos - 1] in ' (*/+-,'):
-        pos -= 1
     return pos + 1
 
 
@@ -332,18 +347,17 @@ def _find_power_operand_end(expr: str, pos: int) -> int:
             return n
 
     if expr[pos] == '(':
-        depth = 1
-        pos += 1
-        while pos < n and depth > 0:
-            if expr[pos] == '(':
-                depth += 1
-            elif expr[pos] == ')':
-                depth -= 1
-            pos += 1
-        return pos
+        close = _find_matching_paren(expr, pos)
+        return n if close == -1 else close + 1
 
     while pos < n and (expr[pos].isalnum() or expr[pos] in '._'):
         pos += 1
+    j = pos
+    while j < n and expr[j].isspace():
+        j += 1
+    if j < n and expr[j] == '(':
+        close = _find_matching_paren(expr, j)
+        return n if close == -1 else close + 1
     return pos
 
 

@@ -2,6 +2,7 @@
 
 import logging
 import math
+import uuid
 from typing import Dict, List, Literal, Optional
 
 import duckdb
@@ -83,6 +84,8 @@ class IterativeDemeanTransformer(FETransformer):
         drop_constant_variables: bool = False,
         duckdb_memory_limit: Optional[str] = None,
         duckdb_threads: Optional[int] = None,
+        prepared: bool = False,
+        on_source_copied=None,
         **kwargs,
     ):
         super().__init__(
@@ -112,6 +115,10 @@ class IterativeDemeanTransformer(FETransformer):
         self.drop_constant_variables = drop_constant_variables
         self.duckdb_memory_limit = duckdb_memory_limit
         self.duckdb_threads = duckdb_threads
+        self.prepared = prepared
+        self._on_source_copied = on_source_copied
+        self._tmp_prefix = f"_duckreg_{uuid.uuid4().hex[:12]}_" if prepared else ""
+        self._RESULT_TABLE = f"{self._tmp_prefix}demeaned" if prepared else "_duckreg_demeaned_data"
         self.n_iterations: Optional[int] = None
         self.converged: Optional[bool] = None
         self.demean_method = "probe"
@@ -177,14 +184,17 @@ class IterativeDemeanTransformer(FETransformer):
             return cls.qident(stripped)
         return table_name
 
+    def _tmp(self, name: str) -> str:
+        return f"{self._tmp_prefix}{name}" if self.prepared else name
+
     def _known_tables(self) -> List[str]:
         return [
-            "_fe_store",
-            "_resid_store",
-            "_resid_new",
-            "_singleton_work",
-            "_singleton_next",
-            "_result_final",
+            self._tmp("_fe_store"),
+            self._tmp("_resid_store"),
+            self._tmp("_resid_new"),
+            self._tmp("_singleton_work"),
+            self._tmp("_singleton_next"),
+            self._tmp("_result_final"),
         ] + [spec["dict_table"] for spec in self._fe_code_map]
 
     def _table_exists(self, table_name: str) -> bool:
@@ -205,7 +215,7 @@ class IterativeDemeanTransformer(FETransformer):
         self._fe_code_map = [
             {
                 "fe_col": fe_col,
-                "dict_table": f"_dict_fe_{idx}",
+                "dict_table": self._tmp(f"_dict_fe_{idx}"),
                 "code_col": f"_code_fe_{idx}",
             }
             for idx, fe_col in enumerate(self.fe_cols)
@@ -409,10 +419,7 @@ class IterativeDemeanTransformer(FETransformer):
         # such as read_parquet('...'), so it must not be identifier-quoted.
         source_table_sql = self._source_relation_sql(self.table_name)
         row_id_sql = self.qident(self._ROW_ID_COL)
-        singleton_work_sql = self.qident("_singleton_work")
-        singleton_next_sql = self.qident("_singleton_next")
 
-        self._drop_tables_if_exist(["_singleton_work", "_singleton_next"])
         self.n_rows_dropped_singletons = 0
 
         select_parts = [f"ROW_NUMBER() OVER () AS {row_id_sql}"]
@@ -422,6 +429,25 @@ class IterativeDemeanTransformer(FETransformer):
                 f"CAST({self.qident(variable)} AS DOUBLE) AS "
                 f"{self.qident(self._resid_name_map[variable])}"
             )
+
+        if self.prepared:
+            self.conn.execute(
+                f"""
+                CREATE OR REPLACE TABLE {result_table_sql} AS
+                SELECT {', '.join(select_parts)}
+                FROM {source_table_sql}
+                """
+            )
+            if self._on_source_copied is not None:
+                self._on_source_copied()
+            self._n_obs = self.conn.execute(
+                f"SELECT COUNT(*) FROM {result_table_sql}"
+            ).fetchall()[0][0]
+            return
+
+        singleton_work_sql = self.qident("_singleton_work")
+        singleton_next_sql = self.qident("_singleton_next")
+        self._drop_tables_if_exist(["_singleton_work", "_singleton_next"])
 
         all_model_cols = self._dedupe_cols(
             list(self.fe_cols) + list(variables) + self.carry_cols
@@ -762,7 +788,8 @@ class IterativeDemeanTransformer(FETransformer):
     def _replace_result_with_select(self, select_parts: List[str], joins: str = "") -> None:
         """Replace ``_duckreg_demeaned_data`` with a final projection (``joins`` follow ``src``)."""
         result_table_sql = self.qident(self._RESULT_TABLE)
-        final_table_sql = self.qident("_result_final")
+        final_table = self._tmp("_result_final")
+        final_table_sql = self.qident(final_table)
         try:
             self.conn.execute(
                 f"""
@@ -798,7 +825,9 @@ class IterativeDemeanTransformer(FETransformer):
         )
         q, res = self.qident, self.qident(self._RESULT_TABLE)
         spec_by_col = {s["fe_col"]: s for s in self._fe_code_map}
-        tmp = ["_dw_gamma"]
+        gamma_tbl = self._tmp("_dw_gamma")
+        gamma_df_name = self._tmp("_dw_gamma_df")
+        tmp = [gamma_tbl]
         use_dicts = (
             self._fe_dicts_ready
             and a_col in spec_by_col
@@ -808,15 +837,15 @@ class IterativeDemeanTransformer(FETransformer):
             da_tbl, da_code = spec_by_col[a_col]["dict_table"], spec_by_col[a_col]["code_col"]
             db_tbl, db_code = spec_by_col[b_col]["dict_table"], spec_by_col[b_col]["code_col"]
         else:
-            da_tbl, da_code = "_dw_a", "code"
-            db_tbl, db_code = "_dw_b", "code"
-            tmp.extend(["_dw_a", "_dw_b"])
+            da_tbl, da_code = self._tmp("_dw_a"), "code"
+            db_tbl, db_code = self._tmp("_dw_b"), "code"
+            tmp.extend([da_tbl, db_tbl])
         self._drop_tables_if_exist(tmp)
         try:
             if not use_dicts:
-                for name, col in (("_dw_a", a_col), ("_dw_b", b_col)):
+                for name, col in ((da_tbl, a_col), (db_tbl, b_col)):
                     self.conn.execute(
-                        f"CREATE TABLE {name} AS SELECT {q(col)}, "
+                        f"CREATE TABLE {q(name)} AS SELECT {q(col)}, "
                         f"CAST(ROW_NUMBER() OVER (ORDER BY {q(col)}) - 1 AS INTEGER) AS code "
                         f"FROM (SELECT DISTINCT {q(col)} FROM {res}) t"
                     )
@@ -860,9 +889,11 @@ class IterativeDemeanTransformer(FETransformer):
 
             gamma_df = pd.DataFrame(gamma, columns=[f"_g{i}" for i in range(len(resid_cols))])
             gamma_df["code"] = np.arange(R, dtype=np.int32)
-            self.conn.register("_dw_gamma_df", gamma_df)
-            self.conn.execute("CREATE TABLE _dw_gamma AS SELECT * FROM _dw_gamma_df")
-            self.conn.unregister("_dw_gamma_df")
+            self.conn.register(gamma_df_name, gamma_df)
+            try:
+                self.conn.execute(f"CREATE TABLE {q(gamma_tbl)} AS SELECT * FROM {q(gamma_df_name)}")
+            finally:
+                self.conn.unregister(gamma_df_name)
             sd = self._get_pre_demean_sd_array(resid_cols)
 
             gidx = {r: i for i, r in enumerate(resid_cols)}
@@ -875,7 +906,7 @@ class IterativeDemeanTransformer(FETransformer):
                 else:
                     select_parts.append(f"src.{q(r)}")
             self._replace_result_with_select(
-                select_parts, joins + f" JOIN _dw_gamma g ON CAST({db_ref} AS INTEGER) = g.code"
+                select_parts, joins + f" JOIN {q(gamma_tbl)} g ON CAST({db_ref} AS INTEGER) = g.code"
             )
 
             # post-solve guard: remaining b-group means relative to each input column's SD
@@ -913,18 +944,23 @@ class IterativeDemeanTransformer(FETransformer):
         spec_by_col = {s["fe_col"]: s for s in self._fe_code_map}
         all_cols = [a_col] + rest
         use_dicts = self._fe_dicts_ready and all(c in spec_by_col for c in all_cols)
-        tmp = ["_pcg_cells", "_pcg_g", "_pcg_s"]
+        pcg_cells = self._tmp("_pcg_cells")
+        pcg_g = self._tmp("_pcg_g")
+        pcg_s = self._tmp("_pcg_s")
+        pcg_g_df = self._tmp("_pcg_g_df")
+        pcg_cells_sql, pcg_g_sql, pcg_s_sql = q(pcg_cells), q(pcg_g), q(pcg_s)
+        tmp = [pcg_cells, pcg_g, pcg_s]
         if use_dicts:
             dict_refs = [(spec_by_col[col]["dict_table"], spec_by_col[col]["code_col"]) for col in all_cols]
         else:
-            dict_refs = [(f"_pcg_d{i}", "code") for i in range(m + 1)]
+            dict_refs = [(self._tmp(f"_pcg_d{i}"), "code") for i in range(m + 1)]
             tmp.extend(t for t, _ in dict_refs)
         self._drop_tables_if_exist(tmp)
         try:
             if not use_dicts:
                 for i, col in enumerate(all_cols):
                     self.conn.execute(
-                        f"CREATE TABLE _pcg_d{i} AS SELECT {q(col)}, "
+                        f"CREATE TABLE {dict_refs[i][0]} AS SELECT {q(col)}, "
                         f"CAST(ROW_NUMBER() OVER (ORDER BY {q(col)}) - 1 AS INTEGER) AS code "
                         f"FROM (SELECT DISTINCT {q(col)} FROM {res}) t"
                     )
@@ -940,15 +976,15 @@ class IterativeDemeanTransformer(FETransformer):
             ]
             lvl = ", ".join(f"{expr} AS l{i}" for i, expr in enumerate(lvl_exprs))
             self.conn.execute(
-                f"CREATE TABLE _pcg_cells AS SELECT {d0_ref} AS ca, {lvl}, COUNT(*)::DOUBLE AS c "
+                f"CREATE TABLE {pcg_cells_sql} AS SELECT {d0_ref} AS ca, {lvl}, COUNT(*)::DOUBLE AS c "
                 f"FROM {res} src {joins} GROUP BY ALL ORDER BY ca"
             )
             n_l, diag = np.zeros(R), np.zeros(R)
             for i in range(m):
                 got = self.conn.execute(
-                    f"WITH na AS (SELECT ca, SUM(c) AS n FROM _pcg_cells GROUP BY ca) "
+                    f"WITH na AS (SELECT ca, SUM(c) AS n FROM {pcg_cells_sql} GROUP BY ca) "
                     f"SELECT l{i} AS l, SUM(nla) AS n, SUM(nla * nla / n) AS d FROM ("
-                    f"SELECT ca, l{i}, SUM(c) AS nla FROM _pcg_cells GROUP BY ca, l{i}) t "
+                    f"SELECT ca, l{i}, SUM(c) AS nla FROM {pcg_cells_sql} GROUP BY ca, l{i}) t "
                     "JOIN na USING (ca) GROUP BY l" + str(i)
                 ).fetchnumpy()
                 n_l[got["l"]], diag[got["l"]] = got["n"], got["d"]
@@ -988,35 +1024,37 @@ class IterativeDemeanTransformer(FETransformer):
             sd = self._get_pre_demean_sd_array(resid_cols)
 
             tsum = lambda j: " + ".join(f"g{i}.g{j}" for i in range(m))
-            gjoin = " ".join(f"JOIN _pcg_g g{i} ON c.l{i} = g{i}.lvl" for i in range(m))
+            gjoin = " ".join(f"JOIN {pcg_g_sql} g{i} ON c.l{i} = g{i}.lvl" for i in range(m))
 
             def store(g):
                 gdf = pd.DataFrame(g, columns=[f"g{j}" for j in range(k)])
                 gdf.insert(0, "lvl", np.arange(R))
-                self.conn.register("_pcg_g_df", gdf)
-                self.conn.execute("CREATE OR REPLACE TABLE _pcg_g AS SELECT * FROM _pcg_g_df")
-                self.conn.unregister("_pcg_g_df")
+                self.conn.register(pcg_g_df, gdf)
+                try:
+                    self.conn.execute(f"CREATE OR REPLACE TABLE {pcg_g_sql} AS SELECT * FROM {q(pcg_g_df)}")
+                finally:
+                    self.conn.unregister(pcg_g_df)
 
             def matvec(g):
                 store(g)
                 self.conn.execute(
-                    "CREATE OR REPLACE TABLE _pcg_s AS SELECT c.ca, "
+                    f"CREATE OR REPLACE TABLE {pcg_s_sql} AS SELECT c.ca, "
                     + ", ".join(f"SUM(c.c * ({tsum(j)})) / SUM(c.c) AS s{j}" for j in range(k))
-                    + f" FROM _pcg_cells c {gjoin} GROUP BY c.ca"
+                    + f" FROM {pcg_cells_sql} c {gjoin} GROUP BY c.ca"
                 )
                 out = np.zeros((R, k))
                 sum_exprs = ", ".join(f"SUM(c.c * (({tsum(j)}) - s.s{j}))" for j in range(k))
                 if m == 1:
                     got = self.conn.execute(
                         f"SELECT c.l0 AS l, {sum_exprs} "
-                        f"FROM _pcg_cells c {gjoin} JOIN _pcg_s s USING (ca) GROUP BY c.l0"
+                        f"FROM {pcg_cells_sql} c {gjoin} JOIN {pcg_s_sql} s USING (ca) GROUP BY c.l0"
                     ).fetchdf()
                 else:
                     l_cols = ", ".join(f"c.l{i}" for i in range(m))
                     grouping_sets = ", ".join(f"(c.l{i})" for i in range(m))
                     got = self.conn.execute(
                         f"SELECT COALESCE({l_cols}) AS l, {sum_exprs} "
-                        f"FROM _pcg_cells c {gjoin} JOIN _pcg_s s USING (ca) "
+                        f"FROM {pcg_cells_sql} c {gjoin} JOIN {pcg_s_sql} s USING (ca) "
                         f"GROUP BY GROUPING SETS ({grouping_sets})"
                     ).fetchdf()
                 out[got["l"].to_numpy(dtype=int)] = got.iloc[:, 1:].to_numpy(dtype=np.float64)
@@ -1029,7 +1067,7 @@ class IterativeDemeanTransformer(FETransformer):
             select_parts = self._build_passthrough_projection("src")
             gidx = {r: j for j, r in enumerate(resid_cols)}
             gj_joins = " ".join(
-                f"JOIN _pcg_g g{i} ON {lvl_exprs[i]} = g{i}.lvl" for i in range(m)
+                f"JOIN {pcg_g_sql} g{i} ON {lvl_exprs[i]} = g{i}.lvl" for i in range(m)
             )
             for r in self._resid_name_map.values():
                 if r in gidx:
@@ -1163,7 +1201,8 @@ class IterativeDemeanTransformer(FETransformer):
         """Rebuild ``_duckreg_demeaned_data`` without the internal row-id column."""
         result_table_sql = self.qident(self._RESULT_TABLE)
         source_table_sql = self.qident(source_table)
-        final_table_sql = self.qident("_result_final")
+        final_table = self._tmp("_result_final")
+        final_table_sql = self.qident(final_table)
 
         select_parts = [self.qident(col) for col in self._non_resid_columns()]
         select_parts.extend(
@@ -1204,9 +1243,12 @@ class IterativeDemeanTransformer(FETransformer):
         """Run up to *max_sweeps* MAP sweeps; return sweeps run and set ``self.converged``."""
         result_table_sql = self.qident(self._RESULT_TABLE)
         row_id_sql = self.qident(self._ROW_ID_COL)
-        fe_store_sql = self.qident("_fe_store")
-        resid_store_sql = self.qident("_resid_store")
-        resid_new_sql = self.qident("_resid_new")
+        fe_store_name = self._tmp("_fe_store")
+        resid_store_name = self._tmp("_resid_store")
+        resid_new_name = self._tmp("_resid_new")
+        fe_store_sql = self.qident(fe_store_name)
+        resid_store_sql = self.qident(resid_store_name)
+        resid_new_sql = self.qident(resid_new_name)
 
         self._drop_tables_if_exist(self._known_tables())
         self.converged = False
@@ -1268,7 +1310,7 @@ class IterativeDemeanTransformer(FETransformer):
             carry_code_select = ", ".join(
                 f"r.{self.qident(spec['code_col'])}" for spec in self._fe_code_map
             )
-            conv_sql_exact = self._build_convergence_sql(resid_cols, "_resid_store")
+            conv_sql_exact = self._build_convergence_sql(resid_cols, resid_store_sql)
             min_check = min(5, max_sweeps)
             err_2 = None
 
@@ -1295,7 +1337,7 @@ class IterativeDemeanTransformer(FETransformer):
                     self.conn.execute(f"DROP TABLE {resid_store_sql}")
                     self.conn.execute(
                         f"ALTER TABLE {resid_new_sql} RENAME TO "
-                        f"{self.qident('_resid_store')}"
+                        f"{resid_store_sql}"
                     )
 
                 sweeps_done = iteration + 1
@@ -1303,11 +1345,11 @@ class IterativeDemeanTransformer(FETransformer):
                     sds = self.conn.execute(
                         "SELECT "
                         + ", ".join(f"STDDEV_POP({self.qident(c)})" for c in resid_cols)
-                        + " FROM _resid_store"
+                        + f" FROM {resid_store_sql}"
                     ).fetchone()
                     scales = [float(v) if v and math.isfinite(v) and v > 0 else 1.0 for v in sds]
                     conv_sql_exact = self._build_convergence_sql(
-                        resid_cols, "_resid_store", scales
+                        resid_cols, resid_store_sql, scales
                     )
 
                 if max_sweeps >= 4 and sweeps_done == 2:
@@ -1368,7 +1410,7 @@ class IterativeDemeanTransformer(FETransformer):
                     )
                     break
         finally:
-            if self.converged and self._table_exists("_fe_store") and self._table_exists("_resid_store"):
+            if self.converged and self._table_exists(fe_store_name) and self._table_exists(resid_store_name):
                 output_exprs = ", ".join(
                     f"f.{self.qident(col)}" for col in self._non_resid_columns()
                 )
@@ -1408,7 +1450,7 @@ class IterativeDemeanTransformer(FETransformer):
                           ON f.{row_id_sql} = src.{row_id_sql}
                         """
                     )
-            drop_list = ["_fe_store", "_resid_store", "_resid_new"]
+            drop_list = [fe_store_name, resid_store_name, resid_new_name]
             if self.converged:
                 self._fe_dicts_ready = False
                 drop_list.extend(spec["dict_table"] for spec in self._fe_code_map)

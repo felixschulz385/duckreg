@@ -1,7 +1,7 @@
 # Fixed-effects demeaning: review findings and implementation plan
 
 Status: **finished**, not updated. Implemented in v0.6.0, see sections 11 and 12. The current method is described in
-[fixed-effects-solvers.md](../design/fixed-effects-solvers.md). The experiment scripts are not in git.
+[absorption.md](../../algorithms/absorption.md). The experiment scripts are not in git.
 
 Original note: decisions made 2026-12-04: see section 9, which supersedes
 sections 5 and 6 where they differ (all three algorithm options via one runtime dispatcher; raise on

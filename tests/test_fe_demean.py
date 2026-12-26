@@ -23,8 +23,9 @@ from unittest.mock import patch
 
 from duckreg import duckreg
 import duckdb
+from duckreg.core.engines.array import ArrayEngine
+from duckreg.core.engines.duckdb_engine import DuckDBEngine
 from duckreg.core.transformers import IterativeDemeanTransformer
-from duckreg.estimators.DuckLinearModel import DuckLinearModel
 from duckreg.utils.formula_parser import NestedFixedEffect
 from tests.helpers import (
     assert_coef_se_close,
@@ -563,8 +564,11 @@ class TestDuckDBMemoryBehavior:
 
     def test_fe_duckdb_fit_and_vcov_avoid_fetch_path(self, panel_data):
         with patch.object(
-            DuckLinearModel, "_ensure_data_fetched",
+            DuckDBEngine, "patterns",
             side_effect=AssertionError("DuckDB FE path should stay out-of-core"),
+        ), patch.object(
+            ArrayEngine, "prepare",
+            side_effect=AssertionError("DuckDB FE path should not prepare ArrayEngine"),
         ):
             m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
                         se_method="HC1", fe_method="demean", fitter="duckdb")
@@ -573,12 +577,22 @@ class TestDuckDBMemoryBehavior:
         assert m._data_fetched is False
 
     def test_large_fetch_guard_skips_automatic_materialization(self, panel_data):
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="HC1", fe_method="demean", fitter="duckdb")
-        m._DUCKDB_AUTO_FETCH_MAX_ROWS = 1
-        m._ensure_data_fetched(force=False)
-        assert m._data_fetched is False
-        assert m._df_compressed is None
+        from duckreg.estimators import DuckFE
+        from duckreg.utils.formula_parser import FormulaParser
+
+        m = DuckFE(
+            db_name=":memory:", table_name="panel_tbl", seed=42,
+            formula=FormulaParser().parse("y ~ x1 + x2 | unit + year"),
+            fitter="duckdb", keep_connection_open=True,
+        )
+        m.conn.register("panel_tbl", panel_data)
+        try:
+            m.fit(se_method="HC1")
+            assert m._data_fetched is False
+            assert m._df_compressed is None
+            assert len(m.df_compressed) > 0
+        finally:
+            m.close()
 
     def test_df_compressed_property_fetches_on_demand(self, panel_data):
         m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
@@ -608,11 +622,12 @@ class TestDuckDBMemoryBehavior:
                         fe_order="ascending_groups",
                         drop_constant_variables=True,
                     ))
-        assert m._transformer.max_iterations == 123
-        assert m._transformer.tolerance == pytest.approx(1e-5)
-        assert m._transformer.singleton_pruning == "one_pass"
-        assert m._transformer.fe_order == "ascending_groups"
-        assert m._transformer.drop_constant_variables is True
+        info = m.as_dict()["estimation_info"]
+        assert info["max_iterations"] == 123
+        assert info["tolerance"] == pytest.approx(1e-5)
+        assert info["singleton_pruning"] == "one_pass"
+        assert info["fe_order"] == "ascending_groups"
+        assert info["drop_constant_variables"] is True
 
     def test_compression_minus_one_disables_grouping(self, panel_data):
         m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,

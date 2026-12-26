@@ -358,7 +358,7 @@ class DuckEstimator(ABC):
         effective = vcov_spec.vcov_detail if vcov_spec is not None else se_method
 
         # For string se_method (not dict), ensure vcov_spec is built so all
-        # subclasses (DuckLinearModel, Duck2SLS) can read self.vcov_spec in
+        # subclasses (Duck2SLS, DuckMediation) can read self.vcov_spec in
         # their fit_vcov implementations.
         if vcov_spec is None and effective not in (SEMethod.NONE, None):
             from ..core.vcov import VcovSpec

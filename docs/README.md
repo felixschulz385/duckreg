@@ -7,6 +7,7 @@
 | choose standard errors | [guide/standard-errors.md](guide/standard-errors.md) |
 | tune memory, compression or backends | [guide/options.md](guide/options.md) |
 | update old code | [guide/migration.md](guide/migration.md) |
+| know exactly what is computed | [algorithms/](algorithms/): [absorption](algorithms/absorption.md), [variance](algorithms/variance.md), [compression](algorithms/compression.md) |
 | know what comes next | [development/roadmap.md](development/roadmap.md) |
 | compare `fixest`, `pyfixest` and `duckreg` | [development/surveys/fixest-feature-survey.md](development/surveys/fixest-feature-survey.md) |
 | contribute or cut a release | [development/contributing.md](development/contributing.md) |
@@ -18,6 +19,7 @@ The function reference is generated from the docstrings with `pdoc` and publishe
 ```
 docs/
 ├── guide/            for users: how to use the package
+├── algorithms/       definitions: what each method computes, and which tests check it
 ├── development/      for developers
 │   ├── roadmap.md            the only active plan
 │   ├── release-history.md    what each release did
@@ -31,7 +33,6 @@ docs/
 
 Design documents:
 
-- [design/fixed-effects-solvers.md](development/design/fixed-effects-solvers.md): how fixed effects are absorbed, now and next
 - [design/architecture.md](development/design/architecture.md): exchangeable languages, engines and data sources
 - [design/rust-backend.md](development/design/rust-backend.md): why we write no Rust code for now
 - [design/algorithm-specs.md](development/design/algorithm-specs.md): which algorithm definitions we will write, and the template

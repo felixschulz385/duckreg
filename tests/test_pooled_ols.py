@@ -644,13 +644,12 @@ class TestCompressionStructure:
                      data=balanced_path, compression=5, se_method="none", retain_compressed=True)
         assert len(m5.df_compressed) >= len(m3.df_compressed)
 
-    def test_agg_query_is_valid_sql(self, balanced_path):
-        """agg_query attribute must be a non-empty SQL string."""
+    def test_compression_reduces_strata_count(self, balanced_df, balanced_path):
+        """compression=1 must reduce the sample into fewer compressed strata."""
         m = duckreg("modis_median ~ ntl_harm + exog_control",
-                    data=balanced_path, compression=3, se_method="none")
-        assert hasattr(m, "agg_query") and isinstance(m.agg_query, str)
-        q = m.agg_query.upper()
-        assert "SELECT" in q and "GROUP BY" in q
+                    data=balanced_path, compression=1, se_method="none")
+        assert 0 < m.n_compressed_rows < len(balanced_df)
+        assert m.n_obs == len(balanced_df)
 
     def test_cluster_column_preserved(self, balanced_path):
         """When CRV1 is requested the cluster column must survive into df_compressed."""

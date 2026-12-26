@@ -69,8 +69,10 @@ def test_anything_else_stays_sql(text):
     assert node == ("sql", text)
 
 
-def test_sql_node_of_a_term_holds_translated_text():
-    assert spec("y ~ I(x % 2 == 1)").exogenous[0].expr == ("sql", "x % 2 = 1")
+def test_sql_node_of_a_term_holds_translated_text_and_columns():
+    assert spec("y ~ I(x % 2 == 1)").exogenous[0].expr == ("sql", "x % 2 = 1", "x")
+    assert spec("y ~ I(a % 2 + b)").exogenous[0].expr == ("sql", "a % 2 + b", "a", "b")
+    assert spec("y ~ I(c == 'CA' and x % 2 == 1)").exogenous[0].expr == ("sql", "c = 'CA' and x % 2 = 1", "c", "x")
 
 
 def test_subset():
@@ -80,20 +82,28 @@ def test_subset():
     # raw SQL in subset: log() is base 10 there, so it must not become the natural log
     assert spec("y ~ x", subset="log(x) > 1").sample.where == ("sql", "log(x) > 1")
     assert spec("y ~ log(x)").exogenous[0].expr == ("log", col("x"))
+    # minus in front of power and power chains stay SQL in subset only
+    for expr in ("-x^2 > 0", "-x^2", "2^3^2 > 1", "2^3^2", "2^-x^2 > 0", "-(x+1)^2 > 0", "x^(x+1)^2 > 1"):
+        assert spec("y ~ x", subset=expr).sample.where == ("sql", expr)
+    assert spec("y ~ I(-x^2)").exogenous[0].expr == ("neg", ("^", col("x"), num(2)))
+    assert spec("y ~ I(2^3^2)").exogenous[0].expr == ("^", num(2), ("^", num(3), num(2)))
 
 
-def test_declared_nesting_is_refused():
-    with pytest.raises(NotImplementedError):
-        spec("y ~ x | city %in% state")
+def test_declared_nesting():
+    s = spec("y ~ x | city %in% state + year")
+    assert s.effects == (Term("city", col("city")), Term("year", col("year")))
+    assert s.nested == (("city", Term("state", col("state"))),)
 
 
 def test_columns():
     assert list(columns(("cell", col("a"), ("+", col("b"), num(1))))) == ["a", "b"]
     assert list(columns(("sql", "a + 1"))) == []
+    assert list(columns(("sql", "a + b % 2", "a", "b"))) == ["a", "b"]
 
 
 def test_json_round_trip_is_exact():
-    s = spec("y ~ log(x + 0.1) + I(c == 'ü \"') | a^b | (d ~ z)", clusters=["g"], subset="x > 9007199254740993")
+    s = spec("y ~ log(x + 0.1) + I(c == 'ü \"') + I(x % 2 == 1) | city %in% state + a^b | (d ~ z)",
+             clusters=["g"], subset="x > 9007199254740993")
     s = dataclasses.replace(s, intercept=False, exogenous=(*s.exogenous, Term("t", num(0.1 + 0.2))))
     back = from_json(to_json(s))
     assert back == s and isinstance(back, ModelSpec)
@@ -104,7 +114,7 @@ def test_json_round_trip_is_exact():
 @pytest.mark.parametrize("expr", [
     ("median", ("col", "x")), ("+", ("col", "x")), ("log", ("col", "x"), ("num", 1)), ("col", 1),
     ("num", "1"), ("num", True), ("num", float("inf")), ("cell",), (), "x", (["col"], "x"),
-    ("neg", ("foo", 1)),
+    ("neg", ("foo", 1)), ("sql",), ("sql", 1), ("sql", "x", 1),
 ])
 def test_unknown_nodes_are_rejected(expr):
     with pytest.raises(ValueError):
@@ -122,3 +132,5 @@ def test_other_validation():
         SampleSpec(singletons="all")
     with pytest.raises(ValueError):
         ModelSpec(outcomes=["y"])
+    with pytest.raises(ValueError):
+        ModelSpec(outcomes=[Term("y", col("y"))], nested=[("city", "state")])

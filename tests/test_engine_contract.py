@@ -57,9 +57,9 @@ def terms(*names, **exprs):
     return [Term(n, col(n)) for n in names] + [Term(n, e) for n, e in exprs.items()]
 
 
-def prepare(engine, data, term_list, where=None, singletons="iterative", effects=()):
+def prepare(engine, data, term_list, where=None, singletons="iterative", effects=(), keys=()):
     relation = engine.load(pd.DataFrame(data))
-    return engine.engine.prepare(relation, term_list, SampleSpec(where, singletons), effects)
+    return engine.engine.prepare(relation, term_list, SampleSpec(where, singletons), effects, keys)
 
 
 def assert_gram(gram, data):
@@ -135,14 +135,14 @@ def meat_cases(data):
     eq2 = dict(cols=("x2", "x1"), resid={"m": 1.0, "x1": -1.05}, centers=centers)
     first, second = Scores(**eq1), Scores(**eq2)
     return {
-        "hc1": (first, None, ()),
-        "hc2": (Scores(**eq1, leverage=B, power=0.5), None, ()),
-        "hc3": (Scores(**eq1, leverage=B, power=1.0), None, ()),
-        "two_equations": (first, second, ()),
-        "cluster": (first, None, ("g",)),
-        "two_way": (first, None, ("g", "h")),
-        "two_equations_cluster": (first, second, ("h",)),
-        "rss": (Scores(("_intercept",), eq1["resid"], centers), None, ()),
+        "hc1": (first, None, ((),)),
+        "hc2": (Scores(**eq1, leverage=B, power=0.5), None, ((),)),
+        "hc3": (Scores(**eq1, leverage=B, power=1.0), None, ((),)),
+        "two_equations": (first, second, ((),)),
+        "cluster": (first, None, (("g",),)),
+        "two_way": (first, None, (("g",), ("h",), ("g", "h"))),
+        "two_equations_cluster": (first, second, (("h",),)),
+        "rss": (Scores(("_intercept",), eq1["resid"], centers), None, ((),)),
     }
 
 
@@ -186,6 +186,40 @@ def test_undefined_and_infinite_values_drop_the_row(engine, expr, x, kept):
     assert frame.n_obs == len(kept)
     total = engine.engine.group_sum(frame, (), ["id"]).values[0, 0]
     assert total == sum(i for i, value in enumerate(x) if value in kept)
+
+
+def test_source_float_columns_must_be_finite_even_for_comparisons(engine):
+    data = {"x": [np.inf, -np.inf, np.nan, -1.0, 1.0, 2.0], "id": np.arange(6.0)}
+    frame = prepare(engine, data, terms("id", pos=(">", col("x"), ("num", 0))), singletons="keep")
+    assert frame.n_obs == 3
+    assert engine.engine.group_sum(frame, (), ["id"]).values[0, 0] == 3 + 4 + 5
+    assert frame.dropped == {"nonfinite": 0, "singletons": 0}
+
+
+def test_dropped_counts_nonfinite_and_singletons(engine):
+    # Plain columns: nonfinite is 0 without scanning; singletons counted accurately
+    plain = prepare(engine, {"x": [np.nan, np.inf, 1.0, 2.0, 3.0], "f": [1, 1, 1, 1, 2]},
+                    terms("x", "f"), effects=["f"])
+    assert plain.n_obs == 2 and plain.dropped == {"nonfinite": 0, "singletons": 1}
+
+    # Expressions: nonfinite counts rows passing where + source checks where term is not finite
+    data = {"x": [-1.0, 0.0, 1.0, 2.0, np.nan, np.inf, 3.0],
+            "f": [1, 1, 1, 1, 1, 1, 2],
+            "w": [1, 1, 1, 1, 1, 1, 0]}
+    frame = prepare(engine, data, terms("f", lx=("log", col("x"))),
+                    where=(">", col("w"), ("num", 0)), effects=["f"])
+    # w > 0 + finite x keeps [-1, 0, 1, 2]; log(x) drops [-1, 0] -> nonfinite=2; [1, 2] share f=1 -> singletons=0
+    assert frame.n_obs == 2
+    assert frame.dropped == {"nonfinite": 2, "singletons": 0}
+
+    # Both nonfinite and singletons together
+    data2 = {"x": [-1.0, 1.0, 2.0, 3.0], "f": [1, 1, 2, 2]}
+    both = prepare(engine, data2, terms("f", lx=("log", col("x"))), effects=["f"])
+    assert both.n_obs == 2
+    assert both.dropped == {"nonfinite": 1, "singletons": 1}
+    totals = engine.engine.group_sum(both, (), both.cols[:1])
+    assert engine.engine.subtract(both, both.cols[:1], [totals]).dropped == both.dropped
+    assert engine.engine.compress(both, both.cols[:1], ()).dropped == both.dropped
 
 
 MISSING = {
@@ -244,8 +278,10 @@ def surviving(data, effects, mode):
     keep = data
     while mode != "keep":
         before = len(keep)
+        mask = np.ones(len(keep), dtype=bool)
         for effect in effects:
-            keep = keep[keep.groupby(effect)[effect].transform("size") >= 2]
+            mask &= keep.groupby(effect)[effect].transform("size").to_numpy() >= 2
+        keep = keep.loc[mask]
         if mode == "one_pass" or len(keep) == before:
             break
     return keep
@@ -258,25 +294,35 @@ def test_singletons(engine, mode, effects):
     frame = prepare(engine, data, terms("a", "b", "id"), singletons=mode, effects=effects)
     expected = surviving(data, effects, mode)
     assert frame.n_obs == len(expected)
+    assert frame.dropped["singletons"] == len(data) - len(expected)
     assert engine.engine.group_sum(frame, (), ["id"]).values[0, 0] == expected.id.sum()
 
 
-def test_prepare_rejects_bad_term_names(engine):
+def test_prepare_rejects_bad_term_names_and_undeclared_keys(engine):
     for bad in ([Term("x", col("x")), Term("x", col("y"))], [Term("_intercept", col("x"))]):
         with pytest.raises(ValueError):
             prepare(engine, {"x": [1.0], "y": [2.0]}, bad)
+    with pytest.raises(ValueError):
+        prepare(engine, {"x": [1.0]}, terms("x"), effects=["nope"], singletons="keep")
+    with pytest.raises(ValueError):
+        prepare(engine, {"x": [1.0]}, terms("x"), keys=["nope"])
     assert prepare(engine, {"x": [1.0]}, terms("x") * 2).cols == ("x",)
 
 
-def test_sql_needs_the_capability(engine):
-    build = lambda: prepare(engine, {"x": [1.0, 2.0, 3.0, np.nan]}, terms("x", t=("sql", "x * 2")),
+def test_sql_needs_the_capability_and_checks_listed_columns(engine):
+    build = lambda: prepare(engine, {"x": [1.0, 2.0, 3.0, np.nan, np.inf]},
+                            terms("x", t=("sql", "x * 2", "x")),
                             where=("sql", "x % 2 = 1"), singletons="keep")
     if "sql" in engine.engine.capabilities:
         assert_gram(engine.engine.gram(build(), ["x", "t"]), [[1, 2], [3, 6]])
+        # Missing/nonfinite in a listed source column of a sql term drops the row even if sql ignores it
+        f2 = prepare(engine, {"x": [1.0, np.nan, np.inf], "y": [10.0, 20.0, 30.0]},
+                     terms("y", t=("sql", "1.0", "x")), singletons="keep")
+        assert f2.n_obs == 1 and engine.engine.group_sum(f2, (), ["y"]).values[0, 0] == 10.0
     else:
         with pytest.raises(NotImplementedError, match="x % 2 = 1"):
             build()
-    assert engine.engine.capabilities <= {"compress", "sql"}
+    assert engine.engine.capabilities <= {"compress", "sql", "absorb"}
 
 
 # -- keys -------------------------------------------------------------------------
@@ -302,38 +348,57 @@ def test_keys_of_any_type(engine, kind, cell):
     frame = prepare(engine, {"k": KEYS[kind], "v": V, "one": np.ones(6)}, terms("v", key=key),
                     effects=["key"])
     assert frame.n_obs == 5  # the single observation is a singleton
+    assert engine.engine.count_groups(frame, ["key"]) == 2
     table = engine.engine.group_sum(frame, ["key"], ["v"])
     np.testing.assert_array_equal(table_dict(table), [[2, 18], [3, 37]])
     means = LevelTable(table.keys, table.levels, table.n, table.values / table.n[:, None])
     within = engine.engine.subtract(frame, ["v"], [means])
     expected = [1 - 37 / 3, 2 - 9, 4 - 37 / 3, 16 - 9, 32 - 37 / 3]
     assert_gram(engine.engine.gram(within, ["v"]), np.array(expected)[:, None])
-    meat = engine.engine.meat(within, Scores(("_intercept",), {"v": 1.0}), by=("key",))
+    meat = engine.engine.meat(within, Scores(("_intercept",), {"v": 1.0}), by=(("key",),))[0]
     assert meat.n_groups == 2 and meat.matrix[0, 0] == pytest.approx(0, abs=1e-20)
 
 
 def test_cell_combines_both_parts(engine):
     data = {"a": [1, 1, 1, 2, 2], "b": ["u", "u", "v", "u", "u"], "v": V[:5]}
-    frame = prepare(engine, data, terms("v", c=("cell", col("a"), col("b"))), singletons="keep")
+    frame = prepare(engine, data, terms("v", c=("cell", col("a"), col("b"))), singletons="keep", keys=["c"])
+    assert engine.engine.count_groups(frame, ["c"]) == 3
     np.testing.assert_array_equal(table_dict(engine.engine.group_sum(frame, ["c"], ["v"])),
                                   [[1, 4], [2, 3], [2, 24]])
 
 
 def test_one_column_as_regressor_and_cluster(engine):
     data = sample_data(60)
-    frame = prepare(engine, data, terms("x1", "x2", "y"), singletons="keep")
+    frame = prepare(engine, data, terms("x1", "x2", "y"), singletons="keep", keys=["x1", "x2"])
     scores = Scores(("x1",), {"y": 1.0})
-    assert_meat(engine.engine.meat(frame, scores, by=("x1",)), expected_meat(data, scores, by=("x1",)))
+    assert_meat(engine.engine.meat(frame, scores, by=(("x1",),))[0], expected_meat(data, scores, by=("x1",)))
     # subtract changes the value but never which group a row belongs to
     shifted = engine.engine.subtract(frame, ["x1"], [engine.engine.group_sum(frame, ["x2"], ["x1"])])
     changed = data.assign(x1=data.x1 - data.groupby("x2").x1.transform("sum"), group=data.x1)
-    assert_meat(engine.engine.meat(shifted, scores, by=("x1",)), expected_meat(changed, scores, by=("group",)))
+    assert_meat(engine.engine.meat(shifted, scores, by=(("x1",),))[0], expected_meat(changed, scores, by=("group",)))
     np.testing.assert_allclose(table_dict(engine.engine.group_sum(shifted, ["x1"], ["y"])),
                                expected_sums(data, ["x1"], ["y"]), rtol=1e-12)
-    # compress after subtract: identity and value are both constant within a pattern
-    small = engine.engine.compress(shifted, ["x1"], ["y"])
-    assert_meat(engine.engine.meat(small, scores, by=("x1",)), expected_meat(changed, scores, by=("group",)))
+    # compress after subtract: keep x1 in both keys and by
+    small = engine.engine.compress(shifted, ["x1"], ["y"], by=["x1"])
+    assert_meat(engine.engine.meat(small, scores, by=(("x1",),))[0], expected_meat(changed, scores, by=("group",)))
     assert_gram(engine.engine.gram(small, ["x1", "y"]), changed[["x1", "y"]])
+
+
+def test_undeclared_column_cannot_group(engine):
+    data = sample_data(20)
+    frame = prepare(engine, data, terms("x1", "x2", "y", "g"), singletons="keep", keys=["g"])
+    table_g = engine.engine.group_sum(frame, ["g"], ["y"])
+    fake_table = LevelTable(("x1",), (np.arange(4),), np.ones(4, dtype=int), np.ones((4, 1)))
+    for wrong in (
+        lambda: engine.engine.group_sum(frame, ["x1"], ["y"]),
+        lambda: engine.engine.count_groups(frame, ["x1"]),
+        lambda: engine.engine.subtract(frame, ["y"], [fake_table]),
+        lambda: engine.engine.meat(frame, Scores(("x1",), {"y": 1.0}), by=(("x1",),)),
+        lambda: engine.engine.compress(frame, ["x1"], ["y"], by=["x2"]),
+    ):
+        with pytest.raises(ValueError):
+            wrong()
+    assert table_g.n.sum() == len(data)
 
 
 def test_awkward_names(engine):
@@ -360,7 +425,7 @@ def test_awkward_source_column_names(engine):
     assert_gram(engine.engine.gram(frame, list(data)), np.column_stack(list(data.values())))
 
 
-# -- gram, group_sum, subtract, meat -----------------------------------------------
+# -- gram, count_groups, group_sum, subtract, meat --------------------------------
 
 @pytest.mark.parametrize("patterns", [1, 2, 50])
 def test_gram_and_meat_under_a_large_offset(engine, patterns):
@@ -377,16 +442,29 @@ def test_gram_and_meat_under_a_large_offset(engine, patterns):
     scores = Scores(("_intercept", "k"), {"a": 1.0, "b": -0.5}, centers)
     for f in frames:
         assert_gram(engine.engine.gram(f, ["a", "b", "k"]), data)
-        assert_meat(engine.engine.meat(f, scores), expected_meat(data, scores))
+        assert_meat(engine.engine.meat(f, scores)[0], expected_meat(data, scores))
 
 
-def test_group_sum(engine):
+def test_gram_constant_column_gives_exact_zero_cross(engine):
+    data = {"c1": [0.3] * 10, "c2": [1e8 + 0.1] * 10, "x": np.arange(10.0)}
+    frame = prepare(engine, data, terms("c1", "c2", "x"), singletons="keep")
+    g = engine.engine.gram(frame, ["c1", "c2", "x"])
+    np.testing.assert_array_equal(g.cross[0, :], 0.0)
+    np.testing.assert_array_equal(g.cross[:, 0], 0.0)
+    np.testing.assert_array_equal(g.cross[1, :], 0.0)
+    np.testing.assert_array_equal(g.cross[:, 1], 0.0)
+    assert g.cross[2, 2] == pytest.approx(82.5, rel=1e-12)
+
+
+def test_count_groups_and_group_sum(engine):
     data = sample_data()
-    frame = prepare(engine, data, terms("x1", "x2", "y", "g", "h"), singletons="keep")
+    frame = prepare(engine, data, terms("x1", "x2", "y", "g", "h"), singletons="keep", keys=["x1", "g", "h"])
+    assert engine.engine.count_groups(frame, ()) == 1
     for keys in ((), ("g",), ("g", "h"), ("h", "x1", "g")):
         table = engine.engine.group_sum(frame, keys, ["y", "x1"])
         assert table.keys == keys and len(table.levels) == len(keys)
         assert table.values.shape == (len(table.n), 2)
+        assert engine.engine.count_groups(frame, keys) == len(table.n)
         np.testing.assert_allclose(table_dict(table), expected_sums(data, keys, ["y", "x1"]), rtol=1e-12)
     only_counts = engine.engine.group_sum(frame, ["g"], [])
     assert only_counts.values.shape == (12, 0) and only_counts.n.sum() == len(data)
@@ -394,12 +472,12 @@ def test_group_sum(engine):
 
 def test_level_identifiers_match_between_calls(engine):
     data = sample_data()
-    frame = prepare(engine, data, terms("x1", "y", "g", "h"), singletons="keep")
+    frame = prepare(engine, data, terms("x1", "y", "g", "h"), singletons="keep", keys=["g", "h"])
     calls = [engine.engine.group_sum(frame, ["h"], ["y"]), engine.engine.group_sum(frame, ["g", "h"], [])]
     changed = engine.engine.subtract(frame, ["y"], [calls[0]])
     calls.append(engine.engine.group_sum(changed, ["h"], []))
     if "compress" in engine.engine.capabilities:
-        calls.append(engine.engine.group_sum(engine.engine.compress(frame, ["h", "x1"], ["y"]), ["h"], []))
+        calls.append(engine.engine.group_sum(engine.engine.compress(frame, ["x1"], ["y"], by=["h"]), ["h"], []))
     first = dict(zip(calls[0].levels[0], calls[0].n))
     for table in calls[2:]:
         assert dict(zip(table.levels[0], table.n)) == first
@@ -409,7 +487,7 @@ def test_level_identifiers_match_between_calls(engine):
 
 def test_subtract_several_tables(engine):
     data = sample_data()
-    frame = prepare(engine, data, terms("x1", "y", "m", "g", "h"), singletons="keep")
+    frame = prepare(engine, data, terms("x1", "y", "m", "g", "h"), singletons="keep", keys=["g", "h"])
     one = engine.engine.group_sum(frame, ["g"], ["y", "m"])
     two = engine.engine.group_sum(frame, ["g", "h"], ["y", "m"])
     constant = LevelTable((), (), np.array([1]), np.array([[10.0, -1.0]]))
@@ -422,7 +500,7 @@ def test_subtract_several_tables(engine):
 
 
 def test_subtract_errors(engine):
-    frame = prepare(engine, sample_data(40), terms("y", "g", "h"), singletons="keep")
+    frame = prepare(engine, sample_data(40), terms("y", "g", "h"), singletons="keep", keys=["g", "h"])
     table = engine.engine.group_sum(frame, ["g"], ["y"])
     partial = LevelTable(table.keys, (table.levels[0][1:],), table.n[1:], table.values[1:])
     doubled = LevelTable(table.keys, (np.repeat(table.levels[0], 2),), np.repeat(table.n, 2),
@@ -439,56 +517,92 @@ def test_subtract_errors(engine):
 def test_meat(engine, case, compressed):
     data = sample_data()
     left, right, by = meat_cases(data)[case]
-    frame = prepare(engine, data, terms("x1", "x2", "y", "m", "g", "h"), singletons="keep")
+    frame = prepare(engine, data, terms("x1", "x2", "y", "m", "g", "h"), singletons="keep", keys=["g", "h"])
     if compressed:
         if "compress" not in engine.engine.capabilities:
             pytest.skip("no compression")
-        frame = engine.engine.compress(frame, ["x1", "x2", "g", "h"], ["y", "m"])
-    assert_meat(engine.engine.meat(frame, left, right, by), expected_meat(data, left, right, by))
+        frame = engine.engine.compress(frame, ["x1", "x2"], ["y", "m"], by=["g", "h"])
+    got = engine.engine.meat(frame, left, right, by)
+    assert len(got) == len(by)
+    for m, g in zip(got, by):
+        assert_meat(m, expected_meat(data, left, right, g))
 
 
 def test_leverage_is_floored(engine):
     data = {"x": [1.0, 2.0], "y": [1.0, 1.0]}
     frame = prepare(engine, data, terms("x", "y"), singletons="keep")
-    meat = engine.engine.meat(frame, Scores(("x",), {"y": 1.0}, leverage=np.array([[1.0]]), power=1.0))
+    meat = engine.engine.meat(frame, Scores(("x",), {"y": 1.0}, leverage=np.array([[1.0]]), power=1.0))[0]
     assert meat.matrix[0, 0] == pytest.approx((1 + 4) * 1e20)
 
 
-@pytest.mark.parametrize("keys", [["x1", "x2", "g", "h"], ["g", "h", "x2", "x1"]])
+@pytest.mark.parametrize("keys", [["x1", "x2"], ["x2", "x1"]])
 def test_compressed_gives_the_same_answers(engine, keys):
     if "compress" not in engine.engine.capabilities:
         pytest.skip("no compression")
     data = sample_data().assign(y=lambda d: d.y + 1e8)
-    frame = prepare(engine, data, terms("x1", "x2", "y", "m", "g", "h"), singletons="keep")
-    small = engine.engine.compress(frame, keys, ["y", "m"])
-    assert small.n_obs == len(data) and set(small.cols) == {*keys, "y", "m"}
+    frame = prepare(engine, data, terms("x1", "x2", "y", "m", "g", "h"), singletons="keep", keys=["x1", "g", "h"])
+    small = engine.engine.compress(frame, keys, ["y", "m"], by=["g", "h"])
+    assert small.n_obs == len(data) and set(small.cols) == {*keys, "y", "m", "g", "h"}
     for cols in (["y", "x1", "m", "x2"], ["m"]):
         assert_gram(engine.engine.gram(small, cols), data[cols])
-    for by in ((), ("g",), ("x1", "h")):
-        table = engine.engine.group_sum(small, by, ["y", "x1"])
-        np.testing.assert_allclose(table_dict(table), expected_sums(data, by, ["y", "x1"]), rtol=1e-12)
+    for by in ((), ("g",), ("g", "h")):
+        table = engine.engine.group_sum(small, by, ["y"])
+        assert engine.engine.count_groups(small, by) == len(table.n)
+        np.testing.assert_allclose(table_dict(table), expected_sums(data, by, ["y"]), rtol=1e-12)
     one_pattern = engine.engine.compress(frame, [], ["y", "m"])
     assert_gram(engine.engine.gram(one_pattern, ["y", "m"]), data[["y", "m"]])
     scores = Scores(("_intercept",), {"y": 1.0, "m": -1.0}, {"y": 1e8})
-    assert_meat(engine.engine.meat(one_pattern, scores), expected_meat(data, scores))
+    assert_meat(engine.engine.meat(one_pattern, scores)[0], expected_meat(data, scores))
+
+
+def test_compress_digits_and_by_identity(engine):
+    if "compress" not in engine.engine.capabilities:
+        pytest.skip("no compression")
+    # x has distinct raw values 1.01, 1.02, 2.01, 2.02 that round to 1.0, 2.0 at digits=1
+    data = pd.DataFrame({
+        "x": [1.01, 1.02, 2.01, 2.02],
+        "y": [10.0, 20.0, 30.0, 40.0],
+        "g": [1, 1, 2, 2],
+    })
+    frame = prepare(engine, data, terms("x", "y", "g"), singletons="keep", keys=["x", "g"])
+    # x in keys ONLY with digits=1: 2 patterns (1.0 and 2.0), x's value becomes rounded
+    s_key = engine.engine.compress(frame, ["x"], ["y"], by=["g"], digits=1)
+    assert_gram(engine.engine.gram(s_key, ["x", "y"]), np.column_stack([[1.0, 1.0, 2.0, 2.0], data.y]))
+    with pytest.raises(ValueError):
+        engine.engine.group_sum(s_key, ["x"], ["y"])  # x is not in by
+
+    # x in BOTH keys and by with digits=1: grouped by (round(x, 1), identity(x)) -> 4 rows,
+    # gram uses rounded x, group_sum/meat use unrounded identity of x (4 groups)
+    s_both = engine.engine.compress(frame, ["x"], ["y"], by=["x"], digits=1)
+    assert_gram(engine.engine.gram(s_both, ["x", "y"]), np.column_stack([[1.0, 1.0, 2.0, 2.0], data.y]))
+    assert engine.engine.count_groups(s_both, ["x"]) == 4
+    gs = engine.engine.group_sum(s_both, ["x"], ["y"])
+    np.testing.assert_allclose(table_dict(gs), [[1, 10.0], [1, 20.0], [1, 30.0], [1, 40.0]])
+    rounded_data = data.assign(x_r=[1.0, 1.0, 2.0, 2.0], x_id=data.x)
+    sc = Scores(("x",), {"y": 1.0})
+    m = engine.engine.meat(s_both, sc, by=(("x",),))[0]
+    exp = pd.DataFrame({"s": rounded_data.x_r * rounded_data.y, "id": rounded_data.x_id}).groupby("id").sum()["s"].to_numpy()
+    assert m.n_groups == 4 and m.matrix[0, 0] == pytest.approx(float(np.sum(exp ** 2)), rel=1e-12)
 
 
 def test_compress_one_row_per_pattern(engine):
     if "compress" not in engine.engine.capabilities:
         pytest.skip("no compression")
     data = sample_data()
-    frame = prepare(engine, data, terms("x1", "x2", "y", "g"), singletons="keep")
-    small = engine.engine.compress(frame, ["x1", "x2"], ["y"])
+    frame = prepare(engine, data, terms("x1", "x2", "y", "g"), singletons="keep", keys=["x1", "x2", "g"])
+    small = engine.engine.compress(frame, ["x1", "x2"], ["y"], by=["x1", "x2"])
     # one `by` group per pattern: the number of groups is the number of patterns
-    assert engine.engine.meat(small, Scores(("x1",), {"y": 1.0}), by=("x1", "x2")).n_groups == 12
+    assert engine.engine.meat(small, Scores(("x1",), {"y": 1.0}), by=(("x1", "x2"),))[0].n_groups == 12
     for wrong in (
         lambda: engine.engine.compress(small, ["x1"], ["y"]),
         lambda: engine.engine.subtract(small, ["y"], []),
         lambda: engine.engine.group_sum(small, ["y"], []),
         lambda: engine.engine.group_sum(small, ["g"], []),
+        lambda: engine.engine.count_groups(small, ["g"]),
         lambda: engine.engine.gram(small, ["g"]),
         lambda: engine.engine.meat(small, Scores(("y",), {"y": 1.0})),
-        lambda: engine.engine.meat(small, Scores(("x1",), {"y": 1.0}), by=("y",)),
+        lambda: engine.engine.meat(small, Scores(("x1",), {"y": 1.0}), by=(("y",),)),
+        lambda: engine.engine.meat(small, Scores(("x1",), {"y": 1.0}), by=(("g",),)),
         lambda: engine.engine.meat(small, Scores(("x1",), {"y": 1.0}), Scores(("y",), {"y": 1.0})),
     ):
         with pytest.raises(ValueError):
@@ -496,13 +610,13 @@ def test_compress_one_row_per_pattern(engine):
 
 
 def test_unknown_and_non_numeric_columns(engine):
-    frame = prepare(engine, sample_data(20), terms("y", "h"), singletons="keep")
+    frame = prepare(engine, sample_data(20), terms("y", "h"), singletons="keep", keys=["h"])
     for wrong in (
         lambda: engine.engine.gram(frame, ["nope"]),
         lambda: engine.engine.gram(frame, ["h"]),
         lambda: engine.engine.group_sum(frame, ["nope"], []),
         lambda: engine.engine.meat(frame, Scores(("h",), {"y": 1.0})),
-        lambda: engine.engine.meat(frame, Scores(("y",), {"y": 1.0}), by=("y", "h", "y")),
+        lambda: engine.engine.meat(frame, Scores(("y",), {"y": 1.0}), by=(("y", "h", "y"),)),
     ):
         with pytest.raises(ValueError):
             wrong()
@@ -521,12 +635,17 @@ def test_empty_one_row_one_level(engine, data):
     mode, effects = ("keep", ()) if len(kept) == 1 else ("iterative", ["g"])
     if effects:
         kept = surviving(kept, effects, mode)
-    frame = prepare(engine, data, terms("x", "y", "g"), singletons=mode, effects=effects)
+    frame = prepare(engine, data, terms("x", "y", "g"), singletons=mode, effects=effects, keys=["x", "g"])
     assert frame.n_obs == len(kept)
+    assert engine.engine.count_groups(frame, ()) == (1 if len(kept) else 0)
+    assert engine.engine.count_groups(frame, ["g"]) == kept.g.nunique()
     scores = Scores(("x",), {"y": 1.0})
     frames = [frame]
     if "compress" in engine.engine.capabilities:
-        frames += [engine.engine.compress(frame, ["x", "g"], ["y"]), engine.engine.compress(frame, [], ["x", "y"])]
+        frames += [
+            engine.engine.compress(frame, ["x"], ["y"], by=["g"]),
+            engine.engine.compress(frame, [], ["x", "y"]),
+        ]
     for i, f in enumerate(frames):
         gram = engine.engine.gram(f, ["x", "y"])
         if len(kept):
@@ -537,9 +656,11 @@ def test_empty_one_row_one_level(engine, data):
         assert total.n.tolist() == [len(kept)] and total.values[0, 0] == kept.y.sum()
         if i == 2:
             continue  # x is not a key there
-        assert_meat(engine.engine.meat(f, scores), (expected_meat(kept, scores)[0], len(kept)))
+        assert_meat(engine.engine.meat(f, scores)[0], (expected_meat(kept, scores)[0], len(kept)))
         groups = kept.g.nunique()
-        assert_meat(engine.engine.meat(f, scores, by=("g",)), (expected_meat(kept, scores, by=("g",))[0], groups))
+        assert_meat(engine.engine.meat(f, scores, by=(("g",),))[0],
+                    (expected_meat(kept, scores, by=("g",))[0], groups))
+        assert engine.engine.count_groups(f, ["g"]) == groups
         assert len(engine.engine.group_sum(f, ["g"], ["y"]).n) == groups
     means = engine.engine.group_sum(frame, ["g"], ["y"])
     assert engine.engine.subtract(frame, ["y"], [means]).n_obs == len(kept)
@@ -555,7 +676,7 @@ def test_inputs_are_unchanged_and_drop_is_idempotent(engine):
     values = table.values.copy()
     child = engine.engine.subtract(frame, ["y", "x1"], [table])
     if "compress" in engine.engine.capabilities:
-        engine.engine.compress(frame, ["g"], ["y"])
+        engine.engine.compress(frame, ["x1"], ["y"], by=["g"])
     engine.engine.meat(frame, *meat_cases(data)["hc2"])
     pd.testing.assert_frame_equal(data, original)
     np.testing.assert_array_equal(table.values, values)
@@ -570,7 +691,7 @@ def test_inputs_are_unchanged_and_drop_is_idempotent(engine):
 
 # -- sufficiency: the contract reproduces duckreg() ---------------------------------
 
-def absorb(engine, frame, effects, cols):
+def absorb_via_contract(engine, frame, effects, cols):
     """Exact one- or two-way absorption through group_sum and subtract."""
     def demean(f, key):
         table = engine.group_sum(f, [key], cols)
@@ -590,17 +711,32 @@ def absorb(engine, frame, effects, cols):
     return demean(frame, a)[0], [len(ta.n), len(tb.n)]
 
 
-def fit(engine, data, spec):
+def fit(engine, data, spec, use_absorb=False):
     """OLS is 2SLS with the regressors as their own instruments. Returns coefficients and SEs by name."""
     E, names = engine.engine, lambda ts: [t.name for t in ts]
     y, exog, endog, inst = (names(ts) for ts in (spec.outcomes, spec.exogenous, spec.endogenous, spec.instruments))
     fe, clusters = names(spec.effects), names(spec.clusters)
     all_terms = [*spec.outcomes, *spec.exogenous, *spec.endogenous, *spec.instruments, *spec.effects, *spec.clusters]
-    frame = E.prepare(engine.load(data), all_terms, spec.sample, fe)
+    all_terms += [parent for _, parent in spec.nested]
+    all_keys = tuple(dict.fromkeys([*fe, *clusters]))
+    frame = E.prepare(engine.load(data), all_terms, spec.sample, fe, all_keys)
     cols = [*y, *endog, *exog, *inst]
-    levels = []
-    if fe:
-        frame, levels = absorb(E, frame, fe, cols)
+    if fe and use_absorb:
+        absorbed = E.absorb(frame, fe, cols)
+        frame = absorbed.frame
+        levels_map = absorbed.levels
+        nested_fes = set(absorbed.redundant)
+        for name in fe:
+            if name not in nested_fes and any(
+                E.count_groups(frame, [name, c]) == levels_map[name] for c in clusters
+            ):
+                nested_fes.add(name)
+    elif fe:
+        frame, levels = absorb_via_contract(E, frame, fe, cols)
+        levels_map = dict(zip(fe, levels))
+        nested_fes = {name for name in fe if name in clusters}
+    else:
+        levels_map, nested_fes = {}, set()
     constant = [] if fe else ["_intercept"]
     X, W = constant + endog + exog, constant + inst + exog
     gram = E.gram(frame, cols)
@@ -612,29 +748,31 @@ def fit(engine, data, spec):
     beta = bread @ (P.T @ M.loc[W, y[0]].to_numpy())
     resid = {y[0]: 1.0, **dict(zip(X, -beta))}
 
-    nested = [i for i, name in enumerate(fe) if name in clusters]
-    context = VcovContext(N=gram.n, k=len(X), k_fe=sum(levels), n_fe=len(fe),
-                          k_fe_nested=sum(levels[i] for i in nested), n_fe_fully_nested=len(nested))
+    context = VcovContext(
+        N=gram.n, k=len(X), k_fe=sum(levels_map.values()), n_fe=len(fe),
+        k_fe_nested=sum(levels_map[name] for name in nested_fes),
+        n_fe_fully_nested=len(nested_fes),
+    )
     ssc = SSCConfig.for_formula(has_fixef=bool(fe), is_clustered=bool(clusters))
 
-    def meat(by=(), **kwargs):
+    def meat(by=((),), **kwargs):
         result = E.meat(frame, Scores(tuple(W), resid, **kwargs), by=by)
-        return P.T @ result.matrix @ P, result.n_groups
+        return [(P.T @ m.matrix @ P, m.n_groups) for m in result]
 
     if spec.vcov == "iid":
-        rss = E.meat(frame, Scores(("_intercept",), resid)).matrix[0, 0]
+        rss = E.meat(frame, Scores(("_intercept",), resid))[0].matrix[0, 0]
         V = compute_iid_vcov(bread, rss, context, ssc)[0]
     elif spec.vcov.startswith("HC"):
         power = {"HC1": 0.0, "HC2": 0.5, "HC3": 1.0}[spec.vcov]
         leverage = {"leverage": np.linalg.inv(M.loc[X, X]), "power": power} if power else {}
-        V = compute_hetero_vcov(bread, meat(**leverage)[0], gram.n, vcov_type_detail=spec.vcov, ssc_config=ssc,
+        V = compute_hetero_vcov(bread, meat(**leverage)[0][0], gram.n, vcov_type_detail=spec.vcov, ssc_config=ssc,
                                 k_fe=context.k_fe, n_fe=context.n_fe, k_fe_nested=context.k_fe_nested,
                                 n_fe_fully_nested=context.n_fe_fully_nested)[0]
     elif len(clusters) == 1:
-        matrix, G = meat(by=(clusters[0],))
+        matrix, G = meat(by=((clusters[0],),))[0]
         V = compute_cluster_vcov(bread, None, context, G, ssc, meat=matrix)[0]
     else:
-        parts = [meat(by=by) for by in ((clusters[0],), (clusters[1],), tuple(clusters))]
+        parts = meat(by=((clusters[0],), (clusters[1],), tuple(clusters)))
         V = compute_twoway_cluster_vcov(bread, context, *(x for part in parts for x in part), ssc_config=ssc)[0]
     return pd.DataFrame({"b": beta, "se": np.sqrt(np.diag(V))}, ["Intercept" if x == "_intercept" else x for x in X])
 
@@ -681,6 +819,105 @@ def test_reproduces_duckreg(engine, formula, vcov, clusters):
     np.testing.assert_allclose(got.se, np.sqrt(np.diag(reference.vcov)), rtol=1e-8)
 
 
+def _staggered_panel(seed=11):
+    rng = np.random.default_rng(seed)
+    rows = []
+    # Diagonal band of unit x period creates slow MAP convergence, hitting direct solve
+    for u in range(40):
+        for t in range(u % 10, u % 10 + 4):
+            for _ in range(2):
+                x1 = rng.normal() + 0.3 * u - 0.2 * t
+                x2 = rng.normal()
+                rows.append((u, t % 15, u % 5, x1, x2, 1.5 * x1 - 0.8 * x2 + 0.4 * u - 0.3 * (t % 15) + rng.normal(), u % 8))
+    return pd.DataFrame(rows, columns=["u", "t", "s", "x1", "x2", "y", "g"])
+
+
+def _mobility_graph(seed=13):
+    rng = np.random.default_rng(seed)
+    rows = []
+    # Bipartite worker-firm graph + year effect that fails 8-sweep probe, hitting PCG
+    for w in range(120):
+        firms = [w % 30, (w + 1) % 30, (w + 3) % 30]
+        for idx, yr in enumerate(range(4)):
+            f = firms[idx % len(firms)]
+            x1 = rng.normal() + 0.1 * w - 0.2 * f
+            x2 = rng.normal()
+            rows.append((w, f, yr, 0.7 * x1 + 1.2 * x2 + 0.1 * w - 0.15 * f + 0.3 * yr + rng.normal(), x1, x2, w % 15))
+    return pd.DataFrame(rows, columns=["w", "f", "yr", "y", "x1", "x2", "g"])
+
+
+def test_reproduces_duckreg_with_absorb(engine):
+    assert "absorb" in engine.engine.capabilities
+    reg_df = regression_data()
+    reg_df["state"] = reg_df["f1"] // 5
+    staggered = _staggered_panel()
+    mobility = _mobility_graph()
+
+    cases = [
+        (reg_df, f"{OLS} | f1", "HC1", []),
+        (reg_df, f"{OLS} | f1 + f2", "CRV1", ["g"]),
+        (reg_df, f"{OLS} | f1 + f2 + g", "CRV1", ["h"]),
+        (reg_df, f"{OLS} | f1 %in% state + f2", "CRV1", ["g"]),
+        (reg_df, f"{OLS} | f1 + state + f2", "HC1", []),
+        (reg_df, IV.format("f1 + f2"), "CRV1", ["g"]),
+        (staggered, "y ~ x1 + x2 | u + t", "CRV1", ["g"]),
+        (mobility, "y ~ x1 + x2 | w + f + yr", "CRV1", ["g"]),
+    ]
+    for data, formula, vcov, clusters in cases:
+        spec = from_formula(FormulaParser().parse(formula), vcov=vcov, clusters=clusters)
+        got = fit(engine, data, spec, use_absorb=True)
+        reference = duckreg(formula, data=data, se_method={"CRV1": " + ".join(clusters)} if clusters else vcov).results
+        assert sorted(got.index) == sorted(reference.coef_names)
+        got = got.loc[reference.coef_names]
+        np.testing.assert_allclose(got.b, np.ravel(reference.coefficients), rtol=1e-8)
+        np.testing.assert_allclose(got.se, np.sqrt(np.diag(reference.vcov)), rtol=1e-8)
+
+
+def test_absorb_metadata_methods_and_error_takeover(engine):
+    staggered = _staggered_panel()
+    frame = prepare(engine, staggered, terms("y", "x1", "x2", "u", "t", "s", "g"),
+                    effects=["u", "t", "s"], keys=["x1", "g"])
+    ss_x1 = float(((staggered["x1"] - staggered["x1"].mean()) ** 2).sum())
+    # Staggered panel hits direct two-way solve when u and t are absorbed
+    res_direct = engine.engine.absorb(frame, ["u", "t"], ["y", "x1", "x2"])
+    assert res_direct.method == "direct"
+    assert res_direct.converged is True
+    assert res_direct.levels == {"u": 40, "t": 13}
+    assert res_direct.redundant == frozenset()
+    assert res_direct.ss_before["x1"] == pytest.approx(ss_x1, rel=1e-10)
+    # Numeric key x1 in cols: demeaned for gram, original identity kept for by
+    assert engine.engine.count_groups(res_direct.frame, ["x1"]) == staggered["x1"].nunique()
+    engine.engine.drop(res_direct.frame)
+
+    # 3 effects with s spanned by u (s = u % 5): s is reported redundant
+    f2 = prepare(engine, staggered, terms("y", "x1", "u", "t", "s"), effects=["u", "t", "s"])
+    res_nested = engine.engine.absorb(f2, ["u", "t", "s"], ["y", "x1"])
+    assert res_nested.converged is True
+    assert res_nested.levels == {"u": 40, "t": 13, "s": 5}
+    assert "s" in res_nested.redundant
+    engine.engine.drop(res_nested.frame)
+
+    # Mobility graph with 3 effects triggers PCG
+    mobility = _mobility_graph()
+    f3 = prepare(engine, mobility, terms("y", "x1", "w", "f", "yr"), effects=["w", "f", "yr"])
+    res_pcg = engine.engine.absorb(f3, ["w", "f", "yr"], ["y", "x1"])
+    assert res_pcg.method in ("pcg-memory", "pcg-sql")
+    assert res_pcg.levels == {"w": 120, "f": 30, "yr": 4}
+    engine.engine.drop(res_pcg.frame)
+
+    # On error, input frame is dropped too
+    f_err = prepare(engine, mobility, terms("y", "x1", "w", "f", "yr"), effects=["w", "f", "yr"])
+    with pytest.raises(Exception):
+        engine.engine.absorb(f_err, ["w", "f", "yr"], ["y", "x1"], max_iterations=1)
+    if isinstance(engine.engine, DuckDBEngine):
+        assert engine.conn.execute(
+            "SELECT table_name FROM duckdb_tables() WHERE table_name LIKE '_duckreg_%'"
+        ).fetchall() == []
+    else:
+        assert f_err.x == {}
+
+
+
 # -- specific engines ---------------------------------------------------------------
 
 def test_duckdb_leaves_nothing_behind_and_never_touches_user_tables():
@@ -692,6 +929,14 @@ def test_duckdb_leaves_nothing_behind_and_never_touches_user_tables():
     relation = built.load(data)
     conn.execute(f"CREATE VIEW user_view AS SELECT * FROM {relation}")
     before = conn.execute(catalog).fetchall()
+
+    # Without effects (or singletons="keep"): TEMP VIEW only, no tables written
+    tables_before = conn.execute("SELECT table_name FROM duckdb_tables() ORDER BY 1").fetchall()
+    lazy_frame = E.prepare("user_view", terms("x1", "y", "g"), SampleSpec(), keys=["g"])
+    assert conn.execute("SELECT table_name FROM duckdb_tables() ORDER BY 1").fetchall() == tables_before
+    E.drop(lazy_frame)
+    assert conn.execute(catalog).fetchall() == before
+
     frame = E.prepare("user_view", terms("x1", "y", "g"), SampleSpec(), ["g"])
     created = conn.execute(catalog).fetchall()
     assert len(created) == len(before) + 1
@@ -700,19 +945,58 @@ def test_duckdb_leaves_nothing_behind_and_never_touches_user_tables():
     partial = LevelTable(table.keys, (table.levels[0][1:],), table.n[1:], table.values[1:])
     for wrong in (
         lambda: E.subtract(frame, ["y"], [table, partial]),
-        lambda: E.prepare(relation, terms("y"), SampleSpec(), ["nope"]),  # fails after the table exists
+        lambda: E.prepare(relation, terms("y"), SampleSpec(), ["nope"]),  # fails after validation
         lambda: E.prepare(relation, terms(t=("sql", "no_such_function(y)")), SampleSpec()),
     ):
         with pytest.raises(Exception):
             wrong()
         assert conn.execute(catalog).fetchall() == created
     child = E.subtract(frame, ["y"], [table])
-    small = E.compress(frame, ["x1"], ["y"])
+    small = E.compress(frame, ["x1"], ["y"], by=["g"])
     for f in (frame, child, small):
         E.drop(f)
     assert conn.execute(catalog).fetchall() == before
     pd.testing.assert_frame_equal(conn.execute(f"SELECT * FROM {relation}").df(), data, check_dtype=False)
     conn.close()
+
+
+def test_duckdb_pooled_fit_scan_budget_and_no_table(tmp_path):
+    class _CountingConn:
+        def __init__(self, inner):
+            self._inner = inner
+            self.data_queries = []
+
+        def execute(self, sql, *args, **kwargs):
+            upper = sql.strip().upper()
+            if not upper.startswith(("DESCRIBE ", "CREATE TEMP VIEW ", "DROP ")):
+                self.data_queries.append(sql)
+            return self._inner.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    raw_conn = duckdb.connect()
+    data = sample_data(100)
+    path = tmp_path / "src.parquet"
+    raw_conn.register("src_df", data)
+    raw_conn.execute(f"COPY src_df TO '{path}' (FORMAT PARQUET)")
+    raw_conn.unregister("src_df")
+
+    for mode, by in (("HC1", ((),)), ("twoway", (("g",), ("h",), ("g", "h")))):
+        proxy = _CountingConn(raw_conn)
+        E = DuckDBEngine(proxy)
+        assert raw_conn.execute("SELECT table_name FROM duckdb_tables()").fetchall() == []
+        frame = E.prepare(f"read_parquet('{path}')", terms("x1", "x2", "y", "g", "h"), SampleSpec(), keys=["g", "h"])
+        assert raw_conn.execute("SELECT table_name FROM duckdb_tables()").fetchall() == []
+        g = E.gram(frame, ["x1", "x2", "y"])
+        assert frame.n_obs == len(data) and g.n == len(data)
+        sc = Scores(("_intercept", "x1", "x2"), {"y": 1.0, "x1": -0.5})
+        res = E.meat(frame, sc, by=by)
+        assert len(res) == len(by)
+        assert len(proxy.data_queries) <= 2, f"{mode} ran {len(proxy.data_queries)} data queries: {proxy.data_queries}"
+        E.drop(frame)
+        assert raw_conn.execute("SELECT view_name FROM duckdb_views() WHERE NOT internal").fetchall() == []
+    raw_conn.close()
 
 
 def test_duckdb_reads_nan_in_a_parquet_view_as_missing(tmp_path):
@@ -726,7 +1010,102 @@ def test_duckdb_reads_nan_in_a_parquet_view_as_missing(tmp_path):
     built.close()
 
 
+def test_duckdb_fetch_to_numpy():
+    built = _duckdb()
+    data = pd.DataFrame({
+        "a": [2**53, 2**53 + 1, 2**53, 2**53 + 2, 2**53 + 1],
+        "b": ["u", "v", "u", "w", "v"],
+        "d": [datetime.date(2020, 1, i) for i in (1, 2, 1, 3, 2)],
+        "y": [1.0, 2.0, 4.0, 8.0, 16.0],
+    })
+    rel = built.load(data)
+    d_frame = built.engine.prepare(
+        rel,
+        terms("a", "b", "d", "y", ab=("cell", col("a"), col("b"))),
+        SampleSpec(singletons="keep"),
+        effects=["ab"],
+        keys=["a", "b", "d"],
+    )
+    fetched_rel, plain_terms = built.engine.fetch(d_frame)
+    assert fetched_rel["a"].dtype == np.int64
+    assert 2**53 + 1 in fetched_rel["a"]
+    assert fetched_rel["b"].dtype == object
+    assert np.issubdtype(fetched_rel["d"].dtype, np.datetime64)
+
+    arr = ArrayEngine()
+    a_frame = arr.prepare(fetched_rel, plain_terms, SampleSpec(), effects=["ab"], keys=["a", "b", "d"])
+    assert a_frame.n_obs == 4  # singletons dropped in ArrayEngine
+    assert_gram(arr.gram(a_frame, ["y"]), [[1.0], [2.0], [4.0], [16.0]])
+    np.testing.assert_array_equal(
+        table_dict(arr.group_sum(a_frame, ["ab"], ["y"])),
+        [[2, 5.0], [2, 18.0]],
+    )
+    np.testing.assert_array_equal(
+        table_dict(arr.group_sum(a_frame, ["a"], ["y"])),
+        [[2, 5.0], [2, 18.0]],
+    )
+    built.engine.drop(d_frame)
+    built.close()
+
+
+def test_patterns_compressed_uncompressed_and_empty(engine):
+    data = pd.DataFrame({
+        "x": [1.01, 1.02, 2.01, 2.02],
+        "y": [10.0, 20.0, 30.0, 40.0],
+        "h": ["u", "u", "v", "v"],
+    })
+    frame = prepare(engine, data, terms("x", "y", "h"), singletons="keep", keys=["x", "h"])
+    raw_p = engine.engine.patterns(frame)
+    assert frame.n_patterns == 4
+    assert raw_p["n"].tolist() == [1, 1, 1, 1]
+    np.testing.assert_allclose(raw_p["values"]["x"], data["x"])
+    np.testing.assert_allclose(raw_p["values"]["y"], data["y"])
+    assert raw_p["by"]["h"].tolist() == ["u", "u", "v", "v"]
+    np.testing.assert_allclose(raw_p["within"]["y"], np.zeros(4))
+
+    if "compress" in engine.engine.capabilities:
+        small = engine.engine.compress(frame, ["x"], ["y"], by=["x", "h"], digits=1)
+        assert small.n_patterns == 4
+        comp_p = engine.engine.patterns(small)
+        s_order = np.argsort(comp_p["by"]["x"])
+        assert comp_p["n"][s_order].tolist() == [1, 1, 1, 1]
+        np.testing.assert_allclose(comp_p["values"]["x"][s_order], [1.0, 1.0, 2.0, 2.0])
+        np.testing.assert_allclose(comp_p["by"]["x"][s_order], data["x"])
+        assert comp_p["by"]["h"][s_order].tolist() == ["u", "u", "v", "v"]
+
+        agg = engine.engine.compress(frame, ["x"], ["y"], by=["h"], digits=1)
+        assert agg.n_patterns == 2
+        agg_p = engine.engine.patterns(agg)
+        order = np.argsort(agg_p["values"]["x"])
+        assert agg_p["n"][order].tolist() == [2, 2]
+        np.testing.assert_allclose(agg_p["values"]["x"][order], [1.0, 2.0])
+        np.testing.assert_allclose(agg_p["values"]["y"][order], [15.0, 35.0])
+        assert agg_p["by"]["h"][order].tolist() == ["u", "v"]
+        np.testing.assert_allclose(agg_p["within"]["y"][order], [50.0, 50.0])
+
+    empty = prepare(engine, {"x": [], "y": [], "h": []}, terms("x", "y", "h"), singletons="keep", keys=["h"])
+    ep = engine.engine.patterns(empty)
+    assert empty.n_patterns == 0 and len(ep["n"]) == 0
+    assert len(ep["values"]["y"]) == 0 and len(ep["by"]["h"]) == 0 and len(ep["within"]["y"]) == 0
+
+
 def test_array_engine_reads_a_dict_of_arrays():
     E = ArrayEngine()
     frame = E.prepare({"x": np.array([1.0, 2.0, np.nan])}, terms("x"), SampleSpec())
     assert_gram(E.gram(frame, ["x"]), [[1.0], [2.0]])
+
+
+def test_duckdb_fetch_unpacks_struct_without_cells_metadata():
+    built = _duckdb()
+    data = pd.DataFrame({"a": [1, 2, 1, 2], "b": ["u", "v", "u", "v"], "y": [1.0, 2.0, 4.0, 8.0]})
+    rel = built.load(data)
+    d1 = built.engine.prepare(rel, terms("a", "b", "y", ab=("cell", col("a"), col("b"))), SampleSpec(singletons="keep"), effects=["ab"])
+    built.conn.execute(f"CREATE TEMP TABLE _plain_src AS SELECT {d1.k('ab')} AS ab, {d1.v('y')} AS y FROM {d1.table}")
+    built.engine.drop(d1)
+    d2 = built.engine.prepare("_plain_src", terms("ab", "y"), SampleSpec(singletons="keep"), effects=["ab"])
+    fetched, plain_terms = built.engine.fetch(d2)
+    built.engine.drop(d2)
+    arr = ArrayEngine()
+    a2 = arr.prepare(fetched, plain_terms, SampleSpec(), effects=["ab"])
+    assert arr.count_groups(a2, ["ab"]) == 2
+    built.close()

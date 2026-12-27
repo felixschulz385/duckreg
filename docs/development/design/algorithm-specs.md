@@ -36,7 +36,7 @@ They live in `docs/algorithms/`, as a third part next to `guide/` and `developme
 | Centred least squares | NumPy, SQL | 2 |
 | Dropping collinear regressors | shared | 2 |
 | [2SLS and first-stage F](../../algorithms/2sls.md) | NumPy, SQL | written |
-| Mediation effects and their variance | NumPy, SQL | 3 |
+| [Mediation effects and their variance](../../algorithms/mediation.md) | NumPy, SQL | written |
 | Balanced-panel Mundlak | shared | 3 |
 
 New estimators get their page first, then the code. The page on absorbing fixed effects replaced the older solver page, so that the method is described once.

@@ -198,7 +198,7 @@ def test_mediation_two_way_fe_direct_matches_pcg(monkeypatch):
         )
         med.conn.register("data", df)
         med.fit(se_method="HC1")
-        methods.append(med._demean_transformer.demean_method)
+        methods.append(med.demean_method)
         e = med.mediation_results.effects
         return np.ravel(e.total_indirect), np.ravel(e.total_indirect_se)
 

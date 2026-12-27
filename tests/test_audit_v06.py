@@ -171,7 +171,7 @@ def _corr_mediator_df(n=3000, seed=31):
 
 
 def _oracle_tie_se(df, se_method):
-    """Stacked delta method on raw data: Var(TIE) = B'Cov(a)B + A'Var(b)A."""
+    """Stacked delta method on raw data: Var(TIE) = B'Cov(a)B + A'Var(b)A (+ 2 B'Cov(a,b)A)."""
     n = len(df)
     X = np.column_stack([np.ones(n), df["x"]])
     bread = np.linalg.inv(X.T @ X)
@@ -188,20 +188,35 @@ def _oracle_tie_se(df, se_method):
     B = tho[2:]
     k, ko = X.shape[1], Xo.shape[1]
     u = X @ bread[:, 1]
+    A = np.array(A)
     if se_method == "iid":
         covA = bread[1, 1] * (E.T @ E) / (n - 1) * (n - 1) / (n - k)
         covb = bo * (eo @ eo) / (n - 1) * (n - 1) / (n - ko)
-    else:  # HC1
-        Psi = E * u[:, None]
-        covA = Psi.T @ Psi * n / (n - k)
-        Po = Xo * eo[:, None]
-        covb = bo @ (Po.T @ Po) @ bo * n / (n - ko)
-    A = np.array(A)
+        return float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A))
+    if isinstance(se_method, dict):
+        g_ids = df[next(iter(se_method.values()))].to_numpy()
+        _, code = np.unique(g_ids, return_inverse=True)
+        G = int(code.max()) + 1
+        Sa = np.column_stack([np.bincount(code, weights=(E * u[:, None])[:, j], minlength=G) for j in range(2)])
+        So = np.column_stack([np.bincount(code, weights=(Xo * eo[:, None])[:, j], minlength=G) for j in range(ko)])
+        ssc_a = ((n - 1) / (n - k)) * (G / (G - 1))
+        ssc_o = ((n - 1) / (n - ko)) * (G / (G - 1))
+        covA = ssc_a * (Sa.T @ Sa)
+        covb = ssc_o * (bo @ (So.T @ So) @ bo)
+        covAb = np.sqrt(ssc_a * ssc_o) * (Sa.T @ (So @ bo[:, 2:]))
+        return float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A + 2.0 * B @ covAb @ A))
+    power = {"HC2": 0.5, "HC3": 1.0}.get(se_method, 0.0)
+    sa = (1.0 / np.maximum(1.0 - np.sum((X @ bread) * X, axis=1), 1e-10) ** power) if power else 1.0
+    so = (1.0 / np.maximum(1.0 - np.sum((Xo @ bo) * Xo, axis=1), 1e-10) ** power) if power else 1.0
+    Psi = E * (u * sa)[:, None]
+    covA = Psi.T @ Psi * n / (n - k)
+    Po = Xo * (eo * so)[:, None]
+    covb = bo @ (Po.T @ Po) @ bo * n / (n - ko)
     return float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A))
 
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-@pytest.mark.parametrize("se_method", ["iid", "HC1"])
+@pytest.mark.parametrize("se_method", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
 def test_total_indirect_se_includes_cross_mediator_covariance(fitter, se_method):
     from duckreg import DuckMediation
 
@@ -209,7 +224,7 @@ def test_total_indirect_se_includes_cross_mediator_covariance(fitter, se_method)
     med = DuckMediation(
         db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
         mediators=["m1", "m2"], controls=[], fe_cols=[], fe_method=None,
-        cluster_col=None, fitter=fitter, seed=1,
+        cluster_col="g" if isinstance(se_method, dict) else None, fitter=fitter, seed=1,
     )
     med.conn.register("data", df)
     med.fit(se_method=se_method)
@@ -219,30 +234,20 @@ def test_total_indirect_se_includes_cross_mediator_covariance(fitter, se_method)
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
-def test_cross_mediator_cov_diagonal_matches_equation_vcov(fitter, se_method, monkeypatch):
-    """Own-equation entries of the cross covariance must equal each equation's vcov."""
+def test_single_mediator_total_indirect_se_matches_indirect_se(fitter, se_method):
+    """With one mediator, total indirect SE must equal the specific indirect SE."""
     from duckreg import DuckMediation
 
-    seen = {}
-    orig = DuckMediation._mediator_cross_cov
-
-    def spy(self, vcov_spec, med_results, eq_ssc):
-        seen["cov"] = orig(self, vcov_spec, med_results, eq_ssc)  # X is freed after fit()
-        seen["res"] = med_results
-        return seen["cov"]
-
-    monkeypatch.setattr(DuckMediation, "_mediator_cross_cov", spy)
     df = _corr_mediator_df(n=1500)
     med = DuckMediation(
         db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
-        mediators=["m1", "m2"], controls=[], fe_cols=[], fe_method=None,
+        mediators=["m1"], controls=[], fe_cols=[], fe_method=None,
         cluster_col="g" if isinstance(se_method, dict) else None, fitter=fitter, seed=1,
     )
     med.conn.register("data", df)
     med.fit(se_method=se_method)
-    for j, m in enumerate(("m1", "m2")):
-        np.testing.assert_allclose(
-            seen["cov"][0, j, j], seen["res"][m].vcov[1, 1], rtol=1e-8)
+    eff = med.mediation_results.effects
+    np.testing.assert_allclose(eff.total_indirect_se, np.ravel(eff.indirect_se), rtol=1e-12)
 
 
 @pytest.mark.parametrize("demean_backend", ["numpy", "duckdb"])

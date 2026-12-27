@@ -195,14 +195,16 @@ def test_2sls_and_mediation_compute_fit_stats_wiring(monkeypatch):
     assert fit_flags == []
     assert iv_iid.vcov_meta["sigma2"] > 0
 
-    # Mediation HC1: skips fit stats; Mediation iid: computes fit stats
+    # Mediation also runs on the engine core, not on DuckDBFitter
     fit_flags.clear()
-    duckreg("y ~ x + via(m)", data=df, se_method="HC1", fitter="duckdb")
-    assert fit_flags == [False, False]
+    med_hc1 = duckreg("y ~ x + via(m)", data=df, se_method="HC1", fitter="duckdb")
+    assert fit_flags == []
+    assert med_hc1.results.vcov is not None
 
     fit_flags.clear()
-    duckreg("y ~ x + via(m)", data=df, se_method="iid", fitter="duckdb")
-    assert fit_flags == [True, True]
+    med_iid = duckreg("y ~ x + via(m)", data=df, se_method="iid", fitter="duckdb")
+    assert fit_flags == []
+    assert med_iid.vcov_meta["sigma2"] > 0
 
 
 # --------------------------------------------------------------------------- S4

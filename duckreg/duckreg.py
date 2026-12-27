@@ -295,6 +295,7 @@ def duckreg(
             n_model_cols = (
                 len(parsed_formula.get_outcome_names())
                 + len(parsed_formula.get_covariate_names())
+                + len(parsed_formula.mediators)
                 + (
                     len(parsed_formula.get_endogenous_names()) + len(parsed_formula.get_instrument_names())
                     if has_iv
@@ -406,6 +407,9 @@ def duckreg(
                 cleanup_db=_cleanup_db,
                 **_demean_extra,
             )
+
+            if n_rows is not None:
+                estimator._source_n_rows = n_rows
 
             try:
                 if obj_to_register is not None:

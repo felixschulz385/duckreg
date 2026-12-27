@@ -44,6 +44,4 @@ Rounding can materially reduce the number of unique strata in continuous-data se
 
 The automatic choice is NumPy if its estimated memory fits the budget, which is at most 2 GB. Without fixed effects, NumPy also needs a source with fewer than 50,000 rows. If NumPy runs out of memory, the fit is repeated with DuckDB.
 
-DuckDB always reads the data and applies `subset`, also when the fit is done with NumPy.
-
-**Mediation** still chooses the two backends separately: `demean_backend` for the fixed effects and `fitter` for the estimation.
+DuckDB always reads the data and applies `subset`, also when the fit is done with NumPy. All estimators (OLS, fixed effects, 2SLS, and mediation) follow this rule.

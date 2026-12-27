@@ -211,23 +211,6 @@ def _finite_rows(df):
     return df[(df.x0 > 0) & (df.y0 > 0)].reset_index(drop=True)
 
 
-def _ln_zero_raises():
-    """DuckDB 1.x raises on ln(0); 2.x returns -inf. The engine core guards against both."""
-    try:
-        duckdb.sql("SELECT ln(0::DOUBLE)").fetchall()
-    except duckdb.Error:
-        return True
-    return False
-
-
-LN_ZERO_RAISES = _ln_zero_raises()
-
-
-def _assert_duckdb_rejects(formula, data, **kwargs):
-    with pytest.raises(duckdb.Error):
-        duckreg(formula, data, **kwargs)
-
-
 def _fit_with_warnings(formula, data, **kwargs):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -243,8 +226,6 @@ def test_non_finite_transforms_are_dropped(case, backend, fitter, tmp_path):
     path = tmp_path / "data.parquet"  # DuckDB once folded isnan() away on parquet scans
     df.to_parquet(path)
     kwargs = dict(fitter=fitter, demean_backend=backend, se_method="HC1")
-    if LN_ZERO_RAISES and case.startswith("mediation"):  # not on the engine core yet
-        return _assert_duckdb_rejects(F3_CASES[case], str(path), **kwargs)
     model, messages = _fit_with_warnings(F3_CASES[case], str(path), **kwargs)
     hand, none = _fit_with_warnings(F3_CASES[case], _finite_rows(df), **kwargs)
 

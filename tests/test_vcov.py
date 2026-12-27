@@ -995,19 +995,23 @@ class TestTwoWayCluster:
                 rtol=1e-9,
             )
 
-        # Stacked CGM oracle for TIE SE
-        X = np.column_stack([np.ones(n), x])
+        # Outcome equation matches OLS on the same regressors
+        ols = duckreg("y ~ x + m1 + m2", data=df, se_method={"CRV1": "c1 + c2"}, fitter="numpy")
+        np.testing.assert_allclose(med_np.results.vcov, ols.vcov, rtol=1e-12)
+
+        # Stacked CGM oracle for TIE SE (centered coordinates match fit_linear's PSD repair)
+        X = np.column_stack([np.ones(n), x - x.mean()])
         bread = np.linalg.inv(X.T @ X)
         Em, A = [], []
         for m in (m1, m2):
-            th = bread @ X.T @ m
+            th = bread @ X.T @ (m - m.mean())
             A.append(th[1])
-            Em.append(m - X @ th)
+            Em.append((m - m.mean()) - X @ th)
         E = np.column_stack(Em)
-        Xo = np.column_stack([np.ones(n), x, m1, m2])
+        Xo = np.column_stack([np.ones(n), x - x.mean(), m1 - m1.mean(), m2 - m2.mean()])
         bo = np.linalg.inv(Xo.T @ Xo)
-        tho = bo @ Xo.T @ y
-        eo = y - Xo @ tho
+        tho = bo @ Xo.T @ (y - y.mean())
+        eo = (y - y.mean()) - Xo @ tho
         B = tho[2:]
         u = X @ bread[:, 1]
         Psi = E * u[:, None]

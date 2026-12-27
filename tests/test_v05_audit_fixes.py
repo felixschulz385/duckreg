@@ -653,7 +653,12 @@ def test_mediation_cluster_on_covariate_forwards_fe_args_and_unified_api():
         d = med.as_dict()
         assert "equations" in d and "effects" in d
         assert isinstance(med.tidy(), pd.DataFrame)
-        assert med._eq_raw["m1"][1].XtX_inv is med._eq_raw["m2"][1].XtX_inv
+        fe_part = " | fe" if " | fe" in formula else ""
+        for mname in ("m1", "m2"):
+            ols_m = duckreg(f"{mname} ~ x + c{fe_part}", data=df, se_method={"CRV1": "c"})
+            m_res = med.mediation_results.mediator_results[mname]
+            np.testing.assert_allclose(m_res.coefficients.ravel(), ols_m.results.coefficients.ravel(), rtol=1e-10)
+            np.testing.assert_allclose(m_res.vcov, ols_m.vcov, rtol=1e-10)
 
 
 def test_student_t_pvalues_and_confint_use_dft():
@@ -965,23 +970,7 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, 
     with pytest.raises(RuntimeError, match="retain_compressed=True"):
         _ = m_fe.df_compressed
 
-    m_med = duckreg(
-        "y ~ x + via(m1) | fe", data=df, demean_backend="duckdb",
-        demean_kwargs=dict(
-            singleton_pruning="one_pass", fe_order="descending_groups",
-            drop_constant_variables=True, tolerance=1e-6, max_iterations=45,
-        ),
-    )
-    assert m_med._eq_data["m1"]["X"] is None
-    assert m_med._eq_data["m1"]["y"] is None
-    assert m_med._eq_data["m1"]["eq_spec"] is not None
-    assert m_med._demean_transformer.max_iterations == 45
-    assert m_med._demean_transformer.tolerance == 1e-6
-    assert m_med._demean_transformer.singleton_pruning == "one_pass"
-    assert m_med._demean_transformer.fe_order == "descending_groups"
-    assert m_med._demean_transformer.drop_constant_variables is True
-
-    # FE params forwarded to Duck2SLS as well
+    # FE params forwarded to DuckMediation and Duck2SLS via DuckDBEngine.absorb
     from duckreg.core.engines.duckdb_engine import DuckDBEngine
     seen = []
     orig_absorb = DuckDBEngine.absorb
@@ -991,6 +980,18 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, 
         return orig_absorb(self, frame, effects, cols, **kwargs)
 
     monkeypatch.setattr(DuckDBEngine, "absorb", spy_absorb)
+    m_med = duckreg(
+        "y ~ x + via(m1) | fe", data=df, demean_backend="duckdb",
+        demean_kwargs=dict(
+            singleton_pruning="one_pass", fe_order="descending_groups",
+            drop_constant_variables=True, tolerance=1e-6, max_iterations=45,
+        ),
+    )
+    assert seen == [dict(max_iterations=45, tolerance=1e-6, order="descending_groups", drop_constant=True)]
+    assert m_med.singleton_pruning == "one_pass"
+    assert m_med._retained_state is None and m_med._df_compressed is None
+
+    seen.clear()
     m_iv = duckreg(
         "y ~ x | fe | (endog ~ z)", data=df, demean_backend="duckdb",
         demean_kwargs=dict(

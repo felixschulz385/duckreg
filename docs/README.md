@@ -7,7 +7,7 @@
 | choose standard errors | [guide/standard-errors.md](guide/standard-errors.md) |
 | tune memory, compression or backends | [guide/options.md](guide/options.md) |
 | update old code | [guide/migration.md](guide/migration.md) |
-| know exactly what is computed | [algorithms/](algorithms/): [absorption](algorithms/absorption.md), [variance](algorithms/variance.md), [compression](algorithms/compression.md) |
+| know exactly what is computed | [algorithms/](algorithms/): [absorption](algorithms/absorption.md), [variance](algorithms/variance.md), [2SLS](algorithms/2sls.md), [compression](algorithms/compression.md) |
 | know what comes next | [development/roadmap.md](development/roadmap.md) |
 | compare `fixest`, `pyfixest` and `duckreg` | [development/surveys/fixest-feature-survey.md](development/surveys/fixest-feature-survey.md) |
 | contribute or cut a release | [development/contributing.md](development/contributing.md) |

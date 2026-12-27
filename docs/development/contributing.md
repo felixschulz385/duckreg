@@ -6,7 +6,6 @@ The top-level structure is:
 
 - [`duckreg`](../../duckreg): package source.
 - [`tests`](../../tests): unit and integration tests.
-- [`notebooks`](../../notebooks): exploratory and usage notebooks.
 - [`benchmarks`](../../benchmarks): benchmark suite.
 - [`docs`](../../docs): documentation, see its [overview](../README.md).
 

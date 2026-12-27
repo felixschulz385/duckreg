@@ -41,7 +41,7 @@ model.tidy()
 - automatic DuckDB memory/scratch resource planning (`resources="auto"`) alongside explicit `numpy` and out-of-core `duckdb` fitters,
 - collinearity and FE-absorbed regressor dropping with `UserWarning` (parity with `fixest`/`pyfixest`),
 - analytical `iid`, `HC1`, `HC2`, `HC3`, one-way `CRV1`, and two-way Cameron–Gelbach–Miller `CRV1` standard errors,
-- notebooks, tests, generated API docs, and reproducible benchmark suites.
+- tests, generated API docs, and reproducible benchmark suites.
 
 ## Documentation
 

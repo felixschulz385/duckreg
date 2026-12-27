@@ -1,6 +1,6 @@
 """Fixed-effect absorption by eliminating the largest FE and solving for the levels of the others."""
 
-from typing import List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence
 import numpy as np
 import scipy.sparse as sp
 from scipy.linalg import cho_solve
@@ -79,6 +79,47 @@ def _cell_counts(code_a, code_b, n_levels_a: int, n_levels_b: int) -> sp.csr_mat
     )
 
 
+def solve_levels(
+    cells: Callable[[int, int], sp.csr_matrix],
+    b: np.ndarray,
+    m: int,
+    *,
+    exact: bool,
+    stop: np.ndarray,
+    max_iter: Optional[int] = None,
+) -> np.ndarray:
+    """Level effects of FEs ``1..m`` after eliminating FE 0, from cell counts held in memory.
+
+    ``cells(f, h)`` returns the rows per pair of levels of FEs ``f`` and ``h``; ``b`` is the
+    (R, k) right-hand side, levels stacked in the order of the FEs. ``stop``: see :func:`pcg`.
+    """
+    # A = G - N' W, with G = Dr'Dr and N = D1'Dr as cell counts and W = diag(1/n_a) N
+    parts = [cells(0, f) for f in range(1, m + 1)]
+    n_a = np.asarray(parts[0].sum(axis=1)).ravel()
+    n_rest = [np.asarray(part.sum(axis=0)).ravel() for part in parts]
+    n_l = np.concatenate(n_rest)
+    N = sp.hstack(parts, format="csr")
+    del parts
+    W = sp.csr_matrix(sp.diags(1.0 / n_a) @ N)
+    blocks: List[list] = [[None] * m for _ in range(m)]
+    for f in range(m):
+        blocks[f][f] = sp.diags(n_rest[f])
+        for h in range(f + 1, m):
+            blocks[f][h] = cells(f + 1, h + 1)
+            blocks[h][f] = blocks[f][h].T
+    G = sp.bmat(blocks, format="csr")
+    NT = N.T.tocsr()
+
+    if exact:
+        return solve_reduced(G.toarray() - (NT @ W).toarray(), n_l, b)
+    # Levels that the eliminated FE already determines (A_ll ~ 0) are fixed at 0.
+    diag = n_l - np.asarray(N.multiply(W).sum(axis=0)).ravel()
+    free = diag > 1e-10 * n_l
+    inv_m = np.where(free, 1.0 / np.where(free, diag, 1.0), 0.0)[:, None]
+    return pcg(lambda p: G @ p - NT @ (W @ p), b, free, inv_m, n_l, stop,
+               max_iter or max(200, 2 * len(n_l)))
+
+
 def demean_reduced(
     codes: Sequence[np.ndarray],
     values: np.ndarray,
@@ -101,20 +142,7 @@ def demean_reduced(
     rest, n_rest = [codes[i] for i in order[1:]], [counts[i] for i in order[1:]]
     L = [len(n) for n in n_rest]
     off = np.concatenate([[0], np.cumsum(L)])
-    R = int(off[-1])
     n_l = np.concatenate(n_rest)
-
-    # A = G - N' W, with G = Dr'Dr and N = D1'Dr as cell counts and W = diag(1/n_a) N
-    N = sp.hstack([_cell_counts(code_a, c, len(n_a), l) for c, l in zip(rest, L)], format="csr")
-    W = sp.csr_matrix(sp.diags(1.0 / n_a) @ N)
-    blocks: List[list] = [[None] * len(rest) for _ in rest]
-    for f in range(len(rest)):
-        blocks[f][f] = sp.diags(n_rest[f])
-        for h in range(f + 1, len(rest)):
-            blocks[f][h] = _cell_counts(rest[f], rest[h], L[f], L[h])
-            blocks[h][f] = blocks[f][h].T
-    G = sp.bmat(blocks, format="csr")
-    NT = N.T.tocsr()
 
     # One column at a time: only the result needs memory of the size of ``values``.
     mean = values.mean(axis=0)
@@ -129,15 +157,11 @@ def demean_reduced(
     # b from a-demeaned rows, not from totals, which would cancel
     b = np.column_stack([sum_rest(sweep_a(values[:, j] - mean[j])) for j in range(values.shape[1])])
 
-    if exact:
-        g = solve_reduced(G.toarray() - (NT @ W).toarray(), n_l, b)
-    else:
-        # Levels that the eliminated FE already determines (A_ll ~ 0) are fixed at 0.
-        diag = n_l - np.asarray(N.multiply(W).sum(axis=0)).ravel()
-        free = diag > 1e-10 * n_l
-        inv_m = np.where(free, 1.0 / np.where(free, diag, 1.0), 0.0)[:, None]
-        g = pcg(lambda p: G @ p - NT @ (W @ p), b, free, inv_m, n_l, 0.1 * rtol * sd,
-                max_iter or max(200, 2 * R))
+    ordered = [code_a] + rest
+    g = solve_levels(
+        lambda f, h: _cell_counts(ordered[f], ordered[h], len(counts[order[f]]), len(counts[order[h]])),
+        b, len(rest), exact=exact, stop=0.1 * rtol * sd, max_iter=max_iter,
+    )
 
     out = np.empty(values.shape)
     err = 0.0

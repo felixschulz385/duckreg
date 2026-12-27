@@ -643,9 +643,9 @@ class TestDuckDBMemoryBehavior:
 # TestDemeanConvergence — IterativeDemeanTransformer edge cases
 # ============================================================================
 
-@pytest.fixture
-def force_pcg(monkeypatch):
-    """Disable the direct two-way solve and probe sweeps so tests exercise PCG."""
+@pytest.fixture(params=["pcg-memory", "pcg-sql"])
+def force_pcg(request, monkeypatch):
+    """Disable the exact solve and probe sweeps so tests exercise PCG, in memory and in SQL."""
     import duckreg.core.transformers.iterative_demean as idm
     import duckreg.core.transformers.numpy_demean as nd
 
@@ -653,6 +653,8 @@ def force_pcg(monkeypatch):
     monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
     monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)
     monkeypatch.setattr(nd, "PROBE_SWEEPS", 0)
+    if request.param == "pcg-sql":
+        monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
 
 
 class TestDemeanConvergence:
@@ -1320,7 +1322,7 @@ def test_duckdb_direct_gate_ignores_dropped_nested_fe(monkeypatch):
             tolerance=1e-8, max_iterations=20_000,
         )
         t.fit_transform(["x"])
-        assert t.demean_method == "pcg-sql"
+        assert t.demean_method == "pcg-memory"
         r = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
         res.append(np.sort(r["x"].to_numpy()))
         conn.close()
@@ -1361,7 +1363,9 @@ def test_duckdb_direct_matches_pcg(monkeypatch):
     df = pd.DataFrame({"pix": pix, "yr": yr, "x": rng.standard_normal(len(pix)) + 0.1 * pix,
                        "y": 1e6 + rng.standard_normal(len(pix)) + 0.2 * yr})
     out = {}
-    for name, limit in (("direct", 10_000), ("pcg-sql", 0)):
+    for name, limit in (("direct", 10_000), ("pcg-memory", 0), ("pcg-sql", 0)):
+        if name == "pcg-sql":
+            monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
         monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", limit)
         monkeypatch.setattr(idm, "PROBE_SWEEPS", 8 if limit else 0)
         conn = duckdb.connect()
@@ -1375,4 +1379,5 @@ def test_duckdb_direct_matches_pcg(monkeypatch):
         ).fetchnumpy()
         conn.close()
     for v in ("x", "y"):
+        np.testing.assert_allclose(out["direct"][v], out["pcg-memory"][v], atol=1e-6)
         np.testing.assert_allclose(out["direct"][v], out["pcg-sql"][v], atol=1e-6)

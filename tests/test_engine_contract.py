@@ -899,10 +899,11 @@ def test_absorb_metadata_methods_and_error_takeover(engine, monkeypatch):
 
     # Mobility graph with 3 effects; without the exact solve it needs PCG, which max_iterations caps
     monkeypatch.setattr("duckreg.core.transformers.numpy_demean.MAX_DENSE_LEVELS", 0)
+    monkeypatch.setattr("duckreg.core.transformers.iterative_demean.MAX_DENSE_LEVELS", 0)
     mobility = _mobility_graph()
     f3 = prepare(engine, mobility, terms("y", "x1", "w", "f", "yr"), effects=["w", "f", "yr"])
     res_pcg = engine.engine.absorb(f3, ["w", "f", "yr"], ["y", "x1"])
-    assert res_pcg.method in ("pcg-memory", "pcg-sql")
+    assert res_pcg.method == "pcg-memory"
     assert res_pcg.levels == {"w": 120, "f": 30, "yr": 4}
     engine.engine.drop(res_pcg.frame)
 

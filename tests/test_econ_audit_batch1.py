@@ -95,9 +95,8 @@ def test_3fe_pcg_drops_absorbed_sum(demean_backend, fitter):
         demean_backend=demean_backend,
     )
     expected_engine = "duckdb" if (fitter == "duckdb" or demean_backend == "duckdb") else "numpy"
-    expected_method = "direct" if expected_engine == "numpy" else "pcg-sql"
     assert m.metadata["resolved_demean_backend"] == expected_engine
-    assert m.as_dict()["estimation_info"]["demean_method"] == expected_method
+    assert m.as_dict()["estimation_info"]["demean_method"] == "direct"
     assert m.results.dropped_collinear == ["abc"]
     assert list(m.coef_names_) == ["x"]
     np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-7)

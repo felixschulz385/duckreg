@@ -128,8 +128,8 @@ def test_s5_skip_failed_probe_join_and_reuse_dicts():
     assert t.demean_method == "direct"
     # Failed probe must not rebuild demeaned_data from _fe_store JOIN _resid_store
     assert not any('JOIN "_resid_store"' in q for q in rec.queries)
-    # _run_direct_two_way must reuse _dict_fe_* rather than building _dw_a / _dw_b
-    assert not any("CREATE TABLE _dw_a" in q or "CREATE TABLE _dw_b" in q for q in rec.queries)
+    # The solve must reuse the _dict_fe_* tables of the probe
+    assert sum('CREATE OR REPLACE TABLE "_dict_fe_' in q for q in rec.queries) == 2
     # _dict_fe_* tables must be dropped after fit_transform finishes
     tables = set(raw_conn.execute("SELECT table_name FROM information_schema.tables").fetchdf()["table_name"])
     assert "_dict_fe_0" not in tables and "_dict_fe_1" not in tables
@@ -157,7 +157,8 @@ def test_s5_stale_dict_fe_not_reused_when_probe_skipped(monkeypatch):
     assert len(res) == len(df)
     assert np.all(np.isfinite(res["x"].to_numpy()))
 
-    # Also verify 3-FE _run_sql_pcg non-dict fallback (_pcg_d*) when PROBE_SWEEPS == 0
+    # Also with 3 FEs and the SQL solver
+    monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
     df3 = df.assign(s=(df["unit"] + df["year"]) % 5)
     raw_conn.register("stag3", df3)
     rec = _SQLRecorder(raw_conn)
@@ -166,9 +167,8 @@ def test_s5_stale_dict_fe_not_reused_when_probe_skipped(monkeypatch):
     )
     t3.fit_transform(["x"])
     assert t3.demean_method == "pcg-sql"
-    assert any("CREATE TABLE _pcg_d0" in q for q in rec.queries)
     tables = set(raw_conn.execute("SELECT table_name FROM information_schema.tables").fetchdf()["table_name"])
-    assert "_pcg_d0" not in tables
+    assert not tables & {"_dict_fe_0", "_dict_fe_1", "_dict_fe_2", "_cells", "_level_effects", "_pcg_s"}
     raw_conn.close()
 
 
@@ -176,7 +176,8 @@ def test_s5_stale_dict_fe_not_reused_when_probe_skipped(monkeypatch):
 # S6: SQL-PCG GROUPING SETS matvec + two-way CRV1 SQL + pd.factorize
 # ---------------------------------------------------------------------------
 
-def test_s6_sql_pcg_grouping_sets_3fe_and_4fe_with_level_nested():
+def test_s6_sql_pcg_grouping_sets_3fe_and_4fe_with_level_nested(monkeypatch):
+    monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
     rng = np.random.default_rng(101)
     # 3-FE staggered panel with some levels appearing in only one level of fe0 (zero-diag level_nested)
     n_u = 180
@@ -211,9 +212,9 @@ def test_s6_sql_pcg_grouping_sets_3fe_and_4fe_with_level_nested():
 
         assert t_sql.demean_method == "pcg-sql"
         assert t_np.demean_method == "direct"
-        # Verify single-scan GROUPING SETS matvec was used and _pcg_d* were skipped
-        assert any("GROUP BY GROUPING SETS" in q and "_pcg_cells" in q for q in rec.queries)
-        assert not any("CREATE TABLE _pcg_d" in q for q in rec.queries)
+        # Verify single-scan GROUPING SETS matvec was used and the probe's dicts were reused
+        assert any("GROUP BY GROUPING SETS" in q and '"_cells"' in q for q in rec.queries)
+        assert sum('CREATE OR REPLACE TABLE "_dict_fe_' in q for q in rec.queries) == len(fe_cols)
 
         out_sql = conn_sql.execute(
             f"SELECT {t_sql.transform_query(['x', 'y'])} FROM {t_sql._RESULT_TABLE} ORDER BY u, t, s, f4"

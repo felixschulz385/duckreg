@@ -48,6 +48,56 @@ def test_matches_dummy_regression(shape, exact):
     np.testing.assert_allclose(out, _dummy_resid(codes, X), atol=1e-6)
 
 
+@pytest.mark.parametrize("method", ["direct", "pcg-memory", "pcg-sql"])
+@pytest.mark.parametrize(
+    "shape", ["staggered", "separate_blocks", "three_movers", "three_fe", "repeated_fe", "level_nested"]
+)
+def test_duckdb_matches_dummy_regression(shape, method, monkeypatch):
+    import duckdb
+    import pandas as pd
+    import duckreg.core.transformers.iterative_demean as idm
+
+    codes = _graph(shape)
+    X = np.random.default_rng(2).standard_normal((len(codes[0]), 3)) + 0.3 * codes[0][:, None]
+    X[:, 2] += 1e7  # mean >> SD must not cost precision
+    fes = [f"f{i}" for i in range(len(codes))]
+    df = pd.DataFrame({"row": np.arange(len(X)), **dict(zip(fes, codes)), **{f"x{j}": X[:, j] for j in range(3)}})
+    monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
+    if method != "direct":
+        monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)
+    if method == "pcg-sql":
+        monkeypatch.setattr(idm.IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
+    with duckdb.connect() as conn:
+        conn.register("d", df)
+        t = idm.IterativeDemeanTransformer(
+            conn=conn, table_name="d", fe_cols=fes, carry_cols=["row"], remove_singletons=False)
+        table = t.fit_transform(["x0", "x1", "x2"])
+        out = conn.execute(f"SELECT {t.transform_query(['x0', 'x1', 'x2'])} FROM {table} ORDER BY row").fetchdf()
+        assert [r[0] for r in conn.execute("SELECT table_name FROM duckdb_tables()").fetchall()] == [table]
+    assert t.demean_method == method
+    np.testing.assert_allclose(out.to_numpy(), _dummy_resid(codes, X), atol=1e-6)
+
+
+@pytest.mark.parametrize("n_obs, levels, limit, method", [
+    (100_000_000, [20_000_000, 100], 8e9, "pcg-sql"),
+    (100_000_000, [20_000_000, 100], 32e9, "direct"),
+    (100_000_000, [1_000, 50], 1e9, "direct"),  # many rows, few cells
+    (10_000_000, [2_000_000, 100, 1_000], 4e9, "direct"),
+    (10_000_000, [2_000_000, 100, 1_000], 1.2e9, "pcg-sql"),
+    (10_000_000, [2_000_000, 10_000], 4e9, "pcg-memory"),
+    (10_000_000, [2_000_000, 10_000], None, "pcg-memory"),
+])
+def test_solver_choice_by_memory(n_obs, levels, limit, method, monkeypatch):
+    import duckdb
+    from duckreg.core.transformers import IterativeDemeanTransformer
+
+    with duckdb.connect() as conn:
+        t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["a", "b"])
+        t._n_obs = n_obs
+        monkeypatch.setattr(t, "_memory_limit_bytes", lambda: limit)
+        assert t._choose_solver(levels, 7) == method
+
+
 def test_absorbed_column_does_not_trip_guard():
     a = np.repeat(np.arange(10), 4)
     b = np.tile(np.arange(4), 10)
@@ -194,8 +244,11 @@ def test_weakly_connected_graph_exact_at_any_scale(scale):
 
 
 @pytest.mark.parametrize("shape", ["three_fe", "level_nested"])
-def test_duckdb_sql_pcg_matches_numpy_and_pyfixest(shape):
+def test_duckdb_sql_pcg_matches_numpy_and_pyfixest(shape, monkeypatch):
     from duckreg import duckreg
+    from duckreg.core.transformers import IterativeDemeanTransformer
+
+    monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
 
     df = _staggered_df(n_units=300)
     rng = np.random.default_rng(4)

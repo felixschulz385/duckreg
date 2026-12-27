@@ -1,5 +1,46 @@
 # Benchmark results
 
+## v0.8.0: solving without trial rounds at 10M rows
+
+**Fits that need the solver take 34 to 57% less time when they skip the rounds of alternating means before a solve in memory.** Easy panels, which converged in those rounds, take 6 to 35% less, except one: a panel of 10,526 x 1,000 levels with 5% of cells missing takes 44% more on DuckDB (2.0 s).
+
+Time without the rounds (`2ffda60`) relative to the version with them (`2bf1a36`), median of three pairs:
+
+| Panel, 10M rows | Backend | With rounds | Without | Ratio of times | Range over pairs | Peak memory, with | Peak memory, without |
+|---|---|---|---|---|---|---|---|
+| Two-way, 5 periods per unit | DuckDB | 17.3 s | 8.7 s | 0.50 | 0.49 to 0.54 | 3.8 GB | 3.1 GB |
+| Three-way, 8 periods per unit | DuckDB | 23.1 s | 12.3 s | 0.53 | 0.47 to 0.55 | 4.5 GB | 3.8 GB |
+| Workers and firms, 3 movers | DuckDB | 23.6 s | 12.9 s | 0.55 | 0.54 to 0.55 | 3.7 GB | 3.1 GB |
+| Workers and firms, 300 movers | DuckDB | 23.1 s | 12.6 s | 0.54 | 0.53 to 0.55 | 3.7 GB | 3.1 GB |
+| Two-way, 5 periods per unit | NumPy | 18.9 s | 10.1 s | 0.54 | 0.53 to 0.54 | 3.5 GB | 3.5 GB |
+| Three-way, 8 periods per unit | NumPy | 29.4 s | 17.4 s | 0.59 | 0.59 to 0.59 | 3.6 GB | 3.6 GB |
+| Workers and firms, 3 movers | NumPy | 20.8 s | 13.8 s | 0.66 | 0.64 to 0.69 | 3.5 GB | 3.6 GB |
+| Workers and firms, 300 movers | NumPy | 20.4 s | 13.5 s | 0.66 | 0.65 to 0.67 | 3.5 GB | 3.5 GB |
+| 2SLS, two-way, 5 periods per unit | DuckDB | 20.5 s | 10.4 s | 0.51 | 0.51 to 0.51 | 5.2 GB | 4.2 GB |
+| 2SLS, two-way, 5 periods per unit | NumPy | 18.2 s | 8.8 s | 0.48 | 0.47 to 0.52 | 4.5 GB | 4.5 GB |
+| 15% of cells missing | DuckDB | 6.5 s | 6.1 s | 0.94 | 0.91 to 0.98 | 3.9 GB | 3.0 GB |
+| 40% of cells missing | DuckDB | 8.1 s | 6.8 s | 0.86 | 0.75 to 0.88 | 3.9 GB | 3.0 GB |
+| 10,526 x 1,000 levels, 5% missing | DuckDB | 4.9 s | 6.9 s | 1.44 | 1.43 to 1.44 | 4.1 GB | 3.0 GB |
+| 15% of cells missing | NumPy | 10.3 s | 7.0 s | 0.68 | 0.65 to 0.71 | 2.7 GB | 3.4 GB |
+| 10,526 x 1,000 levels, 5% missing | NumPy | 8.9 s | 7.8 s | 0.88 | 0.87 to 0.99 | 2.7 GB | 3.5 GB |
+| 2SLS, 15% of cells missing | DuckDB | 7.7 s | 7.1 s | 0.92 | 0.91 to 0.93 | 5.2 GB | 4.1 GB |
+| 2SLS, 15% of cells missing | NumPy | 11.7 s | 7.6 s | 0.65 | 0.64 to 0.69 | 3.6 GB | 4.3 GB |
+
+With 4 GB per job, on DuckDB:
+
+| Panel, 10M rows | With rounds | Without | Ratio of times | Range over pairs |
+|---|---|---|---|---|
+| Two-way, 5 periods per unit | 25.6 s | 11.3 s | 0.43 | 0.33 to 0.46 |
+| Workers and firms, 3 movers | 31.2 s | 15.9 s | 0.51 | 0.49 to 0.53 |
+| 15% of cells missing | 9.1 s | 7.6 s | 0.83 | 0.75 to 0.86 |
+| Three-way, 8 periods per unit | 35.8 s | 36.2 s | 0.98 | 0.97 to 1.16 |
+
+The three-way panel does not fit in memory there. It is solved in SQL and keeps the rounds, so nothing changes. Peak memory is 2.3 to 2.5 GB in all four cases, with and without the rounds.
+
+NumPy needs up to 0.8 GB more on easy panels, because they now reach the solver. Coefficients and standard errors agree to a relative difference of at most 1.2e-12.
+
+**Setup.** As for the comparison with v0.7.0 below.
+
 ## v0.8.0: the faster solver at 10M rows
 
 **No case is more than 2% slower than v0.7.0, and OLS fits that need the solver take 11 to 16% less time on DuckDB and 7 to 37% less on NumPy.** The comparison is with v0.7.0 (`7c0709e`), so it covers all changes to the core since then. The gain from the solver alone was not measured.

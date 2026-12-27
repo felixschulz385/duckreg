@@ -47,7 +47,7 @@ class IterativeDemeanTransformer(FETransformer):
     remove_singletons : bool
         Drop singleton FE groups before demeaning.
     max_iterations : int
-        Maximum iteration budget for the probe / PCG fallback.
+        Maximum iteration budget for the probe / PCG.
     tolerance : float
         Stop once the exact relative remaining FE-group mean falls
         below this threshold.
@@ -335,13 +335,14 @@ class IterativeDemeanTransformer(FETransformer):
             )
             return self._RESULT_TABLE
 
-        # Sweep up to PROBE_SWEEPS times first (near-balanced panels converge in ~6, where
-        # the exact solve costs more); if not converged, finish via the reduced solve.
-        probe_sweeps = min(PROBE_SWEEPS, self.max_iterations) if PROBE_SWEEPS > 0 and self.max_iterations > 0 else 0
+        # Only the solve in SQL is slow enough to try up to PROBE_SWEEPS sweeps first.
+        levels = sorted((self._fe_level_counts[s["fe_col"]] for s in order), reverse=True)
+        method = self._choose_solver(levels, len(map_resid_cols))
+        probe_sweeps = max(0, min(PROBE_SWEEPS, self.max_iterations)) if method == "pcg-sql" else 0
         try:
             swept = self._run_probe(map_resid_cols, probe_sweeps) if probe_sweeps > 0 else 0
             if not self.converged:
-                self._run_reduced(map_resid_cols)
+                self._run_reduced(map_resid_cols, method)
                 self.n_iterations += swept
         finally:
             self._fe_dicts_ready = False
@@ -834,10 +835,10 @@ class IterativeDemeanTransformer(FETransformer):
             return "pcg-sql"
         return "direct" if exact else "pcg-memory"
 
-    def _run_reduced(self, resid_cols: List[str]) -> None:
+    def _run_reduced(self, resid_cols: List[str], method: str) -> None:
         """Absorb two or more FEs: eliminate the largest, solve for the levels of the others.
 
-        The table of cells is solved in memory if it fits there, otherwise by PCG in SQL.
+        *method* comes from :meth:`_choose_solver`.
         """
         q, res, k = self.qident, self.qident(self._RESULT_TABLE), len(resid_cols)
         specs = sorted(self._map_fe_code_order, key=lambda s: -self._fe_level_counts[s["fe_col"]])
@@ -845,7 +846,6 @@ class IterativeDemeanTransformer(FETransformer):
         L, m = levels[1:], len(levels) - 1
         off = [0, *np.cumsum(L).tolist()]
         R = off[-1]
-        method = self._choose_solver(levels, k)
         cells, effects = self._tmp("_cells"), self._tmp("_level_effects")
         self._drop_tables_if_exist([cells, effects])
         try:

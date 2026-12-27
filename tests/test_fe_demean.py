@@ -652,7 +652,6 @@ def force_pcg(request, monkeypatch):
     monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)
     monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
     monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)
-    monkeypatch.setattr(nd, "PROBE_SWEEPS", 0)
     if request.param == "pcg-sql":
         monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
 
@@ -737,7 +736,6 @@ class TestDemeanConvergence:
         import duckreg.core.transformers.numpy_demean as nd
 
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)
-        monkeypatch.setattr(nd, "PROBE_SWEEPS", 0)
 
         conn = self._make_conn()
         t = NumpyDemeanTransformer(
@@ -1306,7 +1304,6 @@ def test_duckdb_direct_gate_ignores_dropped_nested_fe(monkeypatch):
 
     monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 100)  # yr = 30 levels, cy ~ 190
     monkeypatch.setattr(tws, "MAX_DENSE_LEVELS", 100)
-    # staggered 6-year windows: the 8 probe sweeps do not converge, so the gate matters
     rng = np.random.default_rng(1)
     pix = np.repeat(np.arange(400), 6)
     yr = (rng.integers(0, 24, 400)[:, None] + np.arange(6)).ravel()
@@ -1341,7 +1338,6 @@ def test_numpy_direct_matches_pcg(monkeypatch):
     out = {}
     for name, limit in (("direct", 10_000), ("pcg-memory", 0)):
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", limit)
-        monkeypatch.setattr(nd, "PROBE_SWEEPS", 8 if limit else 0)
         conn = duckdb.connect()
         conn.register("d", df)
         t = NumpyDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],
@@ -1367,7 +1363,7 @@ def test_duckdb_direct_matches_pcg(monkeypatch):
         if name == "pcg-sql":
             monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
         monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", limit)
-        monkeypatch.setattr(idm, "PROBE_SWEEPS", 8 if limit else 0)
+        monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
         conn = duckdb.connect()
         conn.register("d", df)
         t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],

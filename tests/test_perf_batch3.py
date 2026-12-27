@@ -38,6 +38,12 @@ class _SQLRecorder:
 # S5: Early probe abort + skip failed-probe join + reuse _dict_fe_*
 # ---------------------------------------------------------------------------
 
+@pytest.fixture
+def solve_in_sql(monkeypatch):
+    """No memory for the solver: DuckDB tries sweeps first, then PCG in SQL."""
+    monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
+
+
 def _make_staggered_panel(n_units: int = 300, window: int = 3, n_periods: int = 30, seed: int = 42):
     rng = np.random.default_rng(seed)
     starts = rng.integers(0, n_periods - window + 1, size=n_units)
@@ -65,34 +71,41 @@ def _make_near_balanced_panel(n_units: int = 80, n_periods: int = 10, seed: int 
 
 
 @pytest.mark.parametrize("backend", ["duckdb", "numpy"])
-def test_s5_early_probe_abort_on_staggered_panel(backend):
+@pytest.mark.parametrize("panel", ["staggered", "near_balanced"])
+def test_s5_solve_in_memory_runs_without_sweeps(backend, panel):
+    df = _make_staggered_panel() if panel == "staggered" else _make_near_balanced_panel()
+    cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
+    with duckdb.connect() as conn:
+        conn.register("d", df)
+        t = cls(conn=conn, table_name="d", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8)
+        t.fit_transform(["x", "y"])
+    assert (t.demean_method, t.n_iterations) == ("direct", 1)
+
+
+def test_s5_early_probe_abort_on_staggered_panel(solve_in_sql):
     df = _make_staggered_panel()
     conn = duckdb.connect()
     conn.register("staggered", df)
-    cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
-    t = cls(conn=conn, table_name="staggered", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8)
+    t = IterativeDemeanTransformer(conn=conn, table_name="staggered", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8)
     t.fit_transform(["x", "y"])
-    assert t.demean_method == "direct"
-    # 3 sweeps before contraction abort + 1 direct solve = 4
+    assert t.demean_method == "pcg-sql"
+    # 3 sweeps before contraction abort + 1 solve = 4
     assert t.n_iterations == 4
     conn.close()
 
 
-@pytest.mark.parametrize("backend", ["duckdb", "numpy"])
-def test_s5_near_balanced_still_converges_in_probe(backend):
+def test_s5_near_balanced_still_converges_in_probe(solve_in_sql):
     df = _make_near_balanced_panel()
     conn = duckdb.connect()
     conn.register("near_bal", df)
-    cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
-    t = cls(conn=conn, table_name="near_bal", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8)
+    t = IterativeDemeanTransformer(conn=conn, table_name="near_bal", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8)
     t.fit_transform(["x", "y"])
     assert t.demean_method == "probe"
     assert 2 <= t.n_iterations <= 8
     conn.close()
 
 
-@pytest.mark.parametrize("backend", ["duckdb", "numpy"])
-def test_s5_easy_panel_converges_early_at_sweep_2(backend):
+def test_s5_easy_panel_converges_early_at_sweep_2(solve_in_sql):
     rng = np.random.default_rng(11)
     n_u, n_t = 60, 8
     unit = np.repeat(np.arange(n_u), n_t)
@@ -106,15 +119,14 @@ def test_s5_easy_panel_converges_early_at_sweep_2(backend):
     df = df.iloc[1:].reset_index(drop=True)
     conn = duckdb.connect()
     conn.register("easy", df)
-    cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
-    t = cls(conn=conn, table_name="easy", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-2)
+    t = IterativeDemeanTransformer(conn=conn, table_name="easy", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-2)
     t.fit_transform(["x"])
     assert t.demean_method == "probe"
     assert t.n_iterations == 2
     conn.close()
 
 
-def test_s5_skip_failed_probe_join_and_reuse_dicts():
+def test_s5_skip_failed_probe_join_and_reuse_dicts(solve_in_sql):
     df = _make_staggered_panel()
     raw_conn = duckdb.connect()
     raw_conn.register("staggered", df)
@@ -125,7 +137,7 @@ def test_s5_skip_failed_probe_join_and_reuse_dicts():
     )
     t.fit_transform(["x", "y"])
 
-    assert t.demean_method == "direct"
+    assert t.demean_method == "pcg-sql"
     # Failed probe must not rebuild demeaned_data from _fe_store JOIN _resid_store
     assert not any('JOIN "_resid_store"' in q for q in rec.queries)
     # The solve must reuse the _dict_fe_* tables of the probe

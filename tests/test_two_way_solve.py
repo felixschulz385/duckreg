@@ -156,7 +156,6 @@ def _run_both_ways(monkeypatch, fit):
     for name, limit in (("direct", 10_000), ("pcg", 0)):
         monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", limit)
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", limit)
-        monkeypatch.setattr(nd, "PROBE_SWEEPS", 8 if limit else 0)
         out[name] = fit()
     return out
 

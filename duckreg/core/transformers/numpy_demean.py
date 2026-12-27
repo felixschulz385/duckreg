@@ -1,4 +1,4 @@
-"""Exact in-memory alternating-projection fixed-effect transformer."""
+"""In-memory fixed-effect transformer."""
 
 import logging
 from typing import Dict, List, Optional
@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from .base import FETransformer
-from .two_way_solve import MAX_DENSE_LEVELS, PROBE_SWEEPS, demean_reduced
+from .two_way_solve import MAX_DENSE_LEVELS, demean_reduced
 
 logger = logging.getLogger(__name__)
 
@@ -83,9 +83,6 @@ def absorb_arrays(
     converged = True
     demean_method = "probe"
     if n_obs and codes and active_indices:
-        # Two+ FEs: sweep up to PROBE_SWEEPS times first (near-balanced panels converge
-        # in ~6, where the exact solve costs more); if not converged, eliminate the largest
-        # FE and solve for the rest, exactly or by Jacobi-PCG.
         if len(ordered_pairs) == 1:
             code, count = ordered_pairs[0]
             for j in active_indices:
@@ -93,70 +90,24 @@ def absorb_arrays(
                 values[:, j] -= (sums / count)[code]
             n_iterations = 1
         else:
-            converged = False
-            probe_sweeps = (
-                min(PROBE_SWEEPS, max_iterations)
-                if PROBE_SWEEPS > 0 and max_iterations > 0
-                else 0
+            # Eliminate the largest FE and solve for the rest, exactly or by Jacobi-PCG.
+            cur = values[:, active_indices]
+            input_sd = np.array(
+                [pre_demean_sd[var_names[j]] for j in active_indices],
+                dtype=np.float64,
             )
-            # Within-scale per variable, set after the first sweep (relative tolerance).
-            inv_scale = np.ones(values.shape[1])
-            err_2 = None
-            for iteration in range(probe_sweeps):
-                max_sweep_mean = 0.0
-                for code, count in ordered_pairs:
-                    for j in active_indices:
-                        sums = np.bincount(code, weights=values[:, j], minlength=len(count))
-                        means = sums / count
-                        step_max = float(np.max(np.abs(means))) * inv_scale[j]
-                        if step_max > max_sweep_mean:
-                            max_sweep_mean = step_max
-                        values[:, j] -= means[code]
-                if iteration == 0:
-                    for j in active_indices:
-                        sd = float(np.std(values[:, j]))
-                        inv_scale[j] = 1.0 / sd if np.isfinite(sd) and sd > 0 else 1.0
-                n_iterations = iteration + 1
-                if max_sweep_mean <= tolerance:
-                    # Exact verification pass across all dimensions before stopping.
-                    max_mean = 0.0
-                    for code, count in ordered_pairs:
-                        for j in active_indices:
-                            sums = np.bincount(code, weights=values[:, j], minlength=len(count))
-                            max_mean = max(
-                                max_mean,
-                                float(np.max(np.abs(sums / count))) * inv_scale[j],
-                            )
-                    if max_mean <= tolerance:
-                        converged = True
-                        break
-                if probe_sweeps >= 4:
-                    if iteration == 1:
-                        err_2 = max_sweep_mean
-                    elif iteration == 2:
-                        err_3 = max_sweep_mean
-                        rate = err_3 / max(err_2, 1e-30)
-                        if rate > 0.5 and (rate >= 1.0 or err_3 * (rate ** (probe_sweeps - 3)) > tolerance):
-                            break
-            if not converged:
-                cur = values[:, active_indices].astype(np.float64)
-                input_sd = np.array(
-                    [pre_demean_sd[var_names[j]] for j in active_indices],
-                    dtype=np.float64,
-                )
-                sizes = [len(count) for _, count in ordered_pairs]
-                exact = sum(sizes) - max(sizes) <= MAX_DENSE_LEVELS
-                values[:, active_indices] = demean_reduced(
-                    [code for code, _ in ordered_pairs],
-                    cur,
-                    tolerance,
-                    exact=exact,
-                    max_iter=None if max_iterations == 1000 else max_iterations,
-                    input_sd=input_sd,
-                )
-                demean_method = "direct" if exact else "pcg-memory"
-                n_iterations += 1
-                converged = True
+            sizes = [len(count) for _, count in ordered_pairs]
+            exact = sum(sizes) - max(sizes) <= MAX_DENSE_LEVELS
+            values[:, active_indices] = demean_reduced(
+                [code for code, _ in ordered_pairs],
+                cur,
+                tolerance,
+                exact=exact,
+                max_iter=None if max_iterations == 1000 else max_iterations,
+                input_sd=input_sd,
+            )
+            demean_method = "direct" if exact else "pcg-memory"
+            n_iterations = 1
 
     return (
         values,

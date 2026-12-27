@@ -2,9 +2,9 @@
 
 ## v0.8.0: the new core against v0.7.0
 
-Status: **large fixed effects still running; no verdict yet.** The [stop rule](roadmap.md#v080-exchangeable-engines) allows 10% more time on 100M rows and requires that the fits still run in 2 GB.
+**The new core passes the [stop rule](roadmap.md#v080-exchangeable-engines)** when temporary files are on the node's own disk: at most 4% more time in the median on 100M rows (the rule allows 10%), and every fit runs in 2 GB. On the shared network disk, large fixed effects at 8 GB and below were 13 to 37% slower. The cause of that gap is not established; see [below](#large-fixed-effects-on-the-shared-disk).
 
-Pooled OLS and small fixed effects pass at 4 and 2 GB, the two tightest limits. Time of the new core (`a44a6ee`) relative to v0.7.0 (`7c0709e`), median of four pairs:
+Time of the new core (`a44a6ee`) relative to v0.7.0 (`7c0709e`), median of four pairs (three for large fixed effects at 16 GB):
 
 | Model | Memory limit | v0.7.0 | New core | Ratio of times | Range over pairs | Peak memory, new core |
 |---|---|---|---|---|---|---|
@@ -12,13 +12,16 @@ Pooled OLS and small fixed effects pass at 4 and 2 GB, the two tightest limits. 
 | Pooled OLS, `HC1` | 2 GB | 46.7 s | 33.9 s | 0.73 | 0.72 to 0.74 | 0.8 GB |
 | Small fixed effects (1,000 and 100 levels), `CRV1` | 4 GB | 589.6 s | 563.7 s | 0.95 | 0.95 to 1.04 | 3.1 GB |
 | Small fixed effects, `CRV1` | 2 GB | 609.5 s | 611.2 s | 0.98 | 0.95 to 1.04 | 1.4 GB |
-| Large fixed effects, `CRV1` | 192 to 2 GB | [open] | [open] | [open] | [open] | [open] |
+| Large fixed effects, `CRV1` | 16 GB | 4,514 s | 4,368 s | 0.98 | 0.97 to 0.98 | 9.9 GB |
+| Large fixed effects, `CRV1` | 8 GB | 5,499 s | 5,511 s | 1.00 | 0.98 to 1.03 | 5.0 GB |
+| Large fixed effects, `CRV1` | 4 GB | 6,404 s | 6,774 s | 1.04 | 0.98 to 1.19 | 2.7 GB |
+| Large fixed effects, `CRV1` | 2 GB | 6,862 s | 6,825 s | 1.00 | 0.97 to 1.04 | 1.4 GB |
 
 Coefficients and standard errors of the two versions agree to a relative difference below 1e-12 in every fit.
 
 **Setup.** 100M rows, five covariates, four threads, DuckDB 2.0.1, December 2026, the datasets of `ooc-v07`. Both versions alternate on the same node within one Slurm job, because the single `ooc-v07` fits ran on different nodes and vary by more than 10%. Data and temporary files of the runs in the table were on the node's own disk. The ratio is the median of the ratios within pairs, so it can differ from the ratio of the two median times.
 
-**Higher limits, on the shared disk.** These runs share a network disk with other jobs, and elapsed time varies too much between pairs to judge a 10% rule. Processor time is steadier but does not show time spent waiting for the disk:
+**Small models at higher limits, on the shared disk.** These runs share a network disk with other jobs, and elapsed time varies too much between pairs to judge a 10% rule. Processor time is steadier but does not show time spent waiting for the disk:
 
 | Model | Memory limit | Pairs | Processor time, ratio | Elapsed time, ratio | Range of elapsed time |
 |---|---|---|---|---|---|
@@ -32,6 +35,29 @@ Coefficients and standard errors of the two versions agree to a relative differe
 | Small fixed effects | 8 GB | 4 | 0.98 | 1.02 | 0.76 to 1.33 |
 
 2SLS at 192 GB, whose code did not change, shows a median ratio of 1.14 in elapsed time and 1.01 in processor time on the same disk. On the node's own disk, the new core uses 5 to 6% more processor time for small fixed effects at 4 and 2 GB.
+
+### Large fixed effects on the shared disk
+
+| Memory limit | Pairs | Processor time, ratio | Elapsed time, ratio | Range of elapsed time |
+|---|---|---|---|---|
+| 192 GB | 2 | 1.00 | 1.00 | 1.00 to 1.00 |
+| 32 GB | 2 | 1.00 | 0.86 | 0.71 to 1.01 |
+| 16 GB | 2 | 0.99 | 1.05 | 1.00 to 1.10 |
+| 8 GB | 1 | 0.99 | 1.37 | |
+| 4 GB | 2 | 0.98 | 1.17 | 1.13 to 1.22 |
+| 2 GB | 2 | 1.02 | 1.25 | 1.18 to 1.32 |
+
+The second pair at 8 GB reached the job's time limit and is left out.
+
+All five pairs at 8 GB and below are slower, with the same processor time. To see whether the new core uses the disk more, one further pair per limit counted the bytes each process read and wrote, on the node's own disk:
+
+| Memory limit | v0.7.0, read and written | New core, read and written | Ratio |
+|---|---|---|---|
+| 8 GB | 373 GB | 385 GB | 1.03 |
+| 4 GB | 522 GB | 561 GB | 1.08 |
+| 2 GB | 787 GB | 824 GB | 1.05 |
+
+The new core moves 3 to 8% more data, mostly in writes (6 to 10% more). That is too little to explain 13 to 37% more time by volume alone. Varying load on the shared disk is a likely reason, since unchanged 2SLS code differed by up to 39% between paired runs there, but five slower pairs out of five leave room for a real effect. Temporary files belong on a local disk when memory is tight: at 2 GB, both versions also ran faster there.
 
 ## v0.7.0 against `fixest` and `pyfixest`
 

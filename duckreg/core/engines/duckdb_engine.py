@@ -649,18 +649,24 @@ class DuckDBEngine:
         if frame.keys is not None:
             raise ValueError("cannot fetch a compressed frame")
         taken = set(frame.cols)
+        seen_lower = set()
         select_parts = []
         plain_terms = []
         col_types = {}
         if any(name in frame.k_col and name not in frame.cells for name in frame.cols):
             col_types = {row[0]: row[1] for row in self._rows(f"DESCRIBE {frame.table}")}
 
+        def _fresh(base: str) -> str:
+            alias = base
+            while alias in taken or alias.casefold() in seen_lower:
+                alias = f"_{alias}"
+            taken.add(alias)
+            seen_lower.add(alias.casefold())
+            return alias
+
         def unpack_cell(expr, src_prefix, idx):
             if expr[0] != "cell":
-                alias = f"_cell_{idx}_{len(select_parts)}"
-                while alias in taken:
-                    alias = f"_{alias}"
-                taken.add(alias)
+                alias = _fresh(f"_cell_{idx}_{len(select_parts)}")
                 select_parts.append(f"{src_prefix} AS {_quote(alias)}")
                 return ("col", alias)
             return ("cell", *(unpack_cell(arg, f"{src_prefix}.f{p}", idx) for p, arg in enumerate(expr[1:])))
@@ -670,10 +676,7 @@ class DuckDBEngine:
             n_fields = len(self._rows(f"DESCRIBE SELECT UNNEST({src_prefix}) FROM {frame.table}"))
             parts = []
             for p in range(n_fields):
-                alias = f"_cell_{idx}_{len(select_parts)}"
-                while alias in taken:
-                    alias = f"_{alias}"
-                taken.add(alias)
+                alias = _fresh(f"_cell_{idx}_{len(select_parts)}")
                 select_parts.append(f"{src_prefix}.f{p} AS {_quote(alias)}")
                 parts.append(("col", alias))
             return ("cell", *parts)
@@ -685,8 +688,11 @@ class DuckDBEngine:
             elif name in frame.k_col and name not in frame.moved and col_types.get(src, "").upper().startswith("STRUCT("):
                 plain_terms.append(Term(name, unpack_struct(src, idx)))
             else:
-                select_parts.append(f"{src} AS {_quote(name)}")
-                plain_terms.append(Term(name, ("col", name)))
+                alias = name if name.casefold() not in seen_lower else _fresh(f"_f{idx}")
+                taken.add(alias)
+                seen_lower.add(alias.casefold())
+                select_parts.append(f"{src} AS {_quote(alias)}")
+                plain_terms.append(Term(name, ("col", alias)))
         if not select_parts:
             return {}, []
         data = self.conn.execute(f"SELECT {', '.join(select_parts)} FROM {frame.table}").fetchnumpy()

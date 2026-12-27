@@ -40,7 +40,7 @@ The [architecture](design/architecture.md) document describes the target. Each s
   - Extend the contract: `prepare` reports how many rows each filter dropped, and `sql` text lists the columns it reads, so that missing values in them are checked.
   - Before the stop rule, reduce what a DuckDB frame stores. Today each numeric column is kept twice, as the original value for grouping and as the current value.
   - DuckDB needs its own absorption for very large effects. `group_sum` returns one row per level to Python, and `subtract` checks all levels on each call.
-- [ ] 3. Apply the stop rule below.
+- [x] 3. Apply the stop rule below. [Passed on local disk](benchmark-results.md#v080-the-new-core-against-v070); large fixed effects are slower on a shared disk when memory is tight, cause open.
 - [ ] 4. Add the [faster solver](../algorithms/absorption.md#next-solver), after the stop rule so that its gain does not hide a loss elsewhere. [Plan](design/faster-solver.md).
 - [ ] 5. Move 2SLS, then mediation. Delete each old version in the same pull request.
 - [ ] 6. Add the loader registry. NumPy then no longer needs DuckDB to read its data.

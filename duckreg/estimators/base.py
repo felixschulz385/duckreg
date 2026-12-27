@@ -17,11 +17,7 @@ from ..core.session import (
     release_post_fit_state,
     resolve_auto_compression,
 )
-from ..core.transformers.fe_prep import (
-    build_demean_transformer,
-    compute_fe_nesting_for_table,
-    remove_singleton_observations,
-)
+from ..core.transformers.fe_prep import compute_fe_nesting_for_table
 
 logger = logging.getLogger(__name__)
 
@@ -288,9 +284,6 @@ class DuckEstimator(ABC):
             if self.n_obs is not None:
                 self._raise_if_no_observations()
             self._resolve_compression_if_needed()
-            # Mediation staging knows their analytic row count before
-            # building equation data, so resolve early enough to choose the
-            # correct setup path. Pooled/FE models resolve after compression.
             if self.fitter == "auto" and getattr(self, "n_obs", None) is not None:
                 self._resolve_fitter_if_needed()
             try:
@@ -354,8 +347,7 @@ class DuckEstimator(ABC):
         vcov_spec = getattr(self, 'vcov_spec', None)
         effective = vcov_spec.vcov_detail if vcov_spec is not None else se_method
 
-        # For string se_method (not dict), ensure vcov_spec is built so all
-        # subclasses (DuckMediation) can read self.vcov_spec in fit_vcov.
+        # For string se_method (not dict), ensure vcov_spec is built.
         if vcov_spec is None and effective not in (SEMethod.NONE, None):
             from ..core.vcov import VcovSpec
             has_fixef = bool(getattr(self, 'fe_cols', None))
@@ -396,44 +388,6 @@ class DuckEstimator(ABC):
     def _duckdb_memory_budget(self) -> int:
         """Return forty percent of DuckDB's effective memory limit."""
         return duckdb_memory_budget(self.conn)
-
-    def _build_demean_transformer(
-        self,
-        source_table: str,
-        fe_sql_names: List[str],
-        n_var_cols: int,
-        cluster_col: Optional[str] = None,
-        remove_singletons: bool = True,
-        fe_nesting: Optional[List] = None,
-        carry_cols: Optional[List[str]] = None,
-        merged_fe_component_map: Optional[Dict] = None,
-        where_clause: str = "",
-        n_rows: Optional[int] = None,
-    ):
-        """Resolve demean backend and instantiate the matching FE transformer."""
-        transformer, backend, projected = build_demean_transformer(
-            conn=self.conn,
-            source_table=source_table,
-            fe_sql_names=fe_sql_names,
-            n_var_cols=n_var_cols,
-            demean_backend=self.demean_backend,
-            cluster_col=cluster_col,
-            remove_singletons=remove_singletons,
-            fe_nesting=fe_nesting,
-            carry_cols=carry_cols,
-            merged_fe_component_map=merged_fe_component_map,
-            where_clause=where_clause,
-            n_rows=n_rows,
-            max_iterations=self.max_iterations,
-            tolerance=self.tolerance,
-            singleton_pruning=self.singleton_pruning,
-            fe_order=self.fe_order,
-            drop_constant_variables=self.drop_constant_variables,
-        )
-        if projected is not None:
-            self.estimated_memory = projected
-        self.resolved_demean_backend = backend
-        return transformer
 
     def _release_numpy_state(self):
         for name in ("_numpy_X", "_numpy_y", "_numpy_weights", "_numpy_cluster_ids",
@@ -506,13 +460,6 @@ class DuckEstimator(ABC):
             self.conn, table, formula.get_source_columns_for_null_check(), ("DOUBLE", "FLOAT"),
         )
         return self._float_cols
-
-    def _get_table_columns(self, table_name: str) -> set:
-        """Get column names from a table"""
-        return set(
-            self.conn.execute(f"SELECT column_name FROM (DESCRIBE {table_name})")
-            .fetchdf()['column_name'].tolist()
-        )
 
     def _raise_if_no_observations(self) -> None:
         """Raise an informative error when the analytic sample is empty."""
@@ -601,17 +548,6 @@ class DuckEstimator(ABC):
             cluster_col=cluster_col,
             level_counts=levels if same_sample else {},
             precomputed_fe_nested=precomputed_fe_nested,
-        )
-
-    def _remove_singleton_observations(self, table_name: str, fe_col_sql_names: List[str]):
-        """Iteratively remove observations from singleton FE groups."""
-        if not self.remove_singletons or not fe_col_sql_names:
-            return
-        self.n_rows_dropped_singletons = remove_singleton_observations(
-            conn=self.conn,
-            table_name=table_name,
-            fe_col_sql_names=fe_col_sql_names,
-            singleton_pruning=getattr(self, "singleton_pruning", "iterative"),
         )
 
     def _require_results(self):

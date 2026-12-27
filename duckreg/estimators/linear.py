@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 import uuid
 import warnings
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -15,12 +16,14 @@ from ..core.engines.array import ArrayEngine
 from ..core.engines.contract import INTERCEPT, Gram, Scores
 from ..core.engines.duckdb_engine import DuckDBEngine, _source_relation_sql, _sql
 from ..core.linalg import (
+    collinear_columns,
     drop_collinear_columns,
     safe_inv,
     safe_solve,
     select_full_rank_columns,
     solve_centered,
 )
+from ..core.results import MediationEffects
 from ..core.session import duckdb_memory_budget, sample_distinct_ratio
 from ..core.spec import ModelSpec, SampleSpec, Term, columns, from_formula
 from ..core.transformers.mundlak import MundlakTransformer
@@ -51,6 +54,7 @@ class LinearFitResult:
     se_type: str
     n_obs: int
     kept_indices: List[int]
+    _score_state: Optional[tuple] = field(default=None, repr=False)
 
 
 def fit_linear(
@@ -140,7 +144,8 @@ def fit_linear(
 
     if no_vcov or vcov_spec is None:
         return LinearFitResult(
-            reported_theta, reported_names, dropped, None, None, SEMethod.NONE, n_obs, kept_indices
+            reported_theta, reported_names, dropped, None, None, SEMethod.NONE, n_obs, kept_indices,
+            _score_state=(bread, score_cols, resid, centers),
         )
 
     context = VcovContext(
@@ -156,7 +161,8 @@ def fit_linear(
         T=T, kept_indices=kept_indices, slice_idx=slice_idx,
     )
     return LinearFitResult(
-        reported_theta, reported_names, dropped, vcov, vcov_meta, se_type, n_obs, kept_indices
+        reported_theta, reported_names, dropped, vcov, vcov_meta, se_type, n_obs, kept_indices,
+        _score_state=(bread, score_cols, resid, centers),
     )
 
 
@@ -366,6 +372,306 @@ def fit_iv(
     return second, first, kept_inst
 
 
+@dataclass(frozen=True)
+class MediationFitResult:
+    """Numerical output of ``fit_mediation``."""
+
+    outcome: LinearFitResult
+    mediators: Dict[str, LinearFitResult]
+    effects: Optional[MediationEffects]
+    dropped_collinear: List[str] = field(default_factory=list)
+
+
+def fit_mediation(
+    engine,
+    frame,
+    outcome: str,
+    exposures: Sequence[str],
+    mediators: Sequence[str],
+    controls: Sequence[str] = (),
+    *,
+    intercept: bool = True,
+    vcov_spec: Optional[VcovSpec] = None,
+    no_vcov: bool = False,
+    collin_tol: float = 1e-12,
+    pre_demean_ss: Optional[Mapping[str, float]] = None,
+    **fe_counts: int,
+) -> MediationFitResult:
+    """Parallel linear mediation using only engine operations."""
+    exposures = list(exposures)
+    mediators = list(mediators)
+    controls = list(controls)
+    cols = list(dict.fromkeys([outcome, *exposures, *mediators, *controls]))
+    mat_table = None
+    work_frame = frame
+    if (
+        mediators
+        and not no_vcov
+        and vcov_spec is not None
+        and isinstance(engine, DuckDBEngine)
+        and getattr(frame, "is_view", False)
+    ):
+        # Materialize pooled DuckDB view once so multi-equation meat scans avoid re-reading Parquet.
+        mat_table = engine._create(f"SELECT * FROM {frame.table}")
+        work_frame = copy.copy(frame)
+        work_frame.table = mat_table
+        work_frame.is_view = False
+
+    try:
+        return _fit_mediation_on_frame(
+            engine, work_frame, outcome, exposures, mediators, controls, cols,
+            intercept=intercept, vcov_spec=vcov_spec, no_vcov=no_vcov,
+            collin_tol=collin_tol, pre_demean_ss=pre_demean_ss, **fe_counts,
+        )
+    finally:
+        if work_frame is not frame and work_frame._n_obs is not None:
+            frame._n_obs = work_frame._n_obs
+        if mat_table is not None:
+            engine.conn.execute(f"DROP TABLE IF EXISTS {mat_table}")
+
+
+def _fit_mediation_on_frame(
+    engine,
+    frame,
+    outcome: str,
+    exposures: List[str],
+    mediators: List[str],
+    controls: List[str],
+    cols: List[str],
+    *,
+    intercept: bool,
+    vcov_spec: Optional[VcovSpec],
+    no_vcov: bool,
+    collin_tol: float,
+    pre_demean_ss: Optional[Mapping[str, float]],
+    **fe_counts: int,
+) -> MediationFitResult:
+    g = engine.gram(frame, cols)
+    n_obs = int(g.n)
+    empty = LinearFitResult(np.empty(0, dtype=np.float64), [], [], None, None, SEMethod.NONE, 0, [])
+    if n_obs == 0:
+        return MediationFitResult(empty, {}, None, [])
+    means = np.asarray(g.means, dtype=np.float64)
+    pos = {c: i for i, c in enumerate(cols)}
+
+    def sub(names):
+        idx = [pos[c] for c in names]
+        return Gram(n_obs, means[idx], g.cross[np.ix_(idx, idx)])
+
+    def check_collinear(regressors: List[str], n_focal: int) -> Tuple[List[str], List[str]]:
+        offset = int(intercept)
+        sg = sub(regressors)
+        if intercept:
+            XtX = np.zeros((1 + len(regressors), 1 + len(regressors)), dtype=np.float64)
+            XtX[0, 0] = n_obs
+            XtX[1:, 1:] = sg.cross
+            pre_ss = None
+        else:
+            XtX = sg.cross + float(n_obs) * np.outer(sg.means, sg.means)
+            pre_ss = None if pre_demean_ss is None else [pre_demean_ss.get(c) for c in regressors]
+        bad = set(collinear_columns(XtX, tol=collin_tol, pre_demean_ss=pre_ss))
+        if intercept and 0 in bad:
+            raise ValueError("Intercept is collinear; cannot estimate mediation equation.")
+        bad_focal = [
+            regressors[i - offset] for i in sorted(bad) if offset <= i < offset + n_focal
+        ]
+        if bad_focal:
+            raise ValueError(
+                f"Exposure or mediator variable(s) are collinear or absorbed by "
+                f"fixed effects: {bad_focal}."
+            )
+        dropped = [
+            regressors[i - offset] for i in sorted(bad) if i >= offset + n_focal
+        ]
+        kept = [
+            regressors[i] for i in range(len(regressors)) if (i + offset) not in bad
+        ]
+        if not intercept and not kept:
+            raise ValueError(
+                f"All regressors are perfectly collinear or absorbed by fixed effects: {regressors}."
+            )
+        return kept, dropped
+
+    med_kept, med_dropped = (
+        check_collinear([*exposures, *controls], len(exposures)) if mediators else ([], [])
+    )
+    out_kept, out_dropped = check_collinear(
+        [*exposures, *mediators, *controls], len(exposures) + len(mediators)
+    )
+    dropped_all = list(dict.fromkeys([*med_dropped, *out_dropped]))
+    if dropped_all:
+        warnings.warn(
+            f"The following collinear variable(s) have been dropped: {dropped_all}",
+            UserWarning,
+            stacklevel=2,
+        )
+
+    med_fits = {
+        m: replace(
+            fit_linear(
+                engine, frame, m, med_kept, intercept=intercept, vcov_spec=vcov_spec,
+                no_vcov=no_vcov, collin_tol=collin_tol, pre_demean_ss=pre_demean_ss,
+                gram=sub([m, *med_kept]), **fe_counts,
+            ),
+            dropped_collinear=list(med_dropped),
+        )
+        for m in mediators
+    }
+    out_fit = replace(
+        fit_linear(
+            engine, frame, outcome, out_kept, intercept=intercept, vcov_spec=vcov_spec,
+            no_vcov=no_vcov, collin_tol=collin_tol, pre_demean_ss=pre_demean_ss,
+            gram=sub([outcome, *out_kept]), **fe_counts,
+        ),
+        dropped_collinear=list(out_dropped),
+    )
+
+    ne, nm = len(exposures), len(mediators)
+    offset = int(intercept)
+    A = (
+        np.column_stack([med_fits[m].coefficients[offset : offset + ne] for m in mediators])
+        if nm and ne
+        else np.zeros((ne, nm), dtype=np.float64)
+    )
+    out_coefs = out_fit.coefficients
+    B = out_coefs[offset + ne : offset + ne + nm] if nm else np.zeros(0, dtype=np.float64)
+    DE = out_coefs[offset : offset + ne] if ne else np.zeros(0, dtype=np.float64)
+    IE = A * B[np.newaxis, :]
+    TIE = IE.sum(axis=1)
+    TE = DE + TIE
+
+    if no_vcov or vcov_spec is None or out_fit.vcov is None:
+        effects = MediationEffects(
+            exposure_names=exposures, mediator_names=mediators,
+            direct=DE, direct_se=None, indirect=IE, indirect_se=None,
+            total_indirect=TIE, total_indirect_se=None, total=TE, total_se=None,
+        )
+        return MediationFitResult(out_fit, med_fits, effects, dropped_all)
+
+    out_vcov = out_fit.vcov
+    de_se = (
+        np.sqrt(np.maximum(0.0, np.diag(out_vcov)[offset : offset + ne]))
+        if ne else np.zeros(0, dtype=np.float64)
+    )
+    A_var = (
+        np.column_stack([np.diag(med_fits[m].vcov)[offset : offset + ne] for m in mediators])
+        if nm and ne
+        else np.zeros((ne, nm), dtype=np.float64)
+    )
+
+    ab_cov = None
+    if vcov_spec.vcov_type == "CRV" and nm > 0 and ne > 0:
+        clusters = tuple(vcov_spec.cluster_vars or ())
+        by = (
+            ((clusters[0],),)
+            if len(clusters) == 1
+            else ((clusters[0],), (clusters[1],), (clusters[0], clusters[1]))
+        )
+        out_bread, out_cols, out_resid, out_centers = out_fit._score_state
+        out_terms = (
+            (out_fit.vcov_meta["ssc"],) if len(clusters) == 1 else out_fit.vcov_meta["ssc_terms"]
+        )
+        right = Scores(out_cols, out_resid, centers=out_centers)
+        p_idx = list(range(offset, offset + ne))
+        q_idx = list(range(offset, offset + ne + nm))
+        ab_cov = np.zeros((ne, nm, len(out_coefs)), dtype=np.float64)
+        for k, m in enumerate(mediators):
+            mf = med_fits[m]
+            m_bread, m_cols, m_resid, m_centers = mf._score_state
+            m_terms = (
+                (mf.vcov_meta["ssc"],) if len(clusters) == 1 else mf.vcov_meta["ssc_terms"]
+            )
+            weights = [np.sign(a) * np.sqrt(abs(a * b)) for a, b in zip(m_terms, out_terms)]
+            meats = engine.meat(frame, Scores(m_cols, m_resid, centers=m_centers), right, by=by)
+            ab_cov[:, k, q_idx] = sum(
+                w * (m_bread[p_idx, :] @ mp.matrix @ out_bread[:, q_idx])
+                for w, mp in zip(weights, meats)
+            )
+
+    if nm == 0 or ne == 0:
+        med_part = np.zeros(ne, dtype=np.float64)
+    elif nm == 1:
+        med_part = np.where(np.isfinite(A_var[:, 0]), np.maximum((B[0] ** 2) * A_var[:, 0], 0.0), np.nan)
+    else:
+        first_med = med_fits[mediators[0]]
+        m_bread, m_cols, _, _ = first_med._score_state
+        resid_comb: Dict[str, float] = {}
+        centers_comb: Dict[str, float] = {}
+        for k, m in enumerate(mediators):
+            bk = float(B[k])
+            _, _, r_k, c_k = med_fits[m]._score_state
+            for col_name, coef_val in r_k.items():
+                resid_comb[col_name] = resid_comb.get(col_name, 0.0) + bk * coef_val
+            centers_comb.update(c_k)
+        B_p = m_bread[offset : offset + ne, :]
+        meta0 = first_med.vcov_meta
+        if vcov_spec.vcov_type == "iid":
+            rss_comb = float(
+                engine.meat(frame, Scores((INTERCEPT,), resid_comb, centers=centers_comb))[0].matrix[0, 0]
+            )
+            raw_var = float(meta0["ssc"]) * np.diag(m_bread)[offset : offset + ne] * (
+                rss_comb / max(1, n_obs - 1)
+            )
+        elif vcov_spec.vcov_type == "hetero":
+            power = {"HC2": 0.5, "HC3": 1.0}.get(vcov_spec.vcov_detail, 0.0)
+            lev_kw = {"leverage": m_bread, "power": power} if power else {}
+            M = engine.meat(
+                frame, Scores(m_cols, resid_comb, centers=centers_comb, **lev_kw)
+            )[0].matrix
+            raw_var = float(meta0["ssc"]) * np.einsum("ij,jk,ik->i", B_p, M, B_p)
+        else:
+            clusters = tuple(vcov_spec.cluster_vars or ())
+            if len(clusters) == 1:
+                M = engine.meat(
+                    frame, Scores(m_cols, resid_comb, centers=centers_comb), by=((clusters[0],),)
+                )[0].matrix
+                raw_var = float(meta0["ssc"]) * np.einsum("ij,jk,ik->i", B_p, M, B_p)
+            else:
+                c1, c2 = clusters[0], clusters[1]
+                parts = engine.meat(
+                    frame, Scores(m_cols, resid_comb, centers=centers_comb),
+                    by=((c1,), (c2,), (c1, c2)),
+                )
+                w1, w2, w12 = meta0["ssc_terms"]
+                M = w1 * parts[0].matrix + w2 * parts[1].matrix + w12 * parts[2].matrix
+                raw_var = np.einsum("ij,jk,ik->i", B_p, M, B_p)
+        med_part = np.where(np.isfinite(raw_var), np.maximum(raw_var, 0.0), np.nan)
+
+    IE_var = np.zeros((ne, nm), dtype=np.float64)
+    TIE_var = np.zeros(ne, dtype=np.float64)
+    TE_var = np.zeros(ne, dtype=np.float64)
+    for j in range(ne):
+        for k in range(nm):
+            b_i = offset + ne + k
+            IE_var[j, k] = B[k] ** 2 * A_var[j, k] + A[j, k] ** 2 * float(out_vcov[b_i, b_i])
+            if ab_cov is not None:
+                IE_var[j, k] += 2.0 * A[j, k] * B[k] * ab_cov[j, k, b_i]
+        g = np.zeros(len(out_coefs), dtype=np.float64)
+        g[offset + ne : offset + ne + nm] = A[j, :]
+        TIE_var[j] = med_part[j] + float(g @ out_vcov @ g)
+        if ab_cov is not None:
+            TIE_var[j] += 2.0 * float(B @ ab_cov[j] @ g)
+        g_te = g.copy()
+        g_te[offset + j] = 1.0
+        TE_var[j] = med_part[j] + float(g_te @ out_vcov @ g_te)
+        if ab_cov is not None:
+            TE_var[j] += 2.0 * float(B @ ab_cov[j] @ g_te)
+
+    effects = MediationEffects(
+        exposure_names=exposures,
+        mediator_names=mediators,
+        direct=DE,
+        direct_se=de_se,
+        indirect=IE,
+        indirect_se=np.sqrt(np.maximum(IE_var, 0.0)),
+        total_indirect=TIE,
+        total_indirect_se=np.sqrt(np.maximum(TIE_var, 0.0)),
+        total=TE,
+        total_se=np.sqrt(np.maximum(TE_var, 0.0)),
+    )
+    return MediationFitResult(out_fit, med_fits, effects, dropped_all)
+
+
 def _dedupe_terms(terms: Sequence[Term]) -> List[Term]:
     """Deduplicate identical Term entries while preserving conflicts for prepare()."""
     seen: Dict[str, Term] = {}
@@ -380,10 +686,11 @@ def _dedupe_terms(terms: Sequence[Term]) -> List[Term]:
 
 
 class _LinearEstimator(DuckEstimator):
-    """Shared engine-backed pipeline for DuckRegression, DuckFE and Duck2SLS."""
+    """Shared engine-backed pipeline for DuckRegression, DuckFE, Duck2SLS and DuckMediation."""
 
     _CLUSTER_ALIAS = "__cluster__"
     _is_iv = False
+    _allows_no_formula = False
 
     def __init__(
         self,
@@ -399,7 +706,7 @@ class _LinearEstimator(DuckEstimator):
         vcov_spec: Optional[VcovSpec] = None,
         **kwargs,
     ):
-        if formula is None:
+        if formula is None and not self._allows_no_formula:
             raise ValueError("Formula object is required")
 
         super().__init__(
@@ -418,17 +725,24 @@ class _LinearEstimator(DuckEstimator):
         self.vcov_spec = vcov_spec
         self.ssc_config = vcov_spec.ssc.to_dict() if vcov_spec is not None else None
 
-        self.outcome_vars = formula.get_outcome_names()
-        if not self.outcome_vars:
-            raise ValueError("No outcome variables provided")
-        self.covariates = [
-            v.name for v in self.formula.covariates if not v.is_intercept()
-        ] + [i.name for i in self.formula.interactions]
-        self.strata_cols = [
-            v.sql_name for v in self.formula.covariates if not v.is_intercept()
-        ] + [i.sql_name for i in self.formula.interactions]
-        self.fe_cols = formula.get_fe_names()
-        self.has_intercept = bool(getattr(formula, "has_intercept", True))
+        if formula is not None:
+            self.outcome_vars = formula.get_outcome_names()
+            if not self.outcome_vars:
+                raise ValueError("No outcome variables provided")
+            self.covariates = [
+                v.name for v in self.formula.covariates if not v.is_intercept()
+            ] + [i.name for i in self.formula.interactions]
+            self.strata_cols = [
+                v.sql_name for v in self.formula.covariates if not v.is_intercept()
+            ] + [i.sql_name for i in self.formula.interactions]
+            self.fe_cols = formula.get_fe_names()
+            self.has_intercept = bool(getattr(formula, "has_intercept", True))
+        else:
+            self.outcome_vars = []
+            self.covariates = []
+            self.strata_cols = []
+            self.fe_cols = []
+            self.has_intercept = True
         self.cluster_col = None
 
         self._boolean_cols: Optional[set] = None
@@ -541,18 +855,20 @@ class _LinearEstimator(DuckEstimator):
         p = engine.patterns(frame)
         n = p["n"]
         term_to_sql: Dict[str, str] = {}
-        for var in (
-            *self.formula.outcomes,
-            *self.formula.covariates,
-            *self.formula.fixed_effects,
-            *self.formula.endogenous,
-            *self.formula.instruments,
-        ):
-            term_to_sql[var.display_name] = var.sql_name
-        for inter in self.formula.interactions:
-            term_to_sql[inter.name] = inter.sql_name
-        for mfe in self.formula.merged_fes:
-            term_to_sql[mfe.name] = mfe.sql_name
+        if self.formula is not None:
+            for var in (
+                *self.formula.outcomes,
+                *self.formula.covariates,
+                *self.formula.fixed_effects,
+                *self.formula.endogenous,
+                *self.formula.instruments,
+                *self.formula.mediators,
+            ):
+                term_to_sql[var.display_name] = var.sql_name
+            for inter in self.formula.interactions:
+                term_to_sql[inter.name] = inter.sql_name
+            for mfe in self.formula.merged_fes:
+                term_to_sql[mfe.name] = mfe.sql_name
 
         reg_set = set(regressors)
         data: Dict[str, Any] = {}
@@ -568,7 +884,7 @@ class _LinearEstimator(DuckEstimator):
                 data[c_sql] = p["by"][c]
 
         data[self._weight_col] = n
-        y_sql = self.formula.outcomes[0].sql_name
+        y_sql = self.formula.outcomes[0].sql_name if self.formula is not None else outcome
         mean_y = np.asarray(p["values"][outcome], dtype=np.float64)
         wss_y = np.asarray(p["within"][outcome], dtype=np.float64)
         data[f"sum_{y_sql}"] = n * mean_y
@@ -763,6 +1079,8 @@ class _LinearEstimator(DuckEstimator):
             "UTINYINT", "USMALLINT", "UINTEGER", "UBIGINT", "UHUGEINT",
             "BOOLEAN",
         }
+        if self.formula is None:
+            return True
         src = _source_relation_sql(self.table_name)
         source_types = {
             row[0]: row[1]
@@ -779,6 +1097,21 @@ class _LinearEstimator(DuckEstimator):
             if col_type is None or col_type.upper() not in integer_like:
                 return True
         return False
+
+    def _build_spec(
+        self,
+        vcov_label: str,
+        clusters_arg: Tuple[str, ...],
+        subset_clean: Optional[str],
+        singleton_mode: str,
+    ) -> ModelSpec:
+        return from_formula(
+            self.formula,
+            vcov=vcov_label,
+            clusters=clusters_arg,
+            subset=subset_clean,
+            singletons=singleton_mode,
+        )
 
     def fit(self, se_method: str = SEMethod.IID):
         logger.debug("fit() START with se_method=%s", se_method)
@@ -806,6 +1139,10 @@ class _LinearEstimator(DuckEstimator):
             vcov_spec = self.vcov_spec = VcovSpec.build(
                 SEMethod.HC1, has_fixef=bool(self.fe_cols), is_iv=self._is_iv
             )
+        if vcov_spec is not None and vcov_spec.is_clustered and not vcov_spec.cluster_vars:
+            if not self.cluster_col:
+                raise ValueError("CRV1 needs a cluster variable, e.g. {'CRV1': 'cluster_col'}.")
+            vcov_spec = self.vcov_spec = replace(vcov_spec, cluster_vars=[self.cluster_col])
 
         clusters_arg = tuple(vcov_spec.cluster_vars or ()) if vcov_spec is not None else ()
         if vcov_spec is not None:
@@ -813,16 +1150,12 @@ class _LinearEstimator(DuckEstimator):
         vcov_label = vcov_spec.vcov_detail if vcov_spec is not None else SEMethod.HC1
         subset_clean = self.subset.strip() or None if self.subset is not None else None
         singleton_mode = "keep" if not self.remove_singletons else self.singleton_pruning
-        spec = from_formula(
-            self.formula,
-            vcov=vcov_label,
-            clusters=clusters_arg,
-            subset=subset_clean,
-            singletons=singleton_mode,
-        )
+        spec = self._build_spec(vcov_label, clusters_arg, subset_clean, singleton_mode)
 
         fe_names = tuple(t.name for t in spec.effects)
         clusters = tuple(t.name for t in spec.clusters)
+        if vcov_spec is not None and vcov_spec.is_clustered and list(clusters) != list(vcov_spec.cluster_vars or ()):
+            vcov_spec = self.vcov_spec = replace(vcov_spec, cluster_vars=list(clusters))
         nested_parents = tuple(p.name for _, p in spec.nested)
         all_keys = tuple(dict.fromkeys([*fe_names, *clusters, *nested_parents]))
         all_terms = _dedupe_terms([
@@ -830,6 +1163,7 @@ class _LinearEstimator(DuckEstimator):
             *spec.exogenous,
             *spec.endogenous,
             *spec.instruments,
+            *spec.mediators,
             *spec.effects,
             *spec.clusters,
             *(parent for _, parent in spec.nested),
@@ -837,7 +1171,7 @@ class _LinearEstimator(DuckEstimator):
         outcome_name = spec.outcomes[0].name
         # the numeric right-hand side: absorbed, fetched and kept together
         cov_names = tuple(dict.fromkeys(
-            t.name for t in (*spec.exogenous, *spec.endogenous, *spec.instruments)
+            t.name for t in (*spec.exogenous, *spec.endogenous, *spec.instruments, *spec.mediators)
         ))
 
         is_fe = bool(spec.effects)

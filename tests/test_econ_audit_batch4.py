@@ -592,7 +592,7 @@ class _NoFetchdfCursor:
         self._cursor = cursor
 
     def fetchdf(self, *args, **kwargs):
-        raise AssertionError(".fetchdf() must not be called in _cross_meat_sql")
+        raise AssertionError(".fetchdf() must not be called in DuckDB mediation")
 
     def __getattr__(self, name):
         return getattr(self._cursor, name)
@@ -636,7 +636,7 @@ def test_e6_mediation_cross_meat_sql_matches_numpy_without_fetchdf(cluster_spec,
     parsed = FormulaParser().parse("y ~ x + via(m1, m2)")
     vcov_spec = VcovSpec.build(cluster_spec, ssc_config={"Gdf": gdf})
 
-    def _fit_med(fitter_name: str, guard_cross_sql: bool = False) -> DuckMediation:
+    def _fit_med(fitter_name: str, guard_fetchdf: bool = False) -> DuckMediation:
         med = DuckMediation(
             db_name=":memory:",
             table_name="data",
@@ -649,23 +649,13 @@ def test_e6_mediation_cross_meat_sql_matches_numpy_without_fetchdf(cluster_spec,
             seed=42,
         )
         med.conn.register("data", df)
-        if guard_cross_sql:
-            orig_cross = med._cross_meat_sql
-
-            def _guarded_cross(*args, **kwargs):
-                real_conn = med.conn
-                med.conn = _NoFetchdfConn(real_conn)
-                try:
-                    return orig_cross(*args, **kwargs)
-                finally:
-                    med.conn = real_conn
-
-            med._cross_meat_sql = _guarded_cross
+        if guard_fetchdf:
+            med.conn = _NoFetchdfConn(med.conn)
         med.fit(se_method="CRV1")
         return med
 
     med_np = _fit_med("numpy")
-    med_db = _fit_med("duckdb", guard_cross_sql=True)
+    med_db = _fit_med("duckdb", guard_fetchdf=True)
 
     eff_np = med_np.mediation_results.effects
     eff_db = med_db.mediation_results.effects

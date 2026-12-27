@@ -243,8 +243,6 @@ def test_non_finite_transforms_are_dropped(case, backend, fitter, tmp_path):
     path = tmp_path / "data.parquet"  # DuckDB once folded isnan() away on parquet scans
     df.to_parquet(path)
     kwargs = dict(fitter=fitter, demean_backend=backend, se_method="HC1")
-    if LN_ZERO_RAISES and case.startswith("mediation"):  # not on the engine core yet
-        return _assert_duckdb_rejects(F3_CASES[case], str(path), **kwargs)
     model, messages = _fit_with_warnings(F3_CASES[case], str(path), **kwargs)
     hand, none = _fit_with_warnings(F3_CASES[case], _finite_rows(df), **kwargs)
 

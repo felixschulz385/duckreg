@@ -21,8 +21,6 @@ DEFAULT_SCRATCH_OBJECTS = (
     "_duckfe_staging",
     "_demeaned_staging",
     "_demeaned_staging_fit",
-    "_mediation_demeaned",
-    "_mediation_fit",
     "_duckreg_iv_compressed",
     "_resid_store",
     "_singleton_work",
@@ -338,10 +336,5 @@ def release_post_fit_state(estimator: Any, transformer: Any, log: logging.Logger
         estimator._data_fetched = False
     if transformer is not None and hasattr(transformer, "_frame"):
         transformer._frame = None
-    eq_data = getattr(estimator, "_eq_data", None)
-    if isinstance(eq_data, dict):
-        for eq in eq_data.values():
-            if isinstance(eq, dict):
-                eq["X"] = eq["y"] = eq["cluster_ids"] = None
     if not estimator.retain_compressed:
         estimator._release_numpy_state()

@@ -211,23 +211,6 @@ def _finite_rows(df):
     return df[(df.x0 > 0) & (df.y0 > 0)].reset_index(drop=True)
 
 
-def _ln_zero_raises():
-    """DuckDB 1.x raises on ln(0); 2.x returns -inf. The engine core guards against both."""
-    try:
-        duckdb.sql("SELECT ln(0::DOUBLE)").fetchall()
-    except duckdb.Error:
-        return True
-    return False
-
-
-LN_ZERO_RAISES = _ln_zero_raises()
-
-
-def _assert_duckdb_rejects(formula, data, **kwargs):
-    with pytest.raises(duckdb.Error):
-        duckreg(formula, data, **kwargs)
-
-
 def _fit_with_warnings(formula, data, **kwargs):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")

@@ -9,7 +9,8 @@ from scipy.linalg.lapack import dpstrf
 # shortcut: dense Cholesky of the R x R reduced system, fine to <= 2k levels (~0.1 s, 32 MB);
 # larger sparse graphs run much faster and in minimal RAM on PCG.
 MAX_DENSE_LEVELS = 2_000
-# MAP sweeps tried before the reduced solve: near-balanced panels converge in ~6 sweeps.
+# MAP sweeps tried before PCG in SQL, which is slow: near-balanced panels converge in ~6 sweeps.
+# A solve in memory takes less time than the sweeps, so it runs without them.
 PROBE_SWEEPS = 8
 
 
@@ -100,7 +101,6 @@ def solve_levels(
     n_l = np.concatenate(n_rest)
     N = sp.hstack(parts, format="csr")
     del parts
-    W = sp.csr_matrix(sp.diags(1.0 / n_a) @ N)
     blocks: List[list] = [[None] * m for _ in range(m)]
     for f in range(m):
         blocks[f][f] = sp.diags(n_rest[f])
@@ -108,10 +108,18 @@ def solve_levels(
             blocks[f][h] = cells(f + 1, h + 1)
             blocks[h][f] = blocks[f][h].T
     G = sp.bmat(blocks, format="csr")
-    NT = N.T.tocsr()
 
     if exact:
-        return solve_reduced(G.toarray() - (NT @ W).toarray(), n_l, b)
+        S = sp.csr_matrix(sp.diags(1.0 / np.sqrt(n_a)) @ N)  # N' W = S' S
+        del N
+        if S.nnz > 0.25 * S.shape[0] * S.shape[1]:
+            S = S.toarray()  # most pairs of levels occur: the dense product is far faster
+            cross = S.T @ S
+        else:
+            cross = (S.T @ S).toarray()
+        return solve_reduced(G.toarray() - cross, n_l, b)
+    W = sp.csr_matrix(sp.diags(1.0 / n_a) @ N)
+    NT = N.T.tocsr()
     # Levels that the eliminated FE already determines (A_ll ~ 0) are fixed at 0.
     diag = n_l - np.asarray(N.multiply(W).sum(axis=0)).ravel()
     free = diag > 1e-10 * n_l

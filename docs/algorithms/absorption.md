@@ -40,11 +40,13 @@ Then the first case that applies is used:
 |---|---|---|
 | One effect left | subtract group means, exact | both |
 | Complete balanced panel | closed form, exact | DuckDB |
-| Any other | up to 8 rounds of alternating group means | both |
-| Not converged, at most 2,000 levels outside the largest effect | exact: eliminate the largest effect, solve the rest by pivoted Cholesky | NumPy; DuckDB if the solve fits in memory |
-| Not converged, all others | eliminate the largest effect, solve the rest by conjugate gradients with a diagonal preconditioner | NumPy in memory; DuckDB in memory if the solve fits there, otherwise in SQL, out of core |
+| At most 2,000 levels outside the largest effect, solve fits in memory | exact: eliminate the largest effect, solve the rest by pivoted Cholesky | both |
+| More levels, solve fits in memory | eliminate the largest effect, solve the rest by conjugate gradients with a diagonal preconditioner | both |
+| Solve does not fit in memory | up to 8 rounds of alternating group means; if they do not converge, conjugate gradients in SQL, out of core | DuckDB |
 
-**Alternating means** stop early in two cases: they have converged, or the change from round 2 to round 3 shows that 8 rounds will not be enough.
+NumPy always solves in memory.
+
+**Alternating means** stop early in two cases: they have converged, or the change from round 2 to round 3 shows that 8 rounds will not be enough. They run only before the solve in SQL, which is slow. A solve in memory takes less time than the rounds.
 
 **Eliminating the largest effect** `D1` leaves this system in the levels of the others, `Dr = [D2 ... Dm]`:
 
@@ -99,7 +101,7 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 ## 7. Differences
 
 - `fixest` and `pyfixest` iterate until the values change little. We check the remaining group means, which are zero in the exact solution.
-- The balanced-panel shortcut exists only in the DuckDB engine. NumPy reaches the same result with alternating means.
+- The balanced-panel shortcut exists only in the DuckDB engine. NumPy reaches the same result with the exact or iterative solve.
 - `fe_method="mundlak"` does not absorb. It adds group means as regressors, for balanced panels only.
 
 ## 8. Checks
@@ -111,6 +113,7 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 - Weakly connected effects: `::test_weakly_connected_graph_exact_at_any_scale`
 - Singletons: `test_engine_contract.py::test_singletons`, `test_fe_demean.py::TestSingletonRemovalDemean`
 - Nested effects: `test_fe_demean.py::test_nested_fe_dropped_from_sweeps`, `::test_nested_formula_matches_plain_absorption`
+- Trial rounds only before the solve in SQL: `test_perf_batch3.py::test_s5_solve_in_memory_runs_without_sweeps`, `::test_s5_early_probe_abort_on_staggered_panel`
 - Absorbed regressors: `test_econ_audit_batch1.py::test_near_balanced_2fe_probe_drops_absorbed_sum`, `::test_3fe_pcg_drops_absorbed_sum`
 - Balanced panel: `test_fe_demean.py::TestDuckDBMemoryBehavior::test_balanced_cartesian_shortcut_matches_solver`
 

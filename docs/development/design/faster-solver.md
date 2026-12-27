@@ -31,7 +31,7 @@ With the solver shares in the [Rust note](rust-backend.md#where-the-time-goes), 
 | `duckreg/core/transformers/numpy_demean.py` | `absorb_arrays` calls the one function. The choice between exact and iterative depends on the total number of levels outside the largest effect. |
 | `docs/algorithms/absorption.md` | The "next solver" becomes the current method; table of cases, numerics and checks follow. |
 
-`absorb_arrays` serves OLS, fixed effects and 2SLS through the array engine, and mediation through `NumpyDemeanTransformer`. All of them get the new solver at once. Names reported as `demean_method` stay, but a three-way fit in memory with at most 2,000 remaining levels reports `direct` instead of `pcg-memory`.
+`absorb_arrays` serves OLS, fixed effects, 2SLS and mediation through the array engine. All of them get the new solver at once. Names reported as `demean_method` stay, but a three-way fit in memory with at most 2,000 remaining levels reports `direct` instead of `pcg-memory`.
 
 Tests to change:
 

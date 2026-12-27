@@ -31,7 +31,7 @@ Three things should be exchangeable: the language a user writes in, the engine t
 ## Where we are
 
 - The variance formulas, the result classes and the NumPy fitter contain no SQL.
-- The estimators do. They choose the backend themselves: mediation still holds its own NumPy and SQL code. A third backend would mean a third version inside it. OLS, fixed effects and 2SLS have moved to the engine contract.
+- The estimators do not: OLS, fixed effects, 2SLS and mediation have all moved to the engine contract.
 - `fitter` and `demean_backend` are two switches for one question.
 - Inputs always go through DuckDB, also when NumPy does the computing.
 
@@ -108,7 +108,7 @@ Planner -> Plan(engine, solver, compression)
 Result
 ```
 
-Estimators do not inherit from each other. OLS, fixed effects and 2SLS now share one pipeline, `duckreg/estimators/linear.py`; its numerical parts (`fit_linear`, `fit_iv`) use only engine operations. `DuckEstimator` still mixes connection, options and results for all models, until mediation has moved.
+Estimators do not inherit from each other. OLS, fixed effects, 2SLS and mediation now share one pipeline, `duckreg/estimators/linear.py`; its numerical parts (`fit_linear`, `fit_iv`, `fit_mediation`) use only engine operations. `DuckEstimator` still holds shared connection, options and result helpers.
 
 NumPy and SciPy form **one** engine. SciPy has no tables or grouping of its own; it supplies sparse matrices and factorizations.
 

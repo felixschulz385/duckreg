@@ -7,8 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg import duckreg
-from duckreg.core.fitters.base import _resolve_vcov_spec
+from duckreg import DuckMediation, duckreg
 from duckreg.core.vcov import parse_vcov_specification
 from duckreg.utils.resources import available_cpus, detect_memory_cap
 
@@ -512,7 +511,10 @@ def test_bare_crv1_is_rejected_with_the_right_form(formula, se):
 
 def test_bare_crv1_works_with_a_separate_cluster():
     assert parse_vcov_specification("CRV1", has_cluster_col=True)[3] is None
-    assert _resolve_vcov_spec(None, "CRV1", None, has_clusters=True).is_clustered
+    model = DuckMediation(":memory:", "d", "y", ["d"], cluster_col="c", seed=1)
+    model.conn.register("d", _discrete_frame(500))
+    model.fit("CRV1")
+    assert model.mediation_results.se_type == "CRV1"
 
 
 # ---------------------------------------------------------------------------

@@ -8,15 +8,10 @@ import pandas as pd
 import pytest
 
 from duckreg import DuckMediation, duckreg
-from duckreg.core.residual_aggregates import (
-    compute_residual_aggregates_numpy,
-    compute_residual_aggregates_sql,
-)
 from duckreg.core.engines.array import ArrayEngine
 from duckreg.core.engines.duckdb_engine import DuckDBEngine
-from duckreg.core.transformers import IterativeDemeanTransformer, NumpyDemeanTransformer
-from duckreg.core.transformers.fe_prep import compute_fe_nesting_for_table
-from duckreg.core.vcov import SSCConfig, VcovContext, compute_cluster_scores, compute_twoway_cluster_vcov
+from duckreg.core.transformers import IterativeDemeanTransformer
+from tests.helpers import absorb_frame
 
 
 class _SQLRecorder:
@@ -74,10 +69,13 @@ def _make_near_balanced_panel(n_units: int = 80, n_periods: int = 10, seed: int 
 @pytest.mark.parametrize("panel", ["staggered", "near_balanced"])
 def test_s5_solve_in_memory_runs_without_sweeps(backend, panel):
     df = _make_staggered_panel() if panel == "staggered" else _make_near_balanced_panel()
-    cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
+    if backend == "numpy":
+        out = absorb_frame(df, ["unit", "year"], ["x", "y"], tolerance=1e-8)
+        assert (out.method, out.n_iterations) == ("direct", 1)
+        return
     with duckdb.connect() as conn:
         conn.register("d", df)
-        t = cls(conn=conn, table_name="d", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8)
+        t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8)
         t.fit_transform(["x", "y"])
     assert (t.demean_method, t.n_iterations) == ("direct", 1)
 
@@ -206,41 +204,28 @@ def test_s6_sql_pcg_grouping_sets_3fe_and_4fe_with_level_nested(monkeypatch):
     y = 2.0 * x + 0.4 * (u % 5) - 0.3 * t + rng.standard_normal(len(u)) * 0.2
     df = pd.DataFrame({"u": u, "t": t, "s": s, "f4": f4, "x": x, "y": y})
 
+    df = df.sort_values(["u", "t", "s"]).reset_index(drop=True)
     for fe_cols in (["u", "t", "s"], ["u", "t", "s", "f4"]):
         conn_sql = duckdb.connect()
-        conn_np = duckdb.connect()
         conn_sql.register("p", df)
-        conn_np.register("p", df)
         rec = _SQLRecorder(conn_sql)
-
         t_sql = IterativeDemeanTransformer(
             conn=rec, table_name="p", fe_cols=fe_cols, remove_singletons=False, tolerance=1e-9
         )
-        t_np = NumpyDemeanTransformer(
-            conn=conn_np, table_name="p", fe_cols=fe_cols, remove_singletons=False, tolerance=1e-9
-        )
         t_sql.fit_transform(["x", "y"])
-        t_np.fit_transform(["x", "y"])
+        out_np = absorb_frame(df, fe_cols, ["x", "y"], tolerance=1e-9)
 
         assert t_sql.demean_method == "pcg-sql"
-        assert t_np.demean_method == "direct"
+        assert out_np.method == "direct"
         # Verify single-scan GROUPING SETS matvec was used and the probe's dicts were reused
         assert any("GROUP BY GROUPING SETS" in q and '"_cells"' in q for q in rec.queries)
         assert sum('CREATE OR REPLACE TABLE "_dict_fe_' in q for q in rec.queries) == len(fe_cols)
 
         out_sql = conn_sql.execute(
-            f"SELECT {t_sql.transform_query(['x', 'y'])} FROM {t_sql._RESULT_TABLE} ORDER BY u, t, s, f4"
-        ).fetchdf() if "f4" in fe_cols else conn_sql.execute(
             f"SELECT {t_sql.transform_query(['x', 'y'])} FROM {t_sql._RESULT_TABLE} ORDER BY u, t, s"
         ).fetchdf()
-        out_np = conn_np.execute(
-            f"SELECT {t_np.transform_query(['x', 'y'])} FROM {t_np._RESULT_TABLE} ORDER BY u, t, s, f4"
-        ).fetchdf() if "f4" in fe_cols else conn_np.execute(
-            f"SELECT {t_np.transform_query(['x', 'y'])} FROM {t_np._RESULT_TABLE} ORDER BY u, t, s"
-        ).fetchdf()
-        np.testing.assert_allclose(out_sql[["x", "y"]].to_numpy(), out_np[["x", "y"]].to_numpy(), atol=1e-8)
+        np.testing.assert_allclose(out_sql[["x", "y"]].to_numpy(), out_np.values, atol=1e-8)
         conn_sql.close()
-        conn_np.close()
 
 
 def test_s6_twoway_crv1_sql_single_scan_matches_numpy():
@@ -260,90 +245,20 @@ def test_s6_twoway_crv1_sql_single_scan_matches_numpy():
         "fe1": fe1, "fe2": fe2, "c1": c1_int, "c2": c2_str,
     })
 
-    # Verify _sql_cluster_meat_for_group is NOT called for two-way CRV1
-    with patch(
-        "duckreg.core.residual_aggregates._sql_cluster_meat_for_group",
-        side_effect=AssertionError("Two-way CRV1 should use single-scan _sql_twoway_cluster_meat"),
+    for formula, compression in (
+        ("y ~ x1 + x2", -1),
+        ("y ~ x2", None),  # compressed strata
+        ("y ~ x1 + x2 | fe1 + fe2", -1),
+        ("y ~ x1 | fe1 + fe2 | (endog ~ z)", -1),
     ):
-        for formula, compression in (
-            ("y ~ x1 + x2", -1),
-            ("y ~ x2", None),  # compressed strata
-            ("y ~ x1 + x2 | fe1 + fe2", -1),
-            ("y ~ x1 | fe1 + fe2 | (endog ~ z)", -1),
-        ):
-            m_sql = duckreg(formula, data=df, se_method={"CRV1": "c1 + c2"}, fitter="duckdb", compression=compression)
-            m_np = duckreg(formula, data=df, se_method={"CRV1": "c1 + c2"}, fitter="numpy", compression=compression)
-            np.testing.assert_allclose(m_sql.point_estimate, m_np.point_estimate, rtol=1e-10, atol=1e-10)
-            np.testing.assert_allclose(m_sql.vcov, m_np.vcov, rtol=1e-10, atol=1e-10)
-
-    # Check both Gdf='min' and Gdf='conventional' directly via compute_residual_aggregates_sql / numpy
-    conn = duckdb.connect()
-    conn.register("tbl", df.assign(w=1.0))
-    theta = np.array([0.5, 1.2, -0.3])
-    X = np.column_stack([np.ones(n), x1, x2])
-    agg_sql = compute_residual_aggregates_sql(
-        theta=theta, conn=conn, table_name="tbl", x_cols=["x1", "x2"], y_col="y",
-        weight_col="w", cluster_col=["c1", "c2"], add_intercept=True,
-        compute_rss=False, compute_cluster_meat=True,
-    )
-    agg_np = compute_residual_aggregates_numpy(
-        theta=theta, X=X, y=y, weights=np.ones(n), cluster_ids=[c1_int, c2_str],
-        compute_rss=False, compute_cluster_scores=True,
-    )
-    (m1_s, g1_s), (m2_s, g2_s), (m12_s, g12_s) = agg_sql["meat_twoway"]
-    (cs1, g1_n), (cs2, g2_n), (cs12, g12_n) = agg_np["cluster_scores_twoway"]
-    assert (g1_s, g2_s, g12_s) == (g1_n, g2_n, g12_n)
-    np.testing.assert_allclose(m1_s, cs1.T @ cs1, rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(m2_s, cs2.T @ cs2, rtol=1e-10, atol=1e-10)
-    np.testing.assert_allclose(m12_s, cs12.T @ cs12, rtol=1e-10, atol=1e-10)
-
-    bread = np.linalg.inv(X.T @ X)
-    ctx = VcovContext(N=n, k=3)
-    for gdf in ("min", "conventional"):
-        cfg = SSCConfig(kadj=True, kfixef="full", Gadj=True, Gdf=gdf)
-        v_sql, _ = compute_twoway_cluster_vcov(bread, ctx, m1_s, g1_s, m2_s, g2_s, m12_s, g12_s, cfg)
-        v_np, _ = compute_twoway_cluster_vcov(bread, ctx, cs1.T @ cs1, g1_n, cs2.T @ cs2, g2_n, cs12.T @ cs12, g12_n, cfg)
-        np.testing.assert_allclose(v_sql, v_np, rtol=1e-10, atol=1e-10)
-
-    # Edge cases: c1 == c2, case-insensitive duplicate ['c1', 'C1'], and empty table
-    for dup_cols in (["c1", "c1"], ["c1", "C1"]):
-        agg_dup = compute_residual_aggregates_sql(
-            theta=theta, conn=conn, table_name="tbl", x_cols=["x1", "x2"], y_col="y",
-            weight_col="w", cluster_col=dup_cols, add_intercept=True,
-            compute_rss=False, compute_cluster_meat=True,
-        )
-        assert all(g == g1_s for _, g in agg_dup["meat_twoway"])
-        np.testing.assert_allclose(agg_dup["meat_twoway"][0][0], m1_s, rtol=1e-12)
-    agg_empty = compute_residual_aggregates_sql(
-        theta=theta, conn=conn, table_name="tbl", x_cols=["x1", "x2"], y_col="y",
-        weight_col="w", cluster_col=["c1", "c2"], add_intercept=True,
-        where_clause="WHERE 1 = 0", compute_rss=False, compute_cluster_meat=True,
-    )
-    assert all(g == 0 and np.all(m == 0) for m, g in agg_empty["meat_twoway"])
-    conn.close()
-
-
-def test_s6_compute_cluster_scores_sort_and_edge_cases():
-    rng = np.random.default_rng(12)
-    scores = rng.standard_normal((200, 4))
-    ids = np.array([f"c_{i}" for i in rng.integers(0, 15, size=200)])
-
-    cs_sorted, g_sorted = compute_cluster_scores(scores, ids, sort=True)
-    cs_unsorted, g_unsorted = compute_cluster_scores(scores, ids, sort=False)
-    assert g_sorted == g_unsorted
-    expected = np.vstack([scores[ids == k].sum(axis=0) for k in sorted(set(ids))])
-    np.testing.assert_allclose(cs_sorted, expected, atol=1e-12)
-    np.testing.assert_allclose(cs_unsorted.T @ cs_unsorted, cs_sorted.T @ cs_sorted, rtol=1e-12, atol=1e-12)
-
-    # Empty and zero-column edge cases
-    cs_empty, g_empty = compute_cluster_scores(np.empty((0, 3)), np.empty(0, dtype=int))
-    assert cs_empty.shape == (0, 3) and g_empty == 0
-    cs_zero, g_zero = compute_cluster_scores(np.empty((10, 0)), np.arange(10) % 3, sort=False)
-    assert cs_zero.shape == (3, 0) and g_zero == 3
+        m_sql = duckreg(formula, data=df, se_method={"CRV1": "c1 + c2"}, fitter="duckdb", compression=compression)
+        m_np = duckreg(formula, data=df, se_method={"CRV1": "c1 + c2"}, fitter="numpy", compression=compression)
+        np.testing.assert_allclose(m_sql.point_estimate, m_np.point_estimate, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(m_sql.vcov, m_np.vcov, rtol=1e-10, atol=1e-10)
 
 
 # ---------------------------------------------------------------------------
-# S7: Reuse FE-in-FE nesting results + _fe_level_counts on NumpyDemeanTransformer
+# S7: FE nesting counts across backends and estimators
 # ---------------------------------------------------------------------------
 
 def test_s7_fe_nesting_reused_across_backends_and_estimators():
@@ -363,24 +278,6 @@ def test_s7_fe_nesting_reused_across_backends_and_estimators():
         "x": x, "z": z, "endog": endog, "med": med, "y": y,
     })
 
-    # Direct check: compute_fe_nesting_for_table runs 0 FE-in-FE queries when precomputed_fe_nested is given
-    raw_conn = duckdb.connect()
-    raw_conn.register("nest_tbl", df)
-    rec = _SQLRecorder(raw_conn)
-    levels = {"firm": n_firms, "industry": 6, "year": n_years}
-    base_res = compute_fe_nesting_for_table(raw_conn, "nest_tbl", ["firm", "industry", "year"], cluster_col=None, level_counts=levels)
-    pre_res = compute_fe_nesting_for_table(rec, "nest_tbl", ["firm", "industry", "year"], cluster_col=None, level_counts=levels, precomputed_fe_nested={"industry"})
-    assert pre_res == base_res == (6, 1)
-    assert len(rec.queries) == 0
-
-    # With cluster_col where industry is nested in both firm and cluster: must NOT double-count!
-    res_clust_base = compute_fe_nesting_for_table(raw_conn, "nest_tbl", ["firm", "industry", "year"], cluster_col=["cluster"], level_counts=levels)
-    res_clust_pre = compute_fe_nesting_for_table(rec, "nest_tbl", ["firm", "industry", "year"], cluster_col=["cluster"], level_counts=levels, precomputed_fe_nested={"industry"})
-    assert res_clust_pre == res_clust_base
-    # Only FE-in-cluster queries ran (year and firm; industry skipped via already_nested)
-    assert len(rec.queries) == 2
-    raw_conn.close()
-
     # End-to-end DuckFE (both FE orders, both demean backends, clustered and non-clustered)
     for fe_formula in ("firm + industry + year", "year + industry + firm"):
         for se in ("HC1", {"CRV1": "cluster"}):
@@ -389,54 +286,37 @@ def test_s7_fe_nesting_reused_across_backends_and_estimators():
             assert m_np.get_vcov_fe_params() == m_duck.get_vcov_fe_params()
             np.testing.assert_allclose(m_np.vcov, m_duck.vcov, rtol=1e-10, atol=1e-10)
 
-    # Duck2SLS and DuckMediation count nesting as OLS does (without extra table scans)
-    calls = []
-    orig = compute_fe_nesting_for_table
-
-    def spy(*args, **kwargs):
-        calls.append(kwargs.get("precomputed_fe_nested"))
-        return orig(*args, **kwargs)
-
-    with patch("duckreg.estimators.base.compute_fe_nesting_for_table", side_effect=spy):
-        iv_m = duckreg("y ~ x | firm + industry + year | (endog ~ z)", data=df, se_method="HC1", demean_backend="numpy")
-        med_m = DuckMediation(
-            db_name=":memory:",
-            table_name="med_tbl",
-            outcome="y",
-            exposures=["x"],
-            mediators=["med"],
-            fe_cols=["firm", "industry", "year"],
-            demean_backend="numpy",
-            seed=42,
-        )
-        med_m.conn.register("med_tbl", df)
-        med_m.fit(se_method="HC1")
+    # Duck2SLS and DuckMediation count nesting as OLS does
+    iv_m = duckreg("y ~ x | firm + industry + year | (endog ~ z)", data=df, se_method="HC1", demean_backend="numpy")
+    med_m = DuckMediation(
+        db_name=":memory:",
+        table_name="med_tbl",
+        outcome="y",
+        exposures=["x"],
+        mediators=["med"],
+        fe_cols=["firm", "industry", "year"],
+        demean_backend="numpy",
+        seed=42,
+    )
+    med_m.conn.register("med_tbl", df)
+    med_m.fit(se_method="HC1")
     assert iv_m.point_estimate is not None and med_m.point_estimate is not None
-    assert calls == []
     ols = duckreg("y ~ x | firm + industry + year", data=df, se_method="HC1", demean_backend="numpy")
     assert iv_m.get_vcov_fe_params()[1:] == ols.get_vcov_fe_params()[1:]
     assert med_m.get_vcov_fe_params()[1:] == ols.get_vcov_fe_params()[1:]
 
 
-def test_s7_numpy_transformer_populates_nested_when_all_vars_constant():
-    conn = duckdb.connect()
+def test_s7_absorb_arrays_reports_nested_when_all_vars_constant():
     df = pd.DataFrame({
         "firm": [0, 0, 1, 1],
         "industry": [0, 0, 0, 0],
         "x": [3.0, 3.0, 3.0, 3.0],
     })
-    conn.register("const_nest", df)
-    t = NumpyDemeanTransformer(
-        conn=conn, table_name="const_nest", fe_cols=["firm", "industry"],
-        remove_singletons=False, drop_constant_variables=True,
-    )
-    t.fit_transform(["x"])
-    assert t._fe_level_counts == {"firm": 2, "industry": 1}
-    assert t._nested_fe_parents == {"industry"}
-    conn.close()
+    out = absorb_frame(df, ["firm", "industry"], ["x"], drop_constant=True)
+    assert out.redundant == {"industry"}
 
 
-def test_s7_bijective_and_3fe_chain_and_stale_levels_guard():
+def test_s7_bijective_and_3fe_chain():
     rng = np.random.default_rng(61)
     n = 120
     firm = np.repeat(np.arange(30), 4)
@@ -455,42 +335,10 @@ def test_s7_bijective_and_3fe_chain_and_stale_levels_guard():
         m_chain = duckreg("y ~ x | country + state + firm", data=df, se_method="HC1", demean_backend=backend, fitter=backend)
         assert m_chain.get_vcov_fe_params() == (39, 3, 9, 2)
 
-    # same_sample=False must not pass stale level_counts to compute_fe_nesting_for_table
-    m = duckreg("y ~ x | country + state + firm", data=df, se_method="HC1", demean_backend="numpy", fitter="numpy")
-    with patch("duckreg.estimators.base.compute_fe_nesting_for_table") as mock_fn:
-        mock_fn.return_value = (0, 0)
-        m._compute_fe_nesting_for_table("other_tbl", ["country", "state", "firm"])
-    assert mock_fn.call_args.kwargs["level_counts"] == {}
-    assert mock_fn.call_args.kwargs["precomputed_fe_nested"] is None
-
 
 # ---------------------------------------------------------------------------
-# S8: NumpyDemeanTransformer fast path + DuckFE._estimate_numpy bypass
+# S8: DuckFE on NumPy without compressed rows
 # ---------------------------------------------------------------------------
-
-def test_s8_numpy_transformer_bincount_singletons():
-    conn = duckdb.connect()
-    df = pd.DataFrame([
-        {"fe1": "a", "fe2": "x", "x": 1.0},
-        {"fe1": "a", "fe2": "y", "x": 2.0},
-        {"fe1": "b", "fe2": "y", "x": 3.0},
-        {"fe1": "c", "fe2": "z", "x": 4.0},
-        {"fe1": "c", "fe2": "z", "x": 5.0},
-    ])
-    conn.register("casc", df)
-    t_iter = NumpyDemeanTransformer(conn=conn, table_name="casc", fe_cols=["fe1", "fe2"], singleton_pruning="iterative")
-    t_iter.fit_transform(["x"])
-    assert t_iter.n_rows_dropped_singletons == 3
-    assert t_iter.n_obs == 2
-    assert t_iter._fe_level_counts == {"fe1": 1, "fe2": 1}
-
-    t_one = NumpyDemeanTransformer(conn=conn, table_name="casc", fe_cols=["fe1", "fe2"], singleton_pruning="one_pass")
-    t_one.fit_transform(["x"])
-    assert t_one.n_rows_dropped_singletons == 2
-    assert t_one.n_obs == 3
-    assert t_one._fe_level_counts == {"fe1": 2, "fe2": 2}
-    conn.close()
-
 
 @pytest.mark.parametrize("se_method", ["HC1", {"CRV1": "unit"}, {"CRV1": "unit + year"}])
 def test_s8_duckfe_numpy_uncompressed_bypasses_compressed_view_fetch(se_method):

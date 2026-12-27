@@ -4,9 +4,6 @@ import pytest
 
 from duckreg import duckreg
 from duckreg.core.engines.array import ArrayEngine
-from duckreg.core.fitters.duckdb_fitter import ridge_closed_form, ridge_closed_form_batch
-from duckreg.core.fitters.numpy_fitter import NumpyFitter
-from duckreg.core.vcov import compute_cluster_scores
 
 
 @pytest.fixture
@@ -27,7 +24,7 @@ def test_none_is_strict_and_iv_diagnostics_are_unset(upgrade_data, monkeypatch):
     def forbidden(*args, **kwargs):
         raise AssertionError("VCOV work must not run")
 
-    monkeypatch.setattr("duckreg.core.fitters.numpy_fitter.NumpyFitter.fit_vcov", forbidden)
+    monkeypatch.setattr(ArrayEngine, "meat", forbidden)
     model = duckreg(
         "y ~ x | | (endog ~ z)", upgrade_data,
         se_method="none", fitter="numpy", compression=-1,
@@ -90,34 +87,3 @@ def test_numpy_map_matches_duckdb(upgrade_data):
     np.testing.assert_allclose(numpy_model.point_estimate, duckdb_model.point_estimate, rtol=1e-8)
     np.testing.assert_allclose(numpy_model.vcov, duckdb_model.vcov, rtol=1e-7)
     assert numpy_model.map_iterations is not None
-
-
-def test_cluster_reduction_and_ridge_path_are_exact():
-    rng = np.random.default_rng(9)
-    scores = rng.normal(size=(3000, 5))
-    ids = rng.integers(0, 91, size=3000)
-    reduced, count = compute_cluster_scores(scores, ids)
-    expected = np.vstack([scores[ids == value].sum(axis=0) for value in np.unique(ids)])
-    np.testing.assert_allclose(reduced, expected)
-    assert count == 91
-
-    X = rng.normal(size=(500, 7))
-    y = rng.normal(size=(500, 1))
-    weights = rng.integers(1, 4, size=500)
-    lambdas = np.array([1e-4, 0.2, 4.0])
-    path = ridge_closed_form_batch(X, y, weights, lambdas)
-    sequential = np.vstack([
-        ridge_closed_form(X, y, weights, value).ravel() for value in lambdas
-    ])
-    np.testing.assert_allclose(path, sequential, rtol=1e-11, atol=1e-11)
-
-
-def test_sufficient_statistics_accept_shared_multi_outcomes():
-    rng = np.random.default_rng(81)
-    X = np.c_[np.ones(400), rng.normal(size=(400, 3))]
-    coefficients = rng.normal(size=(4, 3))
-    Y = X @ coefficients + rng.normal(scale=0.1, size=(400, 3))
-    result = NumpyFitter().fit(X, Y, np.ones(400))
-    expected = np.linalg.solve(X.T @ X, X.T @ Y)
-    np.testing.assert_allclose(result.coefficients, expected)
-    assert result.Xty.shape == (4, 3)

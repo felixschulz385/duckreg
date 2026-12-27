@@ -9,6 +9,14 @@ What to check when you update. The full list of changes is in the [release histo
 - `I(-x^2)` had the wrong sign. It was computed as `(-x)^2`.
 - `compression=<digits>` without fixed effects: a cluster variable that is also a regressor is no longer rounded before clustering. The number of clusters and the standard errors were wrong.
 - `model.agg_query` is gone, and so is the class `DuckLinearModel`.
+- 2SLS and mediation now choose the engine as OLS does.
+- For 2SLS and mediation, `singleton_pruning="one_pass"` checks all effects once, so it may keep a few more rows.
+- `prepare_data`, `compress_data`, `estimate` and `fit_vcov` raise an error on all estimators. Use `fit()`.
+- With two-way clustering, first-stage and mediation standard errors change where the variance matrix has to be adjusted.
+- These names are gone, without a deprecation period: `wls`, `wls_duckdb`, `NumpyFitter`, `DuckDBFitter`, `get_fitter` and `FitterResult`. Use `duckreg()` with `fitter="numpy"` or `fitter="duckdb"`. `duckreg()` has no weights yet.
+- `ridge_closed_form` and `ridge_closed_form_batch` are gone. There is no replacement for ridge regression.
+- `EquationSpec` is gone. No estimator used it.
+- The helper modules behind these functions are gone too: `duckreg.core.fitters`, `suffstats`, `residual_aggregates`, `sql_builders` and `transformers.fe_prep`, and `NumpyDemeanTransformer`.
 
 ## 0.7.0
 

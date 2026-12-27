@@ -13,7 +13,7 @@ Structure
 6.  TestComputeBread    — OLS bread, IV bread, missing-IV-matrices error
 8.  TestIIDVcov         — vcov_iid (legacy) + compute_iid_vcov (no FE, with FE, weighted)
 9.  TestHeteroVcov      — vcov_hetero (legacy) + compute_hetero_vcov (HC1/HC2/HC3/hetero, FE, weighted)
-10. TestClusterVcov     — compute_cluster_scores + vcov_crv1 (legacy) + compute_cluster_vcov (G_df variants, FE)
+10. TestClusterVcov     — vcov_crv1 (legacy) + compute_cluster_vcov (G_df variants, FE)
 11. TestTwoWayCluster   — compute_two_way_cluster_vcov CGM formula
 
 Fitter-level and end-to-end parity tests live in tests/test_pooled_ols.py.
@@ -35,7 +35,6 @@ from duckreg.core.vcov import (
     compute_hetero_vcov,
     compute_cluster_vcov,
     compute_twoway_cluster_vcov,
-    compute_cluster_scores,
     VcovTypeNotSupportedError,
 )
 from duckreg.core.linalg import safe_solve, safe_inv
@@ -56,10 +55,18 @@ def ols(X, y, weights=None):
     XtX = Xw.T @ Xw
     Xty = Xw.T @ yw
     theta = safe_solve(XtX, Xty)
-    XtXinv = safe_inv(XtX, use_pinv=True)
+    XtXinv = safe_inv(XtX)
     residuals = y.flatten() - X @ theta
     rss = float((residuals ** 2 * w).sum())
     return theta, XtXinv, residuals, rss
+
+
+def _cluster_sums(sc, ids):
+    """Scores summed by cluster, and the number of clusters."""
+    levels, codes = np.unique(ids, return_inverse=True)
+    out = np.zeros((len(levels), sc.shape[1]))
+    np.add.at(out, codes, sc)
+    return out, len(levels)
 
 
 def scores(X, residuals, weights=None):
@@ -614,24 +621,13 @@ class TestClusterVcov:
         sc = X * resid.reshape(-1, 1)   # unit weight scores
         return X, y, w, theta, XtXinv, resid, sc
 
-    def test_compute_cluster_scores_shape_and_values(self, clustered):
-        X, y, w, theta, XtXinv, resid, sc = self._setup(clustered)
-        cids = clustered['cluster_ids']
-        G = clustered['G']
-        cs, G_out = compute_cluster_scores(sc, cids)
-        assert G_out == G
-        assert cs.shape == (G, 4)
-        # verify one cluster manually
-        mask = cids == 0
-        np.testing.assert_allclose(cs[0], sc[mask].sum(axis=0), atol=1e-10)
-
     def test_compute_cluster_vcov_conventional(self, clustered):
         X, y, w, theta, XtXinv, resid, sc = self._setup(clustered)
         cids, G, n, k = clustered['cluster_ids'], clustered['G'], clustered['n'], clustered['k']
-        cs, G_out = compute_cluster_scores(sc, cids)
+        cs, G_out = _cluster_sums(sc, cids)
         ctx = VcovContext(N=n, k=k)
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'})
-        vcov, meta = compute_cluster_vcov(XtXinv, cs, ctx, G_out, cfg)
+        vcov, meta = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg)
         assert vcov.shape == (k, k)
         np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
         assert meta['vcov_type'] == 'cluster'
@@ -641,24 +637,24 @@ class TestClusterVcov:
     def test_compute_cluster_vcov_Gdf_min(self, clustered):
         X, y, w, theta, XtXinv, resid, sc = self._setup(clustered)
         cids, G, n, k = clustered['cluster_ids'], clustered['G'], clustered['n'], clustered['k']
-        cs, G_out = compute_cluster_scores(sc, cids)
+        cs, G_out = _cluster_sums(sc, cids)
         ctx = VcovContext(N=n, k=k)
         cfg_conv = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'})
         cfg_min  = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'min'})
-        vcov_conv, _ = compute_cluster_vcov(XtXinv, cs, ctx, G_out, cfg_conv)
-        vcov_min, _  = compute_cluster_vcov(XtXinv, cs, ctx, G_out, cfg_min)
+        vcov_conv, _ = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg_conv)
+        vcov_min, _  = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg_min)
         # With single cluster dim, min == conventional
         np.testing.assert_allclose(vcov_conv, vcov_min, rtol=1e-8)
 
     def test_compute_cluster_vcov_Gadj_false(self, clustered):
         X, y, w, theta, XtXinv, resid, sc = self._setup(clustered)
         cids, G, n, k = clustered['cluster_ids'], clustered['G'], clustered['n'], clustered['k']
-        cs, G_out = compute_cluster_scores(sc, cids)
+        cs, G_out = _cluster_sums(sc, cids)
         ctx = VcovContext(N=n, k=k)
         cfg_on  = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True,  'Gdf': 'conventional'})
         cfg_off = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': False, 'Gdf': 'conventional'})
-        vcov_on, _  = compute_cluster_vcov(XtXinv, cs, ctx, G_out, cfg_on)
-        vcov_off, _ = compute_cluster_vcov(XtXinv, cs, ctx, G_out, cfg_off)
+        vcov_on, _  = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg_on)
+        vcov_off, _ = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg_off)
         # G_adj=True applies G/(G-1) multiplier → larger SEs
         se_on  = np.sqrt(np.diag(vcov_on))
         se_off = np.sqrt(np.diag(vcov_off))
@@ -673,10 +669,10 @@ class TestClusterVcov:
         G = 20
         theta, XtXinv, resid, _ = ols(X, y)
         sc = X * resid.reshape(-1, 1)
-        cs, G_out = compute_cluster_scores(sc, cids)
+        cs, G_out = _cluster_sums(sc, cids)
         ctx = VcovContext(N=n, k=k, k_fe=kfe, n_fe=nfe)
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'nonnested', 'Gadj': True, 'Gdf': 'conventional'})
-        vcov, meta = compute_cluster_vcov(XtXinv, cs, ctx, G_out, cfg)
+        vcov, meta = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg)
         assert vcov.shape == (k, k)
 
 
@@ -735,11 +731,11 @@ class TestTwoWayCluster:
         n, k = two_way['n'], two_way['k']
         theta, XtXinv, resid, _ = ols(X, y)
         sc = X * resid.reshape(-1, 1)
-        cs1, g1 = compute_cluster_scores(sc, c1)
-        cs2, g2 = compute_cluster_scores(sc, c2)
+        cs1, g1 = _cluster_sums(sc, c1)
+        cs2, g2 = _cluster_sums(sc, c2)
         _, code1 = np.unique(c1, return_inverse=True)
         _, code2 = np.unique(c2, return_inverse=True)
-        cs12, g12 = compute_cluster_scores(sc, code1 * g2 + code2)
+        cs12, g12 = _cluster_sums(sc, code1 * g2 + code2)
         ctx = VcovContext(N=n, k=k)
 
         for Gdf in ("min", "conventional"):

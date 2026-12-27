@@ -14,13 +14,11 @@ Architecture:
 - Configuration: SSCConfig, VcovContext for parameter management
 - Parsing: parse_vcov_specification for input validation
 - Core computations: compute_*_vcov functions for variance estimation
-- Helpers: Supporting functions for bread, meat, scores
 """
 
 from __future__ import annotations
 
 import numpy as np
-import pandas as pd
 import logging
 import warnings
 from typing import Dict, Any, Tuple, Optional, List
@@ -446,10 +444,6 @@ def compute_iid_vcov(
     rss: float,
     context: VcovContext,
     ssc_config: SSCConfig = None,
-    is_iv: bool = False,
-    tXZ: Optional[np.ndarray] = None,
-    tZZinv: Optional[np.ndarray] = None,
-    tZX: Optional[np.ndarray] = None
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
     Compute classical IID (homoskedastic) variance-covariance matrix.
@@ -458,8 +452,6 @@ def compute_iid_vcov(
     
     vcov = ssc * bread * sigma^2
     where sigma^2 = rss / (N - 1)
-    
-    For IV: applies IV correction to meat before sandwich computation.
     
     Parameters
     ----------
@@ -471,11 +463,7 @@ def compute_iid_vcov(
         Computation context (N, k, FE parameters)
     ssc_config : SSCConfig
         SSC configuration (required; use SSCConfig.default() for defaults)
-    is_iv : bool
-        Whether this is IV regression
-    tXZ, tZZinv, tZX : np.ndarray, optional
-        IV matrices for sandwich computation
-        
+
     Returns
     -------
     Tuple[np.ndarray, Dict[str, Any]]
@@ -489,7 +477,7 @@ def compute_iid_vcov(
     sigma2 = rss / max(1, context.N - 1)
     
     # For iid variance, simply scale bread by sigma^2 (same for OLS and IV)
-    # The bread matrix already contains IV structure (X'P_Z X)^{-1} if is_iv=True
+    # For IV the bread is already (X'P_Z X)^{-1}
     vcov = ssc * bread * sigma2
     
     # Symmetrize
@@ -522,17 +510,12 @@ def compute_hetero_vcov(
     n_fe: int = 0,
     k_fe_nested: int = 0,
     n_fe_fully_nested: int = 0,
-    is_iv: bool = False,
-    tXZ: Optional[np.ndarray] = None,
-    tZZinv: Optional[np.ndarray] = None,
-    tZX: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
     Heteroskedasticity-robust sandwich from a pre-computed meat matrix.
 
     Matches pyfixest's vcov() method for vcov_type == "hetero". The HC2/HC3
-    leverage adjustment is already inside ``meat`` (the fitters build it
-    per stratum, which is exact because x is constant within a stratum).
+    leverage adjustment is already inside ``meat`` (the engines build it).
 
     Note that HC2 and HC3 retain pyfixest's ``N / (N - dfk)`` small-sample
     multiplier (via ``compute_ssc(..., vcov_type="hetero")``), unlike
@@ -545,7 +528,6 @@ def compute_hetero_vcov(
     meat : (k, k) ``sum_i s_i s_i'``
     N : number of observations
     ssc_config : SSC configuration (None means defaults)
-    is_iv, tXZ, tZZinv, tZX : IV matrices; applies the IV correction to ``meat``
 
     Returns
     -------
@@ -562,9 +544,6 @@ def compute_hetero_vcov(
     )
     # for hetero, G = N (fixest convention)
     ssc, dfk, dft = compute_ssc(ssc_config, context, G=N, vcov_type="hetero", vcov_sign=1)
-
-    if is_iv and tXZ is not None and tZZinv is not None and tZX is not None:
-        meat = tXZ @ tZZinv @ meat @ tZZinv @ tZX
 
     vcov = ssc * (bread @ meat @ bread)
     vcov = 0.5 * (vcov + vcov.T)
@@ -585,43 +564,29 @@ def compute_hetero_vcov(
 
 def compute_cluster_vcov(
     bread: np.ndarray,
-    cluster_scores: Optional[np.ndarray],
+    meat: np.ndarray,
     context: VcovContext,
     G: int,
     ssc_config: SSCConfig = None,
-    is_iv: bool = False,
-    tXZ: Optional[np.ndarray] = None,
-    tZZinv: Optional[np.ndarray] = None,
-    tZX: Optional[np.ndarray] = None,
-    meat: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """
-    Compute cluster-robust variance from cluster-level scores or precomputed meat.
+    Compute cluster-robust variance from the cluster meat.
     
     Matches pyfixest's vcov() method for vcov_type == "CRV".
-    
-    For IV: applies IV correction to meat before sandwich computation.
     
     Parameters
     ----------
     bread : np.ndarray
         (X'X)^{-1}, shape (k, k)
-    cluster_scores : np.ndarray, optional
-        Cluster-level score matrix, shape (G, k)
-        Each row is the sum of scores within a cluster
+    meat : np.ndarray
+        Cluster meat matrix ``sum_g s_g s_g'``, shape (k, k)
     context : VcovContext
         Computation context (N, k, FE parameters)
     G : int
         Number of clusters
     ssc_config : SSCConfig
         SSC configuration (required; use SSCConfig.default() for defaults)
-    is_iv : bool
-        Whether this is IV regression
-    tXZ, tZZinv, tZX : np.ndarray, optional
-        IV matrices for sandwich computation
-    meat : np.ndarray, optional
-        Pre-computed cluster meat matrix ``sum_g s_g s_g'``, shape (k, k).
-        
+
     Returns
     -------
     Tuple[np.ndarray, Dict[str, Any]]
@@ -632,16 +597,6 @@ def compute_cluster_vcov(
     if ssc_config is None:
         ssc_config = SSCConfig.default()
 
-    # Compute meat from cluster scores unless already computed out-of-core
-    if meat is None:
-        if cluster_scores is None:
-            raise ValueError("Either cluster_scores or meat must be provided")
-        meat = cluster_scores.T @ cluster_scores
-    
-    # Apply IV correction if needed
-    if is_iv and tXZ is not None and tZZinv is not None and tZX is not None:
-        meat = tXZ @ tZZinv @ meat @ tZZinv @ tZX
-    
     # Compute SSC
     ssc, dfk, dft = compute_ssc(ssc_config, context, G, vcov_type="CRV", vcov_sign=1)
     
@@ -671,10 +626,6 @@ def compute_twoway_cluster_vcov(
     meat_12: np.ndarray,
     G12: int,
     ssc_config: Optional[SSCConfig] = None,
-    is_iv: bool = False,
-    tXZ: Optional[np.ndarray] = None,
-    tZZinv: Optional[np.ndarray] = None,
-    tZX: Optional[np.ndarray] = None,
     slice_indices: Optional[List[int]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Compute two-way CRV1 variance via Cameron-Gelbach-Miller (2011):
@@ -715,10 +666,6 @@ def compute_twoway_cluster_vcov(
     abs_meat = (
         abs(ssc_terms[0]) * meat_1 + abs(ssc_terms[1]) * meat_2 + abs(ssc_terms[2]) * meat_12
     )
-    if is_iv and tXZ is not None and tZZinv is not None and tZX is not None:
-        meat = tXZ @ tZZinv @ meat @ tZZinv @ tZX
-        abs_meat = tXZ @ tZZinv @ abs_meat @ tZZinv @ tZX
-
     vcov = bread @ meat @ bread
     vcov = 0.5 * (vcov + vcov.T)
     scale_var = np.diag(bread @ abs_meat @ bread)
@@ -759,59 +706,6 @@ def compute_twoway_cluster_vcov(
 
 
 # ============================================================================
-# Helper: Aggregate scores by cluster
-# ============================================================================
-
-def _cluster_pair_ids(ids1, ids2) -> np.ndarray:
-    """Compact integer pair codes for two cluster vectors (avoids O(G1*G2) bincount)."""
-    code1, _ = pd.factorize(np.asarray(ids1).reshape(-1), sort=False, use_na_sentinel=False)
-    code2, u2 = pd.factorize(np.asarray(ids2).reshape(-1), sort=False, use_na_sentinel=False)
-    g2_stride = len(u2)
-    return code1.astype(np.int64) * g2_stride + code2.astype(np.int64)
-
-
-def compute_cluster_scores(
-    scores: np.ndarray,
-    cluster_ids: np.ndarray,
-    sort: bool = True,
-) -> Tuple[np.ndarray, int]:
-    """
-    Aggregate scores by cluster.
-    
-    Parameters
-    ----------
-    scores : np.ndarray
-        Score matrix (n, k)
-    cluster_ids : np.ndarray
-        Cluster identifiers (n,)
-    sort : bool
-        Sort cluster rows by identifier order (default ``True``). Pass ``False``
-        when only ``S.T @ S`` is needed.
-        
-    Returns
-    -------
-    Tuple[np.ndarray, int]
-        (cluster_scores (G, k), G)
-    """
-    ids = np.asarray(cluster_ids).reshape(-1)
-    if len(ids) != len(scores):
-        raise ValueError("cluster_ids and scores must have the same number of rows")
-    dtype = np.result_type(scores, float)
-    if len(ids) == 0:
-        return np.empty((0, scores.shape[1]), dtype=dtype), 0
-    codes, uniques = pd.factorize(ids, sort=sort, use_na_sentinel=False)
-    G = len(uniques)
-    if scores.shape[1] == 0:
-        return np.empty((G, 0), dtype=dtype), G
-    cluster_scores = np.column_stack([
-        np.bincount(codes, weights=np.asarray(scores[:, j], dtype=dtype), minlength=G)
-        for j in range(scores.shape[1])
-    ]).astype(dtype, copy=False)
-    
-    return cluster_scores, G
-
-
-# ============================================================================
 # Public API Exports
 # ============================================================================
 
@@ -833,7 +727,4 @@ __all__ = [
     'compute_hetero_vcov',
     'compute_cluster_vcov',
     'compute_twoway_cluster_vcov',
-    
-    # Helper functions
-    'compute_cluster_scores',
 ]

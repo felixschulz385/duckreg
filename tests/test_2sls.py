@@ -7,8 +7,6 @@ are deliberately NOT re-tested here because they are covered by other suites:
   - test_compression.py       coefficient accuracy vs pyfixest for IV models
   - test_data_prep.py         singleton removal (including for Duck2SLS)
   - test_vcov.py              building blocks of the sandwich estimator
-  - test_residual_aggregates.py residual aggregate logic
-  - test_suffstats.py         sufficient-statistics computation
   - test_unbalanced_panel.py  FE classification / Wooldridge correction
 """
 
@@ -841,7 +839,7 @@ class TestSSCAutoSelection2SLS:
         y = X @ np.array([1.0, 0.5, 2.0]) + rng.standard_normal(n)
         XtX    = X.T @ X
         theta  = safe_solve(XtX, X.T @ y)
-        XtXinv = safe_inv(XtX, use_pinv=True)
+        XtXinv = safe_inv(XtX)
         rss    = float(((y - X @ theta) ** 2).sum())
 
         ctx      = VcovContext(N=n, k=k, k_fe=kfe, n_fe=nfe)

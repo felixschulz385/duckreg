@@ -44,7 +44,7 @@ The [architecture](design/architecture.md) document describes the target. Each s
 - [x] 4. Add the [faster solver](design/faster-solver.md), after the stop rule so that its gain does not hide a loss elsewhere.
   - [x] In memory
   - [x] DuckDB, then the 10M-row and 100M-row runs
-- [x] 5. Move 2SLS, then mediation. Delete each old version in the same pull request.
+- [x] 5. Move 2SLS, then mediation. Delete each old version in the same pull request. The old fitting functions are removed too.
   - [x] 2SLS
   - [x] Mediation
 - [ ] 6. Add the loader registry. NumPy then no longer needs DuckDB to read its data.

@@ -6,7 +6,7 @@ the step that turns the prepared frame into estimates differs
 """
 
 import re
-from dataclasses import dataclass, field, replace
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -22,43 +22,6 @@ from ..utils.formula_parser import (
     _translate_formula_expression_to_sql,
 )
 from .linear import LinearFitResult, _LinearEstimator, fit_mediation
-
-
-# ============================================================================
-# EquationSpec — kept for backwards compatibility (exported in __all__)
-# ============================================================================
-
-
-@dataclass
-class EquationSpec:
-    """Description of a single regression equation."""
-
-    name: str
-    dependent: str
-    regressors: List[str]
-    has_intercept: bool = field(default=True)
-    exposure_indices: List[int] = field(default_factory=list)
-    mediator_indices: List[int] = field(default_factory=list)
-    display_map: Dict[str, str] = field(default_factory=dict)
-    fe_correction: int = 0
-    n_fe: int = 0
-
-    @property
-    def coef_names(self) -> List[str]:
-        """Human-readable coefficient names (intercept first if present)."""
-        names = ["Intercept"] if self.has_intercept else []
-        for col in self.regressors:
-            names.append(self.display_map.get(col, col))
-        return names
-
-    @property
-    def n_params(self) -> int:
-        """Total number of parameters including intercept."""
-        return len(self.regressors) + int(self.has_intercept)
-
-    def intercept_offset(self) -> int:
-        """Offset to add to regressor index to get parameter index."""
-        return 1 if self.has_intercept else 0
 
 
 class DuckMediation(_LinearEstimator):

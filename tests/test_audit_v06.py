@@ -1,8 +1,12 @@
 """Regression tests for the v0.6 econometrics/SQL audit (numerics, collinearity, NaN)."""
+import duckdb
 import numpy as np
 import pandas as pd
 import pytest
 
+from duckreg.core.engines.contract import Scores
+from duckreg.core.engines.duckdb_engine import DuckDBEngine
+from duckreg.core.spec import SampleSpec, Term
 from duckreg import duckreg
 
 
@@ -134,31 +138,34 @@ def test_fe_nesting_detected_in_either_fe_order(order):
 
 # ----------------------------------------------------------------- finding 4
 def test_hc3_meat_sql_grows_quadratically_in_k():
-    from duckreg.core.sql_builders import build_exact_meat_query, build_leverage_expr
-
     def size(k):
-        cols = [f"x{i}" for i in range(k)]
-        h = build_leverage_expr(cols, np.eye(k + 1), add_intercept=True)
-        scale = f"(1.0 / POW(GREATEST(1.0 - ({h}), 1e-10), 2))"
-        return len(build_exact_meat_query(
-            "t", cols, np.ones(k + 1), "sum_y", "sum_y_sq",
-            add_intercept=True, row_scale_expr=scale))
+        names = ["y", *(f"x{i}" for i in range(k))]
+        queries = []
+
+        class Recorder:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def execute(self, query, *args):
+                queries.append(query)
+                return self.conn.execute(query, *args)
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+        with duckdb.connect() as conn:
+            conn.register("d", pd.DataFrame(np.random.default_rng(0).normal(size=(100, k + 1)), columns=names))
+            engine = DuckDBEngine(Recorder(conn))
+            frame = engine.prepare("d", [Term(c, ("col", c)) for c in names], SampleSpec(None, "keep"))
+            queries.clear()
+            engine.meat(frame, Scores(tuple(names[1:]), {"y": 1.0}, leverage=np.eye(k), power=1.0))
+        return max(map(len, queries))
 
     # 4x the regressors: O(k^2) grows ~16x; the old O(k^4) form grew ~256x
-    assert size(40) / size(10) < 40
+    assert size(20) / size(5) < 40
 
 
 # ----------------------------------------------------------------- finding 8
-def test_duckdb_fitter_refuses_strata_without_within_ss_column():
-    import duckdb
-    from duckreg.core.fitters import DuckDBFitter
-
-    conn = duckdb.connect()
-    conn.execute("CREATE TABLE s AS SELECT * FROM (VALUES (1.0, 5, 12.0), (2.0, 5, 20.0)) t(x, count, sum_y)")
-    with pytest.raises(ValueError, match="within-stratum"):
-        DuckDBFitter(conn).fit("s", ["x"], "sum_y")
-
-
 # ----------------------------------------------------------------- finding 3
 def _corr_mediator_df(n=3000, seed=31):
     rng = np.random.default_rng(seed)

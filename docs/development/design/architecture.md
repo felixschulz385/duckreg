@@ -30,8 +30,8 @@ Three things should be exchangeable: the language a user writes in, the engine t
 
 ## Where we are
 
-- The variance formulas, the result classes and the NumPy fitter contain no SQL.
-- The estimators do not: OLS, fixed effects, 2SLS and mediation have all moved to the engine contract.
+- The variance formulas and the result classes contain no SQL.
+- OLS, fixed effects, 2SLS and mediation use the engine contract. The old fitting code is removed.
 - `fitter` and `demean_backend` are two switches for one question.
 - Inputs always go through DuckDB, also when NumPy does the computing.
 

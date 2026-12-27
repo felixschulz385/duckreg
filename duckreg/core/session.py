@@ -1,9 +1,7 @@
 """DuckDB connection, resource budget, and scratch-object lifecycle helpers."""
 
 import logging
-import resource
 import shutil
-import sys
 from pathlib import Path
 from typing import Any, Dict, Iterable, Optional
 
@@ -15,19 +13,9 @@ DEFAULT_SCRATCH_OBJECTS = (
     "_duckreg_demeaned_data",
     "_mundlak_design",
     "_mundlak_filtered",
-    "_numpy_demeaned_data",
-    "_iv_staging_base",
-    "_iv_staging",
-    "_duckfe_staging",
-    "_demeaned_staging",
-    "_demeaned_staging_fit",
-    "_duckreg_iv_compressed",
     "_resid_store",
     "_singleton_work",
     "_singleton_next",
-    "_fs_view",
-    "_fs_demean_view",
-    "_fs_collin_view",
 )
 
 
@@ -47,13 +35,11 @@ def open_connection(
 
 def cleanup_internal_objects(
     conn: Optional[duckdb.DuckDBPyConnection],
-    extra_names: Iterable[Optional[str]] = (),
 ) -> None:
     """Drop internal scratch views and tables before closing a connection."""
     if conn is None:
         return
-    names = set(DEFAULT_SCRATCH_OBJECTS) | {n for n in extra_names if n}
-    for name in names:
+    for name in DEFAULT_SCRATCH_OBJECTS:
         for kind in ("VIEW", "TABLE"):
             try:
                 conn.execute(f'DROP {kind} IF EXISTS "{name}"')
@@ -77,12 +63,11 @@ def close_estimator_resources(
     cleanup_db: bool,
     keep_connection_open: bool,
     cleanup_temp_dir: Optional[str],
-    extra_names: Iterable[Optional[str]] = (),
 ) -> None:
     """Drop scratch tables, close *conn*, and remove auto-created db/spill files."""
     if conn is not None:
         try:
-            cleanup_internal_objects(conn, extra_names=extra_names)
+            cleanup_internal_objects(conn)
         finally:
             conn.close()
     if (
@@ -114,26 +99,6 @@ def duckdb_memory_budget(conn: Optional[duckdb.DuckDBPyConnection]) -> int:
     except Exception:
         pass
     return 2 * 1024**3
-
-
-def log_memory_state(
-    conn: Optional[duckdb.DuckDBPyConnection], tag: str, log: logging.Logger
-) -> None:
-    """DEBUG-only: log process RSS plus DuckDB memory and temporary spill size."""
-    if not log.isEnabledFor(logging.DEBUG) or conn is None:
-        return
-    try:
-        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (
-            2**20 if sys.platform == "darwin" else 1024
-        )
-        mem = conn.execute("SELECT coalesce(sum(memory_usage_bytes),0) FROM duckdb_memory()").fetchone()[0]
-        tmp = conn.execute("SELECT coalesce(sum(size),0) FROM duckdb_temporary_files()").fetchone()[0]
-        log.debug(
-            "state[%s]: peak_rss=%.0fMB duckdb_mem=%.0fMB spill=%.0fMB",
-            tag, rss, mem / 2**20, tmp / 2**20,
-        )
-    except Exception as exc:
-        log.debug("state[%s]: unavailable (%s)", tag, exc)
 
 
 def sample_distinct_ratio(
@@ -201,38 +166,6 @@ def sample_distinct_ratio(
         return 1.0
 
 
-def build_where_clause_sql(
-    formula: Any,
-    user_subset: Optional[str],
-    float_cols: Iterable[str],
-    eff_clusters: Iterable[str],
-) -> str:
-    """Build SQL WHERE clause with NULL checks, isfinite checks, subset, and cluster filters."""
-    from ..utils.formula_parser import quote_identifier
-
-    if formula is not None:
-        where = formula.get_where_clause_sql(user_subset)
-    else:
-        where = f"WHERE ({user_subset})" if user_subset else ""
-
-    # isfinite, not NOT isnan: DuckDB 2.0.1 folds isnan() to false on parquet scans.
-    nan_checks = [f"isfinite({quote_identifier(c)})" for c in sorted(float_cols)]
-    if nan_checks and where:
-        where = f"{where} AND {' AND '.join(nan_checks)}"
-
-    merged_names = (
-        {mfe.sql_name for mfe in formula.merged_fes}
-        | {mfe.name for mfe in formula.merged_fes}
-        if formula is not None
-        else set()
-    )
-    for eff_cluster in eff_clusters:
-        if eff_cluster and eff_cluster not in merged_names:
-            cluster_check = f"{quote_identifier(eff_cluster)} IS NOT NULL"
-            where = f"{where} AND {cluster_check}" if where else f"WHERE {cluster_check}"
-    return where
-
-
 def get_column_names_by_type(
     conn: duckdb.DuckDBPyConnection,
     table_name: str,
@@ -250,91 +183,3 @@ def get_column_names_by_type(
         f"WHERE column_name IN ({cols_sql}) AND column_type IN ({types_sql})"
     ).fetchall()
     return {r[0] for r in rows}
-
-
-def resolve_auto_compression(estimator: Any) -> None:
-    """Resolve ``compression='auto'`` from a bounded 100k-row deterministic sample."""
-    from ..utils.formula_parser import quote_identifier
-    from .sql_builders import build_strata_select_sql
-
-    if estimator.compression != "auto":
-        estimator.resolved_compression = estimator.compression
-        return
-    if not getattr(estimator, "_supports_compression", True):
-        estimator.compression = estimator.resolved_compression = -1
-        estimator.round_strata = None
-        return
-    formula = getattr(estimator, "formula", None) or getattr(estimator, "_formula", None)
-    result_table = getattr(estimator, "_result_table", None)
-    transformer = getattr(estimator, "_transformer", None)
-    eff_clusters = getattr(estimator, "_effective_cluster_cols", []) or []
-
-    if result_table is not None and transformer is not None and formula is not None:
-        rhs_sql = [
-            v.sql_name for v in formula.covariates if not v.is_intercept()
-        ] + [i.sql_name for i in formula.interactions]
-        keys = [transformer.residual_column_name(c) for c in rhs_sql]
-        keys.extend(getattr(transformer, "extra_regressors", []) or [])
-        for idx, c in enumerate(eff_clusters):
-            keys.append(getattr(transformer, "cluster_col", c) if idx == 0 else c)
-        keys = [quote_identifier(k) for k in keys]
-        sample_source, where = result_table, ""
-        t_n_obs = getattr(transformer, "_n_obs", None)
-        n_rows = int(t_n_obs) if t_n_obs is not None else None
-    else:
-        # The expressions compress_data groups by: a transform has no column of its own
-        terms = (
-            [v.sql_name for v in formula.covariates if not v.is_intercept()]
-            + [i.sql_name for i in formula.interactions]
-            if formula is not None
-            else []
-        )
-        keys = (
-            build_strata_select_sql(formula, terms, estimator._get_boolean_columns())[1]
-            if terms else []
-        )
-        keys.extend(quote_identifier(c) for c in eff_clusters)
-        sample_source = estimator.table_name
-        where = estimator._build_where_clause(getattr(estimator, "subset", None))
-        src_n_rows = getattr(estimator, "_source_n_rows", None)
-        n_rows = int(src_n_rows) if src_n_rows is not None else None
-
-    if not keys:
-        resolved, ratio = None, 0.0
-    else:
-        ratio = sample_distinct_ratio(
-            estimator.conn, sample_source, keys, where, int(estimator.seed), n_rows=n_rows
-        )
-        resolved = None if ratio <= 0.75 else -1
-    estimator.compression = estimator.resolved_compression = resolved
-    estimator.round_strata = None
-    estimator.metadata["compression_sample_ratio"] = ratio
-
-
-def release_post_fit_state(estimator: Any, transformer: Any, log: logging.Logger) -> None:
-    """Record session settings, retain compressed data only if requested, and free working arrays."""
-    for setting in ("threads", "memory_limit", "max_temp_directory_size"):
-        try:
-            estimator.metadata[setting] = estimator.conn.execute(
-                f"SELECT current_setting('{setting}')"
-            ).fetchone()[0]
-        except Exception:
-            pass
-    if estimator.retain_compressed:
-        try:
-            if hasattr(estimator, "_ensure_data_fetched"):
-                try:
-                    estimator._ensure_data_fetched(force=True)
-                except TypeError:
-                    estimator._ensure_data_fetched()
-            elif hasattr(type(estimator), "df_compressed"):
-                _ = estimator.df_compressed
-        except Exception as exc:
-            log.debug("No materialized compressed relation to retain: %s", exc)
-    elif hasattr(estimator, "_df_compressed"):
-        estimator._df_compressed = None
-        estimator._data_fetched = False
-    if transformer is not None and hasattr(transformer, "_frame"):
-        transformer._frame = None
-    if not estimator.retain_compressed:
-        estimator._release_numpy_state()

@@ -293,7 +293,7 @@ def test_single_cluster_raises_value_error(fitter):
     bread = np.eye(2)
     ctx = VcovContext(N=20, k=2)
     with pytest.raises(ValueError, match="at least 2 clusters"):
-        compute_cluster_vcov(bread, np.ones((1, 2)), ctx, G=1)
+        compute_cluster_vcov(bread, np.ones((2, 2)), ctx, G=1)
 
     with pytest.raises(ValueError, match="at least 2 clusters"):
         compute_twoway_cluster_vcov(

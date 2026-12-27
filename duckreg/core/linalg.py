@@ -11,26 +11,20 @@ import warnings
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_ALPHA = 0.0
-_FALLBACK_ALPHA = 1e-8
+_FALLBACK_RIDGE = 1e-7
 
 
-def safe_solve(
-    A: np.ndarray,
-    b: np.ndarray,
-    alpha: float = DEFAULT_ALPHA,
-    multiplier: int = 10
-) -> np.ndarray:
+def safe_solve(A: np.ndarray, b: np.ndarray) -> np.ndarray:
     """
     Safely solve linear system Ax = b with fallback regularization.
     """
     try:
         return np.linalg.solve(A, b)
     except np.linalg.LinAlgError:
-        reg = max(alpha, _FALLBACK_ALPHA) * multiplier
-        logger.warning("Singular matrix in solve; falling back to ridge regularization (%.2e)", reg)
-        regularized_A = A + reg * np.eye(A.shape[0])
-        return np.linalg.solve(regularized_A, b)
+        logger.warning(
+            "Singular matrix in solve; falling back to ridge regularization (%.2e)", _FALLBACK_RIDGE
+        )
+        return np.linalg.solve(A + _FALLBACK_RIDGE * np.eye(A.shape[0]), b)
 
 
 def collinear_columns(
@@ -145,38 +139,17 @@ def drop_collinear_columns(
     return XtX, Xty, list(coef_names), kept, dropped_user
 
 
-def safe_inv(A: np.ndarray, use_pinv: bool = False) -> np.ndarray:
-    """
-    Safely invert matrix with fallback to pseudo-inverse.
-    
-    Parameters
-    ----------
-    A : np.ndarray
-        Matrix to invert (n, n)
-    use_pinv : bool
-        If True, fall back to pseudo-inverse on failure
-        
-    Returns
-    -------
-    np.ndarray
-        Inverse matrix
-        
-    Raises
-    ------
-    np.linalg.LinAlgError
-        If inversion fails and use_pinv=False
-    """
+def safe_inv(A: np.ndarray) -> np.ndarray:
+    """Invert a matrix, falling back to the pseudo-inverse if it is singular."""
     try:
         return np.linalg.inv(A)
     except np.linalg.LinAlgError:
-        if use_pinv:
-            logger.debug("Using pseudo-inverse due to singular matrix")
-            return np.linalg.pinv(A)
-        raise
+        logger.debug("Using pseudo-inverse due to singular matrix")
+        return np.linalg.pinv(A)
 
 
 def solve_centered(S_xx, S_xy, x_means, y_mean, n_obs, drop):
-    """OLS with intercept from centered moments; ``y_mean`` may hold several outcomes.
+    """OLS with intercept from centered moments.
 
     ``drop(XtX, Xty)`` removes collinear columns and returns
     ``(XtX, Xty, names, kept, dropped)``.  Returns those five followed by
@@ -184,37 +157,32 @@ def solve_centered(S_xx, S_xy, x_means, y_mean, n_obs, drop):
     was dropped.  ``XtX`` and ``Xty`` are the kept *centered* moments.
     """
     p = len(x_means)
-    y_means = np.atleast_1d(np.asarray(y_mean, dtype=np.float64))
-    m = y_means.size
+    y_mean = float(y_mean)
     XtX = np.zeros((1 + p, 1 + p), dtype=np.float64)
     XtX[0, 0] = float(n_obs)
     XtX[1:, 1:] = S_xx
-    Xty = np.vstack([float(n_obs) * y_means, np.reshape(S_xy, (p, m))])
-    XtX, Xty, names, kept, dropped = drop(XtX, Xty.reshape(-1) if m == 1 else Xty)
+    Xty = np.concatenate(([float(n_obs) * y_mean], np.reshape(S_xy, p)))
+    XtX, Xty, names, kept, dropped = drop(XtX, Xty)
     if 0 not in kept:
         return XtX, Xty, names, kept, dropped, None, None, None
 
     k = len(kept)
     x_means = x_means[[i - 1 for i in kept if i > 0]]
-    beta_1 = np.asarray(safe_solve(XtX[1:, 1:], Xty[1:], 0.0), dtype=np.float64)
-    if m == 1:
-        beta_1 = beta_1.reshape(-1)
-        theta = np.concatenate(([float(y_means[0] - x_means @ beta_1)], beta_1))
-    else:
-        theta = np.vstack([y_means.reshape(1, -1) - x_means.reshape(1, -1) @ beta_1, beta_1])
+    beta_1 = np.asarray(safe_solve(XtX[1:, 1:], Xty[1:]), dtype=np.float64).reshape(-1)
+    theta = np.concatenate(([float(y_mean - x_means @ beta_1)], beta_1))
 
     # Bread in centered coordinates, mapped back to the raw intercept by T
     B_c = np.zeros((k, k), dtype=np.float64)
     B_c[0, 0] = 1.0 / n_obs
     T = np.eye(k, dtype=np.float64)
     if k > 1:
-        B_c[1:, 1:] = safe_inv(XtX[1:, 1:], use_pinv=True)
+        B_c[1:, 1:] = safe_inv(XtX[1:, 1:])
         T[0, 1:] = -x_means
     XtX_inv = T @ B_c @ T.T
     XtX_inv = 0.5 * (XtX_inv + XtX_inv.T)
     center_state = {
         "x_means": x_means,
-        "y_mean": float(y_means[0]) if m == 1 else y_means,
+        "y_mean": y_mean,
         "B_c": B_c,
         "T": T,
         "beta_1": beta_1,

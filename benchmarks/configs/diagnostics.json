@@ -17,7 +17,7 @@
         "data_regime": "continuous",
         "threads": 1
       },
-      "benchmarks": ["cluster_scores", "map_numpy", "map_duckdb", "automatic_compression"]
+      "benchmarks": ["map_numpy", "map_duckdb", "automatic_compression"]
     }
   ]
 }

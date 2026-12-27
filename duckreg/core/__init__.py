@@ -3,36 +3,10 @@ Core computational utilities for duckreg.
 
 This package contains low-level helpers for:
 - Linear algebra operations with numerical stability
-- SQL query construction
-- Sufficient statistics computation
-- Residual-based aggregates for variance estimation
 - Variance-covariance computation
 """
 
 from .linalg import safe_solve, safe_inv
-from .sql_builders import (
-    # Expression builders
-    build_round_expr,
-    build_residual_expr,
-    build_leverage_expr,
-    # Query builders
-    build_strata_select_sql,
-    build_cross_xtz_query,
-    build_meat_query,
-    build_cluster_scores_query,
-)
-from .suffstats import (
-    SuffStats,
-    compute_sufficient_stats_numpy,
-    compute_sufficient_stats_sql,
-    # Execution helpers
-    execute_to_matrix,
-    compute_cross_sufficient_stats_sql,
-)
-from .residual_aggregates import (
-    compute_residual_aggregates_numpy,
-    compute_residual_aggregates_sql
-)
 from .vcov import (
     SSCConfig,
     VcovContext,
@@ -43,32 +17,12 @@ from .vcov import (
     compute_hetero_vcov,
     compute_cluster_vcov,
     compute_twoway_cluster_vcov,
-    compute_cluster_scores,
 )
 
 __all__ = [
     # Linear algebra
     'safe_solve',
     'safe_inv',
-    # SQL builders - expressions
-    'build_round_expr',
-    'build_residual_expr',
-    'build_leverage_expr',
-    # SQL builders - queries
-    'build_strata_select_sql',
-    'build_cross_xtz_query',
-    'build_meat_query',
-    'build_cluster_scores_query',
-    # SQL builders - execution helpers (real home: suffstats)
-    'execute_to_matrix',
-    'compute_cross_sufficient_stats_sql',
-    # Sufficient statistics
-    'SuffStats',
-    'compute_sufficient_stats_numpy',
-    'compute_sufficient_stats_sql',
-    # Residual aggregates
-    'compute_residual_aggregates_numpy',
-    'compute_residual_aggregates_sql',
     # VCOV - Configuration
     'SSCConfig',
     'VcovContext',
@@ -82,6 +36,4 @@ __all__ = [
     'compute_hetero_vcov',
     'compute_cluster_vcov',
     'compute_twoway_cluster_vcov',
-    # VCOV - Helpers
-    'compute_cluster_scores',
 ]

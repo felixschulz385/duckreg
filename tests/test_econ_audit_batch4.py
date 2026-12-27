@@ -2,14 +2,12 @@
 
 import warnings
 
-import duckdb
 import numpy as np
 import pandas as pd
 import pytest
 from scipy import stats
 
 from duckreg import DuckMediation, duckreg
-from duckreg.core.fitters.duckdb_fitter import DuckDBFitter
 from duckreg.core.results import MediationEffects
 from duckreg.core.vcov import VcovSpec
 from duckreg.utils.formula_parser import FormulaParser
@@ -201,42 +199,6 @@ def test_e2_all_slopes_constant_keeps_only_intercept(fitter):
     assert list(m.coef_names_) == ["Intercept"]
     assert set(m.results.dropped_collinear) == {"c1", "c2"}
     np.testing.assert_allclose(m.coef()["Intercept"], float(np.mean(y)), rtol=1e-12)
-
-
-@pytest.mark.parametrize("se_method", ["iid", "HC1", "HC2", "HC3"])
-def test_e2_duckdb_legacy_sum_y_sq_only_table(se_method):
-    rng = np.random.default_rng(404)
-    n = 300
-    z = rng.integers(-4, 5, size=n).astype(np.float64)
-    y_base = 1.0 + 1.5 * z + rng.normal(0.0, 0.3, size=n)
-    # Use moderate offset (1e5) where sum_y_sq - n*ybar^2 still retains float64 bits,
-    # and match DuckDBFitter on a legacy table lacking sum_y_wss against reference.
-    df = pd.DataFrame({"x": 1e9 + z, "y": 1e5 + y_base})
-
-    conn = duckdb.connect()
-    conn.register("raw_tbl", df)
-    conn.execute(
-        "CREATE TABLE legacy_comp AS "
-        "SELECT x, COUNT(*) AS count, SUM(y) AS sum_y, SUM(y * y) AS sum_y_sq "
-        "FROM raw_tbl GROUP BY x"
-    )
-    fitter = DuckDBFitter(conn=conn)
-    fit_res = fitter.fit("legacy_comp", ["x"], "sum_y", weight_col="count", add_intercept=True)
-    vcov, _, _ = fitter.fit_vcov(
-        "legacy_comp",
-        ["x"],
-        "sum_y",
-        weight_col="count",
-        add_intercept=True,
-        coefficients=fit_res.coefficients,
-        vcov_spec=VcovSpec.build(se_method),
-        existing_result=fit_res,
-    )
-
-    df_ref = pd.DataFrame({"x": z, "y": y_base})
-    ref = duckreg("y ~ x", data=df_ref, se_method=se_method, fitter="numpy", compression=None)
-    np.testing.assert_allclose(fit_res.coefficients[1], ref.coef()["x"], rtol=1e-7)
-    np.testing.assert_allclose(np.sqrt(vcov[1, 1]), ref.se()["x"], rtol=1e-4)
 
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])

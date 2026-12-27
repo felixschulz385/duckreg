@@ -121,8 +121,8 @@ def fit_linear(
         Xty = S_xy + float(n_obs) * x_means * y_mean
         pre_ss = [pre_demean_ss.get(r) for r in regressors] if pre_demean_ss is not None else None
         XtX, Xty, kept_names, kept_indices, dropped = _drop(XtX, Xty, pre_ss=pre_ss)
-        theta_full = np.asarray(safe_solve(XtX, Xty, 0.0), dtype=np.float64).reshape(-1)
-        bread = safe_inv(XtX, use_pinv=True)
+        theta_full = np.asarray(safe_solve(XtX, Xty), dtype=np.float64).reshape(-1)
+        bread = safe_inv(XtX)
         kept_x = [regressors[i] for i in kept_indices]
         T = None
         centers = {}
@@ -218,7 +218,7 @@ def _variance(
         clusters = tuple(vcov_spec.cluster_vars or ())
         if len(clusters) == 1:
             ((matrix, n_groups),) = meats(by=((clusters[0],),))
-            vcov, vcov_meta = compute_cluster_vcov(bread, None, context, n_groups, ssc, meat=matrix)
+            vcov, vcov_meta = compute_cluster_vcov(bread, matrix, context, n_groups, ssc)
         else:
             c1, c2 = clusters[0], clusters[1]
             parts = meats(by=((c1,), (c2,), (c1, c2)))
@@ -353,8 +353,8 @@ def fit_iv(
         Xty = S_xy + n_obs * x_means * y_mean
         pre_ss = None if pre_demean_ss is None else [pre_demean_ss.get(c) for c in regressors]
         drop(XtX, Xty, pre_ss)
-        theta = beta = np.asarray(safe_solve(XtX, Xty, 0.0), dtype=np.float64).reshape(-1)
-        bread, T = safe_inv(XtX, use_pinv=True), None
+        theta = beta = np.asarray(safe_solve(XtX, Xty), dtype=np.float64).reshape(-1)
+        bread, T = safe_inv(XtX), None
         score_cols, centers = tuple(z), {}
 
     vcov, vcov_meta, se_type = None, None, SEMethod.NONE

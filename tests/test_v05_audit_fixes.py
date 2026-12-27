@@ -11,9 +11,7 @@ import duckreg.core as duckreg_core
 import duckreg.core.transformers as duckreg_transformers
 import duckreg.estimators as duckreg_estimators
 from duckreg import duckreg
-from duckreg.core.fitters import DuckDBFitter, NumpyFitter
-from duckreg.core.transformers import IterativeDemeanTransformer, NumpyDemeanTransformer
-from duckreg.core.vcov import SSCConfig, VcovSpec, VcovTypeNotSupportedError, compute_hetero_vcov
+from duckreg.core.vcov import VcovTypeNotSupportedError
 from duckreg.utils.api import _resolve_db_path
 from duckreg.utils.formula_parser import FormulaParser
 
@@ -41,8 +39,8 @@ def test_compressed_numpy_se_matches_duckdb_and_uncompressed():
         )
 
 
-def test_duckdb_fitter_hc2_hc3_match_numpy():
-    """Finding 4: DuckDBFitter must apply HC2/HC3 leverage scaling, not return HC1."""
+def test_hc2_hc3_match_across_backends():
+    """Finding 4: the DuckDB backend must apply HC2/HC3 leverage scaling, not return HC1."""
     rng = np.random.default_rng(11)
     n = 80
     x1 = rng.standard_normal(n)
@@ -50,34 +48,17 @@ def test_duckdb_fitter_hc2_hc3_match_numpy():
     # Add high-leverage points so HC1, HC2, HC3 clearly separate.
     x1[:3] *= 5.0
     y = 0.5 + 1.5 * x1 - 0.7 * x2 + rng.normal(0.0, 1.0 + np.abs(x1), size=n)
-    df = pd.DataFrame({"x1": x1, "x2": x2, "sum_y": y, "sum_y_sq": y ** 2, "count": np.ones(n)})
+    df = pd.DataFrame({"y": y, "x1": x1, "x2": x2})
 
-    conn = duckdb.connect(":memory:")
-    conn.register("t", df)
-    try:
-        X = np.column_stack([np.ones(n), x1, x2])
-        w = np.ones(n)
-        np_fitter = NumpyFitter(alpha=0.0)
-        db_fitter = DuckDBFitter(conn=conn, alpha=0.0)
-        np_fit = np_fitter.fit(X=X, y=y, weights=w)
-        db_fit = db_fitter.fit(table_name="t", x_cols=["x1", "x2"], y_col="sum_y")
+    ses = {}
+    for hc in ("HC1", "HC2", "HC3"):
+        np_m = duckreg("y ~ x1 + x2", data=df, se_method=hc, fitter="numpy")
+        db_m = duckreg("y ~ x1 + x2", data=df, se_method=hc, fitter="duckdb")
+        np.testing.assert_allclose(db_m.vcov, np_m.vcov, rtol=1e-6, atol=1e-9)
+        ses[hc] = db_m.se().to_numpy()
 
-        vcovs = {}
-        for hc in ("HC1", "HC2", "HC3"):
-            np_v, _, _ = np_fitter.fit_vcov(
-                X=X, y=y, weights=w, vcov_type=hc, existing_result=np_fit
-            )
-            db_v, _, _ = db_fitter.fit_vcov(
-                table_name="t", x_cols=["x1", "x2"], y_col="sum_y",
-                vcov_type=hc, existing_result=db_fit,
-            )
-            np.testing.assert_allclose(db_v, np_v, rtol=1e-6, atol=1e-9)
-            vcovs[hc] = np.sqrt(np.diag(db_v))
-
-        assert np.all(vcovs["HC2"] > vcovs["HC1"])
-        assert np.all(vcovs["HC3"] > vcovs["HC2"])
-    finally:
-        conn.close()
+    assert np.all(ses["HC2"] > ses["HC1"])
+    assert np.all(ses["HC3"] > ses["HC2"])
 
 
 def test_interactions_kept_in_fe_and_duckdb_fitter():
@@ -167,7 +148,7 @@ def test_all_exports_exist():
 
 
 def test_numpy_demean_validates_nesting_and_handles_nulls():
-    """Findings 12 & 20: NumpyDemeanTransformer validates fe_nesting and filters NULLs."""
+    """Findings 12 & 20: the NumPy backend validates fe_nesting and filters NULLs."""
     bad_df = pd.DataFrame({
         "y": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
         "x": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
@@ -183,17 +164,9 @@ def test_numpy_demean_validates_nesting_and_handles_nulls():
         "x": [1.0, 2.0, 3.0, 4.0, 5.0],
         "fe1": [0.0, 0.0, 1.0, 1.0, np.nan],
     })
-    conn = duckdb.connect(":memory:")
-    conn.register("null_tbl", null_df)
-    try:
-        np_t = NumpyDemeanTransformer(conn, "null_tbl", ["fe1"])
-        db_t = IterativeDemeanTransformer(conn, "null_tbl", ["fe1"])
-        np_t.fit_transform(["y", "x"])
-        db_t.fit_transform(["y", "x"])
-        assert np_t.n_obs == db_t.n_obs == 4
-        assert np_t.n_iterations == 1
-    finally:
-        conn.close()
+    for backend in ("numpy", "duckdb"):
+        m = duckreg("y ~ x | fe1", data=null_df, se_method="none", demean_backend=backend)
+        assert m.n_obs == 4
 
 
 def test_apostrophe_file_path_and_bool_compression_rejected(tmp_path):
@@ -314,47 +287,6 @@ def test_null_in_external_cluster_col_consistent_across_fitters():
 
     m_med = duckreg("y ~ x + via(m)", data=df, se_method={"CRV1": "c"})
     assert m_med.n_obs == n - 5
-
-
-def test_duckdb_fitter_recomputed_iid_rss_and_vcov_spec_override():
-    """Items 5 & 6: DuckDBFitter IID RSS preserves within-stratum variance & honors vcov_spec."""
-    rng = np.random.default_rng(53)
-    n = 400
-    x = rng.integers(0, 2, size=n).astype(float)
-    c = np.repeat(np.arange(20), n // 20)
-    y = 1.0 + 2.0 * x + rng.normal(0.0, 1.5, size=n)
-    df_raw = pd.DataFrame({"x": x, "c": c, "y": y})
-    df_comp = (
-        df_raw.groupby(["x", "c"], as_index=False)
-        .agg(count=("y", "size"), sum_y=("y", "sum"), sum_y_sq=("y", lambda s: float(np.sum(s ** 2))))
-    )
-
-    conn = duckdb.connect(":memory:")
-    conn.register("comp", df_comp)
-    try:
-        fitter = DuckDBFitter(conn=conn, alpha=0.0)
-        res = fitter.fit(table_name="comp", x_cols=["x"], y_col="sum_y")
-        # Item 5: force RSS recomputation via existing_result=None and compare to exact fit.rss
-        vcov_recomp, _, agg_recomp = fitter.fit_vcov(
-            table_name="comp", x_cols=["x"], y_col="sum_y",
-            vcov_spec=VcovSpec.build("iid"), existing_result=None,
-        )
-        vcov_cached, _, agg_cached = fitter.fit_vcov(
-            table_name="comp", x_cols=["x"], y_col="sum_y",
-            vcov_spec=VcovSpec.build("iid"), existing_result=res,
-        )
-        np.testing.assert_allclose(agg_recomp["rss"], agg_cached["rss"], rtol=1e-8)
-        np.testing.assert_allclose(vcov_recomp, vcov_cached, rtol=1e-8)
-
-        # Item 6: passing cluster_col must not override explicit non-CRV vcov_spec
-        vcov_iid_with_cluster, meta_iid, _ = fitter.fit_vcov(
-            table_name="comp", x_cols=["x"], y_col="sum_y",
-            cluster_col="c", vcov_spec=VcovSpec.build("iid"), existing_result=res,
-        )
-        assert meta_iid["vcov_type"] == "iid"
-        np.testing.assert_allclose(vcov_iid_with_cluster, vcov_cached, rtol=1e-10)
-    finally:
-        conn.close()
 
 
 def test_sql_reserved_keywords_work_across_estimators_and_compression():
@@ -720,7 +652,7 @@ def test_2sls_merged_fe_cluster():
 
 
 def test_numpy_demean_converged_flag():
-    """Finding 13: NumpyDemeanTransformer reports converged accurately."""
+    """Finding 13: the NumPy backend reports converged accurately."""
     rng = np.random.default_rng(151)
     n = 100
     df = pd.DataFrame({
@@ -1001,5 +933,3 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, 
     )
     assert seen == [dict(max_iterations=40, tolerance=1e-6, order="ascending_groups", drop_constant=True)]
     assert m_iv.singleton_pruning == "one_pass"
-
-

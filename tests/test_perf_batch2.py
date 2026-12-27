@@ -9,7 +9,6 @@ import pandas as pd
 import pytest
 
 from duckreg import duckreg
-from duckreg.core.fitters import DuckDBFitter
 from duckreg.core.session import sample_distinct_ratio
 from duckreg.core.transformers.two_way_solve import MAX_DENSE_LEVELS
 
@@ -101,28 +100,6 @@ def test_iterative_demean_memory_guard_accounts_for_dense_matrix():
 
 
 # --------------------------------------------------------------------------- S3
-def test_duckdb_fitter_compute_fit_stats_flag():
-    rng = np.random.default_rng(13)
-    n = 400
-    x = rng.normal(size=n)
-    y = 1.0 + 2.0 * x + rng.normal(0, 0.5, size=n)
-    df = pd.DataFrame({"x": x, "sum_y": y, "sum_y_sq": y**2, "count": np.ones(n)})
-
-    conn = duckdb.connect(":memory:")
-    conn.register("t", df)
-    fitter = DuckDBFitter(conn=conn)
-
-    res_no_stats = fitter.fit("t", ["x"], "sum_y", compute_fit_stats=False)
-    assert res_no_stats.rss is None
-    assert res_no_stats.r_squared is None
-
-    res_with_stats = fitter.fit("t", ["x"], "sum_y", compute_fit_stats=True)
-    assert res_with_stats.rss is not None and res_with_stats.rss > 0
-    assert res_with_stats.r_squared is not None and 0.0 < res_with_stats.r_squared < 1.0
-    np.testing.assert_allclose(res_no_stats.coefficients, res_with_stats.coefficients, rtol=1e-12)
-    conn.close()
-
-
 def test_non_iid_duckdb_skips_ss_scan_and_matches_numpy(monkeypatch):
     from duckreg.core.engines.duckdb_engine import DuckDBEngine
 
@@ -163,48 +140,6 @@ def test_non_iid_duckdb_skips_ss_scan_and_matches_numpy(monkeypatch):
     m_iid = duckreg("y ~ x", data=df, se_method="iid", fitter="duckdb", compression=-1)
     assert len(meat_calls) == 1
     assert m_iid.vcov_meta["sigma2"] > 0
-
-
-def test_2sls_and_mediation_compute_fit_stats_wiring(monkeypatch):
-    fit_flags = []
-    orig_fit = DuckDBFitter.fit
-
-    def spy_fit(self, *args, **kwargs):
-        fit_flags.append(kwargs.get("compute_fit_stats", True))
-        return orig_fit(self, *args, **kwargs)
-
-    monkeypatch.setattr(DuckDBFitter, "fit", spy_fit)
-
-    rng = np.random.default_rng(17)
-    n = 300
-    x = rng.normal(size=n)
-    z = rng.normal(size=n)
-    d = 0.8 * z + 0.2 * x + rng.normal(0, 0.3, size=n)
-    m_var = 0.6 * x + rng.normal(0, 0.3, size=n)
-    y = 1.0 + 1.5 * d + 0.7 * m_var + 0.5 * x + rng.normal(0, 0.3, size=n)
-    df = pd.DataFrame({"y": y, "x": x, "d": d, "z": z, "m": m_var})
-
-    # 2SLS runs on the engine core, not on DuckDBFitter
-    fit_flags.clear()
-    iv_hc1 = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", fitter="duckdb")
-    assert fit_flags == []
-    assert iv_hc1.vcov is not None
-
-    fit_flags.clear()
-    iv_iid = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="iid", fitter="duckdb")
-    assert fit_flags == []
-    assert iv_iid.vcov_meta["sigma2"] > 0
-
-    # Mediation also runs on the engine core, not on DuckDBFitter
-    fit_flags.clear()
-    med_hc1 = duckreg("y ~ x + via(m)", data=df, se_method="HC1", fitter="duckdb")
-    assert fit_flags == []
-    assert med_hc1.results.vcov is not None
-
-    fit_flags.clear()
-    med_iid = duckreg("y ~ x + via(m)", data=df, se_method="iid", fitter="duckdb")
-    assert fit_flags == []
-    assert med_iid.vcov_meta["sigma2"] > 0
 
 
 # --------------------------------------------------------------------------- S4

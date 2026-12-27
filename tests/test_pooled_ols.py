@@ -1,5 +1,5 @@
 """
-Pooled (no FE) OLS and IV accuracy tests — including fitter-level VCOV tests.
+Pooled (no FE) OLS and IV accuracy tests — including VCOV function tests.
 
 Structure
 ---------
@@ -7,9 +7,6 @@ A.  Helpers             — ols(), scores() for building vcov matrices from scra
 B.  Low-level fixtures  — generic numpy arrays (simple, weighted, clustered, het, FE)
 C.  Panel fixtures      — balanced panel parquet file for end-to-end accuracy
 D.  TestPooledCoef      — coefficient / SE parity vs pyfixest.feols (8 + 1 tests)
-E.  TestVcovDispatch    — compute_vcov_dispatch: iid / hetero / cluster branches
-F.  TestNumpyFitterVcov — NumpyFitter.fit_vcov end-to-end
-G.  TestDuckDBFitterVcov— DuckDBFitter.fit_vcov end-to-end
 H.  TestVcovVsPyfixest  — numerical SE parity with pyfixest for all SE types
 
 FE-method-specific tests live in:
@@ -17,7 +14,6 @@ FE-method-specific tests live in:
   - tests/test_2sls.py        (2SLS)
 """
 
-import duckdb
 import numpy as np
 import pandas as pd
 import pytest
@@ -30,14 +26,8 @@ from duckreg.core.vcov import (
     compute_iid_vcov,
     compute_hetero_vcov,
     compute_cluster_vcov,
-    compute_cluster_scores,
 )
 from duckreg.core.linalg import safe_solve, safe_inv
-from duckreg.core.fitters import (
-    NumpyFitter,
-    DuckDBFitter,
-    compute_vcov_dispatch,
-)
 from tests.helpers import (
     assert_coef_se_close,
     assert_coef_near_true,
@@ -66,7 +56,7 @@ def ols(X, y, weights=None):
     XtX = Xw.T @ Xw
     Xty = Xw.T @ yw
     theta = safe_solve(XtX, Xty)
-    XtXinv = safe_inv(XtX, use_pinv=True)
+    XtXinv = safe_inv(XtX)
     residuals = y.flatten() - X @ theta
     rss = float((residuals ** 2 * w).sum())
     return theta, XtXinv, residuals, rss
@@ -127,45 +117,6 @@ def heteroskedastic(rng):
     y = X @ np.array([0.5, 1.0, 2.0, 0.5]) + rng.standard_normal(n) * sd
     w = np.ones(n)
     return dict(X=X, y=y, w=w, n=n, k=4)
-
-
-@pytest.fixture(scope="module")
-def with_fe(rng):
-    """Simulate panel with 2 absorbed FE dimensions (unit + time)."""
-    n_units, n_periods = 30, 20
-    n = n_units * n_periods
-    unit = np.repeat(np.arange(n_units), n_periods)
-    time = np.tile(np.arange(n_periods), n_units)
-    X = np.column_stack([
-        np.ones(n),
-        rng.standard_normal((n, 2)),
-    ])
-    unit_fe = np.repeat(rng.standard_normal(n_units), n_periods)
-    time_fe = np.tile(rng.standard_normal(n_periods), n_units)
-    y = X @ np.array([0.0, 1.0, 2.0]) + unit_fe + time_fe + rng.standard_normal(n) * 0.4
-    w = np.ones(n)
-    kfe = n_units + n_periods   # absorbed levels (approximate for test)
-    nfe = 2
-    return dict(X=X, y=y, w=w, n=n, k=3, kfe=kfe, nfe=nfe, unit=unit, time=time)
-
-
-@pytest.fixture(scope="module")
-def duckdb_conn():
-    """In-memory DuckDB connection with a small regression table."""
-    rng_ = np.random.default_rng(0)
-    n = 300
-    X1 = rng_.standard_normal(n)
-    X2 = rng_.standard_normal(n)
-    y = 1.0 + 1.5 * X1 + 0.8 * X2 + rng_.standard_normal(n) * 0.5
-    cluster = (np.arange(n) % 15).astype(float)
-    cnt = np.ones(n)
-    df = pd.DataFrame({'x1': X1, 'x2': X2, 'y': y,
-                       'cluster': cluster, 'count': cnt,
-                       'sumy': y, 'sumysq': y**2})
-    conn = duckdb.connect()
-    conn.register('reg_table', df)
-    yield conn
-    conn.close()
 
 
 # ============================================================================
@@ -293,227 +244,6 @@ def test_pooled_simple_dgp_matches_pyfixest_and_truth(parquet_path_factory):
 
 
 # ============================================================================
-# E. TestVcovDispatch
-# ============================================================================
-
-class TestVcovDispatch:
-
-    def _run(self, data, vcov_type, cluster_ids=None, ssc_config=None):
-        X, y, w = data['X'], data['y'], data['w']
-        theta, XtXinv, resid, rss = ols(X, y)
-        ssc_config = ssc_config or {'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'}
-        vcov, meta, agg = compute_vcov_dispatch(
-            X=X, y=y.reshape(-1, 1), weights=w,
-            coefficients=theta, residuals=resid,
-            XtX_inv=XtXinv, vcov_type=vcov_type,
-            cluster_ids=cluster_ids, ssc_config=ssc_config)
-        return vcov, meta, agg
-
-    def test_dispatch_iid(self, simple):
-        vcov, meta, _ = self._run(simple, 'iid')
-        assert meta['vcov_type'] == 'iid'
-        assert vcov.shape == (4, 4)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-
-    def test_dispatch_hc1(self, heteroskedastic):
-        vcov, meta, _ = self._run(heteroskedastic, 'HC1')
-        assert meta['vcov_type'] == 'hetero'
-        assert vcov.shape == (4, 4)
-
-    def test_dispatch_hetero(self, heteroskedastic):
-        vcov, meta, _ = self._run(heteroskedastic, 'hetero')
-        assert meta['vcov_type'] == 'hetero'
-
-    def test_dispatch_hc2(self, simple):
-        vcov, meta, _ = self._run(simple, 'HC2')
-        assert meta['vcov_type_detail'] == 'HC2'
-
-    def test_dispatch_cluster(self, clustered):
-        vcov, meta, _ = self._run(clustered, 'HC1',
-                                   cluster_ids=clustered['cluster_ids'])
-        assert meta['vcov_type'] == 'cluster'
-        assert meta['n_clusters'] == clustered['G']
-
-    def test_dispatch_iid_stores_rss(self, simple):
-        _, _, agg = self._run(simple, 'iid')
-        assert 'rss' in agg
-        assert agg['rss'] > 0
-
-    def test_dispatch_cluster_stores_cluster_scores(self, clustered):
-        _, _, agg = self._run(clustered, 'HC1',
-                               cluster_ids=clustered['cluster_ids'])
-        assert 'cluster_scores' in agg
-        assert agg['cluster_scores'].shape[0] == clustered['G']
-
-
-# ============================================================================
-# F. TestNumpyFitterVcov
-# ============================================================================
-
-class TestNumpyFitterVcov:
-
-    def _fit_vcov(self, data, vcov_type, cluster_ids=None, ssc_config=None):
-        X, y, w = data['X'], data['y'], data['w']
-        ssc_config = ssc_config or {'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'}
-        fitter = NumpyFitter()
-        result = fitter.fit(X, y, w)
-        vcov, meta, agg = fitter.fit_vcov(
-            X=X, y=y, weights=w,
-            coefficients=result.coefficients,
-            cluster_ids=cluster_ids,
-            vcov_type=vcov_type,
-            ssc_config=ssc_config,
-            existing_result=result,
-        )
-        return vcov, meta, result
-
-    def test_iid(self, simple):
-        vcov, meta, result = self._fit_vcov(simple, 'iid')
-        assert vcov.shape == (4, 4)
-        assert meta['vcov_type'] == 'iid'
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-
-    def test_hc1(self, heteroskedastic):
-        vcov, meta, result = self._fit_vcov(heteroskedastic, 'HC1')
-        assert meta['vcov_type'] == 'hetero'
-
-    def test_cluster(self, clustered):
-        vcov, meta, result = self._fit_vcov(
-            clustered, 'HC1', cluster_ids=clustered['cluster_ids'])
-        assert meta['vcov_type'] == 'cluster'
-        assert meta['n_clusters'] == clustered['G']
-
-    def test_iid_with_fe_ssc(self, with_fe):
-        X, y, w = with_fe['X'], with_fe['y'], with_fe['w']
-        kfe, nfe = with_fe['kfe'], with_fe['nfe']
-        ssc_config = {'kadj': True, 'kfixef': 'nonnested', 'Gadj': True, 'Gdf': 'conventional'}
-        fitter = NumpyFitter()
-        result = fitter.fit(X, y, w)
-        vcov, meta, _ = fitter.fit_vcov(
-            X=X, y=y, weights=w, coefficients=result.coefficients,
-            vcov_type='iid', ssc_config=ssc_config, k_fe=kfe, n_fe=nfe,
-            existing_result=result,
-        )
-        assert vcov.shape == (with_fe['k'], with_fe['k'])
-        assert meta['vcov_type'] == 'iid'
-
-    def test_se_positive(self, simple):
-        vcov, _, _ = self._fit_vcov(simple, 'HC1')
-        assert np.all(np.diag(vcov) > 0)
-
-    def test_weighted_coef_differs_from_ols(self, weighted):
-        """Weighted OLS must give different coefs than unweighted on the same data."""
-        fitter = NumpyFitter()
-        w_ones = np.ones(len(weighted['y']))
-        res_unw = fitter.fit(weighted['X'], weighted['y'], w_ones)
-        res_w   = fitter.fit(weighted['X'], weighted['y'], weighted['w'])
-        assert not np.allclose(
-            res_unw.coefficients.flatten(),
-            res_w.coefficients.flatten(),
-            rtol=1e-3,
-        ), "Weighted and unweighted OLS agree — weights may be ignored."
-
-    def test_weighted_vcov_is_psd(self, weighted):
-        """VCov from weighted HC1 must be symmetric and positive semi-definite."""
-        vcov, _, _ = self._fit_vcov(weighted, 'HC1')
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-        eigvals = np.linalg.eigvalsh(vcov)
-        assert np.all(eigvals >= -1e-10), "Weighted HC1 VCov is not PSD"
-
-
-# ============================================================================
-# G. TestDuckDBFitterVcov
-# ============================================================================
-
-class TestDuckDBFitterVcov:
-
-    def test_iid_duckdb(self, duckdb_conn):
-        fitter = DuckDBFitter(conn=duckdb_conn)
-        result = fitter.fit(
-            table_name='reg_table', x_cols=['x1', 'x2'],
-            y_col='sumy', weight_col='count', add_intercept=True)
-        vcov, meta, _ = fitter.fit_vcov(
-            table_name='reg_table', x_cols=['x1', 'x2'],
-            y_col='sumy', weight_col='count', add_intercept=True,
-            coefficients=result.coefficients,
-            vcov_type='iid',
-            ssc_config={'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'},
-            existing_result=result,
-        )
-        assert vcov.shape == (3, 3)
-        assert meta['vcov_type'] == 'iid'
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-
-    def test_hc1_duckdb(self, duckdb_conn):
-        fitter = DuckDBFitter(conn=duckdb_conn)
-        result = fitter.fit(
-            table_name='reg_table', x_cols=['x1', 'x2'],
-            y_col='sumy', weight_col='count', add_intercept=True)
-        vcov, meta, _ = fitter.fit_vcov(
-            table_name='reg_table', x_cols=['x1', 'x2'],
-            y_col='sumy', weight_col='count', add_intercept=True,
-            coefficients=result.coefficients,
-            vcov_type='HC1',
-            ssc_config={'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'},
-            existing_result=result,
-        )
-        assert meta['vcov_type'] == 'hetero'
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-
-    def test_cluster_duckdb(self, duckdb_conn):
-        fitter = DuckDBFitter(conn=duckdb_conn)
-        result = fitter.fit(
-            table_name='reg_table', x_cols=['x1', 'x2'],
-            y_col='sumy', weight_col='count', add_intercept=True,
-            cluster_col='cluster')
-        vcov, meta, _ = fitter.fit_vcov(
-            table_name='reg_table', x_cols=['x1', 'x2'],
-            y_col='sumy', weight_col='count', add_intercept=True,
-            coefficients=result.coefficients,
-            cluster_col='cluster',
-            vcov_type='CRV1',
-            ssc_config={'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'},
-            existing_result=result,
-        )
-        assert meta['vcov_type'] == 'cluster'
-        assert meta['n_clusters'] == 15
-
-    def test_iid_equals_numpy(self, duckdb_conn, rng):
-        """DuckDB fitter and numpy fitter must agree on IID SE for the same data."""
-        n = 300
-        X = np.column_stack([np.ones(n), rng.standard_normal((n, 2))])
-        y = X @ np.array([1.0, 1.5, 0.8]) + rng.standard_normal(n) * 0.5
-        w = np.ones(n)
-        ssc_config = {'kadj': True, 'kfixef': 'none', 'Gadj': False, 'Gdf': 'conventional'}
-
-        np_fitter = NumpyFitter()
-        np_result = np_fitter.fit(X, y, w)
-        np_vcov, _, _ = np_fitter.fit_vcov(
-            X=X, y=y, weights=w,
-            coefficients=np_result.coefficients,
-            vcov_type='iid', ssc_config=ssc_config, existing_result=np_result)
-
-        df = pd.DataFrame({'x1': X[:, 1], 'x2': X[:, 2],
-                           'sumy': y, 'count': w, 'sumysq': y**2})
-        conn2 = duckdb.connect()
-        conn2.register('t', df)
-        db_fitter = DuckDBFitter(conn=conn2)
-        db_result = db_fitter.fit('t', ['x1', 'x2'], 'sumy', 'count', add_intercept=True)
-        db_vcov, _, _ = db_fitter.fit_vcov(
-            't', ['x1', 'x2'], 'sumy', 'count', add_intercept=True,
-            coefficients=db_result.coefficients,
-            vcov_type='iid', ssc_config=ssc_config, existing_result=db_result)
-        conn2.close()
-
-        np.testing.assert_allclose(
-            np.sqrt(np.diag(np_vcov)),
-            np.sqrt(np.diag(db_vcov)),
-            rtol=1e-5,
-            err_msg="DuckDB and numpy IID SEs diverge",
-        )
-
-
-# ============================================================================
 # H. TestVcovVsPyfixest
 # ============================================================================
 
@@ -583,10 +313,12 @@ class TestVcovVsPyfixest:
 
         theta, XtXinv, resid, _ = ols(X, y)
         sc = X * resid.reshape(-1, 1)
-        cs, G = compute_cluster_scores(sc, cids)
+        G = len(np.unique(cids))
+        cs = np.zeros((G, k))
+        np.add.at(cs, np.unique(cids, return_inverse=True)[1], sc)
         ctx = VcovContext(N=n, k=k)
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'})
-        vcov, _ = compute_cluster_vcov(XtXinv, cs, ctx, G, cfg)
+        vcov, _ = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G, cfg)
         our_se = np.sqrt(np.diag(vcov))[1:]
 
         ref_se = self._pyfixest_se(df, 'y ~ x1 + x2 + x3',
@@ -601,16 +333,7 @@ class TestVcovVsPyfixest:
         X, y, n, k = simple['X'], simple['y'], simple['n'], simple['k']
         df = pd.DataFrame(X[:, 1:], columns=['x1', 'x2', 'x3'])
         df['y'] = y
-        theta, XtXinv, resid, _ = ols(X, y)
-        ssc_config = {'kadj': True, 'kfixef': 'full',
-                      'Gadj': True, 'Gdf': 'conventional'}
-        vcov, _, _ = compute_vcov_dispatch(
-            X=X, y=y.reshape(-1, 1), weights=simple['w'],
-            coefficients=theta, residuals=resid,
-            XtX_inv=XtXinv, vcov_type='HC2',
-            cluster_ids=None, ssc_config=ssc_config,
-        )
-        our_se = np.sqrt(np.diag(vcov))[1:]
+        our_se = duckreg('y ~ x1 + x2 + x3', data=df, se_method='HC2').se().values[1:]
         ref_se = self._pyfixest_se(df, 'y ~ x1 + x2 + x3', vcov='HC2').values[1:]
         np.testing.assert_allclose(our_se, ref_se, rtol=1e-3,
                                    err_msg="HC2 SE mismatch vs pyfixest")

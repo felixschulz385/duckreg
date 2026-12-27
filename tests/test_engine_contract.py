@@ -770,7 +770,7 @@ def fit(engine, data, spec, use_absorb=False):
                                 n_fe_fully_nested=context.n_fe_fully_nested)[0]
     elif len(clusters) == 1:
         matrix, G = meat(by=((clusters[0],),))[0]
-        V = compute_cluster_vcov(bread, None, context, G, ssc, meat=matrix)[0]
+        V = compute_cluster_vcov(bread, matrix, context, G, ssc)[0]
     else:
         parts = meat(by=((clusters[0],), (clusters[1],), tuple(clusters)))
         V = compute_twoway_cluster_vcov(bread, context, *(x for part in parts for x in part), ssc_config=ssc)[0]

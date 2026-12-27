@@ -27,6 +27,7 @@ from duckreg.core.engines.array import ArrayEngine
 from duckreg.core.engines.duckdb_engine import DuckDBEngine
 from duckreg.core.transformers import IterativeDemeanTransformer
 from duckreg.utils.formula_parser import NestedFixedEffect
+from tests.helpers import absorb_frame
 from tests.helpers import (
     assert_coef_se_close,
     assert_coef_near_true,
@@ -482,7 +483,7 @@ class TestSSCAutoSelection:
         y = X @ np.array([1.0, 0.5, -0.3]) + rng.standard_normal(n)
         XtX = X.T @ X
         theta = safe_solve(XtX, X.T @ y)
-        XtXinv = safe_inv(XtX, use_pinv=True)
+        XtXinv = safe_inv(XtX)
         rss = float(((y - X @ theta) ** 2).sum())
 
         ctx = VcovContext(N=n, k=k, k_fe=kfe, n_fe=nfe)
@@ -732,19 +733,15 @@ class TestDemeanConvergence:
         conn.close()
 
     def test_numpy_max_iterations_exceeded_raises(self, monkeypatch):
-        from duckreg.core.transformers import NumpyDemeanTransformer
         import duckreg.core.transformers.numpy_demean as nd
 
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)
 
         conn = self._make_conn()
-        t = NumpyDemeanTransformer(
-            conn=conn, table_name="panel", fe_cols=["unit", "year"],
-            remove_singletons=False, max_iterations=1, tolerance=1e-12,
-        )
-        with pytest.raises(RuntimeError, match="did not converge"):
-            t.fit_transform(["x1", "x2", "y"])
+        df = conn.execute("SELECT * FROM panel").fetchdf()
         conn.close()
+        with pytest.raises(RuntimeError, match="did not converge"):
+            absorb_frame(df, ["unit", "year"], ["x1", "x2", "y"], max_iterations=1, tolerance=1e-12)
 
     def test_oneway_group_means_are_zero(self):
         conn = duckdb.connect()
@@ -1240,7 +1237,6 @@ if __name__ == "__main__":
 @pytest.mark.parametrize("backend", ["duckdb", "numpy"])
 def test_relative_tolerance_is_scale_invariant(backend):
     """Weakly connected worker-firm graph: rescaling the data must not change the sweep path."""
-    from duckreg.core.transformers import NumpyDemeanTransformer
 
     rng = np.random.default_rng(0)
     n_w, n_f = 300, 30
@@ -1250,11 +1246,16 @@ def test_relative_tolerance_is_scale_invariant(backend):
     x = rng.standard_normal(len(w)) + 0.5 * (w % 7) + 0.3 * (f % 5)
     out, iters = [], []
     for scale in (1.0, 1e-6):
+        df = pd.DataFrame({"w": w, "f": f, "x": x * scale})
+        if backend == "numpy":
+            done = absorb_frame(df, ["w", "f"], ["x"], tolerance=1e-8, max_iterations=5000)
+            out.append(np.sort(done.values[:, 0]) / scale)
+            iters.append(done.n_iterations)
+            continue
         conn = duckdb.connect()
-        conn.register("d", pd.DataFrame({"w": w, "f": f, "x": x * scale}))
-        cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
-        t = cls(conn=conn, table_name="d", fe_cols=["w", "f"], remove_singletons=False,
-                tolerance=1e-8, max_iterations=5000)
+        conn.register("d", df)
+        t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["w", "f"], remove_singletons=False,
+                                       tolerance=1e-8, max_iterations=5000)
         t.fit_transform(["x"])
         res = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
         out.append(np.sort(res["x"].to_numpy()) / scale)
@@ -1268,7 +1269,6 @@ def test_relative_tolerance_is_scale_invariant(backend):
 @pytest.mark.parametrize("backend", ["duckdb", "numpy"])
 def test_nested_fe_dropped_from_sweeps(backend):
     """year nested in country-year: pix+year+cy must equal pix+cy, with the same sweep count."""
-    from duckreg.core.transformers import NumpyDemeanTransformer
 
     rng = np.random.default_rng(1)
     pix = np.repeat(np.arange(200), 10)
@@ -1281,16 +1281,19 @@ def test_nested_fe_dropped_from_sweeps(backend):
                        "x": rng.standard_normal(len(pix)) + 0.1 * pix})
     res, iters = [], []
     for fes in (["pix", "yr", "cy"], ["pix", "cy"]):
+        if backend == "numpy":
+            done = absorb_frame(df, fes, ["x"], tolerance=1e-10)
+            res.append(np.sort(done.values[:, 0]))
+            iters.append(done.n_iterations)
+            continue
         conn = duckdb.connect()
         conn.register("d", df)
-        cls = IterativeDemeanTransformer if backend == "duckdb" else NumpyDemeanTransformer
-        t = cls(conn=conn, table_name="d", fe_cols=fes, remove_singletons=False, tolerance=1e-10)
+        t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=fes, remove_singletons=False, tolerance=1e-10)
         t.fit_transform(["x"])
         r = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
         res.append(np.sort(r["x"].to_numpy()))
         iters.append(t.n_iterations)
-        if backend == "duckdb":
-            assert len(t._map_fe_code_order) == 2  # redundant yr is not swept
+        assert len(t._map_fe_code_order) == 2  # redundant yr is not swept
         conn.close()
     assert iters[0] == iters[1]
     np.testing.assert_allclose(res[0], res[1], atol=1e-7)
@@ -1328,7 +1331,6 @@ def test_duckdb_direct_gate_ignores_dropped_nested_fe(monkeypatch):
 
 def test_numpy_direct_matches_pcg(monkeypatch):
     import duckreg.core.transformers.numpy_demean as nd
-    from duckreg.core.transformers import NumpyDemeanTransformer
 
     rng = np.random.default_rng(3)
     start = rng.integers(0, 20, 150)
@@ -1338,14 +1340,9 @@ def test_numpy_direct_matches_pcg(monkeypatch):
     out = {}
     for name, limit in (("direct", 10_000), ("pcg-memory", 0)):
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", limit)
-        conn = duckdb.connect()
-        conn.register("d", df)
-        t = NumpyDemeanTransformer(conn=conn, table_name="d", fe_cols=["pix", "yr"],
-                                   remove_singletons=False, tolerance=1e-12, max_iterations=20000)
-        t.fit_transform(["x"])
-        assert t.demean_method == name
-        out[name] = conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()["x"].to_numpy()
-        conn.close()
+        done = absorb_frame(df, ["pix", "yr"], ["x"], tolerance=1e-12, max_iterations=20000)
+        assert done.method == name
+        out[name] = done.values[:, 0]
     np.testing.assert_allclose(out["direct"], out["pcg-memory"], atol=1e-7)
 
 

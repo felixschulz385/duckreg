@@ -975,12 +975,7 @@ def prepare_fit(package: str, case: dict[str, Any]):
 def _run_diagnostic(case: dict[str, Any], frame: pd.DataFrame) -> dict[str, Any]:
     name = case["diagnostic"]
     started = time.perf_counter()
-    if name == "cluster_scores":
-        from duckreg.core.vcov import compute_cluster_scores
-        scores = frame[[f"x{i + 1}" for i in range(min(case["K"], 5))]].to_numpy()
-        compute_cluster_scores(scores, frame["fe1"].to_numpy())
-        extra = {}
-    elif name in {"map_numpy", "map_duckdb"}:
+    if name in {"map_numpy", "map_duckdb"}:
         from duckreg import duckreg
         model = duckreg(
             formulas(dict(case, model="fe"))[0], frame, se_method="none",

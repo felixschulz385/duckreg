@@ -51,7 +51,7 @@ def _success_result(case, package):
 
 def test_shipped_profile_sizes_and_unique_ids():
     expected = {"ci": 3, "smoke": 6, "standard": 28, "ooc": 30, "ooc-smoke": 6,
-                "diagnostics": 4, "v07-additions": 33}
+                "diagnostics": 3, "v07-additions": 33}
     for name, count in expected.items():
         scenarios = benchlib.expand_profile(benchlib.load_profile(name))
         assert len(scenarios) == count

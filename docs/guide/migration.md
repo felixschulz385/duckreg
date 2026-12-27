@@ -13,6 +13,8 @@ What to check when you update. The full list of changes is in the [release histo
 - For 2SLS and mediation, `singleton_pruning="one_pass"` checks all effects once, so it may keep a few more rows.
 - `prepare_data`, `compress_data`, `estimate` and `fit_vcov` raise an error on all estimators. Use `fit()`.
 - With two-way clustering, first-stage and mediation standard errors change where the variance matrix has to be adjusted.
+- With two-way clustering and very few clusters, a negative variance now gives a standard error of `NaN`. Before, it was reported as zero.
+- HC3 and HC2 on DuckDB work with 40 and more regressors. Before, they stopped with an error.
 - These names are gone, without a deprecation period: `wls`, `wls_duckdb`, `NumpyFitter`, `DuckDBFitter`, `get_fitter` and `FitterResult`. Use `duckreg()` with `fitter="numpy"` or `fitter="duckdb"`. `duckreg()` has no weights yet.
 - `ridge_closed_form` and `ridge_closed_form_batch` are gone. There is no replacement for ridge regression.
 - `EquationSpec` is gone. No estimator used it.

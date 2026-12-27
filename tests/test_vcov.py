@@ -19,6 +19,8 @@ Structure
 Fitter-level and end-to-end parity tests live in tests/test_pooled_ols.py.
 """
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -765,8 +767,37 @@ class TestTwoWayCluster:
                 meat_1=m1, G1=10, meat_2=m2, G2=10, meat_12=m12, G12=20,
                 ssc_config=cfg,
             )
-        assert np.all(np.linalg.eigvalsh(vcov) >= -1e-15)
-        np.testing.assert_allclose(np.diag(vcov), [1.0, 0.0], atol=1e-12)
+        # the negative variance is missing, not zero
+        np.testing.assert_allclose(vcov, [[1.0, np.nan], [np.nan, np.nan]], atol=1e-12)
+
+    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+    def test_negative_variance_gives_nan_not_zero(self, fitter):
+        from duckreg import duckreg
+
+        def data(seed, n=240):
+            r = np.random.default_rng(seed)
+            d = pd.DataFrame({"a": r.integers(0, 6, n), "b": r.integers(0, 5, n),
+                              "f": r.integers(0, 12, n), "x": r.normal(size=n)})
+            d["m"] = 0.5 * d.x + r.normal(size=n)
+            d["y"] = d.x + 0.6 * d.m + r.normal(size=n)
+            return d
+
+        kw = dict(se_method={"CRV1": "a + b"}, fitter=fitter, demean_backend=fitter)
+        seen = {"fe": 0, "effect": 0}
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            for seed in range(25):
+                d = data(seed)
+                fe = duckreg("y ~ x | f", data=d, **kw).tidy()
+                effects = duckreg("y ~ x + via(m)", data=d, **kw).mediation_results.effects.to_tidy_df()
+                for name, table in (("fe", fe), ("effect", effects)):
+                    assert not (table["std_error"] == 0).any()
+                    missing = table["std_error"].isna()
+                    seen[name] += missing.sum()
+                    assert table.loc[missing, ["p_value", "ci_lower", "ci_upper"]].isna().all(axis=None)
+        assert min(seen.values()) > 0
+        messages = " ".join(str(w.message) for w in caught)
+        assert "not positive semi-definite" in messages and "mediation effect is negative" in messages
 
     @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
     @pytest.mark.parametrize("compression", [None, -1])

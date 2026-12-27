@@ -162,7 +162,16 @@ def test_hc3_meat_sql_grows_quadratically_in_k():
         return max(map(len, queries))
 
     # 4x the regressors: O(k^2) grows ~16x; the old O(k^4) form grew ~256x
-    assert size(20) / size(5) < 40
+    assert size(40) / size(10) < 40
+
+
+@pytest.mark.parametrize("se_method", ["HC2", "HC3"])
+def test_leverage_with_many_regressors_on_duckdb(se_method):
+    k = 60  # 40 already exceeded DuckDB's expression depth limit
+    df = pd.DataFrame(np.random.default_rng(3).normal(size=(400, k + 1)), columns=["y", *(f"x{i}" for i in range(k))])
+    formula = "y ~ " + " + ".join(df.columns[1:])
+    a, b = (duckreg(formula, data=df, se_method=se_method, fitter=f) for f in ("numpy", "duckdb"))
+    np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-9, atol=1e-14)
 
 
 # ----------------------------------------------------------------- finding 8

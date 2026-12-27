@@ -430,6 +430,12 @@ def fit_mediation(
             engine.conn.execute(f"DROP TABLE IF EXISTS {mat_table}")
 
 
+def _effect_se(positive: np.ndarray, cross: np.ndarray) -> np.ndarray:
+    """Square root of ``positive + cross``; NaN where the sum is negative beyond rounding."""
+    var = positive + cross
+    return np.sqrt(np.where(var < -1e-10 * positive, np.nan, np.maximum(var, 0.0)))
+
+
 def _fit_mediation_on_frame(
     engine,
     frame,
@@ -640,34 +646,48 @@ def _fit_mediation_on_frame(
     IE_var = np.zeros((ne, nm), dtype=np.float64)
     TIE_var = np.zeros(ne, dtype=np.float64)
     TE_var = np.zeros(ne, dtype=np.float64)
+    # covariances between the equations, which can make a two-way clustered variance negative
+    IE_cross, TIE_cross, TE_cross = np.zeros((ne, nm)), np.zeros(ne), np.zeros(ne)
     for j in range(ne):
         for k in range(nm):
             b_i = offset + ne + k
             IE_var[j, k] = B[k] ** 2 * A_var[j, k] + A[j, k] ** 2 * float(out_vcov[b_i, b_i])
             if ab_cov is not None:
-                IE_var[j, k] += 2.0 * A[j, k] * B[k] * ab_cov[j, k, b_i]
+                IE_cross[j, k] = 2.0 * A[j, k] * B[k] * ab_cov[j, k, b_i]
         g = np.zeros(len(out_coefs), dtype=np.float64)
         g[offset + ne : offset + ne + nm] = A[j, :]
         TIE_var[j] = med_part[j] + float(g @ out_vcov @ g)
         if ab_cov is not None:
-            TIE_var[j] += 2.0 * float(B @ ab_cov[j] @ g)
+            TIE_cross[j] = 2.0 * float(B @ ab_cov[j] @ g)
         g_te = g.copy()
         g_te[offset + j] = 1.0
         TE_var[j] = med_part[j] + float(g_te @ out_vcov @ g_te)
         if ab_cov is not None:
-            TE_var[j] += 2.0 * float(B @ ab_cov[j] @ g_te)
+            TE_cross[j] = 2.0 * float(B @ ab_cov[j] @ g_te)
 
+    ie_se, tie_se, te_se = (
+        _effect_se(IE_var, IE_cross), _effect_se(TIE_var, TIE_cross), _effect_se(TE_var, TE_cross)
+    )
+    if any(
+        (np.isnan(se) & np.isfinite(var)).any()
+        for se, var in ((ie_se, IE_var), (tie_se, TIE_var), (te_se, TE_var))
+    ):
+        warnings.warn(
+            "The variance of at least one mediation effect is negative; its standard error is NaN.",
+            UserWarning,
+            stacklevel=2,
+        )
     effects = MediationEffects(
         exposure_names=exposures,
         mediator_names=mediators,
         direct=DE,
         direct_se=de_se,
         indirect=IE,
-        indirect_se=np.sqrt(np.maximum(IE_var, 0.0)),
+        indirect_se=ie_se,
         total_indirect=TIE,
-        total_indirect_se=np.sqrt(np.maximum(TIE_var, 0.0)),
+        total_indirect_se=tie_se,
         total=TE,
-        total_se=np.sqrt(np.maximum(TE_var, 0.0)),
+        total_se=te_se,
     )
     return MediationFitResult(out_fit, med_fits, effects, dropped_all)
 

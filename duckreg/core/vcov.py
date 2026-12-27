@@ -635,7 +635,8 @@ def compute_twoway_cluster_vcov(
     With ``Gdf='min'`` (the default), all three terms use ``G = min(G1, G2)``.
     With ``Gdf='conventional'``, each term uses its own cluster count ``G_m``.
     Negative eigenvalues beyond floating-point noise trigger a ``UserWarning``
-    and are clamped to zero.
+    and are clamped to zero. A coefficient whose negative variance would become
+    zero gets NaN.
     """
     if min(G1, G2) < 2:
         raise ValueError(
@@ -687,9 +688,13 @@ def compute_twoway_cluster_vcov(
                 stacklevel=2,
             )
         if min_eig < 0.0:
+            negative = np.diag(vcov) < -1e-10 * d**2
             eigvals = np.maximum(eigvals, 0.0)
             vcov = (eigvecs * eigvals) @ eigvecs.T
             vcov = 0.5 * (vcov + vcov.T)
+            # a standard error of zero would claim certainty
+            lost = negative & (np.diag(vcov) <= 1e-12 * d**2)
+            vcov[lost, :] = vcov[:, lost] = np.nan
 
     vcov_meta = {
         'ssc': ssc,

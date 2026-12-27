@@ -52,6 +52,7 @@ Collinear and absorbed columns are detected with tolerance `collin_tol` (default
 |---|---|
 | Exposure or mediator collinear or absorbed | error, no warning emitted |
 | Control collinear or absorbed | dropped with a warning |
+| Variance of an effect negative (two-way clusters, few of them) | its standard error is `NaN`, with a warning |
 | Zero mediators | no mediator equations; `TIE = 0`, `TE = DE` |
 | HC2 or HC3 with fixed effects | error |
 | `se_method="none"` | point estimates only; all effect SEs are `None` |

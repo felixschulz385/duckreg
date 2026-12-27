@@ -35,7 +35,7 @@ They live in `docs/algorithms/`, as a third part next to `guide/` and `developme
 | [Compression and sufficient statistics](../../algorithms/compression.md) | NumPy, SQL | written |
 | Centred least squares | NumPy, SQL | 2 |
 | Dropping collinear regressors | shared | 2 |
-| 2SLS and first-stage tests | NumPy, SQL | 2 |
+| [2SLS and first-stage F](../../algorithms/2sls.md) | NumPy, SQL | written |
 | Mediation effects and their variance | NumPy, SQL | 3 |
 | Balanced-panel Mundlak | shared | 3 |
 

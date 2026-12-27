@@ -6,8 +6,8 @@ Architecture follows OOP best practices:
 - core/vcov.py: Bootstrap and variance-covariance computation (DRY)
 - core/sql_builders.py: SQL query construction utilities (DRY)
 - utils/summary.py: Unified formatting for regression and 2SLS results
-- linear.py: Engine-backed OLS and fixed-effects estimator
-- Duck2SLS.py: IV/2SLS estimator (self-contained)
+- linear.py: Engine-backed OLS, fixed-effects and 2SLS pipeline
+- Duck2SLS.py: IV/2SLS estimator on that pipeline
 """
 
 # Base classes and constants

@@ -131,13 +131,6 @@ class TestConstruction:
         with pytest.raises(ValueError, match="demean"):
             _build(iv_parquet, "y ~ x | | (endog ~ z)", method="invalid")
 
-    def test_internal_state_initialized_to_none(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)")
-        assert m._exog_sql is None
-        assert m._fitted_endog_sql is None
-        assert m._X_fitted is None
-        assert m._Z is None
-
     def test_formula_extractions(self, iv_parquet):
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)")
         assert "endog" in m.endogenous_vars
@@ -155,30 +148,14 @@ class TestConstruction:
 
 
 # ===========================================================================
-# Column-name helpers (pure logic, uses post-prepare_data state)
+# Variable roles
 # ===========================================================================
 
-class TestColumnNameHelpers:
-    def test_get_exog_sql_excludes_endogenous(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        exog = m._get_exog_sql()
-        # "x" should be present; "endog" must NOT be in exog
-        assert any("x" in s for s in exog)
-        assert not any("endog" in s for s in exog)
-
-    def test_get_exog_sql_excludes_intercept(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        exog = m._get_exog_sql()
-        assert "Intercept" not in exog
-        assert "intercept" not in exog
-
-    def test_get_inst_sql(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        inst = m._get_inst_sql()
-        assert any("z" in s for s in inst)
+class TestVariableRoles:
+    def test_exogenous_excludes_endogenous_and_intercept(self, iv_parquet):
+        m = _build(iv_parquet, "y ~ x | | (endog ~ z)")
+        assert m.exogenous_vars == ["x"]
+        assert m.instrument_vars == ["z"]
 
 
 # ===========================================================================
@@ -218,79 +195,26 @@ class TestDisplayNameBuilders:
 
 
 # ===========================================================================
-# prepare_data – staging table structure
+# Step-by-step calls and first-stage fitted values
 # ===========================================================================
 
-class TestPrepareData:
-    def test_staging_table_exists(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        count = m.conn.execute(
-            f"SELECT COUNT(*) FROM {Duck2SLS._STAGING_TABLE}"
-        ).fetchone()[0]
-        assert count > 0
+class TestFitOnly:
+    @pytest.mark.parametrize("step", ["prepare_data", "compress_data", "estimate", "fit_vcov"])
+    def test_step_methods_raise(self, iv_parquet, step):
+        m = _build(iv_parquet, "y ~ x | | (endog ~ z)")
+        with pytest.raises(NotImplementedError, match="Use fit"):
+            getattr(m, step)()
 
-    def test_staging_table_has_outcome_and_endog(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        cols = set(
-            m.conn.execute(
-                f"SELECT column_name FROM (DESCRIBE {Duck2SLS._STAGING_TABLE})"
-            ).fetchdf()["column_name"].tolist()
-        )
-        assert "y" in cols or any("y" in c for c in cols)
-        assert "endog" in cols or any("endog" in c for c in cols)
-        assert "z" in cols or any("z" in c for c in cols)
-
-    def test_n_obs_set_after_prepare_data(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        assert m.n_obs == 80 * 8
-
-
-# ===========================================================================
-# _add_fitted_column – join-back mechanism
-# ===========================================================================
-
-class TestAddFittedColumn:
-    def test_fitted_column_appears_in_staging_after_first_stage(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        m._run_first_stages()
-        cols = set(
-            m.conn.execute(
-                f"SELECT column_name FROM (DESCRIBE {Duck2SLS._STAGING_TABLE})"
-            ).fetchdf()["column_name"].tolist()
-        )
-        # Expect a "fitted_<endog_sql_name>" column
-        fitted_cols = [c for c in cols if c.startswith("fitted_")]
-        assert len(fitted_cols) >= 1
-
-    def test_fitted_column_has_no_nulls(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        m._run_first_stages()
-        # Get the fitted column name dynamically
-        cols = m.conn.execute(
-            f"SELECT column_name FROM (DESCRIBE {Duck2SLS._STAGING_TABLE})"
-        ).fetchdf()["column_name"].tolist()
-        fitted_col = next(c for c in cols if c.startswith("fitted_"))
-        null_count = m.conn.execute(
-            f'SELECT COUNT(*) FROM {Duck2SLS._STAGING_TABLE} WHERE "{fitted_col}" IS NULL'
-        ).fetchone()[0]
-        assert null_count == 0
-
-    def test_row_count_preserved_after_first_stage(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        n_before = m.conn.execute(
-            f"SELECT COUNT(*) FROM {Duck2SLS._STAGING_TABLE}"
-        ).fetchone()[0]
-        m._run_first_stages()
-        n_after = m.conn.execute(
-            f"SELECT COUNT(*) FROM {Duck2SLS._STAGING_TABLE}"
-        ).fetchone()[0]
-        assert n_before == n_after, "Row count must not change during first-stage update"
+    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+    def test_fitted_values_one_per_observation(self, iv_parquet, fitter):
+        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", fitter=fitter,
+                   remove_singletons=False, retain_compressed=True)
+        m.fit(se_method="HC1")
+        df = m.df_compressed
+        assert len(df) == m.n_obs == 80 * 8
+        assert df["fitted_endog"].notna().all()
+        for col in ("sum_y", "endog", "z"):
+            assert col in df.columns
 
 
 # ===========================================================================
@@ -512,13 +436,6 @@ class TestVCov:
         vcov = fitted_numpy_fe.vcov
         np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
 
-    def test_fit_vcov_raises_before_compress_data(self, iv_parquet):
-        m = _build(iv_parquet, "y ~ x | | (endog ~ z)", remove_singletons=False)
-        m.prepare_data()
-        # point_estimate not set → _X_actual is None
-        with pytest.raises(RuntimeError):
-            m._fit_vcov_numpy()
-
     def test_se_positive(self, fitted_numpy):
         se = np.sqrt(np.diag(fitted_numpy.vcov))
         assert np.all(se > 0)
@@ -658,19 +575,15 @@ class TestMultipleEndogenousVariables:
         assert "endog1" in m.coef_names_
         assert "endog2" in m.coef_names_
 
-    def test_two_fitted_columns_in_staging(self, multi_endog_parquet):
+    def test_two_fitted_columns(self, multi_endog_parquet):
         m = _build(
             multi_endog_parquet,
             "y ~ x | | (endog1 + endog2 ~ z1 + z2)",
-            fitter="numpy", remove_singletons=False,
+            fitter="numpy", remove_singletons=False, retain_compressed=True,
         )
-        m.prepare_data()
-        m._run_first_stages()
-        cols = m.conn.execute(
-            f"SELECT column_name FROM (DESCRIBE {Duck2SLS._STAGING_TABLE})"
-        ).fetchdf()["column_name"].tolist()
-        fitted = [c for c in cols if c.startswith("fitted_")]
-        assert len(fitted) == 2
+        m.fit(se_method="HC1")
+        fitted = [c for c in m.df_compressed.columns if c.startswith("fitted_")]
+        assert fitted == ["fitted_endog1", "fitted_endog2"]
 
     def test_demean_path_two_first_stage_results(self, multi_endog_data):
         df = multi_endog_data.copy()
@@ -702,7 +615,7 @@ class TestSubset:
             iv_parquet, "y ~ x | | (endog ~ z)",
             subset="year >= 2014", remove_singletons=False,
         )
-        m.prepare_data()
+        m.fit(se_method="HC1")
         assert m.n_obs < full_n
         assert m.n_obs > 0
 

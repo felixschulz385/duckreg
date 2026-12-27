@@ -172,7 +172,7 @@ def test_2sls_two_way_fe_direct_matches_pcg(monkeypatch):
 
     def fit():
         m = duckreg("y ~ x1 | unit + year | (x2 ~ z)", data=df, se_method="HC1")
-        methods.append(m._demean_transformer.demean_method)
+        methods.append(m.demean_method)
         return np.asarray(m.point_estimate), np.sqrt(np.diag(m.vcov))
 
     r = _run_both_ways(monkeypatch, fit)

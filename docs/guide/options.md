@@ -46,4 +46,4 @@ The automatic choice is NumPy if its estimated memory fits the budget, which is 
 
 DuckDB always reads the data and applies `subset`, also when the fit is done with NumPy.
 
-**2SLS and mediation** still choose the two backends separately: `demean_backend` for the fixed effects and `fitter` for the estimation.
+**Mediation** still chooses the two backends separately: `demean_backend` for the fixed effects and `fitter` for the estimation.

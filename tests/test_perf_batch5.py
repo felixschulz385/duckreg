@@ -1,4 +1,4 @@
-"""Regression tests for Performance Audit Batch 5 (S7: 2SLS single-pass & virtual views)."""
+"""Regression tests for Performance Audit Batch 5 (S7: 2SLS single-pass & scratch objects)."""
 
 import gc
 from unittest.mock import patch
@@ -8,8 +8,7 @@ import pandas as pd
 import pytest
 
 from duckreg import duckreg
-from duckreg.core.fitters import DuckDBFitter
-from duckreg.core.residual_aggregates import compute_residual_aggregates_sql
+from duckreg.core.engines.array import ArrayEngine
 from duckreg.estimators.Duck2SLS import Duck2SLS
 from duckreg.utils.formula_parser import FormulaParser
 
@@ -66,6 +65,11 @@ def _manual_2sls(X_actual: np.ndarray, Z: np.ndarray, y: np.ndarray, se_method: 
     return beta, np.sqrt(np.diag(vcov)), rss
 
 
+def _rss(m):
+    """Residual sum of squares behind the reported iid variance."""
+    return m.vcov_meta["sigma2"] * (m.n_obs - 1)
+
+
 def _make_iv_df(n: int = 400, seed: int = 501) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
     fe1 = np.repeat(np.arange(20), n // 20)
@@ -86,95 +90,30 @@ def _make_iv_df(n: int = 400, seed: int = 501) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# 1. Virtual views (no ALTER TABLE / UPDATE / iv_compressed table / _numpy_iv_demeaned)
+# 1. No scratch table or view is left behind
 # ---------------------------------------------------------------------------
 
-def test_virtual_views_no_fe_and_fe_paths(monkeypatch, tmp_path):
+@pytest.mark.parametrize("fitter", ["duckdb", "numpy"])
+@pytest.mark.parametrize("fe", ["0", "fe1"])
+def test_no_scratch_objects_after_fit(tmp_path, fe, fitter):
     df = _make_iv_df(n=240, seed=502)
     pq_path = tmp_path / "iv.parquet"
     df.to_parquet(pq_path, index=False)
-    table_sql = f"read_parquet('{pq_path}')"
-    parser = FormulaParser()
 
-    # Spy on DuckDB connection execute via Duck2SLS._init_connection
-    executed_sql = []
-    orig_init = Duck2SLS._init_connection
-
-    def spy_init(self):
-        orig_init(self)
-        raw_conn = self.conn
-
-        class _Proxy:
-            def execute(self, sql, *args, **kwargs):
-                executed_sql.append(sql)
-                return raw_conn.execute(sql, *args, **kwargs)
-
-            def __getattr__(self, name):
-                return getattr(raw_conn, name)
-
-        self.conn = _Proxy()
-
-    monkeypatch.setattr(Duck2SLS, "_init_connection", spy_init)
-
-    # No-FE DuckDB path: staging base, staging, and iv_compressed are all VIEWs
-    m_nofe = Duck2SLS(
-        db_name=":memory:", table_name=table_sql,
-        formula=parser.parse("y ~ x | 0 | (d1 ~ z1)"),
-        fitter="duckdb", keep_connection_open=True,
+    m = Duck2SLS(
+        db_name=":memory:", table_name=f"read_parquet('{pq_path}')",
+        formula=FormulaParser().parse(f"y ~ x | {fe} | (d1 ~ z1)"),
+        fitter=fitter, keep_connection_open=True, retain_compressed=True,
     )
-    m_nofe.fit(se_method="HC1")
+    m.fit(se_method="HC1")
     try:
-        views = set(m_nofe.conn.execute("SELECT view_name FROM duckdb_views()").fetchdf()["view_name"])
-        tables = set(m_nofe.conn.execute("SELECT table_name FROM duckdb_tables()").fetchdf()["table_name"])
-        assert "_iv_staging_base" in views
-        assert "_iv_staging" in views
-        assert "_duckreg_iv_compressed" in views
-        assert "_duckreg_iv_compressed" not in tables
-        assert "_iv_staging" not in tables
-        assert not any("ALTER TABLE" in q or "UPDATE " in q for q in executed_sql)
+        left = m.conn.execute(
+            "SELECT table_name FROM duckdb_tables() UNION ALL "
+            "SELECT view_name FROM duckdb_views() WHERE NOT internal"
+        ).fetchall()
+        assert left == []
     finally:
-        m_nofe.close()
-
-    # FE path (remove_singletons=False, demean_backend="numpy", fitter="duckdb")
-    executed_sql.clear()
-    m_fe = Duck2SLS(
-        db_name=":memory:", table_name=table_sql,
-        formula=parser.parse("y ~ x | fe1 | (d1 ~ z1)"),
-        fitter="duckdb", demean_backend="numpy", remove_singletons=False,
-        keep_connection_open=True,
-    )
-    m_fe.fit(se_method="HC1")
-    try:
-        views = set(m_fe.conn.execute("SELECT view_name FROM duckdb_views()").fetchdf()["view_name"])
-        tables = set(m_fe.conn.execute("SELECT table_name FROM duckdb_tables()").fetchdf()["table_name"])
-        assert "_iv_staging_base" in views
-        assert "_iv_staging" in views
-        assert "_demeaned_staging" in views
-        assert "_demeaned_staging_fit" in views
-        assert "_numpy_iv_demeaned" not in tables
-        assert not any("ALTER TABLE" in q or "UPDATE " in q for q in executed_sql)
-    finally:
-        m_fe.close()
-
-    # FE path with remove_singletons=True: _iv_staging_base is a TABLE, _iv_staging is a VIEW
-    executed_sql.clear()
-    m_fe_s = Duck2SLS(
-        db_name=":memory:", table_name=table_sql,
-        formula=parser.parse("y ~ x | fe1 | (d1 ~ z1)"),
-        fitter="duckdb", demean_backend="numpy", remove_singletons=True,
-        keep_connection_open=True,
-    )
-    m_fe_s.fit(se_method="HC1")
-    try:
-        views = set(m_fe_s.conn.execute("SELECT view_name FROM duckdb_views()").fetchdf()["view_name"])
-        tables = set(m_fe_s.conn.execute("SELECT table_name FROM duckdb_tables()").fetchdf()["table_name"])
-        assert "_iv_staging_base" in tables
-        assert "_iv_staging" in views
-        assert "_demeaned_staging" in views
-        assert "_numpy_iv_demeaned" not in tables
-        assert not any("ALTER TABLE" in q or "UPDATE " in q for q in executed_sql)
-    finally:
-        m_fe_s.close()
+        m.close()
 
 
 # ---------------------------------------------------------------------------
@@ -207,8 +146,9 @@ def test_nofe_parity_all_specs_and_vcov(formula, has_intercept, exog_cols, endog
 
     np.testing.assert_allclose(m_duck.point_estimate.flatten(), ref_beta, rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(m_np.point_estimate.flatten(), ref_beta, rtol=1e-10, atol=1e-12)
-    np.testing.assert_allclose(m_duck._fitter_result.rss, ref_rss, rtol=1e-10, atol=1e-12)
-    np.testing.assert_allclose(m_np._fitter_result.rss, ref_rss, rtol=1e-10, atol=1e-12)
+    if se_method == "iid":
+        np.testing.assert_allclose(_rss(m_duck), ref_rss, rtol=1e-10, atol=1e-12)
+        np.testing.assert_allclose(_rss(m_np), ref_rss, rtol=1e-10, atol=1e-12)
 
     if se_method == "none":
         assert m_duck.vcov is None and m_np.vcov is None
@@ -252,7 +192,8 @@ def test_fe_parity_duckdb_vs_numpy(fe_formula, demean_backend, remove_singletons
 
     assert m_duck.n_obs == m_np.n_obs
     np.testing.assert_allclose(m_duck.point_estimate.flatten(), m_np.point_estimate.flatten(), rtol=1e-10, atol=1e-12)
-    np.testing.assert_allclose(m_duck._fitter_result.rss, m_np._fitter_result.rss, rtol=1e-10, atol=1e-12)
+    if se_method == "iid":
+        np.testing.assert_allclose(_rss(m_duck), _rss(m_np), rtol=1e-10, atol=1e-12)
     if se_method != "none":
         np.testing.assert_allclose(m_duck.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-10, atol=1e-12)
         np.testing.assert_allclose(
@@ -279,7 +220,8 @@ def test_large_offset_all_variables_shifted(fitter, se_method):
 
     np.testing.assert_allclose(m_sh.coef()[["x", "d1"]], m_ref.coef()[["x", "d1"]], rtol=1e-6)
     np.testing.assert_allclose(m_sh.se()[["x", "d1"]], m_ref.se()[["x", "d1"]], rtol=1e-5)
-    np.testing.assert_allclose(m_sh._fitter_result.rss, m_ref._fitter_result.rss, rtol=1e-6)
+    if se_method == "iid":
+        np.testing.assert_allclose(_rss(m_sh), _rss(m_ref), rtol=1e-6)
     np.testing.assert_allclose(
         m_sh.first_stage["d1"].f_statistic, m_ref.first_stage["d1"].f_statistic, rtol=1e-5
     )
@@ -297,9 +239,8 @@ def test_noiseless_and_shifted_no_intercept_rss_cancellation_fallback():
 
     m_exact_duck = duckreg("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", fitter="duckdb")
     m_exact_np = duckreg("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", fitter="numpy")
-    assert m_exact_duck._fitter_result.rss == pytest.approx(0.0, abs=1e-12)
-    assert m_exact_np._fitter_result.rss == pytest.approx(0.0, abs=1e-12)
-    assert m_exact_duck._fitter_result.r_squared == pytest.approx(1.0, abs=1e-12)
+    assert _rss(m_exact_duck) == pytest.approx(0.0, abs=1e-12)
+    assert _rss(m_exact_np) == pytest.approx(0.0, abs=1e-12)
 
     # Shifted outcome without intercept, with constant regressor so X@theta absorbs shift
     df_sh = pd.DataFrame({
@@ -311,7 +252,7 @@ def test_noiseless_and_shifted_no_intercept_rss_cancellation_fallback():
     })
     m_sh_duck = duckreg("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", fitter="duckdb")
     m_sh_np = duckreg("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", fitter="numpy")
-    np.testing.assert_allclose(m_sh_duck._fitter_result.rss, m_sh_np._fitter_result.rss, rtol=1e-7)
+    np.testing.assert_allclose(_rss(m_sh_duck), _rss(m_sh_np), rtol=1e-7)
     np.testing.assert_allclose(m_sh_duck.point_estimate.flatten(), m_sh_np.point_estimate.flatten(), rtol=1e-6)
 
 
@@ -356,20 +297,10 @@ def test_overlapping_and_collinear_exog_inst_and_error_cases(fitter):
 # 6. Zero-rescan first-stage IID VCOV
 # ---------------------------------------------------------------------------
 
-def test_iid_first_stage_skips_residual_aggregate_sql(monkeypatch):
+def test_iid_first_stage_matches_across_engines():
     df = _make_iv_df(n=240, seed=508)
-    calls = []
-    orig_res = compute_residual_aggregates_sql
-
-    def spy_res(*args, **kwargs):
-        calls.append(kwargs.get("is_iv", False))
-        return orig_res(*args, **kwargs)
-
-    monkeypatch.setattr("duckreg.core.fitters.duckdb_fitter.compute_residual_aggregates_sql", spy_res)
 
     m_iid = duckreg("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, se_method="iid", fitter="duckdb")
-    # Only the single second-stage IV residual scan should occur; both first stages skip SQL!
-    assert calls == [True]
     assert np.all(np.isfinite(m_iid.se().to_numpy()))
 
     # Compare against numpy fitter
@@ -430,40 +361,20 @@ def test_memory_error_fallback_numpy_to_duckdb(monkeypatch):
     df = _make_iv_df(n=200, seed=510)
     ref = duckreg("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="HC1", fitter="duckdb")
 
-    # Case A: MemoryError during compress_data() (no-FE and FE)
-    with patch.object(Duck2SLS, "_build_numpy_arrays_demean", side_effect=MemoryError("oom")):
-        m_comp_fb = duckreg(
-            "y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="HC1",
-            fitter="auto", demean_backend="duckdb",
-        )
-    assert m_comp_fb.resolved_fitter == "duckdb"
-    assert m_comp_fb.metadata.get("numpy_memory_fallback") is True
-    np.testing.assert_allclose(m_comp_fb.point_estimate, ref.point_estimate, rtol=1e-10)
-    np.testing.assert_allclose(m_comp_fb.vcov, ref.vcov, rtol=1e-10)
-
-    # Case B: MemoryError during estimate() (exercises _prepare_duckdb_fallback + DuckDBFitter.fit fallback)
-    with patch.object(Duck2SLS, "_estimate_numpy", side_effect=MemoryError("oom")):
-        m_est_fb = duckreg("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="HC1", fitter="auto")
-    assert m_est_fb.resolved_fitter == "duckdb"
-    assert m_est_fb.metadata.get("numpy_memory_fallback") is True
-    np.testing.assert_allclose(m_est_fb.point_estimate, ref.point_estimate, rtol=1e-10)
-    np.testing.assert_allclose(m_est_fb.vcov, ref.vcov, rtol=1e-10)
-
-    # Also test no-FE MemoryError during estimate()
     ref_nofe = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", fitter="duckdb")
-    with patch.object(Duck2SLS, "_estimate_numpy", side_effect=MemoryError("oom")):
-        m_nofe_fb = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", fitter="auto")
-    assert m_nofe_fb.resolved_fitter == "duckdb"
-    assert m_nofe_fb.metadata.get("numpy_memory_fallback") is True
-    np.testing.assert_allclose(m_nofe_fb.point_estimate, ref_nofe.point_estimate, rtol=1e-10)
-    np.testing.assert_allclose(m_nofe_fb.vcov, ref_nofe.vcov, rtol=1e-10)
 
-
-    # Check _release_numpy_state frees all working arrays on estimate() MemoryError
-    with patch.object(Duck2SLS, "_estimate_numpy", side_effect=MemoryError("oom")):
-        m_est_nofe_rel = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="none", fitter="auto")
-    for attr in ("_y", "_X_fitted", "_X_actual", "_Z", "_weights", "_cluster_ids"):
-        assert getattr(m_est_nofe_rel, attr) is None
+    for formula, expected, method, flag in [
+        ("y ~ x | fe1 | (d1 ~ z1)", ref, "absorb", "numpy_demean_memory_fallback"),
+        ("y ~ x | fe1 | (d1 ~ z1)", ref, "gram", "numpy_memory_fallback"),
+        ("y ~ x | 0 | (d1 ~ z1)", ref_nofe, "gram", "numpy_memory_fallback"),
+        ("y ~ x | fe1 | (d1 ~ z1)", ref, "meat", "numpy_memory_fallback"),
+    ]:
+        with patch.object(ArrayEngine, method, side_effect=MemoryError("oom")):
+            m = duckreg(formula, data=df, se_method="HC1", fitter="auto")
+        assert m.resolved_fitter == "duckdb"
+        assert m.metadata.get(flag) is True
+        np.testing.assert_allclose(m.point_estimate, expected.point_estimate, rtol=1e-10)
+        np.testing.assert_allclose(m.vcov, expected.vcov, rtol=1e-10)
 
 
 def test_auto_fitter_routes_large_2sls_to_duckdb(tmp_path):
@@ -499,7 +410,7 @@ def test_auto_fitter_routes_large_2sls_to_duckdb(tmp_path):
     assert m_small.resolved_fitter == "numpy"
 
 
-def test_file_backed_db_and_repeated_fit_vcov_and_fs_iid_fallback(tmp_path):
+def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
     df = _make_iv_df(n=200, seed=512)
     pq_path = tmp_path / "iv.parquet"
     df.to_parquet(pq_path, index=False)
@@ -511,26 +422,21 @@ def test_file_backed_db_and_repeated_fit_vcov_and_fs_iid_fallback(tmp_path):
     np.testing.assert_allclose(m_df.point_estimate, m_df_ref.point_estimate, rtol=1e-10)
     np.testing.assert_allclose(m_df.vcov, m_df_ref.vcov, rtol=1e-10)
 
-    # File-backed DuckDB with Parquet + FE + numpy demean_backend + repeated fit_vcov()
+    # File-backed DuckDB with Parquet + FE; a second fit() with another se_method
     m_fe = Duck2SLS(
         db_name=db_file,
         table_name=f"read_parquet('{pq_path}')",
         formula=FormulaParser().parse("y ~ x | fe1 | (d1 ~ z1)"),
         fitter="duckdb",
-        demean_backend="numpy",
         keep_connection_open=True,
     )
     try:
         m_fe.fit(se_method="HC1")
         v_hc1 = m_fe.vcov.copy()
-        assert m_fe._ss_iv_matrices is None  # consumed on first fit_vcov
-        # Second fit_vcov computes via DuckDBFitter without cached iv_matrices
-        m_fe.vcov_spec = None
-        m_fe.fit_vcov("iid")
-        v_iid = m_fe.vcov.copy()
+        with pytest.raises(NotImplementedError, match="Use fit"):
+            m_fe.fit_vcov("iid")
         m_fe_np = duckreg("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="iid", fitter="numpy")
-        np.testing.assert_allclose(v_iid, m_fe_np.vcov, rtol=1e-10)
-        assert not np.allclose(v_hc1, v_iid)
+        assert not np.allclose(v_hc1, m_fe_np.vcov)
     finally:
         m_fe.close()
 

@@ -222,7 +222,6 @@ class DuckEstimator(ABC):
         return [
             getattr(self, "_COMPRESSED_VIEW", None),
             getattr(self, "_STAGING_TABLE", None),
-            getattr(self, "_DEMEANED_STAGING", None),
             getattr(self, "_DEMEAN_VIEW", None),
             getattr(self, "_FIT_VIEW", None),
         ]
@@ -270,11 +269,9 @@ class DuckEstimator(ABC):
         ):
             from ..core.vcov import VcovSpec
             has_fixef = bool(getattr(self, 'fe_cols', None))
-            is_iv = bool(getattr(self, 'endogenous_vars', None))
             self.vcov_spec = VcovSpec.build(
                 se_method=se_method,
                 has_fixef=has_fixef,
-                is_iv=is_iv,
                 has_cluster_col=bool(getattr(self, 'cluster_col', None)),
             )
 
@@ -291,7 +288,7 @@ class DuckEstimator(ABC):
             if self.n_obs is not None:
                 self._raise_if_no_observations()
             self._resolve_compression_if_needed()
-            # IV and mediation staging know their analytic row count before
+            # Mediation staging knows their analytic row count before
             # building equation data, so resolve early enough to choose the
             # correct setup path. Pooled/FE models resolve after compression.
             if self.fitter == "auto" and getattr(self, "n_obs", None) is not None:
@@ -358,14 +355,12 @@ class DuckEstimator(ABC):
         effective = vcov_spec.vcov_detail if vcov_spec is not None else se_method
 
         # For string se_method (not dict), ensure vcov_spec is built so all
-        # subclasses (Duck2SLS, DuckMediation) can read self.vcov_spec in
-        # their fit_vcov implementations.
+        # subclasses (DuckMediation) can read self.vcov_spec in fit_vcov.
         if vcov_spec is None and effective not in (SEMethod.NONE, None):
             from ..core.vcov import VcovSpec
             has_fixef = bool(getattr(self, 'fe_cols', None))
-            is_iv     = bool(getattr(self, 'endogenous_vars', None))
             self.vcov_spec = VcovSpec.build(
-                effective, None, has_fixef=has_fixef, is_iv=is_iv,
+                effective, None, has_fixef=has_fixef,
                 has_cluster_col=bool(getattr(self, 'cluster_col', None)),
             )
 
@@ -391,14 +386,6 @@ class DuckEstimator(ABC):
         k = max(1, int(getattr(self, "_get_n_coefs", lambda: 1)()))
         cluster_cols = len(getattr(getattr(self, "vcov_spec", None), "cluster_vars", []) or [])
         self.estimated_memory = 3 * rows * (8 * (k + 2) + 8 * cluster_cols)
-        uncompressed = self.compression_disabled or not getattr(self, "_supports_compression", True)
-        if (
-            uncompressed
-            and rows >= 50_000
-            and getattr(self, "_prefer_duckdb_when_uncompressed", False)
-        ):
-            self.fitter = self.resolved_fitter = "duckdb"
-            return
         budget = min(2 * 1024**3, self._duckdb_memory_budget())
         self.fitter = self.resolved_fitter = "numpy" if self.estimated_memory < budget else "duckdb"
 

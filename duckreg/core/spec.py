@@ -203,9 +203,9 @@ def from_formula(formula, *, vcov: str, clusters=(), subset: str | None = None,
             return Term("_".join(parts), ("cell", *(("col", p) for p in parts)))
         return merged.get(name) or Term(name, ("col", name))
 
-    endogenous = {v.name for v in formula.endogenous}
+    endogenous = {v.display_name for v in formula.endogenous}  # ``name`` is shared by x and log(x)
     exogenous = [_variable(v, formula) for v in formula.covariates
-                 if not v.is_intercept() and v.name not in endogenous]
+                 if not v.is_intercept() and v.display_name not in endogenous]
     exogenous += [Term(i.name, ("*", _variable(i.var1, formula).expr, _variable(i.var2, formula).expr))
                   for i in formula.interactions]
     fe_by_sql = {v.sql_name: v.display_name for v in formula.fixed_effects}

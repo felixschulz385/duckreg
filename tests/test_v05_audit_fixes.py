@@ -545,8 +545,8 @@ def test_auto_compression_samples_post_demeaning_for_fe():
 
 
 def test_2sls_memory_error_fallback_recovers_on_duckdb(monkeypatch):
-    """Finding 5: MemoryError in Duck2SLS.estimate() and compress_data() falls back cleanly."""
-    from duckreg.estimators.Duck2SLS import Duck2SLS
+    """Finding 5: MemoryError in a 2SLS fit on NumPy falls back to DuckDB cleanly."""
+    from duckreg.core.engines.array import ArrayEngine
 
     rng = np.random.default_rng(109)
     n = 300
@@ -560,15 +560,16 @@ def test_2sls_memory_error_fallback_recovers_on_duckdb(monkeypatch):
     for formula in ("y ~ x | 0 | (endog ~ z)", "y ~ x | unit | (endog ~ z)"):
         expected = duckreg(formula, data=df, se_method="HC1", fitter="duckdb")
 
-        def boom_estimate(self):
+        def boom(self, *args, **kwargs):
             raise MemoryError
 
-        monkeypatch.setattr(Duck2SLS, "_estimate_numpy", boom_estimate)
+        monkeypatch.setattr(ArrayEngine, "gram", boom)
         actual = duckreg(formula, data=df, se_method="HC1", fitter="auto")
         assert actual.resolved_fitter == "duckdb"
         assert actual.metadata.get("numpy_memory_fallback") is True
         np.testing.assert_allclose(actual.coef().to_numpy(), expected.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(actual.se().to_numpy(), expected.se().to_numpy(), rtol=1e-5)
+        monkeypatch.undo()
 
 
 def test_formula_parser_rejects_unknown_funcs_3way_interactions_and_lags():
@@ -693,7 +694,7 @@ def test_small_scale_regressor_not_shrunk_by_default_alpha():
         np.testing.assert_allclose(m.coef()["x"], 3.0e6, rtol=1e-2)
 
 
-def test_2sls_no_none_column_and_merged_fe_cluster_and_xtx_reuse():
+def test_2sls_merged_fe_cluster():
     """Findings 12 & 17: no stray 'None' column, merged-FE clustering works, XtX reused."""
     from unittest.mock import patch
 
@@ -711,26 +712,6 @@ def test_2sls_no_none_column_and_merged_fe_cluster_and_xtx_reuse():
     # Merged FE clustering in 2SLS must not fail in raw-table WHERE clause
     m_crv = duckreg("y ~ x | a^b | (endog ~ z)", data=df, se_method={"CRV1": "a^b"}, fitter="duckdb")
     assert m_crv.vcov is not None
-
-    # No stray 'None' column when unclustered, and fit_vcov reuses cached XtX
-    from duckreg.estimators import Duck2SLS
-    m = Duck2SLS(
-        db_name=":memory:", table_name="_t",
-        formula=FormulaParser().parse("y ~ x | a | (endog ~ z)"),
-        fitter="duckdb", keep_connection_open=True,
-    )
-    m.conn.register("_t", df)
-    try:
-        m.prepare_data()
-        cols = m._get_table_columns(m._STAGING_TABLE)
-        assert "None" not in cols and "none" not in {c.lower() for c in cols}
-        m.compress_data()
-        m.point_estimate = m.estimate()
-        with patch("duckreg.core.fitters.duckdb_fitter.compute_sufficient_stats_sql") as spy:
-            m.fit_vcov("HC1")
-        spy.assert_not_called()
-    finally:
-        m.close()
 
 
 def test_numpy_demean_converged_flag():
@@ -952,7 +933,7 @@ def test_crv1_duckdb_out_of_core_and_mediation_duckdb_parity():
         )
 
 
-def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path):
+def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, monkeypatch):
     """Findings 13 & 14: post-fit release, cache_dir cleanup, explicit db_name preserved, FE kwargs forwarded."""
     rng = np.random.default_rng(208)
     n = 150
@@ -1001,6 +982,15 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path):
     assert m_med._demean_transformer.drop_constant_variables is True
 
     # FE params forwarded to Duck2SLS as well
+    from duckreg.core.engines.duckdb_engine import DuckDBEngine
+    seen = []
+    orig_absorb = DuckDBEngine.absorb
+
+    def spy_absorb(self, frame, effects, cols, **kwargs):
+        seen.append(kwargs)
+        return orig_absorb(self, frame, effects, cols, **kwargs)
+
+    monkeypatch.setattr(DuckDBEngine, "absorb", spy_absorb)
     m_iv = duckreg(
         "y ~ x | fe | (endog ~ z)", data=df, demean_backend="duckdb",
         demean_kwargs=dict(
@@ -1008,10 +998,7 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path):
             drop_constant_variables=True, tolerance=1e-6, max_iterations=40,
         ),
     )
-    assert m_iv._demean_transformer.max_iterations == 40
-    assert m_iv._demean_transformer.tolerance == 1e-6
-    assert m_iv._demean_transformer.singleton_pruning == "one_pass"
-    assert m_iv._demean_transformer.fe_order == "ascending_groups"
-    assert m_iv._demean_transformer.drop_constant_variables is True
+    assert seen == [dict(max_iterations=40, tolerance=1e-6, order="ascending_groups", drop_constant=True)]
+    assert m_iv.singleton_pruning == "one_pass"
 
 

@@ -184,16 +184,16 @@ def test_2sls_and_mediation_compute_fit_stats_wiring(monkeypatch):
     y = 1.0 + 1.5 * d + 0.7 * m_var + 0.5 * x + rng.normal(0, 0.3, size=n)
     df = pd.DataFrame({"y": y, "x": x, "d": d, "z": z, "m": m_var})
 
-    # 2SLS (S7): single-pass joint sufficient stats eliminate DuckDBFitter.fit() calls
+    # 2SLS runs on the engine core, not on DuckDBFitter
     fit_flags.clear()
     iv_hc1 = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", fitter="duckdb")
     assert fit_flags == []
-    assert iv_hc1._fitter_result.rss is not None
+    assert iv_hc1.vcov is not None
 
     fit_flags.clear()
     iv_iid = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="iid", fitter="duckdb")
     assert fit_flags == []
-    assert iv_iid._fitter_result.rss is not None
+    assert iv_iid.vcov_meta["sigma2"] > 0
 
     # Mediation HC1: skips fit stats; Mediation iid: computes fit stats
     fit_flags.clear()

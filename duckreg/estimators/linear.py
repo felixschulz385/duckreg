@@ -12,9 +12,15 @@ import numpy as np
 import pandas as pd
 
 from ..core.engines.array import ArrayEngine
-from ..core.engines.contract import INTERCEPT, Scores
+from ..core.engines.contract import INTERCEPT, Gram, Scores
 from ..core.engines.duckdb_engine import DuckDBEngine, _source_relation_sql, _sql
-from ..core.linalg import drop_collinear_columns, safe_inv, safe_solve, solve_centered
+from ..core.linalg import (
+    drop_collinear_columns,
+    safe_inv,
+    safe_solve,
+    select_full_rank_columns,
+    solve_centered,
+)
 from ..core.session import duckdb_memory_budget, sample_distinct_ratio
 from ..core.spec import ModelSpec, SampleSpec, Term, columns, from_formula
 from ..core.transformers.mundlak import MundlakTransformer
@@ -63,11 +69,12 @@ def fit_linear(
     n_fe: int = 0,
     k_fe_nested: int = 0,
     n_fe_fully_nested: int = 0,
+    gram: Optional[Gram] = None,
 ) -> LinearFitResult:
     """Estimate OLS and sandwich variance using only engine operations."""
     regressors = list(regressors)
     cols = [outcome, *regressors]
-    g = engine.gram(frame, cols)
+    g = engine.gram(frame, cols) if gram is None else gram
     n_obs = int(g.n)
     if n_obs == 0:
         return LinearFitResult(np.empty(0, dtype=np.float64), [], [], None, None, "none", 0, [])
@@ -144,47 +151,77 @@ def fit_linear(
         k_fe_nested=k_fe_nested,
         n_fe_fully_nested=n_fe_fully_nested,
     )
+    vcov, vcov_meta, se_type = _variance(
+        engine, frame, vcov_spec, context, bread, score_cols, resid, centers,
+        T=T, kept_indices=kept_indices, slice_idx=slice_idx,
+    )
+    return LinearFitResult(
+        reported_theta, reported_names, dropped, vcov, vcov_meta, se_type, n_obs, kept_indices
+    )
+
+
+def _variance(
+    engine,
+    frame,
+    vcov_spec: VcovSpec,
+    context: VcovContext,
+    bread: np.ndarray,
+    score_cols: Sequence[str],
+    resid: Mapping[str, float],
+    centers: Mapping[str, float],
+    *,
+    T: Optional[np.ndarray] = None,
+    L: Optional[np.ndarray] = None,
+    kept_indices: Sequence[int] = (),
+    slice_idx: Optional[List[int]] = None,
+) -> Tuple[np.ndarray, Dict[str, Any], str]:
+    """Sandwich variance from engine meats.
+
+    With ``L`` the regressors are ``score_cols @ L`` (the second stage of 2SLS),
+    so every meat of the score columns becomes ``L' M L``.
+    """
     ssc = vcov_spec.ssc
+
+    def meats(by=((),), **leverage):
+        parts = engine.meat(
+            frame, Scores(tuple(score_cols), dict(resid), centers=dict(centers), **leverage), by=by
+        )
+        return [(m.matrix if L is None else L.T @ m.matrix @ L, m.n_groups) for m in parts]
+
     slice_all_slopes = slice_idx is not None and all(kept_indices[p] > 0 for p in slice_idx)
 
     if vcov_spec.vcov_type == "iid":
-        rss = float(engine.meat(frame, Scores((INTERCEPT,), resid, centers=centers))[0].matrix[0, 0])
+        rss = float(engine.meat(frame, Scores((INTERCEPT,), dict(resid), centers=dict(centers)))[0].matrix[0, 0])
         vcov, vcov_meta = compute_iid_vcov(bread, rss, context, ssc)
     elif vcov_spec.vcov_type == "hetero":
         power = {"HC2": 0.5, "HC3": 1.0}.get(vcov_spec.vcov_detail, 0.0)
         lev_kwargs = {"leverage": bread, "power": power} if power else {}
-        meat_mat = engine.meat(frame, Scores(score_cols, resid, centers=centers, **lev_kwargs))[0].matrix
         vcov, vcov_meta = compute_hetero_vcov(
             bread,
-            meat_mat,
-            n_obs,
-            k=k_eff,
+            meats(**lev_kwargs)[0][0],
+            context.N,
+            k=context.k,
             vcov_type_detail=vcov_spec.vcov_detail,
             ssc_config=ssc,
-            k_fe=k_fe,
-            n_fe=n_fe,
-            k_fe_nested=k_fe_nested,
-            n_fe_fully_nested=n_fe_fully_nested,
+            k_fe=context.k_fe,
+            n_fe=context.n_fe,
+            k_fe_nested=context.k_fe_nested,
+            n_fe_fully_nested=context.n_fe_fully_nested,
         )
     elif vcov_spec.vcov_type == "CRV":
         clusters = tuple(vcov_spec.cluster_vars or ())
         if len(clusters) == 1:
-            m = engine.meat(frame, Scores(score_cols, resid, centers=centers), by=((clusters[0],),))[0]
-            vcov, vcov_meta = compute_cluster_vcov(
-                bread, None, context, m.n_groups, ssc, meat=m.matrix
-            )
+            ((matrix, n_groups),) = meats(by=((clusters[0],),))
+            vcov, vcov_meta = compute_cluster_vcov(bread, None, context, n_groups, ssc, meat=matrix)
         else:
             c1, c2 = clusters[0], clusters[1]
-            parts = engine.meat(
-                frame, Scores(score_cols, resid, centers=centers), by=((c1,), (c2,), (c1, c2))
-            )
-            twoway_slice = slice_idx if (T is None or slice_all_slopes) else None
+            parts = meats(by=((c1,), (c2,), (c1, c2)))
             vcov, vcov_meta = compute_twoway_cluster_vcov(
                 bread,
                 context,
-                *(val for part in parts for val in (part.matrix, part.n_groups)),
+                *(value for part in parts for value in part),
                 ssc_config=ssc,
-                slice_indices=twoway_slice,
+                slice_indices=slice_idx if (T is None or slice_all_slopes) else None,
             )
     else:
         raise VcovTypeNotSupportedError(f"Unsupported vcov_type {vcov_spec.vcov_type!r}.")
@@ -197,10 +234,136 @@ def fit_linear(
         vcov = vcov[np.ix_(idx, idx)]
 
     vcov_meta["ssc_kfixef"] = ssc.kfixef
-    se_type = vcov_meta.get("vcov_type_detail", vcov_spec.vcov_detail)
-    return LinearFitResult(
-        reported_theta, reported_names, dropped, vcov, vcov_meta, se_type, n_obs, kept_indices
+    return vcov, vcov_meta, vcov_meta.get("vcov_type_detail", vcov_spec.vcov_detail)
+
+
+def fit_iv(
+    engine,
+    frame,
+    outcome: str,
+    exogenous: Sequence[str],
+    endogenous: Sequence[str],
+    instruments: Sequence[str],
+    *,
+    intercept: bool = True,
+    vcov_spec: Optional[VcovSpec] = None,
+    no_vcov: bool = False,
+    collin_tol: float = 1e-12,
+    pre_demean_ss: Optional[Mapping[str, float]] = None,
+    **fe_counts: int,
+) -> Tuple[LinearFitResult, Dict[str, LinearFitResult], List[str]]:
+    """2SLS using only engine operations.
+
+    Returns the second stage, the first stage of every endogenous variable and
+    the instruments kept. ``fe_counts`` are the ``k_fe``, ... of ``fit_linear``.
+    """
+    z_full = [*exogenous, *instruments]
+    cols = list(dict.fromkeys([outcome, *endogenous, *z_full]))
+    g = engine.gram(frame, cols)
+    n_obs = int(g.n)
+    empty = LinearFitResult(np.empty(0), [], [], None, None, SEMethod.NONE, 0, [])
+    if n_obs == 0:
+        return empty, {}, []
+    means = np.asarray(g.means, dtype=np.float64)
+    pos = {c: i for i, c in enumerate(cols)}
+
+    def sub(names):
+        idx = [pos[c] for c in names]
+        return Gram(n_obs, means[idx], g.cross[np.ix_(idx, idx)])
+
+    def raw(cross, left, right):
+        return cross + n_obs * np.outer(left, right)
+
+    # collinear or absorbed exogenous regressors and instruments go once, for both stages
+    gz = sub(z_full)
+    if intercept:
+        XtX = np.zeros((1 + len(z_full), 1 + len(z_full)))
+        XtX[0, 0] = n_obs
+        XtX[1:, 1:] = gz.cross
+        names, pre_ss = ["Intercept", *z_full], None
+    else:
+        XtX = raw(gz.cross, gz.means, gz.means)
+        names = z_full
+        pre_ss = None if pre_demean_ss is None else [pre_demean_ss.get(c) for c in z_full]
+    kept, dropped = select_full_rank_columns(XtX, names, tol=collin_tol, pre_demean_ss=pre_ss)
+    kept = [i - 1 for i in kept if i > 0] if intercept else kept
+    kept_exog = [z_full[i] for i in kept if i < len(exogenous)]
+    kept_inst = [z_full[i] for i in kept if i >= len(exogenous)]
+    if len(kept_inst) < len(endogenous):
+        raise ValueError(
+            f"Model is underidentified after dropping collinear/FE-absorbed variables "
+            f"(dropped: {dropped}; {len(kept_inst)} instrument(s) remain for "
+            f"{len(endogenous)} endogenous variable(s))."
+        )
+    if dropped:
+        warnings.warn(
+            f"The following collinear variable(s) have been dropped: {dropped}",
+            UserWarning,
+            stacklevel=2,
+        )
+    z = [*kept_exog, *kept_inst]
+
+    first = {
+        d: fit_linear(
+            engine, frame, d, z, intercept=intercept, vcov_spec=vcov_spec, no_vcov=no_vcov,
+            collin_tol=collin_tol, pre_demean_ss=pre_demean_ss, gram=sub([d, *z]), **fe_counts,
+        )
+        for d in endogenous
+    }
+
+    # second stage: the regressors are X_hat = Z L, so every moment follows from the Gram
+    regressors = [*kept_exog, *endogenous]
+    coef_names = (["Intercept"] if intercept else []) + regressors
+    L = np.zeros((len(z), len(regressors)))
+    L[: len(kept_exog), : len(kept_exog)] = np.eye(len(kept_exog))
+    for j, d in enumerate(endogenous):
+        L[:, len(kept_exog) + j] = first[d].coefficients[int(intercept):]
+    gz = sub(z)
+    idx_z = [pos[c] for c in z]
+    z_y = g.cross[idx_z, pos[outcome]]
+    y_mean = float(means[pos[outcome]])
+    S_xx = L.T @ gz.cross @ L
+    S_xx = 0.5 * (S_xx + S_xx.T)
+    S_xy = L.T @ z_y
+    # with an intercept the mean of X_hat is that of the actual values, without one it is L'z_bar
+    x_means = np.array([means[pos[c]] for c in regressors]) if intercept else L.T @ means[idx_z]
+
+    def drop(XtX, Xty, pre=None):
+        return drop_collinear_columns(
+            XtX, Xty, coef_names, collin_tol, allow_collinear_drop=False, pre_demean_ss=pre
+        )
+
+    if intercept:
+        *_, theta, _, state = solve_centered(S_xx, S_xy, x_means, y_mean, n_obs, drop)
+        beta, bread, T = state["beta_1"], state["B_c"], state["T"]
+        score_cols = (INTERCEPT, *z)
+        L = np.block([
+            [np.ones((1, 1)), np.zeros((1, L.shape[1]))],
+            [np.zeros((L.shape[0], 1)), L],
+        ])
+        centers = {c: float(means[pos[c]]) for c in (outcome, *z, *endogenous)}
+    else:
+        XtX = raw(S_xx, x_means, x_means)
+        Xty = S_xy + n_obs * x_means * y_mean
+        pre_ss = None if pre_demean_ss is None else [pre_demean_ss.get(c) for c in regressors]
+        drop(XtX, Xty, pre_ss)
+        theta = beta = np.asarray(safe_solve(XtX, Xty, 0.0), dtype=np.float64).reshape(-1)
+        bread, T = safe_inv(XtX, use_pinv=True), None
+        score_cols, centers = tuple(z), {}
+
+    vcov, vcov_meta, se_type = None, None, SEMethod.NONE
+    if not (no_vcov or vcov_spec is None):
+        resid = {outcome: 1.0}
+        for name, b in zip(regressors, beta):  # residuals use the actual endogenous values
+            resid[name] = resid.get(name, 0.0) - float(b)
+        context = VcovContext(N=n_obs, k=len(coef_names), **fe_counts)
+        vcov, vcov_meta, se_type = _variance(
+            engine, frame, vcov_spec, context, bread, score_cols, resid, centers, T=T, L=L
+        )
+    second = LinearFitResult(
+        theta, coef_names, dropped, vcov, vcov_meta, se_type, n_obs, list(range(len(coef_names)))
     )
+    return second, first, kept_inst
 
 
 def _dedupe_terms(terms: Sequence[Term]) -> List[Term]:
@@ -217,9 +380,10 @@ def _dedupe_terms(terms: Sequence[Term]) -> List[Term]:
 
 
 class _LinearEstimator(DuckEstimator):
-    """Shared engine-backed pipeline for DuckRegression and DuckFE."""
+    """Shared engine-backed pipeline for DuckRegression, DuckFE and Duck2SLS."""
 
     _CLUSTER_ALIAS = "__cluster__"
+    _is_iv = False
 
     def __init__(
         self,
@@ -381,6 +545,8 @@ class _LinearEstimator(DuckEstimator):
             *self.formula.outcomes,
             *self.formula.covariates,
             *self.formula.fixed_effects,
+            *self.formula.endogenous,
+            *self.formula.instruments,
         ):
             term_to_sql[var.display_name] = var.sql_name
         for inter in self.formula.interactions:
@@ -624,7 +790,7 @@ class _LinearEstimator(DuckEstimator):
             self.vcov_spec = VcovSpec.build(
                 se_method=se_method,
                 has_fixef=bool(self.fe_cols),
-                is_iv=False,
+                is_iv=self._is_iv,
                 has_cluster_col=bool(self.cluster_col),
             )
         elif self.vcov_spec is not None and not self._no_vcov:
@@ -638,10 +804,12 @@ class _LinearEstimator(DuckEstimator):
         vcov_spec = self.vcov_spec
         if not self._no_vcov and vcov_spec is None:
             vcov_spec = self.vcov_spec = VcovSpec.build(
-                SEMethod.HC1, has_fixef=bool(self.fe_cols), is_iv=False
+                SEMethod.HC1, has_fixef=bool(self.fe_cols), is_iv=self._is_iv
             )
 
         clusters_arg = tuple(vcov_spec.cluster_vars or ()) if vcov_spec is not None else ()
+        if vcov_spec is not None:
+            self.ssc_config = vcov_spec.ssc.to_dict()
         vcov_label = vcov_spec.vcov_detail if vcov_spec is not None else SEMethod.HC1
         subset_clean = self.subset.strip() or None if self.subset is not None else None
         singleton_mode = "keep" if not self.remove_singletons else self.singleton_pruning
@@ -660,12 +828,17 @@ class _LinearEstimator(DuckEstimator):
         all_terms = _dedupe_terms([
             *spec.outcomes,
             *spec.exogenous,
+            *spec.endogenous,
+            *spec.instruments,
             *spec.effects,
             *spec.clusters,
             *(parent for _, parent in spec.nested),
         ])
         outcome_name = spec.outcomes[0].name
-        cov_names = tuple(t.name for t in spec.exogenous)
+        # the numeric right-hand side: absorbed, fetched and kept together
+        cov_names = tuple(dict.fromkeys(
+            t.name for t in (*spec.exogenous, *spec.endogenous, *spec.instruments)
+        ))
 
         is_fe = bool(spec.effects)
         is_mundlak = is_fe and getattr(self, "method", "iterative_demean") == "mundlak"
@@ -937,7 +1110,7 @@ class _LinearEstimator(DuckEstimator):
         if is_fe and initial_compression is None:
             self._maybe_warn_low_compression(cov_names)
 
-        res = fit_linear(
+        res = self._fit_frame(
             arr_engine,
             frame,
             outcome_name,
@@ -1037,7 +1210,7 @@ class _LinearEstimator(DuckEstimator):
                 self.n_obs = 0
                 self._raise_if_no_observations()
 
-        res = fit_linear(
+        res = self._fit_frame(
             db_engine,
             frame,
             outcome_name,
@@ -1264,7 +1437,7 @@ class _LinearEstimator(DuckEstimator):
 
         self.n_compressed_rows = int(frame.n_patterns)
         self.n_compression_base_rows = self.n_obs
-        res = fit_linear(
+        res = self._fit_frame(
             arr_engine,
             frame,
             outcome_name,
@@ -1323,7 +1496,7 @@ class _LinearEstimator(DuckEstimator):
 
         self.n_compressed_rows = int(frame.n_patterns)
         self.n_compression_base_rows = self.n_obs
-        res = fit_linear(
+        res = self._fit_frame(
             db_engine,
             frame,
             outcome_name,
@@ -1340,6 +1513,10 @@ class _LinearEstimator(DuckEstimator):
         )
         self._finalize_frame_retention(db_engine, frame, outcome_name, regressors, clusters)
         return res
+
+    def _fit_frame(self, engine, frame, outcome: str, regressors: Sequence[str], **kwargs) -> LinearFitResult:
+        """The estimation step on a prepared (and absorbed) frame."""
+        return fit_linear(engine, frame, outcome, regressors, **kwargs)
 
     def _finalize_frame_retention(
         self,

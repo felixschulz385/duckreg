@@ -404,7 +404,7 @@ def test_compute_ssc_and_results_degenerate_df_guards():
 
 @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
 @pytest.mark.parametrize("with_fe", [False, True])
-def test_2sls_fitter_result_rss_uses_actual_x(fitter, with_fe):
+def test_2sls_rss_uses_actual_x(fitter, with_fe):
     rng = np.random.default_rng(107)
     n = 400
     fe = np.repeat(np.arange(20), 20)
@@ -431,4 +431,6 @@ def test_2sls_fitter_result_rss_uses_actual_x(fitter, with_fe):
         y_vec = df["y"].to_numpy()
 
     expected_rss = float(np.sum((y_vec - X_actual @ beta) ** 2))
-    np.testing.assert_allclose(m._fitter_result.rss, expected_rss, rtol=1e-10)
+    m_iid = duckreg(formula, data=df, se_method="iid", fitter=fitter)
+    rss = m_iid.vcov_meta["sigma2"] * (m_iid.n_obs - 1)
+    np.testing.assert_allclose(rss, expected_rss, rtol=1e-10)

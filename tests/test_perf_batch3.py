@@ -389,7 +389,7 @@ def test_s7_fe_nesting_reused_across_backends_and_estimators():
             assert m_np.get_vcov_fe_params() == m_duck.get_vcov_fe_params()
             np.testing.assert_allclose(m_np.vcov, m_duck.vcov, rtol=1e-10, atol=1e-10)
 
-    # End-to-end Duck2SLS & DuckMediation reuse precomputed_fe_nested (0 FE-in-FE SQL queries)
+    # Duck2SLS counts nesting as OLS does; DuckMediation reuses precomputed_fe_nested
     calls = []
     orig = compute_fe_nesting_for_table
 
@@ -412,7 +412,9 @@ def test_s7_fe_nesting_reused_across_backends_and_estimators():
         med_m.conn.register("med_tbl", df)
         med_m.fit(se_method="HC1")
     assert iv_m.point_estimate is not None and med_m.point_estimate is not None
-    assert len(calls) >= 2 and all(c == {"industry"} for c in calls)
+    assert len(calls) >= 1 and all(c == {"industry"} for c in calls)
+    ols = duckreg("y ~ x | firm + industry + year", data=df, se_method="HC1", demean_backend="numpy")
+    assert iv_m.get_vcov_fe_params()[1:] == ols.get_vcov_fe_params()[1:]
 
 
 def test_s7_numpy_transformer_populates_nested_when_all_vars_constant():

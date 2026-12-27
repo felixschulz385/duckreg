@@ -345,6 +345,3 @@ def release_post_fit_state(estimator: Any, transformer: Any, log: logging.Logger
                 eq["X"] = eq["y"] = eq["cluster_ids"] = None
     if not estimator.retain_compressed:
         estimator._release_numpy_state()
-    for name in ("_y", "_X_fitted", "_X_actual", "_Z", "_weights", "_cluster_ids"):
-        if hasattr(estimator, name):
-            setattr(estimator, name, None)

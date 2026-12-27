@@ -7,7 +7,7 @@ import numpy as np
 import pandas as pd
 
 from .base import FETransformer
-from .two_way_solve import MAX_DENSE_LEVELS, PROBE_SWEEPS, demean_pcg, demean_two_way
+from .two_way_solve import MAX_DENSE_LEVELS, PROBE_SWEEPS, demean_reduced
 
 logger = logging.getLogger(__name__)
 
@@ -84,8 +84,8 @@ def absorb_arrays(
     demean_method = "probe"
     if n_obs and codes and active_indices:
         # Two+ FEs: sweep up to PROBE_SWEEPS times first (near-balanced panels converge
-        # in ~6, where the exact solve costs more); if not converged, finish via direct
-        # two-way solve or Jacobi-PCG.
+        # in ~6, where the exact solve costs more); if not converged, eliminate the largest
+        # FE and solve for the rest, exactly or by Jacobi-PCG.
         if len(ordered_pairs) == 1:
             code, count = ordered_pairs[0]
             for j in active_indices:
@@ -144,25 +144,17 @@ def absorb_arrays(
                     [pre_demean_sd[var_names[j]] for j in active_indices],
                     dtype=np.float64,
                 )
-                if len(ordered_pairs) == 2 and min(len(c) for _, c in ordered_pairs) <= MAX_DENSE_LEVELS:
-                    values[:, active_indices] = demean_two_way(
-                        ordered_pairs[0][0],
-                        ordered_pairs[1][0],
-                        cur,
-                        tolerance,
-                        input_sd=input_sd,
-                    )
-                    demean_method = "direct"
-                else:
-                    pcg_max = None if max_iterations == 1000 else max_iterations
-                    values[:, active_indices] = demean_pcg(
-                        [c for c, _ in ordered_pairs],
-                        cur,
-                        tolerance,
-                        max_iter=pcg_max,
-                        input_sd=input_sd,
-                    )
-                    demean_method = "pcg-memory"
+                sizes = [len(count) for _, count in ordered_pairs]
+                exact = sum(sizes) - max(sizes) <= MAX_DENSE_LEVELS
+                values[:, active_indices] = demean_reduced(
+                    [code for code, _ in ordered_pairs],
+                    cur,
+                    tolerance,
+                    exact=exact,
+                    max_iter=None if max_iterations == 1000 else max_iterations,
+                    input_sd=input_sd,
+                )
+                demean_method = "direct" if exact else "pcg-memory"
                 n_iterations += 1
                 converged = True
 

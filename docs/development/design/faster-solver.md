@@ -1,10 +1,10 @@
 # Plan: the faster solver for fixed effects
 
-Date: 2026-12-26. Status: **proposed.** Coding starts once the [stop rule](../roadmap.md#v080-exchangeable-engines) is passed. If large fixed effects fail it, the DuckDB part below has to be revised first.
+Date: 2026-12-26, updated 2026-12-27. Status: **pull request 1 built, pull request 2 open.** The [stop rule](../roadmap.md#v080-exchangeable-engines) is passed.
 
 ## Result to expect
 
-In memory, a three-way panel with 1M rows takes about 1.1 s in the solver instead of 13 to 15 s. The method is the [next solver](../../algorithms/absorption.md#next-solver): solve exactly for three or more effects, and iterate on small sparse matrices where today every step passes over all rows.
+In memory, a three-way panel with 1M rows takes about 1.1 s in the solver instead of 13 to 15 s. The [method](../../algorithms/absorption.md#4-algorithm): solve exactly for three or more effects, and iterate on small sparse matrices where today every step passes over all rows.
 
 Solver time for 1M rows, 200,000 units and 7 columns on an 8-core Intel Mac that was also doing other work (best of three runs, except one run for today's three-way solver):
 
@@ -40,6 +40,20 @@ Tests to change:
 - Tests that import `demean_two_way` or `demean_pcg` move to the new function.
 
 Tests to add: the six difficult graphs against a regression on dummies, once with the exact and once with the iterative solver.
+
+### Result
+
+Same panels and Mac as above, best of three runs (one for the old three-way solver). Peak memory is what the solver allocates.
+
+| Panel | Before | Now | Peak memory before | Peak memory now |
+|---|---|---|---|---|
+| Two-way, 5 periods per unit | 0.78 s | 0.45 s | 306 MB | 119 MB |
+| Workers and 10,000 firms, few movers | 3.60 s | 0.90 s | 253 MB | 121 MB |
+| Three-way, 5 periods per unit | 13.3 s | 1.04 s | 250 MB | 159 MB |
+
+Old and new results differ by at most 1.3e-9. Memory is below the prototype's because the rows are processed one column at a time.
+
+Repeated runs on the Mac: 10,200 on a two-way panel with 100,000 rows and 300 with 1M rows, no failure.
 
 ## Pull request 2: DuckDB
 

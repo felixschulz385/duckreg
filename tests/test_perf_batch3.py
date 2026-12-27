@@ -210,7 +210,7 @@ def test_s6_sql_pcg_grouping_sets_3fe_and_4fe_with_level_nested():
         t_np.fit_transform(["x", "y"])
 
         assert t_sql.demean_method == "pcg-sql"
-        assert t_np.demean_method == "pcg-memory"
+        assert t_np.demean_method == "direct"
         # Verify single-scan GROUPING SETS matvec was used and _pcg_d* were skipped
         assert any("GROUP BY GROUPING SETS" in q and "_pcg_cells" in q for q in rec.queries)
         assert not any("CREATE TABLE _pcg_d" in q for q in rec.queries)

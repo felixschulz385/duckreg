@@ -36,6 +36,21 @@ Coefficients and standard errors of the two versions agree to a relative differe
 
 **Setup.** The 10M-row panels of the `demean` profile, five covariates and a treatment, errors clustered by the first effect, four threads, 64 GB per job, DuckDB limited to 60% of that, DuckDB 2.0.1, December 2026. Both versions alternate on the same node, with data and temporary files on its own disk. The backend in the table is both `fitter` and `demean_backend`, except for 2SLS, where it is `demean_backend` and `fitter="duckdb"`. For OLS, the new core runs the whole fit on one engine: `fitter="duckdb"` with `demean_backend="numpy"` uses DuckDB throughout, while v0.7.0 absorbed with NumPy.
 
+## v0.8.0: the faster solver at 100M rows
+
+**Every fit finishes, down to 4 GB, with about the same peak memory as v0.7.0 and 8 to 15% less processor time.** One pair per case, so the times are rough:
+
+| Panel, 100M rows | Memory limit | Solver | v0.7.0 | New code | Processor time, ratio | Peak memory, v0.7.0 | Peak memory, new code |
+|---|---|---|---|---|---|---|---|
+| Two-way, 5 periods per unit | 8 GB | iterative, in SQL | 3,191 s | 2,373 s | 0.90 | 5.5 GB | 5.4 GB |
+| Two-way, 5 periods per unit | 4 GB | iterative, in SQL | 4,249 s | 2,826 s | 0.92 | 2.9 GB | 3.2 GB |
+| Workers and firms, 300 movers | 32 GB | iterative, in memory | 1,318 s | 1,290 s | 0.85 | 19.0 GB | 19.0 GB |
+| Workers and firms, 300 movers | 8 GB | iterative, in SQL | 5,252 s | 2,850 s | 0.92 | 5.4 GB | 5.3 GB |
+
+Do not read the elapsed times as a speed-up. The jobs shared one node, v0.7.0 always ran first, and the new code ran later, when some of the other jobs had ended. Coefficients and standard errors agree to a relative difference below 1e-12.
+
+**Setup.** As for the 10M-row runs above, with 20M units, DuckDB as the backend and the memory limit in the table.
+
 ## v0.8.0: the new core against v0.7.0
 
 **The new core passes the [stop rule](roadmap.md#v080-exchangeable-engines)** when temporary files are on the node's own disk: at most 4% more time in the median on 100M rows (the rule allows 10%), and every fit runs in 2 GB. On the shared network disk, large fixed effects at 8 GB and below were 13 to 37% slower. The cause of that gap is not established; see [below](#large-fixed-effects-on-the-shared-disk).

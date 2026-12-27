@@ -14,7 +14,7 @@ Within the package:
 - `duckreg/duckreg.py` contains the main high-level API.
 - `duckreg/utils/formula_parser.py` implements formula parsing and SQL-safe expression handling.
 - `duckreg/estimators/` contains estimator implementations such as pooled OLS, FE, 2SLS, and mediation.
-- `duckreg/core/` contains result containers, sufficient-statistics logic, variance estimation, linear algebra helpers, and SQL builders.
+- `duckreg/core/` contains the model description, the engines, fixed-effect solvers, variance estimation, linear algebra helpers, and result containers.
 
 ## Development
 

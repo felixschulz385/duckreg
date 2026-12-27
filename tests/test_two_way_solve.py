@@ -1,39 +1,58 @@
 import numpy as np
 import pytest
 
-from duckreg.core.transformers.two_way_solve import demean_two_way
+from duckreg.core.transformers.two_way_solve import demean_reduced
 
 
-def _dummy_resid(a, b, X):
-    D = np.column_stack([(a == i) for i in np.unique(a)] + [(b == j) for j in np.unique(b)[1:]]).astype(float)
+def _dummy_resid(codes, X):
+    D = np.column_stack([c == i for c in codes for i in np.unique(c)]).astype(float)
     return X - D @ np.linalg.lstsq(D, X, rcond=None)[0]
 
 
-@pytest.mark.parametrize("shape", ["staggered", "disconnected", "random"])
-def test_matches_dummy_regression(shape):
+def _graph(shape):
+    """FE ids of small panels that are difficult to solve."""
     rng = np.random.default_rng(0)
+    unit = np.repeat(np.arange(80), 5)
+    year = (rng.integers(0, 16, 80)[:, None] + np.arange(5)).ravel()
+    crop = rng.integers(0, 6, len(unit))
     if shape == "staggered":
-        start = rng.integers(0, 16, 80)
-        a = np.repeat(np.arange(80), 5)
-        b = (start[:, None] + np.arange(5)).ravel()
-    elif shape == "disconnected":  # two blocks that never share a level
+        codes = [unit, year]
+    elif shape == "separate_blocks":  # two blocks that never share a level
         a = np.repeat(np.arange(40), 6)
-        b = rng.integers(0, 10, len(a)) + 10 * (a >= 20)
-    else:
-        a = rng.integers(0, 30, 600)
-        b = rng.integers(0, 12, 600)
-    _, a = np.unique(a, return_inverse=True)
-    _, b = np.unique(b, return_inverse=True)
-    X = rng.standard_normal((len(a), 3)) + 1e6 * 0 + 0.5 * a[:, None]
+        codes = [a, rng.integers(0, 10, len(a)) + 10 * (a >= 20)]
+    elif shape == "three_movers":  # two blocks joined by three rows
+        a = np.repeat(np.arange(60), 5)
+        b = (a // 30) * 10 + rng.integers(0, 10, len(a))
+        b[:3] = 19 - b[:3]
+        codes = [a, b]
+    elif shape == "three_fe":
+        codes = [unit, year, crop]
+    elif shape == "repeated_fe":
+        codes = [unit, year, crop, crop[:]]
+    else:  # level_nested: a level of `crop` sits inside one unit
+        codes = [unit, year, np.where(unit == 0, 99, crop)]
+    return [np.unique(c, return_inverse=True)[1] for c in codes]
+
+
+@pytest.mark.parametrize("exact", [True, False])
+@pytest.mark.parametrize(
+    "shape", ["staggered", "separate_blocks", "three_movers", "three_fe", "repeated_fe", "level_nested"]
+)
+def test_matches_dummy_regression(shape, exact):
+    codes = _graph(shape)
+    X = np.random.default_rng(2).standard_normal((len(codes[0]), 3)) + 0.3 * codes[0][:, None]
     X[:, 2] += 1e7  # mean >> SD must not cost precision
-    np.testing.assert_allclose(demean_two_way(a, b, X), _dummy_resid(a, b, X), atol=1e-6)
+    before = X.copy()
+    out = demean_reduced(codes, X, exact=exact)
+    np.testing.assert_array_equal(X, before)
+    np.testing.assert_allclose(out, _dummy_resid(codes, X), atol=1e-6)
 
 
 def test_absorbed_column_does_not_trip_guard():
     a = np.repeat(np.arange(10), 4)
     b = np.tile(np.arange(4), 10)
     X = np.column_stack([a * 1.0 + b, np.random.default_rng(1).standard_normal(40)])
-    out = demean_two_way(a, b, X)
+    out = demean_reduced([a, b], X, exact=True)
     assert np.abs(out[:, 0]).max() < 1e-10
 
 
@@ -140,35 +159,6 @@ def test_mediation_two_way_fe_direct_matches_pcg(monkeypatch):
     assert methods == ["direct", "pcg-memory"]
 
 
-def _dummy_resid_multi(codes, X):
-    D = np.column_stack(
-        [(c == i) for f, c in enumerate(codes) for i in np.unique(c)[(1 if f else 0):]]
-    ).astype(float)
-    return X - D @ np.linalg.lstsq(D, X, rcond=None)[0]
-
-
-@pytest.mark.parametrize("shape", ["three_fe", "two_fe_via_pcg", "level_nested"])
-def test_pcg_matches_dummy_regression(shape):
-    from duckreg.core.transformers.two_way_solve import demean_pcg
-
-    rng = np.random.default_rng(2)
-    start = rng.integers(0, 16, 80)
-    a = np.repeat(np.arange(80), 5)
-    t = (start[:, None] + np.arange(5)).ravel()
-    crop = rng.integers(0, 6, len(a))
-    if shape == "three_fe":
-        codes = [a, t, crop]
-    elif shape == "two_fe_via_pcg":
-        codes = [a, t]
-    else:  # a level of `crop` sits inside one unit: zero Jacobi diagonal after eliminating units
-        crop = np.where(a == 0, 99, crop)
-        codes = [a, t, crop]
-    codes = [np.unique(c, return_inverse=True)[1] for c in codes]
-    X = rng.standard_normal((len(a), 3)) + 0.3 * a[:, None]
-    X[:, 2] += 1e6
-    np.testing.assert_allclose(demean_pcg(codes, X), _dummy_resid_multi(codes, X), atol=1e-6)
-
-
 def test_three_fe_numpy_matches_pyfixest():
     pf = pytest.importorskip("pyfixest")
     from duckreg import duckreg
@@ -177,7 +167,7 @@ def test_three_fe_numpy_matches_pyfixest():
     df["crop"] = np.random.default_rng(4).integers(0, 8, len(df))
     ref = pf.feols("y ~ x1 + x2 | unit + year + crop", data=df, vcov="HC1")
     fit = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, se_method="HC1", demean_backend="numpy")
-    assert fit.demean_method == "pcg-memory"
+    assert fit.demean_method == "direct"
     np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-7)
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-7)
 

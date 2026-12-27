@@ -1,10 +1,10 @@
 # Plan: the faster solver for fixed effects
 
-Date: 2026-12-26. Status: **proposed.** Coding starts once the [stop rule](../roadmap.md#v080-exchangeable-engines) is passed. If large fixed effects fail it, the DuckDB part below has to be revised first.
+Date: 2026-12-26, updated 2026-12-27. Status: **pull request 1 built, pull request 2 open.** The [stop rule](../roadmap.md#v080-exchangeable-engines) is passed.
 
 ## Result to expect
 
-In memory, a three-way panel with 1M rows takes about 1.1 s in the solver instead of 13 to 15 s. The method is the [next solver](../../algorithms/absorption.md#next-solver): solve exactly for three or more effects, and iterate on small sparse matrices where today every step passes over all rows.
+In memory, a three-way panel with 1M rows takes about 1.1 s in the solver instead of 13 to 15 s. The [method](../../algorithms/absorption.md#4-algorithm): solve exactly for three or more effects, and iterate on small sparse matrices where today every step passes over all rows.
 
 Solver time for 1M rows, 200,000 units and 7 columns on an 8-core Intel Mac that was also doing other work (best of three runs, except one run for today's three-way solver):
 
@@ -41,6 +41,20 @@ Tests to change:
 
 Tests to add: the six difficult graphs against a regression on dummies, once with the exact and once with the iterative solver.
 
+### Result
+
+Same panels and Mac as above, best of three runs (one for the old three-way solver). Peak memory is what the solver allocates.
+
+| Panel | Before | Now | Peak memory before | Peak memory now |
+|---|---|---|---|---|
+| Two-way, 5 periods per unit | 0.78 s | 0.45 s | 306 MB | 119 MB |
+| Workers and 10,000 firms, few movers | 3.60 s | 0.90 s | 253 MB | 121 MB |
+| Three-way, 5 periods per unit | 13.3 s | 1.04 s | 250 MB | 159 MB |
+
+Old and new results differ by at most 1.3e-9. Memory is below the prototype's because the rows are processed one column at a time.
+
+Repeated runs of the two-way panel, all without a failure: 10,000 on sciCORE with 1M rows; on the Mac 10,200 with 100,000 rows and 300 with 1M rows.
+
 ## Pull request 2: DuckDB
 
 Today the exact solve and the iterative solve are two long methods that repeat the same steps: number the levels, count the cells, form the right-hand side, write the result, check the group means. They become one method with three ways to solve the small system:
@@ -62,7 +76,7 @@ That 10M-row run also answers the open question in the [Rust note](rust-backend.
 
 ## Open points
 
-- **One unexplained error.** While preparing this plan, `demean_two_way` stopped once with "direct two-way solve left relative group means 1.19e+00" on the two-way panel above. The final check caught it, so no wrong result was returned. The same call then succeeded in about 3,500 further runs, about 110 of them on that panel and the rest on a smaller one, and the cause is unknown. Before pull request 1 is merged, the new solver should run at least 10,000 times on the Mac and on sciCORE and save its inputs if the check fails.
+- **One unexplained error.** While preparing this plan, `demean_two_way` stopped once with "direct two-way solve left relative group means 1.19e+00" on the two-way panel above. The final check caught it, so no wrong result was returned. The same call then succeeded in about 3,500 further runs, about 110 of them on that panel and the rest on a smaller one, and the cause is unknown. The new solver did not show it in [20,500 runs](#result). `benchmarks/stress_solver.py` repeats the test and saves the inputs if a run fails.
 - **Accuracy with very large unit effects.** The iterative solver measures its tolerance against the spread of a column before absorption. If unit effects vary 1e6 times as much as the remaining noise, the result is off by about 1e-4 of its standard deviation in a panel of 100,000 rows, and by up to 0.2 in the prototype's mobility panel with 1M rows. At 1e4 times it was 1e-6 in the smaller panel. This rule is not new, and the plan does not change it.
 
 ## Not part of this

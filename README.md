@@ -2,7 +2,7 @@
 
 `duckreg` is a Python package for linear regression on large datasets using DuckDB-backed preprocessing and sufficient-statistics compression.
 
-The project is based on [`py-econometrics/duckreg`](https://github.com/py-econometrics/duckreg) and extends it with a `fixest`-style formula API, out-of-core DuckDB fitting and resource planning, general multi-way fixed-effects solvers (exact two-way Cholesky + NumPy/SQL Jacobi-PCG), a balanced-panel Mundlak estimator, 2SLS/IV and mediation models, collinearity drop-with-warning, and analytical `iid`/`HC1`–`HC3`/one-way & two-way `CRV1` standard errors.
+The project is based on [`py-econometrics/duckreg`](https://github.com/py-econometrics/duckreg) and extends it with a `fixest`-style formula API, out-of-core DuckDB fitting and resource planning, general multi-way fixed-effects solvers (exact Cholesky + NumPy/SQL Jacobi-PCG), a balanced-panel Mundlak estimator, 2SLS/IV and mediation models, collinearity drop-with-warning, and analytical `iid`/`HC1`–`HC3`/one-way & two-way `CRV1` standard errors.
 
 ![duckreg v0.7.0 benchmarks](docs/img/benchmark-speed.svg)
 
@@ -35,7 +35,7 @@ model.tidy()
 ## What it does
 
 - pooled OLS with sufficient-statistics compression,
-- general multi-way fixed-effects absorption (`fe_method="demean"`: exact two-way Cholesky, NumPy/SQL Jacobi-PCG, singleton removal, nested-FE pruning, strict convergence checks),
+- general multi-way fixed-effects absorption (`fe_method="demean"`: exact Cholesky, NumPy/SQL Jacobi-PCG, singleton removal, nested-FE pruning, strict convergence checks),
 - balanced-panel Mundlak regression (`fe_method="mundlak"` for verified 1-way and 2-way balanced panels with analytic `CRV1`, raising `ValueError` on unbalanced panels),
 - 2SLS / instrumental-variables regression and mediation models (`via(...)`),
 - automatic DuckDB memory/scratch resource planning (`resources="auto"`) alongside explicit `numpy` and out-of-core `duckdb` fitters,

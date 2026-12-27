@@ -56,4 +56,4 @@ Status, date, references (paper, equation numbers)
 8. Checks             tests, reference packages
 ```
 
-The pseudo-logic of the [next solver](../../algorithms/absorption.md#next-solver) shows the intended level of detail.
+The [algorithm section for fixed effects](../../algorithms/absorption.md#4-algorithm) shows the intended level of detail.

@@ -151,7 +151,7 @@ It implements `load`, `gram`, `group_sum`, `subtract` and `meat` for three engin
 | Three effects, clustered | NumPy | 1.70 | 13.65 |
 | Three effects, clustered | DuckDB | 3.77 | 8.21 |
 
-The comparison favours the prototype: it skips checks for missing values, singletons and collinearity. Much of its gain comes from the [better solver](../../algorithms/absorption.md#next-solver), not from the structure.
+The comparison favours the prototype: it skips checks for missing values, singletons and collinearity. Much of its gain comes from the [better solver](../../algorithms/absorption.md#4-algorithm), not from the structure.
 
 **Not tested, and where the design could still fail:**
 

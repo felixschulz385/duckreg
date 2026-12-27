@@ -1,7 +1,7 @@
 # Absorbing fixed effects
 
-Status: current method built (v0.6.0, tuned in v0.7.0, on the engine core since v0.8.0). The [next solver](#next-solver) is decided and planned in the [roadmap](../development/roadmap.md).
-Last checked against the code: 2026-12-26.
+Status: built (v0.6.0, tuned in v0.7.0, on the engine core since v0.8.0). In memory, three or more effects are solved exactly since v0.8.0; DuckDB [follows](../development/design/faster-solver.md#pull-request-2-duckdb).
+Last checked against the code: 2026-12-27.
 
 ## 1. Purpose
 
@@ -41,7 +41,7 @@ Then the first case that applies is used:
 | One effect left | subtract group means, exact | both |
 | Complete balanced panel | closed form, exact | DuckDB |
 | Any other | up to 8 rounds of alternating group means | both |
-| Not converged, two effects, the smaller has at most 2,000 levels | exact: eliminate the larger effect, solve the rest by Cholesky | both; DuckDB only if the solve fits in memory |
+| Not converged, at most 2,000 levels outside the largest effect | exact: eliminate the largest effect, solve the rest by pivoted Cholesky | NumPy; DuckDB for two effects, if the solve fits in memory |
 | Not converged, all others | eliminate the largest effect, solve the rest by conjugate gradients with a diagonal preconditioner | NumPy in memory; DuckDB in SQL, out of core |
 
 **Alternating means** stop early in two cases: they have converged, or the change from round 2 to round 3 shows that 8 rounds will not be enough.
@@ -51,12 +51,14 @@ Then the first case that applies is used:
 ```
 A = Dr'Dr - N' diag(1/n1) N      N = D1'Dr, the cell counts; n1 = rows per level of D1
 b = Dr'(x - group means of x by D1)
-solve A g = b
+solve A g = b            exact, or conjugate gradients
 t = x - Dr g
 result = t - group means of t by D1
 ```
 
-`A` is singular. In the exact solve, one level per connected component is fixed at zero. With conjugate gradients, levels that the largest effect already determines are fixed at zero.
+In memory, `Dr'Dr` and `N` are sparse tables of counts per pair of levels, so an iteration of conjugate gradients does not pass over the rows. In DuckDB each iteration is a query on the table of cells.
+
+`A` is singular. In the exact solve, pivoted Cholesky finds the levels that the others determine and fixes them at zero. With conjugate gradients, levels that the largest effect already determines are fixed at zero.
 
 ## 5. Numerics
 
@@ -65,7 +67,7 @@ result = t - group means of t by D1
 | Group means after alternating rounds | `tolerance`, default 1e-8 | standard deviation of the column after the first round |
 | Group means after the exact or iterative solve | `tolerance` | standard deviation of the column before absorption |
 | Stopping rule of conjugate gradients | 0.1 x `tolerance` | standard deviation before absorption, per level mean |
-| Level counted as already determined | 1e-10 | number of rows in the level |
+| Level counted as already determined, both solvers | 1e-10 | number of rows in the level |
 | Iterations of conjugate gradients | the larger of 200 and twice the number of levels left, unless `max_iterations` is set | |
 
 The two solvers work on columns with their mean subtracted. If they do not reach the tolerance, the fit stops with an error.
@@ -80,7 +82,7 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 | All regressors absorbed | error |
 | No row left after dropping singletons | error |
 | Two effects with a one-to-one relation | one of them is skipped |
-| Graph of the two effects falls into several parts | exact, one level fixed per part |
+| Graph of the effects falls into several parts, or an effect appears twice | exact, one level fixed per undetermined direction |
 | `drop_constant_variables=True` | constant columns are set to zero and not swept |
 | Fixed effects without a regressor | error |
 
@@ -92,8 +94,9 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 
 ## 8. Checks
 
-- Regression on dummies: `test_two_way_solve.py::test_matches_dummy_regression`, `::test_pcg_matches_dummy_regression`
+- Regression on dummies: `test_two_way_solve.py::test_matches_dummy_regression`, six difficult graphs with both solvers
 - `pyfixest`: `::test_staggered_panel_matches_pyfixest`, `::test_three_fe_numpy_matches_pyfixest`, `::test_duckdb_sql_pcg_matches_numpy_and_pyfixest`
+- Repeated runs: `benchmarks/stress_solver.py` repeats the exact solve and saves the input if a run fails
 - Weakly connected effects: `::test_weakly_connected_graph_exact_at_any_scale`
 - Singletons: `test_engine_contract.py::test_singletons`, `test_fe_demean.py::TestSingletonRemovalDemean`
 - Nested effects: `test_fe_demean.py::test_nested_fe_dropped_from_sweeps`, `::test_nested_formula_matches_plain_absorption`
@@ -101,23 +104,3 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 - Balanced panel: `test_fe_demean.py::TestDuckDBMemoryBehavior::test_balanced_cartesian_shortcut_matches_solver`
 
 Code: `two_way_solve.py`, `numpy_demean.py` and `iterative_demean.py` in `duckreg/core/transformers/`, called by `absorb` of each engine. The [demeaning plan](../development/archive/demeaning-plan.md) keeps the original experiments.
-
-## Next solver
-
-Today the three-way case in memory applies the iterative solver to all rows. But after removing the largest fixed effect, the system has only as many unknowns as the other effects have levels. If that number is small, it can be solved exactly. We already do this for two effects; the same algebra holds for more.
-
-```
-Input:  effects D1 (most levels), D2..Dm; columns V; limit Rmax = 2000
-Dr <- [D2 ... Dm]                     sparse, one 1 per row and effect
-x  <- V - mean(V)
-N  <- D1' Dr                          cell counts, sparse
-A  <- Dr' Dr - N' diag(1/n1) N        R x R, R = levels in D2..Dm
-b  <- Dr' x  - N' diag(1/n1) D1' x
-if R <= Rmax:  g <- pseudo-inverse(A) b            exact
-else:          g <- preconditioned CG on A g = b   product with A uses Dr'Dr and N, not the rows
-t  <- x - Dr g
-return t - (group means of t by D1)
-check: all group means of the result are below tolerance
-```
-
-Two changes bring the gain: the exact solution for three or more effects, and products with small sparse matrices where the iterative solver used all rows. Measured times are in the [Rust note](../development/design/rust-backend.md#where-the-time-goes).

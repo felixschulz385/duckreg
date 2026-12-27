@@ -873,7 +873,7 @@ def test_reproduces_duckreg_with_absorb(engine):
         np.testing.assert_allclose(got.se, np.sqrt(np.diag(reference.vcov)), rtol=1e-8)
 
 
-def test_absorb_metadata_methods_and_error_takeover(engine):
+def test_absorb_metadata_methods_and_error_takeover(engine, monkeypatch):
     staggered = _staggered_panel()
     frame = prepare(engine, staggered, terms("y", "x1", "x2", "u", "t", "s", "g"),
                     effects=["u", "t", "s"], keys=["x1", "g"])
@@ -897,7 +897,8 @@ def test_absorb_metadata_methods_and_error_takeover(engine):
     assert "s" in res_nested.redundant
     engine.engine.drop(res_nested.frame)
 
-    # Mobility graph with 3 effects triggers PCG
+    # Mobility graph with 3 effects; without the exact solve it needs PCG, which max_iterations caps
+    monkeypatch.setattr("duckreg.core.transformers.numpy_demean.MAX_DENSE_LEVELS", 0)
     mobility = _mobility_graph()
     f3 = prepare(engine, mobility, terms("y", "x1", "w", "f", "yr"), effects=["w", "f", "yr"])
     res_pcg = engine.engine.absorb(f3, ["w", "f", "yr"], ["y", "x1"])

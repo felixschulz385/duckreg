@@ -8,6 +8,7 @@ from typing import Dict, List, Literal, Optional
 import duckdb
 import numpy as np
 import pandas as pd
+import scipy.sparse as sp
 
 from .base import FETransformer
 from .two_way_solve import MAX_DENSE_LEVELS, PROBE_SWEEPS, pcg, solve_reduced
@@ -885,7 +886,9 @@ class IterativeDemeanTransformer(FETransformer):
                 f"FROM {res} src {joins}) GROUP BY cb ORDER BY cb"
             ).fetchall()
             B = np.array([r[1:] for r in rows], dtype=np.float64).reshape(R, len(resid_cols))
-            gamma = solve_reduced(n_a, n_b, ca, cb, c, B)
+            N = sp.csr_matrix((c.astype(np.float64), (ca, cb)), shape=(len(n_a), R))
+            A = np.diag(n_b) - (N.T @ sp.diags(1.0 / n_a) @ N).toarray()
+            gamma = solve_reduced(A, n_b, B)
 
             gamma_df = pd.DataFrame(gamma, columns=[f"_g{i}" for i in range(len(resid_cols))])
             gamma_df["code"] = np.arange(R, dtype=np.int32)

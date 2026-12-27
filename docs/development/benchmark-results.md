@@ -1,5 +1,56 @@
 # Benchmark results
 
+## v0.8.0: the faster solver at 10M rows
+
+**No case is more than 2% slower than v0.7.0, and OLS fits that need the solver take 11 to 16% less time on DuckDB and 7 to 37% less on NumPy.** The comparison is with v0.7.0 (`7c0709e`), so it covers all changes to the core since then. The gain from the solver alone was not measured.
+
+Time of the new code (`e0ed7fa`) relative to v0.7.0, median of three pairs:
+
+| Panel, 10M rows | Backend | v0.7.0 | New code | Ratio of times | Range over pairs | Peak memory, v0.7.0 | Peak memory, new code |
+|---|---|---|---|---|---|---|---|
+| Three-way, 8 periods per unit | DuckDB | 27.7 s | 25.1 s | 0.84 | 0.83 to 0.92 | 4.2 GB | 4.4 GB |
+| Two-way, 5 periods per unit | DuckDB | 21.3 s | 18.4 s | 0.89 | 0.82 to 0.89 | 3.6 GB | 3.8 GB |
+| Workers and 20,000 firms, 3 movers | DuckDB | 24.6 s | 20.9 s | 0.85 | 0.83 to 0.85 | 3.8 GB | 3.9 GB |
+| Workers and firms, 30 movers | DuckDB | 24.0 s | 20.7 s | 0.86 | 0.86 to 0.87 | 3.9 GB | 3.8 GB |
+| Workers and firms, 300 movers | DuckDB | 23.9 s | 20.5 s | 0.86 | 0.86 to 0.86 | 3.6 GB | 3.7 GB |
+| Three-way, 8 periods per unit | NumPy | 55.4 s | 34.3 s | 0.63 | 0.59 to 0.66 | 5.0 GB | 3.7 GB |
+| Two-way, 5 periods per unit | NumPy | 21.2 s | 20.0 s | 0.93 | 0.84 to 0.95 | 5.4 GB | 3.6 GB |
+| Workers and firms, 3 movers | NumPy | 32.1 s | 20.9 s | 0.65 | 0.64 to 0.65 | 5.0 GB | 3.5 GB |
+| Workers and firms, 30 movers | NumPy | 31.6 s | 20.9 s | 0.67 | 0.66 to 0.67 | 4.9 GB | 3.5 GB |
+| Workers and firms, 300 movers | NumPy | 30.2 s | 20.8 s | 0.69 | 0.69 to 0.76 | 5.0 GB | 3.5 GB |
+| 2SLS, two-way, 5 periods per unit | DuckDB | 22.1 s | 21.0 s | 0.96 | 0.94 to 0.97 | 5.1 GB | 5.1 GB |
+| 2SLS, two-way, 5 periods per unit | NumPy | 23.5 s | 20.7 s | 0.86 | 0.81 to 0.88 | 6.9 GB | 4.4 GB |
+
+These panels converge in the first rounds of alternating means and do not reach the solver:
+
+| Panel, 10M rows | Backend | v0.7.0 | New code | Ratio of times | Range over pairs | Peak memory, v0.7.0 | Peak memory, new code |
+|---|---|---|---|---|---|---|---|
+| 15% of cells missing | DuckDB | 8.2 s | 6.5 s | 0.79 | 0.72 to 0.81 | 4.2 GB | 3.8 GB |
+| 40% of cells missing | DuckDB | 10.1 s | 8.3 s | 0.82 | 0.80 to 0.84 | 3.8 GB | 3.9 GB |
+| 15% of cells missing | NumPy | 12.0 s | 11.1 s | 0.99 | 0.90 to 0.99 | 2.9 GB | 2.7 GB |
+| 40% of cells missing | NumPy | 13.5 s | 12.9 s | 0.95 | 0.89 to 1.03 | 3.0 GB | 2.7 GB |
+| 2SLS, 15% of cells missing | DuckDB | 7.8 s | 7.9 s | 1.01 | 1.01 to 1.02 | 5.1 GB | 5.0 GB |
+| 2SLS, 15% of cells missing | NumPy | 11.4 s | 11.7 s | 1.02 | 1.01 to 1.03 | 3.8 GB | 3.6 GB |
+
+Coefficients and standard errors of the two versions agree to a relative difference of at most 1.1e-12.
+
+**Setup.** The 10M-row panels of the `demean` profile, five covariates and a treatment, errors clustered by the first effect, four threads, 64 GB per job, DuckDB limited to 60% of that, DuckDB 2.0.1, December 2026. Both versions alternate on the same node, with data and temporary files on its own disk. The backend in the table is both `fitter` and `demean_backend`, except for 2SLS, where it is `demean_backend` and `fitter="duckdb"`. For OLS, the new core runs the whole fit on one engine: `fitter="duckdb"` with `demean_backend="numpy"` uses DuckDB throughout, while v0.7.0 absorbed with NumPy.
+
+## v0.8.0: the faster solver at 100M rows
+
+**Every fit finishes, down to 4 GB, with about the same peak memory as v0.7.0 and 8 to 15% less processor time.** One pair per case, so the times are rough:
+
+| Panel, 100M rows | Memory limit | Solver | v0.7.0 | New code | Processor time, ratio | Peak memory, v0.7.0 | Peak memory, new code |
+|---|---|---|---|---|---|---|---|
+| Two-way, 5 periods per unit | 8 GB | iterative, in SQL | 3,191 s | 2,373 s | 0.90 | 5.5 GB | 5.4 GB |
+| Two-way, 5 periods per unit | 4 GB | iterative, in SQL | 4,249 s | 2,826 s | 0.92 | 2.9 GB | 3.2 GB |
+| Workers and firms, 300 movers | 32 GB | iterative, in memory | 1,318 s | 1,290 s | 0.85 | 19.0 GB | 19.0 GB |
+| Workers and firms, 300 movers | 8 GB | iterative, in SQL | 5,252 s | 2,850 s | 0.92 | 5.4 GB | 5.3 GB |
+
+Do not read the elapsed times as a speed-up. The jobs shared one node, v0.7.0 always ran first, and the new code ran later, when some of the other jobs had ended. Coefficients and standard errors agree to a relative difference below 1e-12.
+
+**Setup.** As for the 10M-row runs above, with 20M units, DuckDB as the backend and the memory limit in the table.
+
 ## v0.8.0: the new core against v0.7.0
 
 **The new core passes the [stop rule](roadmap.md#v080-exchangeable-engines)** when temporary files are on the node's own disk: at most 4% more time in the median on 100M rows (the rule allows 10%), and every fit runs in 2 GB. On the shared network disk, large fixed effects at 8 GB and below were 13 to 37% slower. The cause of that gap is not established; see [below](#large-fixed-effects-on-the-shared-disk).

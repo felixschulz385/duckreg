@@ -3,6 +3,7 @@
 import logging
 import math
 import uuid
+from itertools import combinations
 from typing import Dict, List, Literal, Optional
 
 import duckdb
@@ -11,7 +12,7 @@ import pandas as pd
 import scipy.sparse as sp
 
 from .base import FETransformer
-from .two_way_solve import MAX_DENSE_LEVELS, PROBE_SWEEPS, pcg, solve_reduced
+from .two_way_solve import MAX_DENSE_LEVELS, PROBE_SWEEPS, pcg, solve_levels
 from ...utils.formula_parser import NestedFixedEffect
 
 logger = logging.getLogger(__name__)
@@ -226,7 +227,7 @@ class IterativeDemeanTransformer(FETransformer):
         return [self._resid_name_map[var] for var in variables]
 
     def fit_transform(self, variables: List[str], where_clause: str = "") -> str:
-        """Demean *variables* via exact FE solver, probe, or SQL-PCG."""
+        """Demean *variables* via closed form, probe sweeps, or the reduced solve."""
         self._resid_name_map = {
             variable: f"_resid_{idx}" for idx, variable in enumerate(variables)
         }
@@ -335,23 +336,12 @@ class IterativeDemeanTransformer(FETransformer):
             return self._RESULT_TABLE
 
         # Sweep up to PROBE_SWEEPS times first (near-balanced panels converge in ~6, where
-        # the exact solve costs more); if not converged, finish via direct two-way or SQL-PCG.
+        # the exact solve costs more); if not converged, finish via the reduced solve.
         probe_sweeps = min(PROBE_SWEEPS, self.max_iterations) if PROBE_SWEEPS > 0 and self.max_iterations > 0 else 0
         try:
             swept = self._run_probe(map_resid_cols, probe_sweeps) if probe_sweeps > 0 else 0
             if not self.converged:
-                limit_bytes = self._memory_limit_bytes()
-                if len(order) == 2:
-                    min_levels = min(self._fe_level_counts[s["fe_col"]] for s in order)
-                    dense_bytes = self.n_obs * 64 + min_levels * min_levels * 16
-                    fits_python = limit_bytes is None or dense_bytes <= int(0.45 * limit_bytes)
-                    dense = min_levels <= MAX_DENSE_LEVELS and fits_python
-                else:
-                    dense = False
-                if dense:
-                    self._run_direct_two_way(map_resid_cols, rtol=self.tolerance)
-                else:
-                    self._run_sql_pcg(map_resid_cols)
+                self._run_reduced(map_resid_cols)
                 self.n_iterations += swept
         finally:
             self._fe_dicts_ready = False
@@ -817,287 +807,190 @@ class IterativeDemeanTransformer(FETransformer):
             for col in self._non_resid_columns(extra_cols)
         ]
 
-    def _run_direct_two_way(self, resid_cols: List[str], rtol: Optional[float] = None) -> None:
-        """Exact two-FE absorption: level-sized solve plus one CTAS, no sweeps."""
-        rtol = self.tolerance if rtol is None else rtol
-        a_col, b_col = sorted(
-            (spec["fe_col"] for spec in self._map_fe_code_order),
-            key=lambda c: -self._fe_level_counts[c],
-        )
-        q, res = self.qident, self.qident(self._RESULT_TABLE)
-        spec_by_col = {s["fe_col"]: s for s in self._fe_code_map}
-        gamma_tbl = self._tmp("_dw_gamma")
-        gamma_df_name = self._tmp("_dw_gamma_df")
-        tmp = [gamma_tbl]
-        use_dicts = (
-            self._fe_dicts_ready
-            and a_col in spec_by_col
-            and b_col in spec_by_col
-        )
-        if use_dicts:
-            da_tbl, da_code = spec_by_col[a_col]["dict_table"], spec_by_col[a_col]["code_col"]
-            db_tbl, db_code = spec_by_col[b_col]["dict_table"], spec_by_col[b_col]["code_col"]
-        else:
-            da_tbl, da_code = self._tmp("_dw_a"), "code"
-            db_tbl, db_code = self._tmp("_dw_b"), "code"
-            tmp.extend([da_tbl, db_tbl])
-        self._drop_tables_if_exist(tmp)
-        try:
-            if not use_dicts:
-                for name, col in ((da_tbl, a_col), (db_tbl, b_col)):
-                    self.conn.execute(
-                        f"CREATE TABLE {q(name)} AS SELECT {q(col)}, "
-                        f"CAST(ROW_NUMBER() OVER (ORDER BY {q(col)}) - 1 AS INTEGER) AS code "
-                        f"FROM (SELECT DISTINCT {q(col)} FROM {res}) t"
-                    )
-            joins = (
-                f"JOIN {q(da_tbl)} da ON src.{q(a_col)} = da.{q(a_col)} "
-                f"JOIN {q(db_tbl)} db ON src.{q(b_col)} = db.{q(b_col)}"
+    def _create_fe_dicts(self, source: str) -> None:
+        """Number the levels of each FE in *source* from 0, one table per FE."""
+        for spec in self._fe_code_map:
+            fe_sql = self.qident(spec["fe_col"])
+            self.conn.execute(
+                f"""
+                CREATE OR REPLACE TABLE {self.qident(spec["dict_table"])} AS
+                SELECT {fe_sql},
+                       CAST(ROW_NUMBER() OVER (ORDER BY {fe_sql}) - 1 AS UINTEGER)
+                           AS {self.qident(spec["code_col"])}
+                FROM (SELECT DISTINCT {fe_sql} FROM {self.qident(source)}) t
+                """
             )
-            da_ref, db_ref = f"da.{q(da_code)}", f"db.{q(db_code)}"
-            cells = self.conn.execute(
-                f"SELECT CAST({da_ref} AS INTEGER) AS ca, CAST({db_ref} AS INTEGER) AS cb, "
-                f"COUNT(*) AS c FROM {res} src {joins} GROUP BY 1, 2"
-            ).fetchnumpy()
-            ca = np.asarray(cells["ca"], dtype=np.int64)
-            cb = np.asarray(cells["cb"], dtype=np.int64)
-            c = np.asarray(cells["c"])
-            n_a = np.bincount(ca, weights=c).astype(np.float64)
-            n_b = np.bincount(cb, weights=c).astype(np.float64)
-            R = len(n_b)
+        self._fe_dicts_ready = True
 
-            # Center around global mean to prevent catastrophic cancellation when mean(y) >> sd(y).
-            means_0 = self.conn.execute(
-                "SELECT " + ", ".join(f"AVG({q(r)})" for r in resid_cols) + f" FROM {res}"
-            ).fetchone()
-            centered = [
-                f"(src.{q(r)} - ({float(means_0[i] or 0.0):.17e}))"
-                for i, r in enumerate(resid_cols)
-            ]
+    def _choose_solver(self, levels: List[int], k: int) -> str:
+        """Pick the reduced solver for FEs with *levels* (largest first) and *k* columns."""
+        R = sum(levels[1:])
+        exact = R <= MAX_DENSE_LEVELS
+        # A pair of FEs has at most one cell per row and one per combination of levels.
+        need = 64 * sum(min(self.n_obs, a * b) for a, b in combinations(levels, 2))
+        need += R * R * 16 if exact else levels[0] * k * 16
+        limit = self._memory_limit_bytes()
+        if limit is not None and need > 0.45 * limit:
+            return "pcg-sql"
+        return "direct" if exact else "pcg-memory"
 
-            # B_b = sum over b of (x - mean_a(x)): a-demeaned in a window, no S_t - N'(S_i/n_i).
-            inner = ", ".join(
-                f"{centered[i]} - AVG({centered[i]}) OVER (PARTITION BY {da_ref}) AS {q(f'_v{i}')}"
-                for i in range(len(resid_cols))
-            )
-            outer = ", ".join(f"SUM({q(f'_v{i}')})" for i in range(len(resid_cols)))
-            rows = self.conn.execute(
-                f"SELECT cb, {outer} FROM (SELECT CAST({db_ref} AS INTEGER) AS cb, {inner} "
-                f"FROM {res} src {joins}) GROUP BY cb ORDER BY cb"
-            ).fetchall()
-            B = np.array([r[1:] for r in rows], dtype=np.float64).reshape(R, len(resid_cols))
-            N = sp.csr_matrix((c.astype(np.float64), (ca, cb)), shape=(len(n_a), R))
-            A = np.diag(n_b) - (N.T @ sp.diags(1.0 / n_a) @ N).toarray()
-            gamma = solve_reduced(A, n_b, B)
+    def _run_reduced(self, resid_cols: List[str]) -> None:
+        """Absorb two or more FEs: eliminate the largest, solve for the levels of the others.
 
-            gamma_df = pd.DataFrame(gamma, columns=[f"_g{i}" for i in range(len(resid_cols))])
-            gamma_df["code"] = np.arange(R, dtype=np.int32)
-            self.conn.register(gamma_df_name, gamma_df)
-            try:
-                self.conn.execute(f"CREATE TABLE {q(gamma_tbl)} AS SELECT * FROM {q(gamma_df_name)}")
-            finally:
-                self.conn.unregister(gamma_df_name)
-            sd = self._get_pre_demean_sd_array(resid_cols)
-
-            gidx = {r: i for i, r in enumerate(resid_cols)}
-            select_parts = self._build_passthrough_projection("src")
-            for r in self._resid_name_map.values():
-                if r in gidx:
-                    idx = gidx[r]
-                    e = f"({centered[idx]} - g.{q(f'_g{idx}')})"
-                    select_parts.append(f"{e} - AVG({e}) OVER (PARTITION BY {da_ref}) AS {q(r)}")
-                else:
-                    select_parts.append(f"src.{q(r)}")
-            self._replace_result_with_select(
-                select_parts, joins + f" JOIN {q(gamma_tbl)} g ON CAST({db_ref} AS INTEGER) = g.code"
-            )
-
-            # post-solve guard: remaining b-group means relative to each input column's SD
-            means = self.conn.execute(
-                "SELECT " + ", ".join(f"AVG({q(r)})" for r in resid_cols)
-                + f" FROM {self.qident(self._RESULT_TABLE)} GROUP BY {q(b_col)}"
-            ).fetchnumpy()
-            err = max(
-                float(np.nanmax(np.abs(np.asarray(v, dtype=np.float64)))) / sd[i]
-                for i, v in enumerate(means.values())
-            )
-            if not (err <= rtol):
-                raise RuntimeError(
-                    f"direct two-way solve left relative group means {err:.2e} > {rtol:.1e}"
-                )
-        finally:
-            self._drop_tables_if_exist(tmp)
-        self.n_iterations = 1
-        self.converged = True
-        self.demean_method = "direct"
-        logger.debug("Applied exact direct two-way solve (R=%d)", R)
-
-    def _run_sql_pcg(self, resid_cols: List[str]) -> None:
-        """Absorb any number of FEs: eliminate the largest, Jacobi-PCG on the rest.
-
-        Level-sized vectors live in numpy; each matvec is two scans of a codes-only cell
-        table (clustered by the eliminated FE) in DuckDB, all k columns at once.
+        The table of cells is solved in memory if it fits there, otherwise by PCG in SQL.
         """
         q, res, k = self.qident, self.qident(self._RESULT_TABLE), len(resid_cols)
-        cols = sorted((s["fe_col"] for s in self._map_fe_code_order), key=lambda c: -self._fe_level_counts[c])
-        a_col, rest = cols[0], cols[1:]
-        L = [self._fe_level_counts[c] for c in rest]
-        off = np.concatenate([[0], np.cumsum(L)]).astype(int)
-        R, m = int(off[-1]), len(rest)
-        spec_by_col = {s["fe_col"]: s for s in self._fe_code_map}
-        all_cols = [a_col] + rest
-        use_dicts = self._fe_dicts_ready and all(c in spec_by_col for c in all_cols)
-        pcg_cells = self._tmp("_pcg_cells")
-        pcg_g = self._tmp("_pcg_g")
-        pcg_s = self._tmp("_pcg_s")
-        pcg_g_df = self._tmp("_pcg_g_df")
-        pcg_cells_sql, pcg_g_sql, pcg_s_sql = q(pcg_cells), q(pcg_g), q(pcg_s)
-        tmp = [pcg_cells, pcg_g, pcg_s]
-        if use_dicts:
-            dict_refs = [(spec_by_col[col]["dict_table"], spec_by_col[col]["code_col"]) for col in all_cols]
-        else:
-            dict_refs = [(self._tmp(f"_pcg_d{i}"), "code") for i in range(m + 1)]
-            tmp.extend(t for t, _ in dict_refs)
-        self._drop_tables_if_exist(tmp)
+        specs = sorted(self._map_fe_code_order, key=lambda s: -self._fe_level_counts[s["fe_col"]])
+        levels = [self._fe_level_counts[s["fe_col"]] for s in specs]
+        L, m = levels[1:], len(levels) - 1
+        off = [0, *np.cumsum(L).tolist()]
+        R = off[-1]
+        method = self._choose_solver(levels, k)
+        cells, effects = self._tmp("_cells"), self._tmp("_level_effects")
+        self._drop_tables_if_exist([cells, effects])
         try:
-            if not use_dicts:
-                for i, col in enumerate(all_cols):
-                    self.conn.execute(
-                        f"CREATE TABLE {dict_refs[i][0]} AS SELECT {q(col)}, "
-                        f"CAST(ROW_NUMBER() OVER (ORDER BY {q(col)}) - 1 AS INTEGER) AS code "
-                        f"FROM (SELECT DISTINCT {q(col)} FROM {res}) t"
-                    )
+            if not self._fe_dicts_ready:
+                self._create_fe_dicts(self._RESULT_TABLE)
             # level l_f = global index of an FE level (code + offset); ca = code of the eliminated FE
             joins = " ".join(
-                f"JOIN {q(tbl)} d{i} ON src.{q(col)} = d{i}.{q(col)}"
-                for i, (col, (tbl, _)) in enumerate(zip(all_cols, dict_refs))
+                f"JOIN {q(s['dict_table'])} d{i} ON src.{q(s['fe_col'])} = d{i}.{q(s['fe_col'])}"
+                for i, s in enumerate(specs)
             )
-            d0_ref = f"CAST(d0.{q(dict_refs[0][1])} AS INTEGER)"
-            lvl_exprs = [
-                f"CAST(d{i + 1}.{q(dict_refs[i + 1][1])} AS INTEGER) + {off[i]}"
-                for i in range(m)
-            ]
-            lvl = ", ".join(f"{expr} AS l{i}" for i, expr in enumerate(lvl_exprs))
+            ca, *lvl = [f"CAST(d{i}.{q(s['code_col'])} AS INTEGER)" for i, s in enumerate(specs)]
+            lvl = [f"{code} + {off[i]}" for i, code in enumerate(lvl)]
+            lvl_select = ", ".join(f"{expr} AS l{i}" for i, expr in enumerate(lvl))
             self.conn.execute(
-                f"CREATE TABLE {pcg_cells_sql} AS SELECT {d0_ref} AS ca, {lvl}, COUNT(*)::DOUBLE AS c "
-                f"FROM {res} src {joins} GROUP BY ALL ORDER BY ca"
+                f"CREATE TABLE {q(cells)} AS SELECT {ca} AS ca, {lvl_select}, COUNT(*)::DOUBLE AS c "
+                f"FROM {res} src {joins} GROUP BY ALL" + (" ORDER BY ca" if method == "pcg-sql" else "")
             )
-            n_l, diag = np.zeros(R), np.zeros(R)
-            for i in range(m):
-                got = self.conn.execute(
-                    f"WITH na AS (SELECT ca, SUM(c) AS n FROM {pcg_cells_sql} GROUP BY ca) "
-                    f"SELECT l{i} AS l, SUM(nla) AS n, SUM(nla * nla / n) AS d FROM ("
-                    f"SELECT ca, l{i}, SUM(c) AS nla FROM {pcg_cells_sql} GROUP BY ca, l{i}) t "
-                    "JOIN na USING (ca) GROUP BY l" + str(i)
-                ).fetchnumpy()
-                n_l[got["l"]], diag[got["l"]] = got["n"], got["d"]
-            diag = n_l - diag  # Jacobi diagonal A_ll = n_l - sum_a N_la^2 / n_a
 
-            means_0 = self.conn.execute(
+            # Center around the mean to prevent catastrophic cancellation when mean(y) >> sd(y).
+            means = self.conn.execute(
                 "SELECT " + ", ".join(f"AVG({q(r)})" for r in resid_cols) + f" FROM {res}"
             ).fetchone()
-            centered = [
-                f"(src.{q(r)} - ({float(means_0[j] or 0.0):.17e}))"
-                for j, r in enumerate(resid_cols)
-            ]
+            centered = [f"(src.{q(r)} - ({float(mean or 0.0):.17e}))" for r, mean in zip(resid_cols, means)]
 
             # right-hand side: sum over level l of the a-demeaned values, without cancellation
             inner = ", ".join(
-                f"{centered[j]} - AVG({centered[j]}) OVER (PARTITION BY {d0_ref}) AS v{j}"
-                for j in range(len(resid_cols))
+                f"{x} - AVG({x}) OVER (PARTITION BY {ca}) AS v{j}" for j, x in enumerate(centered)
             )
-            lv = ", ".join(f"{expr} AS l{i}" for i, expr in enumerate(lvl_exprs))
-            outer = ", ".join(f"SUM(v{j}) AS s{j}" for j in range(k))
-            if m == 1:
-                rows = self.conn.execute(
-                    f"SELECT l0 AS l, {outer} FROM "
-                    f"(SELECT {lvl_exprs[0]} AS l0, {inner} FROM {res} src {joins}) t "
-                    "GROUP BY l0"
-                ).fetchdf()
-            else:
-                rows = self.conn.execute(
-                    f"WITH t AS MATERIALIZED (SELECT {lv}, {inner} FROM {res} src {joins}) "
-                    + " UNION ALL ".join(f"SELECT l{i} AS l, {outer} FROM t GROUP BY l{i}" for i in range(m))
-                ).fetchdf()
+            sums = ", ".join(f"SUM(v{j}) AS s{j}" for j in range(k))
+            rows = self.conn.execute(
+                f"WITH t AS {'MATERIALIZED ' if m > 1 else ''}(SELECT {lvl_select}, {inner} FROM {res} src {joins}) "
+                + " UNION ALL ".join(f"SELECT l{i} AS l, {sums} FROM t GROUP BY l{i}" for i in range(m))
+            ).fetchdf()
             b = np.zeros((R, k))
-            b[rows["l"].to_numpy(dtype=int)] = rows[[f"s{j}" for j in range(k)]].to_numpy(dtype=np.float64)
+            b[rows["l"].to_numpy(dtype=int)] = rows.iloc[:, 1:].to_numpy(dtype=np.float64)
 
-            free = diag > 1e-10 * n_l
-            inv_m = np.where(free, 1.0 / np.where(free, diag, 1.0), 0.0)[:, None]
             sd = self._get_pre_demean_sd_array(resid_cols)
-
-            tsum = lambda j: " + ".join(f"g{i}.g{j}" for i in range(m))
-            gjoin = " ".join(f"JOIN {pcg_g_sql} g{i} ON c.l{i} = g{i}.lvl" for i in range(m))
-
-            def store(g):
-                gdf = pd.DataFrame(g, columns=[f"g{j}" for j in range(k)])
-                gdf.insert(0, "lvl", np.arange(R))
-                self.conn.register(pcg_g_df, gdf)
-                try:
-                    self.conn.execute(f"CREATE OR REPLACE TABLE {pcg_g_sql} AS SELECT * FROM {q(pcg_g_df)}")
-                finally:
-                    self.conn.unregister(pcg_g_df)
-
-            def matvec(g):
-                store(g)
-                self.conn.execute(
-                    f"CREATE OR REPLACE TABLE {pcg_s_sql} AS SELECT c.ca, "
-                    + ", ".join(f"SUM(c.c * ({tsum(j)})) / SUM(c.c) AS s{j}" for j in range(k))
-                    + f" FROM {pcg_cells_sql} c {gjoin} GROUP BY c.ca"
-                )
-                out = np.zeros((R, k))
-                sum_exprs = ", ".join(f"SUM(c.c * (({tsum(j)}) - s.s{j}))" for j in range(k))
-                if m == 1:
+            stop = 0.1 * self.tolerance * sd
+            max_iter = max(200, 2 * R) if self.max_iterations == 1000 else self.max_iterations
+            if method == "pcg-sql":
+                g = self._sql_pcg(cells, effects, b, m, stop, max_iter)
+            else:
+                def pair_counts(f, h):
+                    row, col = ("ca" if f == 0 else f"l{f - 1}"), f"l{h - 1}"
                     got = self.conn.execute(
-                        f"SELECT c.l0 AS l, {sum_exprs} "
-                        f"FROM {pcg_cells_sql} c {gjoin} JOIN {pcg_s_sql} s USING (ca) GROUP BY c.l0"
-                    ).fetchdf()
-                else:
-                    l_cols = ", ".join(f"c.l{i}" for i in range(m))
-                    grouping_sets = ", ".join(f"(c.l{i})" for i in range(m))
-                    got = self.conn.execute(
-                        f"SELECT COALESCE({l_cols}) AS l, {sum_exprs} "
-                        f"FROM {pcg_cells_sql} c {gjoin} JOIN {pcg_s_sql} s USING (ca) "
-                        f"GROUP BY GROUPING SETS ({grouping_sets})"
-                    ).fetchdf()
-                out[got["l"].to_numpy(dtype=int)] = got.iloc[:, 1:].to_numpy(dtype=np.float64)
-                return out
+                        f"SELECT {row} AS a, {col} AS b, SUM(c) AS c FROM {q(cells)} GROUP BY ALL"
+                    ).fetchnumpy()
+                    a = got["a"] - (off[f - 1] if f else 0)
+                    return sp.csr_matrix((got["c"], (a, got["b"] - off[h - 1])), shape=(levels[f], levels[h]))
 
-            pcg_max = max(200, 2 * R) if self.max_iterations == 1000 else self.max_iterations
-            g = pcg(matvec, b, free, inv_m, n_l, 0.1 * self.tolerance * sd, pcg_max)
-            store(g)
+                g = solve_levels(pair_counts, b, m, exact=method == "direct", stop=stop, max_iter=max_iter)
+            self._store_level_effects(effects, g)
 
             select_parts = self._build_passthrough_projection("src")
-            gidx = {r: j for j, r in enumerate(resid_cols)}
-            gj_joins = " ".join(
-                f"JOIN {pcg_g_sql} g{i} ON {lvl_exprs[i]} = g{i}.lvl" for i in range(m)
-            )
             for r in self._resid_name_map.values():
-                if r in gidx:
-                    idx = gidx[r]
-                    e = f"({centered[idx]} - " + "(" + " + ".join(f"g{i}.g{idx}" for i in range(m)) + "))"
-                    select_parts.append(f"{e} - AVG({e}) OVER (PARTITION BY {d0_ref}) AS {q(r)}")
+                if r in resid_cols:
+                    j = resid_cols.index(r)
+                    e = f"({centered[j]} - (" + " + ".join(f"g{i}.g{j}" for i in range(m)) + "))"
+                    select_parts.append(f"{e} - AVG({e}) OVER (PARTITION BY {ca}) AS {q(r)}")
                 else:
                     select_parts.append(f"src.{q(r)}")
-            self._replace_result_with_select(select_parts, joins + " " + gj_joins)
+            self._replace_result_with_select(select_parts, joins + " " + " ".join(
+                f"JOIN {q(effects)} g{i} ON {lvl[i]} = g{i}.lvl" for i in range(m)
+            ))
 
-            # post-solve guard: remaining group means of every swept FE, relative to input SD
+            # post-solve guard: remaining group means of every other FE, relative to the input SD
             err = 0.0
-            for col in rest:
-                means = self.conn.execute(
+            for spec in specs[1:]:
+                left = self.conn.execute(
                     "SELECT " + ", ".join(f"AVG({q(r)})" for r in resid_cols)
-                    + f" FROM {self.qident(self._RESULT_TABLE)} GROUP BY {q(col)}"
-                ).fetchdf()
-                err = max(err, *(float(np.nanmax(np.abs(means.iloc[:, i].to_numpy(dtype=np.float64)))) / sd[i]
-                                 for i in range(k)))
+                    + f" FROM {res} GROUP BY {q(spec['fe_col'])}"
+                ).fetchdf().to_numpy(dtype=np.float64)
+                # np.maximum keeps a NaN, so that the guard below also catches it.
+                err = np.maximum(err, (np.abs(left) / sd).max())
             if not (err <= self.tolerance):
-                raise RuntimeError(f"SQL PCG left relative group means {err:.2e} > {self.tolerance:.1e}")
+                raise RuntimeError(f"{method} solve left relative group means {err:.2e} > {self.tolerance:.1e}")
         finally:
-            self._drop_tables_if_exist(tmp)
+            self._drop_tables_if_exist([cells, effects])
         self.n_iterations = 1
         self.converged = True
-        self.demean_method = "pcg-sql"
-        logger.debug("Applied SQL PCG (R=%d, %d eliminated-FE levels)", R, self._fe_level_counts[a_col])
+        self.demean_method = method
+        logger.debug("Applied %s solve (R=%d, %d eliminated-FE levels)", method, R, levels[0])
+
+    def _store_level_effects(self, table: str, g: np.ndarray) -> None:
+        """Write level effects as columns ``g{j}``, keyed by the global level index ``lvl``."""
+        gdf = pd.DataFrame(g, columns=[f"g{j}" for j in range(g.shape[1])])
+        gdf.insert(0, "lvl", np.arange(len(g)))
+        view = f"{table}_df"
+        self.conn.register(view, gdf)
+        try:
+            self.conn.execute(
+                f"CREATE OR REPLACE TABLE {self.qident(table)} AS SELECT * FROM {self.qident(view)}"
+            )
+        finally:
+            self.conn.unregister(view)
+
+    def _sql_pcg(
+        self, cells: str, effects: str, b: np.ndarray, m: int, stop: np.ndarray, max_iter: int
+    ) -> np.ndarray:
+        """Jacobi-PCG with the cells on disk.
+
+        Level-sized vectors live in numpy; each matvec is two scans of the cell table
+        (clustered by the eliminated FE) in DuckDB, all k columns at once.
+        """
+        (R, k), cells_sql = b.shape, self.qident(cells)
+        a_means = self._tmp("_pcg_s")
+        n_l, diag = np.zeros(R), np.zeros(R)
+        for i in range(m):
+            got = self.conn.execute(
+                f"WITH na AS (SELECT ca, SUM(c) AS n FROM {cells_sql} GROUP BY ca) "
+                f"SELECT l{i} AS l, SUM(nla) AS n, SUM(nla * nla / n) AS d FROM ("
+                f"SELECT ca, l{i}, SUM(c) AS nla FROM {cells_sql} GROUP BY ca, l{i}) t "
+                f"JOIN na USING (ca) GROUP BY l{i}"
+            ).fetchnumpy()
+            n_l[got["l"]], diag[got["l"]] = got["n"], got["d"]
+        diag = n_l - diag  # Jacobi diagonal A_ll = n_l - sum_a N_la^2 / n_a
+        free = diag > 1e-10 * n_l
+        inv_m = np.where(free, 1.0 / np.where(free, diag, 1.0), 0.0)[:, None]
+
+        tsum = [" + ".join(f"g{i}.g{j}" for i in range(m)) for j in range(k)]
+        gjoin = " ".join(f"JOIN {self.qident(effects)} g{i} ON c.l{i} = g{i}.lvl" for i in range(m))
+        level, grouping = "c.l0", "c.l0"
+        if m > 1:
+            level = "COALESCE(" + ", ".join(f"c.l{i}" for i in range(m)) + ")"
+            grouping = "GROUPING SETS (" + ", ".join(f"(c.l{i})" for i in range(m)) + ")"
+
+        def matvec(g):
+            self._store_level_effects(effects, g)
+            self.conn.execute(
+                f"CREATE OR REPLACE TABLE {self.qident(a_means)} AS SELECT c.ca, "
+                + ", ".join(f"SUM(c.c * ({t})) / SUM(c.c) AS s{j}" for j, t in enumerate(tsum))
+                + f" FROM {cells_sql} c {gjoin} GROUP BY c.ca"
+            )
+            got = self.conn.execute(
+                f"SELECT {level} AS l, " + ", ".join(f"SUM(c.c * (({t}) - s.s{j}))" for j, t in enumerate(tsum))
+                + f" FROM {cells_sql} c {gjoin} JOIN {self.qident(a_means)} s USING (ca) GROUP BY {grouping}"
+            ).fetchdf()
+            out = np.zeros((R, k))
+            out[got["l"].to_numpy(dtype=int)] = got.iloc[:, 1:].to_numpy(dtype=np.float64)
+            return out
+
+        try:
+            return pcg(matvec, b, free, inv_m, n_l, stop, max_iter)
+        finally:
+            self._drop_tables_if_exist([a_means])
 
     def _memory_limit_bytes(self) -> Optional[int]:
         """Effective DuckDB memory_limit in bytes, or None if unreadable."""
@@ -1270,20 +1163,7 @@ class IterativeDemeanTransformer(FETransformer):
                 """
             )
 
-            for spec in self._fe_code_map:
-                fe_sql = self.qident(spec["fe_col"])
-                dict_table_sql = self.qident(spec["dict_table"])
-                code_sql = self.qident(spec["code_col"])
-                self.conn.execute(
-                    f"""
-                    CREATE OR REPLACE TABLE {dict_table_sql} AS
-                    SELECT {fe_sql},
-                           CAST(ROW_NUMBER() OVER (ORDER BY {fe_sql}) - 1 AS UINTEGER)
-                               AS {code_sql}
-                    FROM (SELECT DISTINCT {fe_sql} FROM {fe_store_sql}) t
-                    """
-                )
-            self._fe_dicts_ready = True
+            self._create_fe_dicts(fe_store_name)
 
             code_select = ", ".join(
                 f"d{idx}.{self.qident(spec['code_col'])}"

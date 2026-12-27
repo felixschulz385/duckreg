@@ -1,6 +1,6 @@
 # Absorbing fixed effects
 
-Status: built (v0.6.0, tuned in v0.7.0, on the engine core since v0.8.0). In memory, three or more effects are solved exactly since v0.8.0; DuckDB [follows](../development/design/faster-solver.md#pull-request-2-duckdb).
+Status: built (v0.6.0, tuned in v0.7.0, on the engine core since v0.8.0). Three or more effects are solved exactly since v0.8.0.
 Last checked against the code: 2026-12-27.
 
 ## 1. Purpose
@@ -41,8 +41,8 @@ Then the first case that applies is used:
 | One effect left | subtract group means, exact | both |
 | Complete balanced panel | closed form, exact | DuckDB |
 | Any other | up to 8 rounds of alternating group means | both |
-| Not converged, at most 2,000 levels outside the largest effect | exact: eliminate the largest effect, solve the rest by pivoted Cholesky | NumPy; DuckDB for two effects, if the solve fits in memory |
-| Not converged, all others | eliminate the largest effect, solve the rest by conjugate gradients with a diagonal preconditioner | NumPy in memory; DuckDB in SQL, out of core |
+| Not converged, at most 2,000 levels outside the largest effect | exact: eliminate the largest effect, solve the rest by pivoted Cholesky | NumPy; DuckDB if the solve fits in memory |
+| Not converged, all others | eliminate the largest effect, solve the rest by conjugate gradients with a diagonal preconditioner | NumPy in memory; DuckDB in memory if the solve fits there, otherwise in SQL, out of core |
 
 **Alternating means** stop early in two cases: they have converged, or the change from round 2 to round 3 shows that 8 rounds will not be enough.
 
@@ -56,7 +56,17 @@ t = x - Dr g
 result = t - group means of t by D1
 ```
 
-In memory, `Dr'Dr` and `N` are sparse tables of counts per pair of levels, so an iteration of conjugate gradients does not pass over the rows. In DuckDB each iteration is a query on the table of cells.
+`Dr'Dr` and `N` are sparse tables of counts per pair of levels, so an iteration of conjugate gradients does not pass over the rows. DuckDB counts the rows per combination of levels once, in a table of cells. If the counts per pair of levels fit in memory, DuckDB uses the same solver as NumPy. Otherwise each iteration is a query on the table of cells.
+
+DuckDB solves in memory if the estimated need is at most 45% of its memory limit:
+
+```
+64 bytes x sum over pairs of effects of min(N, L_f x L_g)
+  + 16 bytes x R^2            exact solve
+  + 16 bytes x L_1 x k        conjugate gradients
+```
+
+`L_f` is the number of levels of effect f, `L_1` that of the largest effect, `R` the number of levels outside it and `k` the number of columns.
 
 `A` is singular. In the exact solve, pivoted Cholesky finds the levels that the others determine and fixes them at zero. With conjugate gradients, levels that the largest effect already determines are fixed at zero.
 
@@ -94,8 +104,9 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 
 ## 8. Checks
 
-- Regression on dummies: `test_two_way_solve.py::test_matches_dummy_regression`, six difficult graphs with both solvers
+- Regression on dummies: `test_two_way_solve.py::test_matches_dummy_regression`, six difficult graphs with both solvers in memory; `::test_duckdb_matches_dummy_regression`, the same graphs with all three solvers of DuckDB
 - `pyfixest`: `::test_staggered_panel_matches_pyfixest`, `::test_three_fe_numpy_matches_pyfixest`, `::test_duckdb_sql_pcg_matches_numpy_and_pyfixest`
+- Choice of the solver by memory: `::test_solver_choice_by_memory`
 - Repeated runs: `benchmarks/stress_solver.py` repeats the exact solve and saves the input if a run fails
 - Weakly connected effects: `::test_weakly_connected_graph_exact_at_any_scale`
 - Singletons: `test_engine_contract.py::test_singletons`, `test_fe_demean.py::TestSingletonRemovalDemean`

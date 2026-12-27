@@ -1,6 +1,6 @@
 # Plan: the faster solver for fixed effects
 
-Date: 2026-12-26, updated 2026-12-27. Status: **pull request 1 built, pull request 2 open.** The [stop rule](../roadmap.md#v080-exchangeable-engines) is passed.
+Date: 2026-12-26, updated 2026-12-27. Status: **both pull requests built.** The [stop rule](../roadmap.md#v080-exchangeable-engines) is passed.
 
 ## Result to expect
 
@@ -14,7 +14,7 @@ Solver time for 1M rows, 200,000 units and 7 columns on an 8-core Intel Mac that
 | Workers and 10,000 firms, few movers | 3.5 to 3.9 s | 1.0 to 1.1 s | 253 MB | 194 MB |
 | Three-way, 5 periods per unit | 13.4 to 14.6 s | 1.1 to 1.5 s | 250 MB | 208 MB |
 
-With the solver shares in the [Rust note](rust-backend.md#where-the-time-goes), a full fit should be roughly 1.2, 1.8 and 3.7 times as fast. That is an estimate. The gain in DuckDB has not been measured.
+With the solver shares in the [Rust note](rust-backend.md#where-the-time-goes), a full fit should be roughly 1.2, 1.8 and 3.7 times as fast. That is an estimate.
 
 ## What the tests for this plan changed
 
@@ -65,6 +65,10 @@ Today the exact solve and the iterative solve are two long methods that repeat t
 
 Way 3 stays as it is, because it is what makes very large effects possible with little memory. Today's memory check counts 64 bytes per row and allows 45% of DuckDB's limit. It must grow with the number of effects. The tests that expect `pcg-sql` on small data then need a tight memory limit to reach it.
 
+### Result
+
+At 10M rows, OLS fits that need the solver take 11 to 16% less time than v0.7.0 on DuckDB and 7 to 37% less on NumPy, and no case is more than 2% slower. At 100M rows, the staggered panel still finishes at 8 and 4 GB. The comparison covers all changes to the core since v0.7.0, not the solver alone. Tables: [benchmark results](../benchmark-results.md#v080-the-faster-solver-at-10m-rows).
+
 ## Done when
 
 - The test suite passes, and coefficients and standard errors match `pyfixest` within the tolerances the tests use now.
@@ -72,7 +76,7 @@ Way 3 stays as it is, because it is what makes very large effects possible with 
 - Full fits on the three-way and the mobility panel with 10M rows on sciCORE are faster than v0.7.0, and no other case of that benchmark is more than 10% slower. Old and new run alternately on the same node, on its own disk.
 - The 100M-row staggered panel at 8 and 4 GB (`ooc_demean`) still finishes.
 
-That 10M-row run also answers the open question in the [Rust note](rust-backend.md#when-to-look-again), whether the package `within` is worth adding.
+The package `within` ([Rust note](rust-backend.md#when-to-look-again)) was not run. In DuckDB fits with 2M rows on the Mac, solving the small system takes 7 to 15% of the time, so a faster solver there cannot make a full fit twice as fast.
 
 ## Open points
 

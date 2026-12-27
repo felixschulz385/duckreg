@@ -69,7 +69,7 @@ def test_max_dense_levels_and_pcg_routing():
         "y ~ x | u + t", data=df, se_method="HC1",
         demean_backend="numpy",
     )
-    assert m_duck.demean_method == "pcg-sql"
+    assert m_duck.demean_method == "pcg-memory"
     assert m_np.demean_method == "pcg-memory"
     np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-7)
     np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-6)
@@ -77,7 +77,7 @@ def test_max_dense_levels_and_pcg_routing():
 
 def test_iterative_demean_memory_guard_accounts_for_dense_matrix():
     # R = 1_500 <= 2_000, so R^2 * 16 = 36 MB; under memory_limit='64MB',
-    # 0.45 * 64MB (~28.8MB) < 36MB -> must fall back to pcg-sql instead of dense Cholesky.
+    # 0.45 * 64MB (~28.8MB) < 36MB -> must fall back to pcg-sql instead of a solve in memory.
     rng = np.random.default_rng(12)
     n_u, n_t = 1_600, 1_500
     rows = []

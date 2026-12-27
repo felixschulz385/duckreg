@@ -53,7 +53,7 @@ Same panels and Mac as above, best of three runs (one for the old three-way solv
 
 Old and new results differ by at most 1.3e-9. Memory is below the prototype's because the rows are processed one column at a time.
 
-Repeated runs on the Mac: 10,200 on a two-way panel with 100,000 rows and 300 with 1M rows, no failure.
+Repeated runs of the two-way panel, all without a failure: 10,000 on sciCORE with 1M rows; on the Mac 10,200 with 100,000 rows and 300 with 1M rows.
 
 ## Pull request 2: DuckDB
 
@@ -76,7 +76,7 @@ That 10M-row run also answers the open question in the [Rust note](rust-backend.
 
 ## Open points
 
-- **One unexplained error.** While preparing this plan, `demean_two_way` stopped once with "direct two-way solve left relative group means 1.19e+00" on the two-way panel above. The final check caught it, so no wrong result was returned. The same call then succeeded in about 3,500 further runs, about 110 of them on that panel and the rest on a smaller one, and the cause is unknown. Before pull request 1 is merged, the new solver should run at least 10,000 times on the Mac and on sciCORE and save its inputs if the check fails.
+- **One unexplained error.** While preparing this plan, `demean_two_way` stopped once with "direct two-way solve left relative group means 1.19e+00" on the two-way panel above. The final check caught it, so no wrong result was returned. The same call then succeeded in about 3,500 further runs, about 110 of them on that panel and the rest on a smaller one, and the cause is unknown. The new solver did not show it in [20,500 runs](#result). `benchmarks/stress_solver.py` repeats the test and saves the inputs if a run fails.
 - **Accuracy with very large unit effects.** The iterative solver measures its tolerance against the spread of a column before absorption. If unit effects vary 1e6 times as much as the remaining noise, the result is off by about 1e-4 of its standard deviation in a panel of 100,000 rows, and by up to 0.2 in the prototype's mobility panel with 1M rows. At 1e4 times it was 1e-6 in the smaller panel. This rule is not new, and the plan does not change it.
 
 ## Not part of this

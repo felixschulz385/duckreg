@@ -2,7 +2,7 @@
 
 ## v0.8.0: the faster solver at 10M rows
 
-**No case is more than 2% slower than v0.7.0, and OLS fits that need the solver take 11 to 16% less time on DuckDB.** The comparison is with v0.7.0 (`7c0709e`), so it covers all changes to the core since then. The gain from the solver alone was not measured.
+**No case is more than 2% slower than v0.7.0, and OLS fits that need the solver take 11 to 16% less time on DuckDB and 7 to 37% less on NumPy.** The comparison is with v0.7.0 (`7c0709e`), so it covers all changes to the core since then. The gain from the solver alone was not measured.
 
 Time of the new code (`e0ed7fa`) relative to v0.7.0, median of three pairs:
 
@@ -13,6 +13,11 @@ Time of the new code (`e0ed7fa`) relative to v0.7.0, median of three pairs:
 | Workers and 20,000 firms, 3 movers | DuckDB | 24.6 s | 20.9 s | 0.85 | 0.83 to 0.85 | 3.8 GB | 3.9 GB |
 | Workers and firms, 30 movers | DuckDB | 24.0 s | 20.7 s | 0.86 | 0.86 to 0.87 | 3.9 GB | 3.8 GB |
 | Workers and firms, 300 movers | DuckDB | 23.9 s | 20.5 s | 0.86 | 0.86 to 0.86 | 3.6 GB | 3.7 GB |
+| Three-way, 8 periods per unit | NumPy | 55.4 s | 34.3 s | 0.63 | 0.59 to 0.66 | 5.0 GB | 3.7 GB |
+| Two-way, 5 periods per unit | NumPy | 21.2 s | 20.0 s | 0.93 | 0.84 to 0.95 | 5.4 GB | 3.6 GB |
+| Workers and firms, 3 movers | NumPy | 32.1 s | 20.9 s | 0.65 | 0.64 to 0.65 | 5.0 GB | 3.5 GB |
+| Workers and firms, 30 movers | NumPy | 31.6 s | 20.9 s | 0.67 | 0.66 to 0.67 | 4.9 GB | 3.5 GB |
+| Workers and firms, 300 movers | NumPy | 30.2 s | 20.8 s | 0.69 | 0.69 to 0.76 | 5.0 GB | 3.5 GB |
 | 2SLS, two-way, 5 periods per unit | DuckDB | 22.1 s | 21.0 s | 0.96 | 0.94 to 0.97 | 5.1 GB | 5.1 GB |
 | 2SLS, two-way, 5 periods per unit | NumPy | 23.5 s | 20.7 s | 0.86 | 0.81 to 0.88 | 6.9 GB | 4.4 GB |
 
@@ -22,12 +27,14 @@ These panels converge in the first rounds of alternating means and do not reach 
 |---|---|---|---|---|---|---|---|
 | 15% of cells missing | DuckDB | 8.2 s | 6.5 s | 0.79 | 0.72 to 0.81 | 4.2 GB | 3.8 GB |
 | 40% of cells missing | DuckDB | 10.1 s | 8.3 s | 0.82 | 0.80 to 0.84 | 3.8 GB | 3.9 GB |
+| 15% of cells missing | NumPy | 12.0 s | 11.1 s | 0.99 | 0.90 to 0.99 | 2.9 GB | 2.7 GB |
+| 40% of cells missing | NumPy | 13.5 s | 12.9 s | 0.95 | 0.89 to 1.03 | 3.0 GB | 2.7 GB |
 | 2SLS, 15% of cells missing | DuckDB | 7.8 s | 7.9 s | 1.01 | 1.01 to 1.02 | 5.1 GB | 5.0 GB |
 | 2SLS, 15% of cells missing | NumPy | 11.4 s | 11.7 s | 1.02 | 1.01 to 1.03 | 3.8 GB | 3.6 GB |
 
-Coefficients and standard errors of the two versions agree to a relative difference of at most 1.2e-12.
+Coefficients and standard errors of the two versions agree to a relative difference of at most 1.1e-12.
 
-**Setup.** The 10M-row panels of the `demean` profile, five covariates and a treatment, errors clustered by the first effect, `fitter="duckdb"`, with the backend of the table as `demean_backend`, four threads, 64 GB per job, DuckDB limited to 60% of that, DuckDB 2.0.1, December 2026. Both versions alternate on the same node, with data and temporary files on its own disk.
+**Setup.** The 10M-row panels of the `demean` profile, five covariates and a treatment, errors clustered by the first effect, four threads, 64 GB per job, DuckDB limited to 60% of that, DuckDB 2.0.1, December 2026. Both versions alternate on the same node, with data and temporary files on its own disk. The backend in the table is both `fitter` and `demean_backend`, except for 2SLS, where it is `demean_backend` and `fitter="duckdb"`. For OLS, the new core runs the whole fit on one engine: `fitter="duckdb"` with `demean_backend="numpy"` uses DuckDB throughout, while v0.7.0 absorbed with NumPy.
 
 ## v0.8.0: the new core against v0.7.0
 

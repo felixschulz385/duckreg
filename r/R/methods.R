@@ -10,6 +10,7 @@
 #' @param conf.int Add the confidence interval?
 #' @param digits Number of significant digits.
 #' @param ... Not used.
+#' @importFrom stats confint nobs vcov
 #' @name omnireg-methods
 NULL
 

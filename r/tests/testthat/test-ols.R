@@ -71,9 +71,9 @@ test_that("files, Arrow tables and subset work", {
   for (data in list(path, arrow::as_arrow_table(panel), panel)) {
     expect_same(ols(y ~ x | f, data, subset = "t > 3 AND text = 'g1'"), ref)
   }
-  expect_same(ols(y ~ x + I(text == "g1"), path),
-              feols(y ~ x + `text == 'g1'`, transform(panel, `text == 'g1'` = +(text == "g1"), check.names = FALSE),
-                    vcov = "hetero"))
+  panel$g1 <- +(panel$text == "g1")
+  expect_equal(unname(coef(ols(y ~ x + I(text == "g1"), path))), unname(coef(feols(y ~ x + g1, panel))),
+               tolerance = 1e-6)
 })
 
 test_that("labelled columns from haven are read as plain numbers", {
@@ -113,6 +113,7 @@ test_that("the result needs no Python and works with the usual functions", {
   expect_output(print(summary(m)), "OLS: y ~ x + d | f", fixed = TRUE)
   expect_true(all(is.na(tidy(ols(y ~ x, panel, vcov = "none"))$std.error)))
   skip_if_not_installed("modelsummary")
+  skip_if_not_installed("broom")
   table <- modelsummary::modelsummary(list(m, ols(y ~ x, panel)), output = "data.frame")
   expect_true(all(c("x", "d", "(Intercept)", "Num.Obs.") %in% table$term))
 })

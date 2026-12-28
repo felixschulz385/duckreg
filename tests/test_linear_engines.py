@@ -7,10 +7,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from omnireg import ols
+from omnireg import _core, ols
 from omnireg.core.engines.array import ArrayEngine, _combine, _round
 from omnireg.core.engines.duckdb_engine import DuckDBEngine
-from omnireg.core.transformers.iterative_demean import IterativeDemeanTransformer
 from omnireg.estimators import DuckFE, DuckRegression
 from omnireg.utils.formula_parser import FormulaParser
 
@@ -49,7 +48,7 @@ def test_auto_pooled_threshold_and_memory_budget():
 
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(DuckDBEngine, "fetch", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not fetch")))
-        mp.setattr(ArrayEngine, "prepare", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not use ArrayEngine")))
+        mp.setattr(_core, "fit_arrays", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not fit in memory")))
         m_large_comp = ols("y ~ g", data=df_large, se_method="HC1", compression=None)
         m_large_auto = ols("y ~ g", data=df_large, se_method="HC1", compression="auto")
         m_large_round = ols("y ~ x", data=df_large, se_method="HC1", compression=2)
@@ -80,55 +79,29 @@ def test_auto_fe_falls_back_to_duckdb_under_tight_memory(monkeypatch):
 # 2. MemoryError fallback at every stage (and explicit numpy does NOT fall back)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("stage_target,is_fe,expected_flag", [
-    ((DuckDBEngine, "fetch"), False, "numpy_memory_fallback"),
-    ((ArrayEngine, "prepare"), False, "numpy_memory_fallback"),
-    ((ArrayEngine, "compress"), False, "numpy_memory_fallback"),
-    ((ArrayEngine, "gram"), False, "numpy_memory_fallback"),
-    ((ArrayEngine, "meat"), False, "numpy_memory_fallback"),
-    ((DuckDBEngine, "fetch"), True, "numpy_demean_memory_fallback"),
-    ((ArrayEngine, "prepare"), True, "numpy_demean_memory_fallback"),
-    ((ArrayEngine, "absorb"), True, "numpy_demean_memory_fallback"),
-    ((ArrayEngine, "compress"), True, "numpy_memory_fallback"),
-    ((ArrayEngine, "gram"), True, "numpy_memory_fallback"),
-    ((ArrayEngine, "meat"), True, "numpy_memory_fallback"),
+def _oom(*args, **kwargs):
+    raise MemoryError("simulated OOM")
+
+
+@pytest.mark.parametrize("formula,fe_method", [
+    ("y ~ x2", "auto"), ("y ~ x2 | f1 + f2", "demean"), ("y ~ x1 + x2 | f1 + f2", "mundlak"),
 ])
-def test_memory_error_fallback_at_every_stage(monkeypatch, stage_target, is_fe, expected_flag):
-    df = _sample_df(240)
-    formula = "y ~ x2 | f1 + f2" if is_fe else "y ~ x2"
-    ref = ols(formula, data=df, se_method="HC1", engine="duckdb", compression=None)
-
-    cls, method = stage_target
-
-    def oom(*args, **kwargs):
-        raise MemoryError("simulated OOM")
-
-    monkeypatch.setattr(cls, method, oom)
+@pytest.mark.parametrize("cls,method", [(DuckDBEngine, "fetch"), (_core, "fit_arrays")])
+def test_memory_error_fallback(monkeypatch, cls, method, formula, fe_method):
     # NumPy fetches from DuckDB only when DuckDB has to read the source, as for this subset
-    subset = "x2 BETWEEN 0 AND 3" if method == "fetch" else None
-    got = ols(
-        formula, data=df, se_method="HC1", engine="auto", compression=None, subset=subset
-    )
+    kw = dict(data=_sample_df(240), se_method="HC1", fe_method=fe_method, subset="x2 BETWEEN -9 AND 9")
+    ref = ols(formula, engine="duckdb", **kw)
+    monkeypatch.setattr(cls, method, _oom)
+    got = ols(formula, engine="auto", **kw)
     assert got.resolved_engine == "duckdb"
-    assert got.metadata.get(expected_flag) is True
-    np.testing.assert_allclose(got.point_estimate, ref.point_estimate, rtol=1e-10)
-    np.testing.assert_allclose(got.vcov, ref.vcov, rtol=1e-10)
-
-
-def test_mundlak_memory_error_fallback(monkeypatch):
-    df = _sample_df(240)
-    ref = ols("y ~ x1 + x2 | f1 + f2", data=df, se_method="HC1", fe_method="mundlak", engine="duckdb")
-    monkeypatch.setattr(ArrayEngine, "gram", lambda *a, **kw: (_ for _ in ()).throw(MemoryError("oom")))
-    got = ols("y ~ x1 + x2 | f1 + f2", data=df, se_method="HC1", fe_method="mundlak", engine="auto")
-    assert got.resolved_engine == "duckdb"
-    assert got.metadata.get("numpy_memory_fallback") is True
+    assert got.metadata["numpy_memory_fallback"] is True
     np.testing.assert_allclose(got.point_estimate, ref.point_estimate, rtol=1e-10)
     np.testing.assert_allclose(got.vcov, ref.vcov, rtol=1e-10)
 
 
 def test_explicit_numpy_does_not_fall_back(monkeypatch):
     df = _sample_df(120)
-    monkeypatch.setattr(ArrayEngine, "gram", lambda *a, **kw: (_ for _ in ()).throw(MemoryError("oom")))
+    monkeypatch.setattr(_core, "fit_arrays", _oom)
     with pytest.raises(MemoryError):
         ols("y ~ x1 | f1", data=df, se_method="HC1", engine="numpy")
 
@@ -186,8 +159,28 @@ def test_no_scratch_objects_left_in_user_db_on_success(tmp_path, formula, fe_met
         assert _leftover_objects(con) == []
 
 
-@pytest.mark.parametrize("stage", ["prepare", "nested", "absorb", "absorb_inner", "compress", "gram", "meat", "mundlak"])
-def test_no_scratch_objects_left_after_error_at_each_stage(tmp_path, monkeypatch, stage):
+class _FailingConnection:
+    """Raises at statement number ``fail_at``."""
+
+    def __init__(self, inner, fail_at):
+        self._inner, self.left, self.failed = inner, fail_at, ""
+
+    def execute(self, sql, *args, **kwargs):
+        self.left -= 1
+        if self.left == 0:
+            self.failed = sql
+            raise RuntimeError("boom")
+        return self._inner.execute(sql, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+@pytest.mark.parametrize("formula,method", [
+    ("y ~ x2", None), ("y ~ x2 | f1 + f2", "iterative_demean"), ("y ~ x2 | f1 + f2", "mundlak"),
+    ("y ~ x2 | state %in% f1", "iterative_demean"),  # fails by itself
+])
+def test_no_scratch_objects_left_after_error_at_any_statement(tmp_path, formula, method):
     db_path = tmp_path / "err_user.db"
     df = _sample_df(240)
     df["state"] = df["f1"] // 5
@@ -195,50 +188,28 @@ def test_no_scratch_objects_left_after_error_at_each_stage(tmp_path, monkeypatch
         con.register("src_df", df)
         con.execute("CREATE TABLE src AS SELECT * FROM src_df")
 
-    formula = "y ~ x1 + x2 | f1 + f2"
-    subset = None
-    extra = {}
-    if stage == "prepare":
-        subset = "no_such_col > 0"
-    elif stage == "nested":
-        formula = "y ~ x1 + x2 | state %in% f1"
-    elif stage == "absorb":
-        monkeypatch.setattr(DuckDBEngine, "absorb", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
-    elif stage == "absorb_inner":
-        monkeypatch.setattr(
-            IterativeDemeanTransformer,
-            "_configure_map_fe_order",
-            lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")),
+    cls, extra = (DuckFE, {"method": method}) if method else (DuckRegression, {})
+    failed = 0
+    for fail_at in range(1, 100):
+        est = cls(
+            db_name=str(db_path), table_name="src", seed=42, formula=FormulaParser().parse(formula),
+            engine="duckdb", compression=None, keep_connection_open=True, **extra,
         )
-    elif stage == "compress":
-        monkeypatch.setattr(DuckDBEngine, "compress", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
-    elif stage == "gram":
-        monkeypatch.setattr(DuckDBEngine, "gram", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
-    elif stage == "meat":
-        monkeypatch.setattr(DuckDBEngine, "meat", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
-    elif stage == "mundlak":
-        extra["method"] = "mundlak"
-        with duckdb.connect(str(db_path)) as con:
-            con.execute("DELETE FROM src WHERE rowid = 0")
-
-    parsed = FormulaParser().parse(formula)
-    est = DuckFE(
-        db_name=str(db_path),
-        table_name="src",
-        seed=42,
-        formula=parsed,
-        subset=subset,
-        engine="duckdb",
-        compression=None,
-        keep_connection_open=True,
-        **extra,
-    )
-    with pytest.raises(Exception):
-        est.fit(se_method="HC1")
-    assert _leftover_objects(est.conn) == []
-    est.close()
-    with duckdb.connect(str(db_path)) as con:
-        assert _leftover_objects(con) == []
+        connection = _FailingConnection(est.conn, fail_at)
+        est.conn = connection
+        try:
+            est.fit(se_method={"CRV1": "g"})
+        except (RuntimeError, ValueError):
+            failed += 1
+            # a failing DROP cannot remove its object
+            if not connection.failed.startswith("DROP"):
+                assert _leftover_objects(connection._inner) == [], fail_at
+        finally:
+            est.conn = connection._inner
+            est.close()
+        if connection.left > 0:
+            break
+    assert failed >= 5 and connection.left > 0
 
 
 # ---------------------------------------------------------------------------
@@ -265,6 +236,8 @@ def test_parquet_source_scans_per_fit(tmp_path):
                 m = re.match(r'CREATE\s+TEMP\s+VIEW\s+(?:IF\s+NOT\s+EXISTS\s+)?"?([^"\s(]+)"?', upper)
                 if m and ("READ_PARQUET" in upper or any(v in upper for v in self.parquet_views)):
                     self.parquet_views.add(m.group(1))
+            elif upper.startswith("SELECT CAST(COUNT(*) AS DOUBLE) FROM READ_PARQUET"):
+                pass  # Parquet files store their number of rows
             elif not upper.startswith("DROP ") and "DESCRIBE " not in upper:
                 if "READ_PARQUET" in upper or any(v in upper for v in self.parquet_views):
                     self.scans += 1
@@ -276,6 +249,8 @@ def test_parquet_source_scans_per_fit(tmp_path):
             return getattr(self._inner, name)
 
     for formula, se, comp, max_full, max_total in [
+        ("y ~ x1 + x2", "none", -1, 1, 1),
+        ("y ~ x1 + x2", "iid", -1, 2, 2),
         ("y ~ x1 + x2", "HC1", -1, 2, 2),
         ("y ~ x1 + x2", {"CRV1": "g + f2"}, -1, 2, 2),
         ("y ~ x2", "HC1", None, 1, 2),
@@ -291,7 +266,6 @@ def test_parquet_source_scans_per_fit(tmp_path):
             formula=parsed,
             engine="duckdb",
             compression=comp,
-            keep_connection_open=True,
         )
         counter = _ScanCounter(est.conn)
         est.conn = counter
@@ -307,7 +281,7 @@ def test_parquet_source_scans_per_fit(tmp_path):
         finally:
             est.conn = counter._inner
             est.close()
-    assert len(scan_counts) == 5
+    assert len(scan_counts) == 7
 
 
 # ---------------------------------------------------------------------------

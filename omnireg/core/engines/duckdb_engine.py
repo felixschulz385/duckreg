@@ -749,7 +749,7 @@ class DuckDBEngine(SQLEngine):
             return ("cell", *(unpack_cell(arg, f"{src_prefix}.f{p}", idx) for p, arg in enumerate(expr[1:])))
 
         def unpack_struct(src_prefix, idx):
-            # Unpack DuckDB STRUCT(f0 T0, f1 T1, ...) produced by upstream cell columns (e.g. Mundlak).
+            # Unpack DuckDB STRUCT(f0 T0, f1 T1, ...) of a STRUCT column in the source.
             n_fields = len(self._rows(f"DESCRIBE SELECT UNNEST({src_prefix}) FROM {frame.table}"))
             parts = []
             for p in range(n_fields):

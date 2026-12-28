@@ -99,6 +99,34 @@ It passes if
 
 If it fails, the Python core and the thin packages stay.
 
+### Results (28 December 2026)
+
+The code is in `rust/` on `feature/rust-trial`: `core` (the shared core), `python` and `r` (the two bindings), `tests`.
+
+Time and memory of the Rust core relative to the Python core, 10M rows, 5 regressors, 4 cores, 8 GB, median of 3 alternating pairs on one cluster node:
+
+| Model | Python core | Time ratio | Memory ratio |
+| --- | ---: | ---: | ---: |
+| Pooled, `HC1` | 2.1 s | 0.79 | 0.99 |
+| Pooled, clustered | 2.1 s | 0.78 | 1.04 |
+| Pooled, discrete regressors | 0.5 s | 0.67 | 1.00 |
+| One fixed effect | 1.5 s | 0.86 | 0.92 |
+| Two fixed effects, small | 2.8 s | 0.91 | 1.06 |
+| Two fixed effects, 100,000 and 20,000 levels | 18.7 s | 0.69 | 0.93 |
+| Two fixed effects, staggered panel | 8.6 s | 0.90 | 0.98 |
+
+Coefficients and standard errors agree to 12 digits in all seven. At 2 GB, pooled OLS takes 0.79 of the time and 1.07 of the memory (6 pairs), and the small model with two fixed effects 0.81 and 1.00 (1 pair).
+
+2,690 random small models with moderately scaled data were also compared. 10 differ by more than 1e-7: 6 contain collinear regressors that both cores fail to drop, and 4 are rounding. With badly scaled data (means of 1e6), 26 of 905 differ. Ill-conditioning is the likely cause, but not every case was examined.
+
+The R source package is 0.7 MB with its dependencies bundled.
+
+What the trial leaves open:
+
+- **Solves that do not fit in memory.** The Rust core stops with an error. The Python core falls back to SQL, which it needed at 2 GB for the last two models in the table. The port has to add this.
+- **Dense solve with 2,000 levels.** It takes about 0.7 s longer than LAPACK in the Python core. This shows at 1M rows (1.7 s against 1.0 s) and disappears at 10M.
+- **Rust 1.101 and Rtools45.** On Windows, a Rust panic stops R when the package is built with Rust 1.101, because the linker in Rtools45 (binutils 2.43.1) mishandles the thread storage this version uses. Rust 1.100 works, and CI uses it.
+
 ## Port
 
 One pull request per step. Each deletes the Python version it replaces, as in the last rebuild, so no estimator has two versions for long.
@@ -108,6 +136,26 @@ One pull request per step. Each deletes the Python version it replaces, as in th
 3. Mediation.
 4. Formula parser and choice of engine.
 5. The R package calls the core directly and no longer needs Python. Then Julia.
+
+### Progress of step 1
+
+On branch `feature/rust-port-ols`, 28 December 2026. `ols()` uses the Rust core for OLS and fixed effects. 2SLS and mediation still use the engines in Python.
+
+- [x] Every kind of standard error on DuckDB, with HC2, HC3 and two-way clustering.
+- [x] Three or more fixed effects and declared nesting.
+- [x] Solves that do not fit in memory. The iterative solver then keeps its data in DuckDB. It starts at once, while the Python core first tries up to eight sweeps over the rows.
+- [x] Faster dense solve. A fit with 1M rows and 2,000 levels in the smaller effect takes 1.3 s, against 1.5 s in the Python core (laptop, 4 threads, median of 3).
+- [x] Data in memory, without DuckDB, with one or two fixed effects. Fits with 1M rows took 11 to 32% of the time of the NumPy engine (laptop, median of 3).
+- [x] Three or more fixed effects in memory.
+- [x] Mundlak estimator, and access to the compressed data (`retain_compressed`).
+- [x] The Python package calls the Rust core for OLS and fixed effects. Time of `ols()` against the Python core, 1M rows: 15 to 35% in memory, 84 to 103% on DuckDB (laptop, 4 threads, median of 3, pooled models and one to three effects). `rust/tests` compares the two cores.
+- [x] Packaging, decided on 28 December 2026: `omnireg` stays one package and contains the core as `omnireg._core`. Each release has a wheel for Linux and Windows (x86-64) and for Intel and Apple Macs. One wheel serves every Python from 3.10 on. Other systems build from source and need Rust.
+
+The Python functions `fit_linear` and both engines stay until step 3, because 2SLS and mediation use them. Their pipeline (`_run_numpy_ols_or_demean`, `_run_duckdb_ols_or_demean`) is shared as well, so step 1 deleted only the Mundlak code.
+
+`fe_order` and `drop_constant_variables` are not options of the Rust core. The solvers order the effects by size, and a constant column is dropped as collinear either way.
+
+If an allocation fails inside the Rust core, the process stops and there is no `MemoryError`, so the automatic change to DuckDB does not happen. The memory estimate before the fit still sends large problems to DuckDB.
 
 ## What we do until then
 

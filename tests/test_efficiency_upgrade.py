@@ -2,7 +2,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from omnireg import ols
+from omnireg import _core, ols
 from omnireg.core.engines.array import ArrayEngine
 
 
@@ -62,10 +62,10 @@ def test_automatic_numpy_memory_fallback(upgrade_data, monkeypatch):
         "y ~ x", upgrade_data, se_method="none", engine="duckdb", compression=-1
     ).point_estimate
 
-    def out_of_memory(self, *args, **kwargs):
+    def out_of_memory(*args, **kwargs):
         raise MemoryError
 
-    monkeypatch.setattr(ArrayEngine, "gram", out_of_memory)
+    monkeypatch.setattr(_core, "fit_arrays", out_of_memory)
     actual = ols(
         "y ~ x", upgrade_data, se_method="none", engine="auto", compression=-1
     )

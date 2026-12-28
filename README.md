@@ -14,6 +14,8 @@ On 100M-row Parquet files, v0.7.0 (still called `duckreg` in the figure) finishe
 pip install .
 ```
 
+This compiles the Rust core and needs [Rust](https://rustup.rs). Releases have finished wheels for Linux (x86-64), macOS (Intel and Apple) and Windows (x86-64), which do not need it.
+
 Python 3.10 to 3.13. Runtime dependencies: `duckdb`, `numpy`, `pandas`, `scipy`.
 
 For R, see the [R package](r/README.md).

@@ -19,9 +19,9 @@ use engine::{
     sample_filter_for_source, SqlEngine, TempCleanup,
 };
 use spec::{parse_and_validate_spec, source_relation_sql, ModelSpec, Term};
-use vcov::{compute_fe_nesting_stats, fit_linear};
+pub use spec::{Compression, Options};
+use vcov::{compute_fe_nesting_stats, fit_linear, Sizes};
 
-const COMPRESSION_SEED: i64 = 42;
 const COMPRESSION_RATIO_THRESHOLD: f64 = 0.75;
 
 /// Fit the model in `spec_json` (as written by `omnireg.core.spec.to_json`) on `relation`,
@@ -30,10 +30,15 @@ const COMPRESSION_RATIO_THRESHOLD: f64 = 0.75;
 /// Returns JSON: `coef_names`, `coefficients`, `vcov` (rows), `n_obs`, `df_t`, `se_type`,
 /// `dropped_collinear`, `method`, `warnings`. A number that is not finite is `null`.
 /// Every temporary object is dropped before it returns, also after an error.
-pub fn fit(conn: &mut dyn Connection, relation: &str, spec_json: &str) -> Result<String> {
+pub fn fit(
+    conn: &mut dyn Connection,
+    relation: &str,
+    spec_json: &str,
+    options: &Options,
+) -> Result<String> {
     let spec = parse_and_validate_spec(spec_json)?;
     let mut cleanup = TempCleanup::new();
-    let res = fit_inner(conn, &mut cleanup, relation, &spec);
+    let res = fit_inner(conn, &mut cleanup, relation, &spec, options);
     cleanup.cleanup_all(conn);
     res
 }
@@ -43,6 +48,7 @@ fn fit_inner(
     cleanup: &mut TempCleanup,
     relation: &str,
     spec: &ModelSpec,
+    options: &Options,
 ) -> Result<String> {
     let mut warnings: Vec<String> = Vec::new();
     let outcome_name = spec.outcomes[0].name.clone();
@@ -66,9 +72,12 @@ fn fit_inner(
 
     let is_fe = !fe_names.is_empty();
 
-    // Auto-compression check before prepare when pooled OLS (matches linear.py).
-    let mut pooled_compress: Option<bool> = None;
-    if !is_fe {
+    // Pooled models decide on a sample of the source, before any table exists.
+    let mut compress = match options.compression {
+        Compression::Auto => None,
+        choice => Some(choice != Compression::Never),
+    };
+    if !is_fe && compress.is_none() {
         let keys_sql: Vec<String> = spec
             .exogenous
             .iter()
@@ -76,7 +85,7 @@ fn fit_inner(
             .map(|t| t.expr.to_sql())
             .collect();
         if keys_sql.is_empty() {
-            pooled_compress = Some(true);
+            compress = Some(true);
         } else {
             let src = source_relation_sql(relation);
             let source_types_vec = describe_query(conn, &format!("SELECT * FROM {src}"))?;
@@ -96,10 +105,10 @@ fn fit_inner(
                 &src,
                 &keys_sql,
                 &where_sql,
-                COMPRESSION_SEED,
+                options.seed,
                 n_rows,
             )?;
-            pooled_compress = Some(ratio <= COMPRESSION_RATIO_THRESHOLD);
+            compress = Some(ratio <= COMPRESSION_RATIO_THRESHOLD);
         }
     }
 
@@ -130,7 +139,7 @@ fn fit_inner(
         absorb_cols.push(outcome_name.clone());
         absorb_cols.extend(cov_names.iter().cloned());
 
-        let absorbed = absorb::absorb(conn, cleanup, frame, &fe_names, &absorb_cols)?;
+        let absorbed = absorb::absorb(conn, cleanup, frame, &fe_names, &absorb_cols, options)?;
         frame = absorbed.frame;
         levels_map = absorbed.levels;
         redundant = absorbed.redundant;
@@ -144,8 +153,8 @@ fn fit_inner(
     let nesting = compute_fe_nesting_stats(&mut engine, spec, &levels_map, &redundant)?;
     frame = engine.frame;
 
-    let should_compress = if let Some(pc) = pooled_compress {
-        pc
+    let should_compress = if let Some(choice) = compress {
+        choice
     } else {
         let mut sample_keys = Vec::new();
         for r in &cov_names {
@@ -163,7 +172,7 @@ fn fit_inner(
                 &spec::quote_ident(&frame.table),
                 &sample_keys,
                 "",
-                COMPRESSION_SEED,
+                options.seed,
                 Some(n_obs),
             )?;
             ratio <= COMPRESSION_RATIO_THRESHOLD
@@ -184,14 +193,26 @@ fn fit_inner(
             &cov_names,
             &[outcome_name],
             &clusters,
+            match options.compression {
+                Compression::Digits(digits) => Some(digits),
+                _ => None,
+            },
         )?;
     }
+    let sizes = Sizes {
+        n_patterns: frame.query_n_patterns(conn)?,
+        n_dropped_singletons: frame.dropped_singletons,
+        n_dropped_nonfinite: frame.dropped_nonfinite,
+        k_fe: levels_map.values().sum(),
+        k_fe_nested: nesting.0,
+        n_fe_fully_nested: nesting.1,
+    };
 
     let res = fit_linear(
         &mut SqlEngine { conn, frame },
         spec,
-        &levels_map,
-        nesting,
+        sizes,
+        options.collin_tol,
         pre_demean_ss.as_ref(),
         &method,
         &mut warnings,

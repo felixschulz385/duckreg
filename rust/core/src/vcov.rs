@@ -18,7 +18,22 @@ pub struct FitResultJson {
     pub vcov_meta: Option<VcovMeta>,
     pub dropped_collinear: Vec<String>,
     pub method: String,
+    #[serde(flatten)]
+    pub sizes: Sizes,
     pub warnings: Vec<String>,
+}
+
+/// Counts that come out of the preparation of the data.
+#[derive(Serialize, Clone, Copy)]
+pub struct Sizes {
+    /// Rows left after compression.
+    pub n_patterns: usize,
+    pub n_dropped_singletons: usize,
+    pub n_dropped_nonfinite: usize,
+    /// Levels of all fixed effects together.
+    pub k_fe: usize,
+    pub k_fe_nested: usize,
+    pub n_fe_fully_nested: usize,
 }
 
 /// How the variance was computed; the fields of `vcov_meta` in the Python package.
@@ -98,8 +113,8 @@ pub fn compute_fe_nesting_stats(
 pub fn fit_linear(
     engine: &mut dyn Engine,
     spec: &ModelSpec,
-    levels_map: &HashMap<String, usize>,
-    (k_fe_nested, n_fe_fully_nested): (usize, usize),
+    sizes: Sizes,
+    collin_tol: f64,
     pre_demean_ss: Option<&HashMap<String, f64>>,
     method: &str,
     warnings: &mut Vec<String>,
@@ -133,7 +148,6 @@ pub fn fit_linear(
 
     let has_fe = !spec.effects.is_empty();
     let intercept_in_ols = spec.intercept && !has_fe;
-    let collin_tol = 1e-12_f64;
     let n_dbl = n_obs as f64;
 
     let (kept_names, dropped, theta, bread, shift, score_cols, centers, resid) = if intercept_in_ols {
@@ -335,17 +349,14 @@ pub fn fit_linear(
             vcov_meta: None,
             dropped_collinear: dropped,
             method: method.to_string(),
+            sizes,
             warnings: warnings.clone(),
         });
     }
 
     // Degrees of freedom using pre-compression FE nesting stats
     let n_fe = spec.effects.len();
-    let k_fe: usize = spec
-        .effects
-        .iter()
-        .map(|t| levels_map.get(&t.name).copied().unwrap_or(0))
-        .sum();
+    let Sizes { k_fe, k_fe_nested, n_fe_fully_nested, .. } = sizes;
     let k_fe_adj = if n_fe > 1 {
         k_fe.saturating_sub(n_fe - 1)
     } else {
@@ -464,6 +475,7 @@ pub fn fit_linear(
         vcov_meta: Some(meta),
         dropped_collinear: dropped,
         method: method.to_string(),
+        sizes,
         warnings: warnings.clone(),
     })
 }

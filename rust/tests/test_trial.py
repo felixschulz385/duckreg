@@ -652,3 +652,31 @@ except (KeyboardInterrupt, RuntimeError, duckdb.InterruptException) as exc:
     out2, err2 = proc2.communicate(timeout=15)
     assert proc2.returncode == 0, f"rc={proc2.returncode} out={out2!r} err={err2!r}"
     assert "OK:" in out2 and ":0:[(42,)]" in out2, f"out={out2!r} err={err2!r}"
+
+
+@pytest.mark.parametrize("compression", [("never", -1), ("exact", None), ({"digits": 1}, 1), ({"digits": 0}, 0)])
+@pytest.mark.parametrize("formula", ["y ~ x + d", "y ~ x + d | f"])
+def test_compression_options(compression, formula):
+    rust_option, py_option = compression
+    rng = np.random.default_rng(30)
+    n = 3000
+    df = pd.DataFrame({"x": rng.normal(size=n), "d": rng.integers(0, 4, n), "f": rng.integers(0, 6, n)})
+    df["y"] = df.x + df.d + rng.normal(size=n)
+    py = ols(formula, df, se_method="HC1", engine="duckdb", compression=py_option)
+    con = duckdb.connect()
+    con.register("tbl", df)
+    raw = json.loads(omnireg_core.fit(
+        con, "tbl", build_spec_json(formula), json.dumps({"compression": rust_option})
+    ))
+    np.testing.assert_allclose(raw["coefficients"], py.point_estimate, rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(raw["vcov"], py.vcov, rtol=1e-8, atol=1e-12)
+    assert raw["n_patterns"] == py.n_compressed_rows
+    assert (raw["k_fe"], raw["k_fe_nested"], raw["n_fe_fully_nested"]) == (py._k_fe, *py._fe_nesting_cache)
+
+
+def test_bad_options_raise():
+    con = duckdb.connect()
+    con.execute("CREATE TABLE t AS SELECT random() AS y, random() AS x FROM range(50)")
+    for options in ('{"tol": 1}', '{"tolerance": 0}', '{"compression": "some"}', '{"collin_tol": -1}', "["):
+        with pytest.raises(ValueError, match="options|tolerance"):
+            omnireg_core.fit(con, "t", build_spec_json("y ~ x"), options)

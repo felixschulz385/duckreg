@@ -67,6 +67,58 @@ pub struct ModelSpec {
     pub sample: SampleSpec,
 }
 
+/// How to compute the fit; the model itself is a `ModelSpec`. Defaults are those of `ols()`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Options {
+    pub compression: Compression,
+    pub seed: i64,
+    pub collin_tol: f64,
+    pub tolerance: f64,
+    /// `None`: as many as the size of the problem suggests.
+    pub max_iterations: Option<usize>,
+    /// Set columns without variation to zero before the fixed effects are absorbed.
+    pub drop_constant: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            compression: Compression::Auto,
+            seed: 42,
+            collin_tol: 1e-12,
+            tolerance: 1e-8,
+            max_iterations: None,
+            drop_constant: false,
+        }
+    }
+}
+
+/// Whether rows with the same regressors become one row.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Compression {
+    /// Decide on a sample of the rows.
+    Auto,
+    Never,
+    Exact,
+    /// Round the regressors to this many digits first.
+    Digits(u32),
+}
+
+impl Options {
+    pub fn from_json(text: &str) -> Result<Self> {
+        let out: Self = serde_json::from_str(text)
+            .map_err(|e| Error::Message(format!("invalid options: {e}")))?;
+        if !(out.collin_tol >= 0.0 && out.tolerance > 0.0) {
+            return Err(Error::Message(
+                "collin_tol must not be negative and tolerance must be positive".into(),
+            ));
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Deserialize)]
 struct RawTerm {
     name: String,

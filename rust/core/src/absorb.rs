@@ -5,10 +5,9 @@ use crate::engine::{
 };
 use crate::host::{Connection, Error, Result};
 use crate::linalg::{build_reduced_matrix, solve_pcg, solve_reduced, CsrMatrix};
-use crate::spec::{literal_f64, quote_ident};
+use crate::spec::{literal_f64, quote_ident, Options};
 
 const MAX_DENSE_LEVELS: usize = 2_000;
-const ABSORB_TOLERANCE: f64 = 1e-8;
 
 pub struct Absorbed {
     pub frame: SqlFrame,
@@ -56,6 +55,7 @@ pub fn absorb(
     mut frame: SqlFrame,
     effects: &[String],
     cols: &[String],
+    options: &Options,
 ) -> Result<Absorbed> {
     let n_obs = frame.query_n_obs(conn)?;
     if n_obs == 0 {
@@ -381,9 +381,9 @@ pub fn absorb(
             method = "pcg-memory".to_string();
             let stop: Vec<f64> = sd_vec
                 .iter()
-                .map(|&s| 0.1 * ABSORB_TOLERANCE * s)
+                .map(|&s| 0.1 * options.tolerance * s)
                 .collect();
-            let max_iter = (2 * r).max(200);
+            let max_iter = options.max_iterations.unwrap_or((2 * r).max(200));
             solve_pcg(conn, &n_mat, &n_a, &n_rest, &b_mat, &stop, max_iter)?
         };
 
@@ -451,9 +451,10 @@ pub fn absorb(
                 max_rel = rel;
             }
         }
-        if has_bad || !max_rel.is_finite() || max_rel > ABSORB_TOLERANCE {
+        if has_bad || !max_rel.is_finite() || max_rel > options.tolerance {
             return Err(Error::Message(format!(
-                "{method} solve left relative group means {max_rel:.2e} > {ABSORB_TOLERANCE:.1e}"
+                "{method} solve left relative group means {max_rel:.2e} > {:.1e}",
+                options.tolerance
             )));
         }
     }

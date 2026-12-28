@@ -230,9 +230,18 @@ impl<'py> Connection for PyDuckConn<'py> {
 }
 
 #[pyfunction]
-fn fit(py: Python<'_>, con: Bound<'_, PyAny>, relation: &str, spec_json: &str) -> PyResult<String> {
+#[pyo3(signature = (con, relation, spec_json, options_json = "{}"))]
+fn fit(
+    py: Python<'_>,
+    con: Bound<'_, PyAny>,
+    relation: &str,
+    spec_json: &str,
+    options_json: &str,
+) -> PyResult<String> {
     let mut host = PyDuckConn::new(py, con);
-    match core_rs::fit(&mut host, relation, spec_json) {
+    let result = core_rs::Options::from_json(options_json)
+        .and_then(|options| core_rs::fit(&mut host, relation, spec_json, &options));
+    match result {
         Ok(json) => Ok(json),
         Err(CoreError::Message(msg)) => Err(PyValueError::new_err(msg)),
         Err(CoreError::Host(boxed)) => match boxed.downcast::<PyErr>() {

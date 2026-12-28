@@ -151,6 +151,17 @@ impl SqlFrame {
         Ok(n)
     }
 
+    /// Rows of the frame; fewer than `query_n_obs` once it is compressed.
+    pub fn query_n_patterns(&mut self, conn: &mut dyn Connection) -> Result<usize> {
+        if self.keys.is_none() {
+            return self.query_n_obs(conn);
+        }
+        query_scalar_usize(
+            conn,
+            &format!("SELECT CAST(COUNT(*) AS DOUBLE) FROM {}", quote_ident(&self.table)),
+        )
+    }
+
     pub fn temp_kind(&self) -> TempKind {
         if self.is_view {
             TempKind::View
@@ -781,6 +792,7 @@ pub fn compress_frame(
     keys: &[String],
     cols: &[String],
     by: &[String],
+    digits: Option<u32>,
 ) -> Result<SqlFrame> {
     let qsrc = quote_ident(&frame.table);
 
@@ -846,7 +858,10 @@ pub fn compress_frame(
     for k in &uniq_keys {
         let pos = frame.position[k];
         let vn = format!("v{pos}");
-        let kv = frame.v(k)?;
+        let kv = match digits {
+            Some(d) => format!("(ROUND({}, {d}) + 0.0)", frame.v(k)?), // + 0.0: no negative zero
+            None => frame.v(k)?,
+        };
         new_v_col.insert(k.clone(), vn.clone());
         group_exprs.push(kv.clone());
         select.push(format!("{kv} AS {vn}"));

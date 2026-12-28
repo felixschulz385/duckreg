@@ -7,7 +7,7 @@ use std::str;
 use std::thread;
 use std::time::Duration;
 
-use omnireg_core::{fit, Column, Connection, Error, Result};
+use omnireg_core::{fit, Column, Connection, Error, Options, Result};
 
 const STATUS_OK: c_int = 0;
 const STATUS_ERR_MESSAGE: c_int = 1;
@@ -391,7 +391,7 @@ pub unsafe extern "C" fn omnireg_r_fit_spec(
     let spec = str_from_raw(spec_json, spec_json_len);
     let res = catch_unwind(AssertUnwindSafe(|| {
         let mut conn = RConnection { host, ops };
-        fit(&mut conn, rel, spec)
+        fit(&mut conn, rel, spec, &Options::default())
     }));
     into_omni_result(res)
 }

@@ -6,8 +6,8 @@ import sqlite3
 import numpy as np
 import pandas as pd
 
-from duckreg.core import loaders
-from duckreg.core.engines.duckdb_engine import SQLEngine, _quote
+from omnireg.core import loaders
+from omnireg.core.engines.duckdb_engine import SQLEngine, _quote
 
 
 def _function(f):

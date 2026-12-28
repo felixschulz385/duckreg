@@ -25,7 +25,7 @@ def _case(**overrides):
         "vcov": "HC1",
         "threads": 1,
         "seed": 7,
-        "packages": ["duckreg", "pyfixest"],
+        "packages": ["omnireg", "pyfixest"],
         "warmups": 0,
         "repetitions": 1,
     }
@@ -75,7 +75,7 @@ def test_identity_includes_second_fe_dimension():
     profile = {
         "schema_version": 1,
         "seed": 7,
-        "packages": ["duckreg", "pyfixest"],
+        "packages": ["omnireg", "pyfixest"],
         "tracks": [{
             "kind": "explicit",
             "scenarios": [_case(nFE2=5), _case(nFE2=6)],
@@ -119,16 +119,16 @@ def test_ooc_profile_caps_job_memory_and_shares_datasets():
 
 
 def test_fixest_requires_parquet_input():
-    profile = {"schema_version": 1, "packages": ["duckreg", "fixest"],
+    profile = {"schema_version": 1, "packages": ["omnireg", "fixest"],
                "tracks": [{"kind": "explicit", "scenarios": [_case(packages=["fixest"])]}]}
     with pytest.raises(ValueError, match="parquet"):
         benchlib.expand_profile(profile)
 
 
-def test_budget_runs_are_checked_against_unconstrained_duckreg(tmp_path, monkeypatch):
+def test_budget_runs_are_checked_against_unconstrained_omnireg(tmp_path, monkeypatch):
     monkeypatch.setattr(benchlib, "RUNS_DIR", tmp_path)
     (tmp_path / "run").mkdir()
-    profile = {"schema_version": 1, "seed": 7, "packages": ["duckreg"],
+    profile = {"schema_version": 1, "seed": 7, "packages": ["omnireg"],
                "tracks": [{"kind": "matrix", "N": [1000], "K": [2],
                            "memory_gb": [16, 4, 2]}]}
     cases = benchlib.expand_profile(profile)
@@ -136,17 +136,17 @@ def test_budget_runs_are_checked_against_unconstrained_duckreg(tmp_path, monkeyp
         "".join(json.dumps(case) + "\n" for case in cases))
     seconds = {16: 1.0, 4: 2.0, 2: 3.0}
     for case in cases:
-        result = _success_result(case, "duckreg")
+        result = _success_result(case, "omnireg")
         result["measurements"][0]["wall_seconds"] = seconds[case["memory_gb"]]
         if case["memory_gb"] == 2:
             result["coefficients"] = {"x1": 1.5}
-        benchlib.atomic_json(benchlib.result_path("run", case["scenario_id"], "duckreg"), result)
+        benchlib.atomic_json(benchlib.result_path("run", case["scenario_id"], "omnireg"), result)
 
     frame = benchlib.collect_results("run")
     by_budget = frame.set_index("memory_gb")
     assert by_budget.loc[4, "validation_status"] == "valid"
     assert by_budget.loc[2, "status"] == "numerical_mismatch"
-    assert "duckreg_unconstrained" in by_budget.loc[2, "validation_reason"]
+    assert "omnireg_unconstrained" in by_budget.loc[2, "validation_reason"]
     assert by_budget.loc[16, "validation_status"] == "not_applicable"
 
     budgets = benchlib.budget_table(frame).set_index("memory_gb")
@@ -161,8 +161,8 @@ def test_atomic_result_and_resume(tmp_path, monkeypatch):
     case = _case(scenario_id="abc", resources={"memory_gb": 32, "time_minutes": 60, "cpus": 1},
                  resource_bucket="c1_m32_t60", schema_version=1)
     (root / "tasks.jsonl").write_text(json.dumps(case) + "\n")
-    path = benchlib.result_path("run", "abc", "duckreg")
-    benchlib.atomic_json(path, _success_result(case, "duckreg"))
+    path = benchlib.result_path("run", "abc", "omnireg")
+    benchlib.atomic_json(path, _success_result(case, "omnireg"))
     pending = benchlib.pending_scenarios("run")
     assert pending == [case]
     benchlib.atomic_json(
@@ -182,7 +182,7 @@ def test_comparison_detects_mismatch():
     assert result["reason"] == "numerical_mismatch"
 
 
-def test_duckreg_result_adapter_supports_iv_result_nobs():
+def test_omnireg_result_adapter_supports_iv_result_nobs():
     class FakeResults:
         n_obs = 123
 
@@ -196,7 +196,7 @@ def test_duckreg_result_adapter_supports_iv_result_nobs():
         def se(self):
             return pd.Series({"D": 0.1})
 
-    coefficients, standard_errors, nobs, _ = benchlib._extract_result("duckreg", FakeIV())
+    coefficients, standard_errors, nobs, _ = benchlib._extract_result("omnireg", FakeIV())
     assert coefficients == {"D": 1.5}
     assert standard_errors == {"D": 0.1}
     assert nobs == 123
@@ -236,12 +236,12 @@ def test_collection_reports_missing_and_malformed_results(tmp_path, monkeypatch)
         schema_version=1,
     )
     (root / "tasks.jsonl").write_text(json.dumps(case) + "\n")
-    malformed = benchlib.result_path("run", "broken", "duckreg")
+    malformed = benchlib.result_path("run", "broken", "omnireg")
     malformed.parent.mkdir(parents=True)
     malformed.write_text("{not-json")
     frame = benchlib.collect_results("run")
     statuses = dict(zip(frame["package"], frame["status"]))
-    assert statuses == {"duckreg": "parse_error", "pyfixest": "missing"}
+    assert statuses == {"omnireg": "parse_error", "pyfixest": "missing"}
 
 
 def test_collection_uses_sacct_to_classify_missing_oom(tmp_path, monkeypatch):
@@ -249,7 +249,7 @@ def test_collection_uses_sacct_to_classify_missing_oom(tmp_path, monkeypatch):
     root = tmp_path / "run"
     root.mkdir()
     case = _case(
-        packages=["duckreg"],
+        packages=["omnireg"],
         scenario_id="oom-case",
         resources={"memory_gb": 32, "time_minutes": 60, "cpus": 1},
         resource_bucket="c1_m32_t60",
@@ -275,16 +275,16 @@ def test_collection_uses_sacct_to_classify_missing_oom(tmp_path, monkeypatch):
     {"fe_structure": ["staggered_3fe"], "units": [3000], "periods": [40], "window": [8], "nFE3": 50},
     {"fe_structure": ["workfirm"], "units": [3000], "periods": [40], "movers": [0]},
 ])
-def test_reference_beta_matches_duckreg(tmp_path, shape):
-    from duckreg import duckreg
-    profile = {"schema_version": 1, "seed": 7, "packages": ["duckreg"],
+def test_reference_beta_matches_omnireg(tmp_path, shape):
+    from omnireg import ols
+    profile = {"schema_version": 1, "seed": 7, "packages": ["omnireg"],
                "tracks": [{"kind": "panel", "K": 2, "models": ["fe"], "vcovs": ["CRV1"],
                            "base": {"input_mode": "parquet"}, **shape}]}
     case = benchlib.expand_profile(profile)[0]
     path = tmp_path / "d.parquet"
     benchlib.generate_parquet(case, path)
     reference = benchlib.reference_beta(path, case)["fe"]
-    model = duckreg(benchlib.formulas(case)[0], pd.read_parquet(path),
+    model = ols(benchlib.formulas(case)[0], pd.read_parquet(path),
                     se_method={"CRV1": "fe1"}, fe_method="demean")
     coef = model.coef()
     for name, value in reference.items():
@@ -294,12 +294,12 @@ def test_reference_beta_matches_duckreg(tmp_path, shape):
 def test_timeout_keeps_finished_fits(tmp_path, monkeypatch):
     import subprocess
     monkeypatch.setattr(benchlib, "RUNS_DIR", tmp_path)
-    case = _case(scenario_id="abc", timeout_minutes=1, packages=["duckreg"],
+    case = _case(scenario_id="abc", timeout_minutes=1, packages=["omnireg"],
                  resources={"memory_gb": 4, "time_minutes": 5, "cpus": 1})
-    path = benchlib.result_path("run", "abc", "duckreg")
+    path = benchlib.result_path("run", "abc", "omnireg")
 
     def fake_run(command, **kwargs):
-        record = _success_result(case, "duckreg")
+        record = _success_result(case, "omnireg")
         record["measurements"] = [{"phase": "cold", "iteration": i, "wall_seconds": 2.0 + i,
                                    "cpu_seconds": 1.0} for i in range(2)]
         benchlib.atomic_json(path, {**record, "status": "running"})

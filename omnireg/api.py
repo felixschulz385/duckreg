@@ -44,7 +44,7 @@ _DEMEAN_DEFAULTS = {
 }
 
 
-def duckreg(
+def ols(
     formula: str,
     data: Any,
     se_method: Union[str, Dict] = SEMethod.HC1,
@@ -61,7 +61,7 @@ def duckreg(
     demean_kwargs: Optional[Dict[str, Any]] = None,
     **kwargs,
 ) -> object:
-    """High-level API for DuckReg regression with lfe/fixest-style formula.
+    """Fit a least-squares model; the formula decides between OLS, 2SLS and mediation.
 
     Orchestrates the entire regression workflow:
     1. Parse the formula to extract outcomes, covariates, FE, IV, and clusters
@@ -89,7 +89,7 @@ def duckreg(
                 se_method = {"CRV1": "state"}          # one-way clustering
                 se_method = {"CRV1": "state + year"}   # two-way clustering
 
-            For ``'HC2'`` and ``'HC3'``, duckreg matches ``pyfixest`` by
+            For ``'HC2'`` and ``'HC3'``, omnireg matches ``pyfixest`` by
             applying the ``N / (N - dfk)`` small-sample adjustment (unlike
             MacKinnon-White / R ``sandwich`` / ``statsmodels``).
 
@@ -140,23 +140,27 @@ def duckreg(
     Examples:
         Basic OLS with two-way FE and heteroskedasticity-robust SEs::
 
-            duckreg("y ~ x1 + x2 | unit + year", data=df)
+            ols("y ~ x1 + x2 | unit + year", data=df)
 
         Cluster-robust SEs via *se_method* dict (no cluster in formula)::
 
-            duckreg("y ~ x1 + x2 | unit + year", data=df,
-                    se_method={"CRV1": "unit"})
+            ols("y ~ x1 + x2 | unit + year", data=df,
+                se_method={"CRV1": "unit"})
 
         IV with fixest-style syntax::
 
-            duckreg("y ~ x1 | unit + year | (endog ~ z1 + z2)", data=df)
+            ols("y ~ x1 | unit + year | (endog ~ z1 + z2)", data=df)
+
+        Mediation through ``m``::
+
+            ols("y ~ x + via(m) | unit", data=df)
 
     """
-    logger.debug("=== duckreg START ===")
+    logger.debug("=== omnireg START ===")
 
     if "fitter" in kwargs or "demean_backend" in kwargs:
         raise TypeError(
-            "duckreg() no longer accepts 'fitter' and 'demean_backend'. "
+            "ols() no longer accepts 'fitter' and 'demean_backend'. "
             "Use engine='auto', 'numpy' or 'duckdb' for the whole fit."
         )
     if engine not in {"auto", "numpy", "duckdb"}:
@@ -184,7 +188,7 @@ def duckreg(
 
     if removed_kwargs:
         raise TypeError(
-            "duckreg() got unsupported legacy keyword argument(s): "
+            "ols() got unsupported legacy keyword argument(s): "
             + ", ".join(sorted(removed_kwargs))
         )
 
@@ -195,7 +199,7 @@ def duckreg(
     }
     if legacy_demean:
         warnings.warn(
-            f"Passing {sorted(legacy_demean)} directly to duckreg() is deprecated; "
+            f"Passing {sorted(legacy_demean)} directly to ols() is deprecated; "
             "pass them via demean_kwargs={...} instead.",
             DeprecationWarning,
             stacklevel=2,
@@ -203,7 +207,7 @@ def duckreg(
 
     if kwargs:
         raise TypeError(
-            f"duckreg() got unexpected keyword argument(s): {sorted(kwargs)}"
+            f"ols() got unexpected keyword argument(s): {sorted(kwargs)}"
         )
 
     resolved_demean = dict(_DEMEAN_DEFAULTS)
@@ -214,7 +218,7 @@ def duckreg(
         unknown_demean = set(demean_kwargs) - set(_ALLOWED_DEMEAN_KWARGS)
         if unknown_demean:
             raise TypeError(
-                f"duckreg() got unexpected demean_kwargs key(s): {sorted(unknown_demean)}"
+                f"ols() got unexpected demean_kwargs key(s): {sorted(unknown_demean)}"
             )
         resolved_demean.update(demean_kwargs)
 
@@ -253,7 +257,7 @@ def duckreg(
     if len(parsed_formula.outcomes) > 1:
         raise NotImplementedError(
             "Multiple outcome variables (e.g. 'y1 + y2 ~ x') are not supported. "
-            "Fit one outcome per duckreg() call."
+            "Fit one outcome per ols() call."
         )
     fe_cols = parsed_formula.get_fe_names()
     has_iv = parsed_formula.has_instruments()
@@ -419,7 +423,7 @@ def duckreg(
             except Exception:
                 estimator.close()
                 raise
-            logger.debug("=== duckreg END (mediation) ===")
+            logger.debug("=== omnireg END (mediation) ===")
             return estimator
 
         if has_iv:
@@ -447,7 +451,7 @@ def duckreg(
             estimator.close()
             raise
 
-        logger.debug("=== duckreg END ===")
+        logger.debug("=== omnireg END ===")
         return estimator
     except Exception:
         if _cleanup_db:

@@ -27,7 +27,7 @@ jobs:
 
       - run: pip install -e ".[docs]"
       # The README is the landing page; copy docs/ so its figure and links to docs/ resolve.
-      - run: pdoc duckreg -o site/ --math && cp -R docs site/docs
+      - run: pdoc omnireg -o site/ --math && cp -R docs site/docs
       - uses: actions/upload-pages-artifact@v3
         with:
           path: site/

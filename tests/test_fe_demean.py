@@ -21,18 +21,18 @@ import pandas as pd
 import pytest
 from unittest.mock import patch
 
-from duckreg import duckreg
+from omnireg import ols
 import duckdb
-from duckreg.core.engines.array import ArrayEngine
-from duckreg.core.engines.duckdb_engine import DuckDBEngine
-from duckreg.core.transformers import IterativeDemeanTransformer
-from duckreg.utils.formula_parser import NestedFixedEffect
+from omnireg.core.engines.array import ArrayEngine
+from omnireg.core.engines.duckdb_engine import DuckDBEngine
+from omnireg.core.transformers import IterativeDemeanTransformer
+from omnireg.utils.formula_parser import NestedFixedEffect
 from tests.helpers import absorb_frame
 from tests.helpers import (
     assert_coef_se_close,
     assert_coef_near_true,
-    duckreg_coef_se,
-    duckreg_se_method,
+    omnireg_coef_se,
+    omnireg_se_method,
     make_fe_regression_panel,
     make_unbalanced_panel,
     pyfixest_coef_se,
@@ -110,8 +110,8 @@ def _fe_cols(depth: int):
     return {1: ["year"], 2: ["country", "year"], 3: ["country", "year", "soil_type"]}[depth]
 
 
-def _duckreg(formula, path, vcov, engine="numpy", fe_method=_FE_METHOD):
-    return duckreg(formula=formula, data=path, seed=42, compression=5,
+def _ols(formula, path, vcov, engine="numpy", fe_method=_FE_METHOD):
+    return ols(formula=formula, data=path, seed=42, compression=5,
                    se_method=vcov, engine=engine, fe_method=fe_method)
 
 
@@ -127,9 +127,9 @@ def check_fe(df, path, *, engine, has_iv, fe_depth, vcov, panel_balance):
     else:
         f_dr = f"modis_median ~ ntl_harm + exog_control | {fe_part}"
 
-    m = _duckreg(f_dr, path, duckreg_se_method(vcov), engine)
+    m = _ols(f_dr, path, omnireg_se_method(vcov), engine)
     pf_coef, pf_se = pyfixest_coef_se(fit_pf, "ntl_harm", has_iv)
-    dr_coef, dr_se = duckreg_coef_se(m)
+    dr_coef, dr_se = omnireg_coef_se(m)
 
     coef_rtol = 5e-3 if has_iv else 1e-3
     se_rtol   = 1e-2 if has_iv else 5e-3
@@ -155,10 +155,10 @@ def check_merged_fe(df, path, *, engine, dr_fe_part, pf_fe_part, vcov="HC1"):
     fit_pf = pf.feols(f_pf, df, vcov=pyfixest_vcov(vcov))
 
     f_dr = f"modis_median ~ ntl_harm + exog_control | {dr_fe_part}"
-    m = _duckreg(f_dr, path, duckreg_se_method(vcov), engine)
+    m = _ols(f_dr, path, omnireg_se_method(vcov), engine)
     pf_coef = float(fit_pf.coef().loc["ntl_harm"])
     pf_se   = float(fit_pf.se().loc["ntl_harm"])
-    dr_coef, dr_se = duckreg_coef_se(m)
+    dr_coef, dr_se = omnireg_coef_se(m)
 
     assert_coef_se_close(
         dr_coef,
@@ -242,14 +242,14 @@ def test_merged_fe(balanced_df, balanced_path, dr_fe_part, pf_fe_part):
 
 def test_nested_formula_matches_plain_absorption(balanced_df, balanced_path):
     """Formula-level nesting should preserve estimates relative to plain FE absorption."""
-    nested = duckreg(
+    nested = ols(
         "modis_median ~ ntl_harm + exog_control | pixel_id %in% country + country^year",
         data=balanced_path,
         se_method="HC1",
         fe_method="demean",
         engine="numpy",
     )
-    plain = duckreg(
+    plain = ols(
         "modis_median ~ ntl_harm + exog_control | pixel_id + country^year",
         data=balanced_path,
         se_method="HC1",
@@ -288,7 +288,7 @@ def test_crv1_cluster_not_a_fe_col_with_nested_formula(balanced_path, has_iv, en
         if has_iv
         else f"modis_median ~ ntl_harm + exog_control | {fe_part}"
     )
-    m = duckreg(
+    m = ols(
         formula,
         data=balanced_path,
         se_method={"CRV1": "soil_type"},
@@ -314,7 +314,7 @@ def test_fe_demean_raises_clear_error_when_singleton_pruning_removes_all_rows():
         ValueError,
         match="No observations remain for estimation after filtering/compression",
     ):
-        duckreg(
+        ols(
             "y ~ x1 | unit + year",
             data=df,
             engine="duckdb",
@@ -331,7 +331,7 @@ class TestDuckFEVcovParams:
     """Verify get_vcov_fe_params() returns correct values for demean FE structures."""
 
     def test_oneway_fe_params(self, panel_data):
-        model = duckreg("y ~ x1 + x2 | unit", data=panel_data,
+        model = ols("y ~ x1 + x2 | unit", data=panel_data,
                         se_method="HC1", fe_method="demean", engine="duckdb")
         kfe, nfe, kfenested, nfefullynested = model.get_vcov_fe_params()
         assert nfe == 1
@@ -340,7 +340,7 @@ class TestDuckFEVcovParams:
         assert nfefullynested == 0
 
     def test_twoway_fe_params_crossed(self, panel_data):
-        model = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        model = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                         se_method="HC1", fe_method="demean", engine="duckdb")
         kfe, nfe, kfenested, nfefullynested = model.get_vcov_fe_params()
         n_units = panel_data['unit'].nunique()   # 40
@@ -366,7 +366,7 @@ class TestDuckFEVcovParams:
               + rng.standard_normal(n) * 0.3)
         df = pd.DataFrame({'y': y, 'x1': x1, 'unit': unit, 'subunit': subunit})
 
-        model = duckreg("y ~ x1 | unit + subunit", data=df,
+        model = ols("y ~ x1 | unit + subunit", data=df,
                         se_method="HC1", fe_method="demean", engine="duckdb")
         kfe, nfe, kfenested, nfefullynested = model.get_vcov_fe_params()
 
@@ -381,7 +381,7 @@ class TestDuckFEVcovParams:
 # ============================================================================
 
 class TestEndToEndSEParity:
-    """Numerical SE parity: duckreg (demean) vs pyfixest.feols, two-way FE."""
+    """Numerical SE parity: omnireg (demean) vs pyfixest.feols, two-way FE."""
 
     @pytest.fixture(autouse=True)
     def _pyfixest(self):
@@ -391,7 +391,7 @@ class TestEndToEndSEParity:
         pf_fit = self._pf.feols("y ~ x1 + x2 | unit + year",
                                 data=panel_data, vcov="HC1")
         pf_coef = np.asarray(pf_fit.coef())
-        dr_fit = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        dr_fit = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                          se_method="HC1", fe_method="demean", engine="duckdb")
         dr_coef = dr_fit.point_estimate
         np.testing.assert_allclose(dr_coef, pf_coef, rtol=1e-4,
@@ -413,7 +413,7 @@ class TestEndToEndSEParity:
     @pytest.mark.parametrize("pf_vcov,dr_vcov", [
         ("HC1",            "HC1"),
         ("iid",            "iid"),
-        # CRV1 with auto SSC: both pyfixest and duckreg use
+        # CRV1 with auto SSC: both pyfixest and omnireg use
         # kfixef='nonnested', which subtracts FE levels nested in the cluster
         # (unit FE is nested in the unit cluster → dfk is reduced accordingly).
         ({"CRV1": "unit"}, {"CRV1": "unit"}),
@@ -423,14 +423,14 @@ class TestEndToEndSEParity:
                                 data=panel_data, vcov=pf_vcov)
         pf_se = np.asarray(pf_fit.se())
 
-        dr_fit = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        dr_fit = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                          se_method=dr_vcov, fe_method="demean", engine="duckdb")
         dr_se = np.sqrt(np.diag(dr_fit.vcov))
 
         np.testing.assert_allclose(
             dr_se, pf_se, rtol=1e-3,
             err_msg=f"SE mismatch (demean) for vcov={pf_vcov}: "
-                    f"duckreg={dr_se} pyfixest={pf_se}",
+                    f"omnireg={dr_se} pyfixest={pf_se}",
         )
 
 
@@ -443,38 +443,38 @@ class TestSSCAutoSelection:
 
     def test_default_kfixef_is_nonnested(self, panel_data):
         """Non-clustered model should auto-select kfixef='nonnested'."""
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="HC1", fe_method="demean", engine="duckdb")
         assert m.vcov_spec.ssc.kfixef == 'nonnested'
 
     def test_default_kadj_is_true(self, panel_data):
         """Model should auto-select kadj=True."""
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="HC1", fe_method="demean", engine="duckdb")
         assert m.vcov_spec.ssc.kadj is True
 
     def test_nonclustered_gdf_is_conventional(self, panel_data):
         """Non-clustered model gets Gdf='conventional'."""
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="HC1", fe_method="demean", engine="duckdb")
         assert m.vcov_spec.ssc.Gdf == 'conventional'
 
     def test_clustered_gdf_is_min(self, panel_data):
         """Clustered model auto-selects Gdf='min' (matching pyfixest default)."""
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method={"CRV1": "unit"}, fe_method="demean", engine="duckdb")
         assert m.vcov_spec.ssc.Gdf == 'min'
 
     def test_ssc_config_attr_reflects_auto_ssc(self, panel_data):
         """model.ssc_config is derived from the auto-selected SSC (for introspection)."""
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="HC1", fe_method="demean", engine="duckdb")
         assert m.ssc_config == m.vcov_spec.ssc.to_dict()
 
     def test_ssc_kfixef_affects_se_numerically(self, panel_data):
         """kfixef='full' must give larger SE than kfixef='none' when kfe > 0."""
-        from duckreg.core.vcov import SSCConfig, VcovContext, compute_iid_vcov
-        from duckreg.core.linalg import safe_inv, safe_solve
+        from omnireg.core.vcov import SSCConfig, VcovContext, compute_iid_vcov
+        from omnireg.core.linalg import safe_inv, safe_solve
 
         rng = np.random.default_rng(1)
         n, k, kfe, nfe = 600, 3, 55, 2
@@ -508,7 +508,7 @@ class TestCompressionCorrectness:
     """Verify that strata compression doesn't corrupt N or SE (demean)."""
 
     def test_nobs_is_observation_count_not_strata(self, panel_data):
-        model = duckreg(
+        model = ols(
             "y ~ x1 + x2 | unit + year", data=panel_data,
             se_method="iid", fe_method="demean", engine="duckdb",
         )
@@ -519,12 +519,12 @@ class TestCompressionCorrectness:
         assert model.vcov_meta.get('N', model.nobs) == len(panel_data)
 
     def test_compression_se_stability(self, panel_data):
-        dr_exact = duckreg(
+        dr_exact = ols(
             "y ~ x1 + x2 | unit + year", data=panel_data,
             se_method="HC1", fe_method="demean", engine="duckdb",
             compression=None,
         )
-        dr_rounded = duckreg(
+        dr_rounded = ols(
             "y ~ x1 + x2 | unit + year", data=panel_data,
             se_method="HC1", fe_method="demean", engine="duckdb",
             compression=5,
@@ -543,7 +543,7 @@ class TestCompressionCorrectness:
 
     def test_df_compressed_structure(self, panel_data):
         """After fitting, df_compressed must contain the standard aggregation columns."""
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="iid", fe_method="demean", engine="numpy",
                     retain_compressed=True)
         for col in ("count", "sum_y", "sum_y_sq"):
@@ -555,7 +555,7 @@ class TestDuckDBMemoryBehavior:
     """Regression tests for the out-of-core FE path."""
 
     def test_fe_duckdb_does_not_eagerly_populate_df_compressed(self, panel_data):
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="HC1", fe_method="demean", engine="duckdb")
         assert m.point_estimate is not None
         assert m.vcov is not None
@@ -570,15 +570,15 @@ class TestDuckDBMemoryBehavior:
             ArrayEngine, "prepare",
             side_effect=AssertionError("DuckDB FE path should not prepare ArrayEngine"),
         ):
-            m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+            m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                         se_method="HC1", fe_method="demean", engine="duckdb")
         assert m.point_estimate is not None
         assert m.vcov is not None
         assert m._data_fetched is False
 
     def test_large_fetch_guard_skips_automatic_materialization(self, panel_data):
-        from duckreg.estimators import DuckFE
-        from duckreg.utils.formula_parser import FormulaParser
+        from omnireg.estimators import DuckFE
+        from omnireg.utils.formula_parser import FormulaParser
 
         m = DuckFE(
             db_name=":memory:", table_name="panel_tbl", seed=42,
@@ -595,7 +595,7 @@ class TestDuckDBMemoryBehavior:
             m.close()
 
     def test_df_compressed_property_fetches_on_demand(self, panel_data):
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="iid", fe_method="demean", engine="duckdb",
                     retain_compressed=True)
         df = m.df_compressed
@@ -606,13 +606,13 @@ class TestDuckDBMemoryBehavior:
 
     def test_low_compression_warns_when_compression_unset(self, panel_data, caplog):
         with caplog.at_level(logging.WARNING):
-            duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+            ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="none", fe_method="demean", engine="duckdb",
                     compression=None)
         assert any("consider setting compression" in r.message for r in caplog.records)
 
     def test_fe_tuning_knobs_reach_transformer(self, panel_data):
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="none", fe_method="demean", engine="duckdb",
                     demean_kwargs=dict(
                         max_iterations=123,
@@ -629,7 +629,7 @@ class TestDuckDBMemoryBehavior:
         assert info["drop_constant_variables"] is True
 
     def test_compression_minus_one_disables_grouping(self, panel_data):
-        m = duckreg("y ~ x1 + x2 | unit + year", data=panel_data,
+        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                     se_method="none", fe_method="demean", engine="duckdb",
                     compression=-1, retain_compressed=True)
         df = m.df_compressed
@@ -645,8 +645,8 @@ class TestDuckDBMemoryBehavior:
 @pytest.fixture(params=["pcg-memory", "pcg-sql"])
 def force_pcg(request, monkeypatch):
     """Disable the exact solve and probe sweeps so tests exercise PCG, in memory and in SQL."""
-    import duckreg.core.transformers.iterative_demean as idm
-    import duckreg.core.transformers.numpy_demean as nd
+    import omnireg.core.transformers.iterative_demean as idm
+    import omnireg.core.transformers.numpy_demean as nd
 
     monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)
     monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
@@ -719,7 +719,7 @@ class TestDemeanConvergence:
 
     def test_max_iterations_exceeded_raises(self, monkeypatch):
         """Exhausting max_iterations on a two-way panel must raise, not return a wrong fit."""
-        import duckreg.core.transformers.iterative_demean as idm
+        import omnireg.core.transformers.iterative_demean as idm
 
         monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)
         monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
@@ -731,7 +731,7 @@ class TestDemeanConvergence:
         conn.close()
 
     def test_numpy_max_iterations_exceeded_raises(self, monkeypatch):
-        import duckreg.core.transformers.numpy_demean as nd
+        import omnireg.core.transformers.numpy_demean as nd
 
         monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", 0)
 
@@ -1055,7 +1055,7 @@ class TestDemeanConvergence:
             f"SELECT {t.transform_query(['x', 'y'])} FROM {t.qident(result)}"
         ).fetchdf()
 
-        assert result == "_duckreg_demeaned_data"
+        assert result == "_omnireg_demeaned_data"
         assert t.n_iterations == 0
         assert t.df_correction == 0
         assert t.n_obs == len(df)
@@ -1142,19 +1142,19 @@ class TestSingletonRemovalDemean:
 
     def test_removes_singleton_by_default(self, singleton_path):
         path, total = singleton_path
-        m = duckreg("y ~ x | unit", data=path, fe_method="demean",
+        m = ols("y ~ x | unit", data=path, fe_method="demean",
                     engine="numpy", se_method="none")
         assert m.n_obs == total - 1
 
     def test_keeps_singletons_when_disabled(self, singleton_path):
         path, total = singleton_path
-        m = duckreg("y ~ x | unit", data=path, fe_method="demean",
+        m = ols("y ~ x | unit", data=path, fe_method="demean",
                     engine="numpy", se_method="none", remove_singletons=False)
         assert m.n_obs == total
 
     def test_nrows_dropped_attribute_is_one(self, singleton_path):
         path, _ = singleton_path
-        m = duckreg("y ~ x | unit", data=path, fe_method="demean",
+        m = ols("y ~ x | unit", data=path, fe_method="demean",
                     engine="numpy", se_method="none")
         assert m.n_rows_dropped_singletons == 1
 
@@ -1221,7 +1221,7 @@ class TestSingletonRemovalDemean:
 
     def test_estimation_succeeds_after_removal(self, singleton_path):
         path, _ = singleton_path
-        m = duckreg("y ~ x | unit", data=path, fe_method="demean",
+        m = ols("y ~ x | unit", data=path, fe_method="demean",
                     engine="numpy", se_method="HC1")
         assert m.point_estimate is not None
         assert m.vcov is not None
@@ -1300,8 +1300,8 @@ def test_nested_fe_dropped_from_sweeps(backend):
 def test_duckdb_direct_gate_ignores_dropped_nested_fe(monkeypatch):
     """pix+yr+cy with cy above the dense limit: the small, dropped yr must not open the
     direct-solve gate (it used to reach solve_reduced and raise ValueError)."""
-    from duckreg.core.transformers import iterative_demean as idm
-    from duckreg.core.transformers import two_way_solve as tws
+    from omnireg.core.transformers import iterative_demean as idm
+    from omnireg.core.transformers import two_way_solve as tws
 
     monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 100)  # yr = 30 levels, cy ~ 190
     monkeypatch.setattr(tws, "MAX_DENSE_LEVELS", 100)
@@ -1328,7 +1328,7 @@ def test_duckdb_direct_gate_ignores_dropped_nested_fe(monkeypatch):
 
 
 def test_numpy_direct_matches_pcg(monkeypatch):
-    import duckreg.core.transformers.numpy_demean as nd
+    import omnireg.core.transformers.numpy_demean as nd
 
     rng = np.random.default_rng(3)
     start = rng.integers(0, 20, 150)
@@ -1345,7 +1345,7 @@ def test_numpy_direct_matches_pcg(monkeypatch):
 
 
 def test_duckdb_direct_matches_pcg(monkeypatch):
-    import duckreg.core.transformers.iterative_demean as idm
+    import omnireg.core.transformers.iterative_demean as idm
 
     rng = np.random.default_rng(3)
     start = rng.integers(0, 20, 150)

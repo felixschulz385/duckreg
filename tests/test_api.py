@@ -5,8 +5,8 @@ import pandas as pd
 import pytest
 import duckdb
 
-from duckreg import DuckRegression, duckreg
-from duckreg.utils.formula_parser import (
+from omnireg import DuckRegression, ols
+from omnireg.utils.formula_parser import (
     FormulaParser,
     Formula,
     MergedFixedEffect,
@@ -15,7 +15,7 @@ from duckreg.utils.formula_parser import (
     needs_quoting,
     quote_identifier,
 )
-from duckreg.utils.summary import (
+from omnireg.utils.summary import (
     format_model_summary,
     format_summary,
 )
@@ -257,39 +257,39 @@ class TestQuoteIdentifier:
 
 
 # ============================================================================
-# C. duckreg() main API
+# C. ols() main API
 # ============================================================================
 
-class TestDuckregPooledOLS:
+class TestOlsPooledOLS:
     """Pooled OLS (no FE) via in-memory DataFrame."""
 
     def test_returns_estimator(self, small_df):
-        model = duckreg("y ~ x1 + x2", data=small_df, se_method="iid")
+        model = ols("y ~ x1 + x2", data=small_df, se_method="iid")
         assert model is not None
 
     def test_has_point_estimate(self, small_df):
-        model = duckreg("y ~ x1 + x2", data=small_df, se_method="iid")
+        model = ols("y ~ x1 + x2", data=small_df, se_method="iid")
         assert model.point_estimate is not None
         assert len(model.point_estimate) > 0
 
     def test_coef_names_present(self, small_df):
-        model = duckreg("y ~ x1 + x2", data=small_df, se_method="iid")
+        model = ols("y ~ x1 + x2", data=small_df, se_method="iid")
         assert model.coef_names_ is not None
         assert "x1" in model.coef_names_
         assert "x2" in model.coef_names_
 
     def test_n_obs_correct(self, small_df):
-        model = duckreg("y ~ x1 + x2", data=small_df, se_method="none")
+        model = ols("y ~ x1 + x2", data=small_df, se_method="none")
         assert model.n_obs == len(small_df)
 
     def test_hc1_se_method(self, small_df):
-        model = duckreg("y ~ x1 + x2", data=small_df, se_method="HC1")
+        model = ols("y ~ x1 + x2", data=small_df, se_method="HC1")
         # HC1 should produce a vcov matrix
         assert model.vcov is not None
 
     def test_coefficient_values_plausible(self, small_df):
         """Regression on known DGP (y = 1 + 2*x1 - 0.5*x2 + noise)."""
-        model = duckreg("y ~ x1 + x2", data=small_df, se_method="none")
+        model = ols("y ~ x1 + x2", data=small_df, se_method="none")
         coefs = {name: val for name, val in zip(model.coef_names_, model.point_estimate.flatten())}
         assert abs(coefs["x1"] - 2.0) < 0.3
         assert abs(coefs["x2"] - (-0.5)) < 0.3
@@ -300,7 +300,7 @@ class TestDuckregPooledOLS:
         y = 1.0 + 2.0 * x + 3.0 * (x ** 2) + rng.standard_normal(len(x)) * 0.1
         df = pd.DataFrame({"y": y, "x": x})
 
-        model = duckreg("y ~ x + x^2", data=df, se_method="none")
+        model = ols("y ~ x + x^2", data=df, se_method="none")
 
         coefs = {name: val for name, val in zip(model.coef_names_, model.point_estimate.flatten())}
         assert abs(coefs["x"] - 2.0) < 0.2
@@ -313,7 +313,7 @@ class TestDuckregPooledOLS:
         y = 1.0 + 1.5 * log_term - 0.75 * (log_term ** 2) + rng.standard_normal(len(ntl_harm)) * 0.05
         df = pd.DataFrame({"y": y, "ntl_harm": ntl_harm})
 
-        model = duckreg(
+        model = ols(
             "y ~ log(ntl_harm + 0.01) + log(ntl_harm + 0.01)^2",
             data=df,
             se_method="none",
@@ -324,25 +324,25 @@ class TestDuckregPooledOLS:
         assert abs(coefs["log(ntl_harm + 0.01)^2"] - (-0.75)) < 0.2
 
 
-class TestDuckregFE:
+class TestOlsFE:
     """OLS with fixed effects via in-memory DataFrame."""
 
     def test_fe_model_runs(self, small_df):
-        model = duckreg("y ~ x1 + x2 | fe1", data=small_df, se_method="iid")
+        model = ols("y ~ x1 + x2 | fe1", data=small_df, se_method="iid")
         assert model is not None
 
     def test_fe_model_coef_names(self, small_df):
-        model = duckreg("y ~ x1 + x2 | fe1", data=small_df, se_method="iid")
+        model = ols("y ~ x1 + x2 | fe1", data=small_df, se_method="iid")
         assert "x1" in model.coef_names_
         assert "x2" in model.coef_names_
 
     def test_two_way_fe_runs(self, small_df):
-        model = duckreg("y ~ x1 | fe1 + fe2", data=small_df, se_method="none")
+        model = ols("y ~ x1 | fe1 + fe2", data=small_df, se_method="none")
         assert model.point_estimate is not None
 
     def test_fe_accepts_expression_outcome(self, small_df):
         df = small_df.assign(y_class=(small_df["y"] > small_df["y"].median()).astype(int))
-        model = duckreg(
+        model = ols(
             "(y_class == 1) ~ x1 | fe1 + fe2",
             data=df,
             se_method="none",
@@ -355,36 +355,36 @@ class TestDuckregFE:
     @pytest.mark.parametrize("bad_method", ["auto_fe", "unknown"])
     def test_invalid_fe_method_raises(self, small_df, bad_method):
         with pytest.raises(ValueError, match="fe_method"):
-            duckreg("y ~ x1 | fe1", data=small_df, fe_method=bad_method, se_method="none")
+            ols("y ~ x1 | fe1", data=small_df, fe_method=bad_method, se_method="none")
         with pytest.raises(ValueError, match="fe_method"):
-            duckreg("y ~ x1 | fe1 | (x2 ~ z)", data=small_df.assign(z=small_df["x1"] + 0.1),
+            ols("y ~ x1 | fe1 | (x2 ~ z)", data=small_df.assign(z=small_df["x1"] + 0.1),
                     fe_method=bad_method, se_method="none")
         with pytest.raises(ValueError, match="fe_method"):
-            duckreg("y ~ x1 + via(x2) | fe1", data=small_df, fe_method=bad_method, se_method="none")
+            ols("y ~ x1 + via(x2) | fe1", data=small_df, fe_method=bad_method, se_method="none")
 
     def test_mundlak_rejected_for_iv_and_mediation(self, small_df):
         with pytest.raises(ValueError, match="fe_method"):
-            duckreg("y ~ x1 | fe1 | (x2 ~ z)", data=small_df.assign(z=small_df["x1"] + 0.1),
+            ols("y ~ x1 | fe1 | (x2 ~ z)", data=small_df.assign(z=small_df["x1"] + 0.1),
                     fe_method="mundlak", se_method="none")
         with pytest.raises(ValueError, match="fe_method"):
-            duckreg("y ~ x1 + via(x2) | fe1", data=small_df, fe_method="mundlak", se_method="none")
+            ols("y ~ x1 + via(x2) | fe1", data=small_df, fe_method="mundlak", se_method="none")
 
 
-class TestDuckregClusterSE:
+class TestOlsClusterSE:
     """Cluster-robust SEs."""
 
     def test_crv1_via_dict(self, small_df):
-        model = duckreg("y ~ x1 + x2 | fe1", data=small_df,
+        model = ols("y ~ x1 + x2 | fe1", data=small_df,
                         se_method={"CRV1": "fe1"})
         assert model.vcov is not None
 
 
-class TestDuckregBadInputs:
-    """Error handling for invalid inputs to duckreg()."""
+class TestOlsBadInputs:
+    """Error handling for invalid inputs to ols()."""
 
     def test_unexpected_kwarg_raises(self, small_df):
         with pytest.raises(TypeError, match="unexpected keyword argument"):
-            duckreg("y ~ x1", data=small_df, nonexistent_arg=True)
+            ols("y ~ x1", data=small_df, nonexistent_arg=True)
 
     @pytest.mark.parametrize(
         "kwarg, value",
@@ -398,35 +398,35 @@ class TestDuckregBadInputs:
     )
     def test_removed_legacy_kwargs_raise(self, small_df, kwarg, value):
         with pytest.raises(TypeError, match="unsupported legacy keyword argument"):
-            duckreg("y ~ x1", data=small_df, se_method="none", **{kwarg: value})
+            ols("y ~ x1", data=small_df, se_method="none", **{kwarg: value})
 
     @pytest.mark.parametrize("kwarg", ["fitter", "demean_backend"])
     def test_old_engine_options_name_the_new_one(self, small_df, kwarg):
         with pytest.raises(TypeError, match="Use engine="):
-            duckreg("y ~ x1", data=small_df, **{kwarg: "numpy"})
+            ols("y ~ x1", data=small_df, **{kwarg: "numpy"})
 
     def test_unknown_engine_raises(self, small_df):
         with pytest.raises(ValueError, match="engine must be"):
-            duckreg("y ~ x1", data=small_df, engine="polars")
+            ols("y ~ x1", data=small_df, engine="polars")
         with pytest.raises(ValueError, match="engine must be"):
             DuckRegression(db_name=":memory:", table_name="d", seed=1, formula=FormulaParser().parse("y ~ x1"), engine="polars")
 
     def test_bootstrap_se_method_raises(self, small_df):
         with pytest.raises(ValueError, match="Bootstrap standard errors are no longer supported"):
-            duckreg("y ~ x1", data=small_df, se_method="BS")
+            ols("y ~ x1", data=small_df, se_method="BS")
 
     def test_fourth_pipe_cluster_segment_raises(self, small_df):
         with pytest.raises(ValueError, match="4th pipe segment"):
-            duckreg("y ~ x1 | fe1 | | fe2", data=small_df, se_method={"CRV1": "fe2"})
+            ols("y ~ x1 | fe1 | | fe2", data=small_df, se_method={"CRV1": "fe2"})
 
     def test_unsupported_data_type_raises(self):
         with pytest.raises(TypeError):
-            duckreg("y ~ x1", data=42)
+            ols("y ~ x1", data=42)
 
-    def test_duckreg_signature_is_slim_and_demean_kwargs_work(self, small_df):
+    def test_omnireg_signature_is_slim_and_demean_kwargs_work(self, small_df):
         import inspect
-        assert len(inspect.signature(duckreg).parameters) <= 16
-        m = duckreg(
+        assert len(inspect.signature(ols).parameters) <= 16
+        m = ols(
             "y ~ x1 | fe1 + fe2", data=small_df, se_method="none",
             demean_kwargs={"tolerance": 1e-6, "max_iterations": 200},
         )
@@ -434,9 +434,9 @@ class TestDuckregBadInputs:
         assert info["tolerance"] == 1e-6
         assert info["max_iterations"] == 200
         with pytest.raises(TypeError, match="unexpected demean_kwargs"):
-            duckreg("y ~ x1 | fe1", data=small_df, demean_kwargs={"bad_key": 1})
+            ols("y ~ x1 | fe1", data=small_df, demean_kwargs={"bad_key": 1})
         with pytest.warns(DeprecationWarning, match="demean_kwargs"):
-            m_dep = duckreg("y ~ x1 | fe1", data=small_df, se_method="none", tolerance=1e-6)
+            m_dep = ols("y ~ x1 | fe1", data=small_df, se_method="none", tolerance=1e-6)
             assert m_dep.as_dict()["estimation_info"]["tolerance"] == 1e-6
 
 
@@ -446,12 +446,12 @@ class TestDuckregBadInputs:
 
 @pytest.fixture(scope="module")
 def fitted_model(small_df):
-    return duckreg("y ~ x1 + x2", data=small_df, se_method="HC1")
+    return ols("y ~ x1 + x2", data=small_df, se_method="HC1")
 
 
 @pytest.fixture(scope="module")
 def fitted_fe_model(small_df):
-    return duckreg("y ~ x1 + x2 | fe1", data=small_df, se_method="HC1")
+    return ols("y ~ x1 + x2 | fe1", data=small_df, se_method="HC1")
 
 
 class TestFormatModelSummary:
@@ -496,9 +496,9 @@ class TestFormatModelSummary:
 
     def test_compression_uses_compression_base_rows(self):
         summary = {
-            "version_info": {"duckreg_version": "test", "computed_at": "now"},
+            "version_info": {"omnireg_version": "test", "computed_at": "now"},
             "model_spec": {
-                "estimator_type": "Duck2SLS",
+                "estimator_type": "2SLS",
                 "outcome_vars": ["y"],
             },
             "sample_info": {
@@ -517,6 +517,17 @@ class TestFormatModelSummary:
 
 
 class TestResultApiAlignment:
+    @pytest.mark.parametrize("formula, name", [
+        ("y ~ x", "OLS"), ("y ~ x | g", "OLS"), ("y ~ 1 | g | (x ~ z)", "2SLS"), ("y ~ x + via(z)", "mediation"),
+    ])
+    def test_results_name_the_estimator(self, formula, name):
+        df = pd.DataFrame(np.random.default_rng(0).normal(size=(200, 3)), columns=["y", "x", "z"])
+        df["x"] += df["z"]
+        df["g"] = np.arange(200) % 10
+        model = ols(formula, df)
+        assert model.as_dict()["model_spec"]["estimator_type"] == name
+        assert name.lower() in model.summary().lower()
+
     def test_summary_returns_human_readable_string(self, fitted_model):
         text = fitted_model.summary()
         assert isinstance(text, str)

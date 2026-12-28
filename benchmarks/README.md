@@ -1,9 +1,9 @@
-# DuckReg benchmark suite
+# omnireg benchmark suite
 
-This suite measures DuckReg's main claim: it fits regressions on data larger
-than memory, at a small cost in speed. The headline `ooc` profile runs DuckReg,
+This suite measures omnireg's main claim: it fits regressions on data larger
+than memory, at a small cost in speed. The headline `ooc` profile runs omnireg,
 pyfixest and R fixest from the same parquet file under a sweep of hard memory
-caps. It reports how much slower DuckReg gets as the cap shrinks below the data
+caps. It reports how much slower omnireg gets as the cap shrinks below the data
 size, and the cap below which each baseline fails. The suite uses
 deterministic workloads, isolated package processes, numerical parity checks,
 and immutable run manifests. Benchmark outputs are written below `runs/` and
@@ -22,9 +22,9 @@ uv pip install -e . pyfixest matplotlib pyarrow
 | --- | --- | --- |
 | `smoke` | Fast local pooled, FE, and IV coverage for HC1 and CRV1 | One cold fit |
 | `standard` | 28 controlled scaling, width, compression, FE-cardinality, and threading scenarios | One cold fit and five steady fits |
-| `ooc` | Headline out-of-core sweep: 100M rows, DuckReg vs pyfixest vs R fixest under six memory caps | One cold fit |
+| `ooc` | Headline out-of-core sweep: 100M rows, omnireg vs pyfixest vs R fixest under six memory caps | One cold fit |
 | `ooc-smoke` | 1M-row plumbing check for `ooc` | One cold fit |
-| `diagnostics` | DuckReg MAP, cluster-score, and compression components | One cold measurement |
+| `diagnostics` | omnireg MAP, cluster-score, and compression components | One cold measurement |
 
 The standard profile is an in-memory speed comparison. It changes one
 performance dimension at a time. Its scaling track covers 100K, 1M, and 10M
@@ -59,11 +59,11 @@ low-cardinality FEs (1,000 x 100 groups); FE and IV on high-cardinality FEs
 
 - Each package's timer starts from the parquet file: pyfixest
   (`pd.read_parquet` + `feols`) and fixest (`arrow::read_parquet` + `feols`)
-  include reading, and DuckReg scans the file itself.
+  include reading, and omnireg scans the file itself.
 - Each dataset is generated once per run under `runs/<run_id>/data/` and
-  copied to node-local scratch before the timer starts. DuckReg's database
+  copied to node-local scratch before the timer starts. omnireg's database
   and spill files live in that scratch directory, which is deleted afterwards.
-- DuckReg at every cap is checked against DuckReg at the largest cap, and
+- omnireg at every cap is checked against omnireg at the largest cap, and
   against each baseline that finished.
 - `budget.csv` and the report give, per package and cap, the time,
   `ooc_penalty` (time over the package's own time at the largest cap) and
@@ -76,7 +76,7 @@ fixest runs through `Rscript`. On sciCORE, R, fixest and arrow come from the
 `submit`; the R child loads it, and the Python process does not:
 
 ```bash
-export DUCKREG_BENCH_R_SETUP="source /etc/profile && ml purge && ml R-bundle-CRAN/2026.07-foss-2026.1"
+export OMNIREG_BENCH_R_SETUP="source /etc/profile && ml purge && ml R-bundle-CRAN/2026.07-foss-2026.1"
 ```
 
 Generate the datasets once on a compute node, then submit with the 1-day QOS
@@ -132,7 +132,7 @@ Use `--dry-run` with `submit` to inspect the generated `sbatch` commands.
 - Before the timer starts, each Python package fits the model once on a
   2,000-row frame. This keeps pyfixest's one-off numba compilation (~40 s) out
   of the measurement, so "cold" means "first fit on this data".
-- In memory-input tracks, DuckReg and pyfixest receive the same pandas frame.
+- In memory-input tracks, omnireg and pyfixest receive the same pandas frame.
   In parquet tracks, every package starts from the same node-local file.
 - Package workers run in isolated processes with the same thread environment.
   On SLURM, they run as independent `srun` steps on the same allocation.

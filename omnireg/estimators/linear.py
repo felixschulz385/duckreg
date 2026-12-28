@@ -1384,7 +1384,7 @@ class _LinearEstimator(DuckEstimator):
                     "numpy",
                 )
             except MemoryError as exc:
-                stage = getattr(exc, "_duckreg_stage", "post")
+                stage = getattr(exc, "_omnireg_stage", "post")
                 if not was_auto:
                     raise
                 self._cleanup_tracked(keep_retained=False)
@@ -1495,7 +1495,7 @@ class _LinearEstimator(DuckEstimator):
                 k_fe = sum(levels_map.values())
                 self._k_fe = k_fe
         except MemoryError as exc:
-            exc._duckreg_stage = "absorb"
+            exc._omnireg_stage = "absorb"
             raise
 
         self.n_obs = int(frame.n_obs)
@@ -1668,7 +1668,7 @@ class _LinearEstimator(DuckEstimator):
             c for c in (*clusters[1:], *nested_parents) if c not in cov_set and c not in fe_names
         ]
         # Construct MundlakTransformer early so >2 FE error matches legacy validation order.
-        prep_view = f"_duckreg_mk_{uuid.uuid4().hex}"
+        prep_view = f"_omnireg_mk_{uuid.uuid4().hex}"
         transformer = MundlakTransformer(
             conn=self.conn,
             table_name=prep_view,

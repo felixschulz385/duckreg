@@ -10,7 +10,7 @@ import duckdb
 logger = logging.getLogger(__name__)
 
 DEFAULT_SCRATCH_OBJECTS = (
-    "_duckreg_demeaned_data",
+    "_omnireg_demeaned_data",
     "_mundlak_design",
     "_mundlak_filtered",
     "_resid_store",

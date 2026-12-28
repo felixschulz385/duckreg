@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "description": "Controlled one-factor-at-a-time parquet comparison suite (DuckReg vs pyfixest vs fixest, 28 scenarios).",
-  "packages": ["duckreg", "pyfixest", "fixest"],
+  "description": "Controlled one-factor-at-a-time parquet comparison suite (omnireg vs pyfixest vs fixest, 28 scenarios).",
+  "packages": ["omnireg", "pyfixest", "fixest"],
   "seed": 20260714,
   "warmups": 1,
   "repetitions": 5,

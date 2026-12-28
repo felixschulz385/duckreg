@@ -1,4 +1,4 @@
-"""Estimators package for duckreg
+"""Estimators package for omnireg
 
 Architecture follows OOP best practices:
 - base.py: Abstract base class for all estimators

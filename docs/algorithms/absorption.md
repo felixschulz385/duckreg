@@ -1,6 +1,6 @@
 # Absorbing fixed effects
 
-Status: built (v0.6.0, tuned in v0.7.0, on the engine core since v0.1.0). Three or more effects are solved exactly since v0.1.0.
+Status: built (v0.6.0, tuned in v0.7.0, on the engine core since v0.8.0). Three or more effects are solved exactly since v0.8.0.
 Last checked against the code: 2026-12-27.
 
 ## 1. Purpose
@@ -117,4 +117,4 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 - Absorbed regressors: `test_econ_audit_batch1.py::test_near_balanced_2fe_probe_drops_absorbed_sum`, `::test_3fe_pcg_drops_absorbed_sum`
 - Balanced panel: `test_fe_demean.py::TestDuckDBMemoryBehavior::test_balanced_cartesian_shortcut_matches_solver`
 
-Code: `two_way_solve.py`, `numpy_demean.py` and `iterative_demean.py` in `duckreg/core/transformers/`, called by `absorb` of each engine. The [demeaning plan](../development/archive/demeaning-plan.md) keeps the original experiments.
+Code: `two_way_solve.py`, `numpy_demean.py` and `iterative_demean.py` in `omnireg/core/transformers/`, called by `absorb` of each engine. The [demeaning plan](../development/archive/demeaning-plan.md) keeps the original experiments.

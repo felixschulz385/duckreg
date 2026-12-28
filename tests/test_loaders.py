@@ -8,13 +8,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import duckreg.core.session as session
-from duckreg import duckreg
-from duckreg.core import loaders
-from duckreg.core.engines.array import ArrayEngine
-from duckreg.core.engines.duckdb_engine import DuckDBEngine
-from duckreg.core.spec import SampleSpec, Term
-from duckreg.estimators.linear import _distinct_ratio, _LinearEstimator
+import omnireg.core.session as session
+from omnireg import ols
+from omnireg.core import loaders
+from omnireg.core.engines.array import ArrayEngine
+from omnireg.core.engines.duckdb_engine import DuckDBEngine
+from omnireg.core.spec import SampleSpec, Term
+from omnireg.estimators.linear import _distinct_ratio, _LinearEstimator
 
 pa = pytest.importorskip("pyarrow")
 N = 240
@@ -61,7 +61,7 @@ def _fit(data, formula, direct=True, **kw):
         mp.setattr(session.duckdb, "connect", lambda *a, **k: opened.append(1) or real(*a, **k))
         if not direct:
             mp.setattr(_LinearEstimator, "_can_read_directly", lambda *a: False)
-        model = duckreg(formula, data, **kw)
+        model = ols(formula, data, **kw)
     return model, bool(opened), sorted(str(w.message) for w in caught)
 
 
@@ -192,7 +192,7 @@ def test_error_messages_stay(tmp_path):
 @pytest.mark.parametrize("setting", ["memory_limit", "max_temp_directory_size"])
 def test_wrong_duckdb_setting_is_reported(setting):
     with pytest.raises(session.duckdb.Error):
-        duckreg("y ~ x", _frame(), engine="numpy", resources="off", **{setting: "much"})
+        ols("y ~ x", _frame(), engine="numpy", resources="off", **{setting: "much"})
     assert not _fit(_frame(), "y ~ x", **{setting: "2GB"})[1]
 
 

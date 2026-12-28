@@ -181,7 +181,7 @@ class SQLEngine:
 
     @staticmethod
     def _name():
-        return f"_duckreg_{uuid.uuid4().hex}"
+        return f"_omnireg_{uuid.uuid4().hex}"
 
     def _rows(self, query):
         return self.conn.execute(query).fetchall()

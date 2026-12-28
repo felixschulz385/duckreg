@@ -2,7 +2,7 @@
 
 import pytest
 
-from duckreg.utils.summary import significance_stars
+from omnireg.utils.summary import significance_stars
 
 
 @pytest.mark.parametrize(

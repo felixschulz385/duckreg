@@ -32,6 +32,7 @@ class DuckMediation(_LinearEstimator):
     """
 
     _allows_no_formula = True
+    estimator_type = "mediation"
 
     @staticmethod
     def _col_alias(name: str) -> str:
@@ -269,11 +270,11 @@ class DuckMediation(_LinearEstimator):
 
         out: Dict[str, Any] = {
             "version_info": {
-                "duckreg_version": __version__,
+                "omnireg_version": __version__,
                 "computed_at": _get_timestamp(),
             },
             "model_spec": {
-                "estimator_type": self.__class__.__name__,
+                "estimator_type": self.estimator_type,
                 "outcome": self.outcome_col,
                 "exposures": self.exposures_sql,
                 "mediators": self.mediators_sql,

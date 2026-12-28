@@ -8,7 +8,7 @@ Date: 2026-12-25. Status: **decided:** no own Rust code for now.
 
 ## Where the time goes
 
-`duckreg` already runs mostly compiled code: DuckDB does the reading, grouping and out-of-core work in C++, and NumPy and SciPy call compiled routines. Rust could replace only the in-memory solver for fixed effects. It would not help the out-of-core path, which is what sets `duckreg` apart.
+`omnireg` already runs mostly compiled code: DuckDB does the reading, grouping and out-of-core work in C++, and NumPy and SciPy call compiled routines. Rust could replace only the in-memory solver for fixed effects. It would not help the out-of-core path, which is what sets `omnireg` apart.
 
 I timed that solver on three difficult panels: 1M rows, 200,000 units, 7 columns, 8-core Intel Mac, best of three runs. Seconds:
 

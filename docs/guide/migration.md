@@ -2,10 +2,12 @@
 
 What to check when you update. The full list of changes is in the [release history](../development/release-history.md).
 
-## 0.1.0 of the new package (not released)
+## 0.8.0 (not released)
 
-Follows `duckreg` 0.7.0. The new package name is still open.
-
+- **The package is now called `omnireg`, and `duckreg()` is now `ols()`.** Write `from omnireg import ols`. The arguments stay the same. The old names are gone, without a transition period.
+- The environment variable `DUCKREG_SCRATCH` is now `OMNIREG_SCRATCH`. The old one is ignored.
+- `duckreg_version` in results and in `as_dict()` is now `omnireg_version`.
+- Results name the estimator `OLS`, `2SLS` or `mediation`. Before, they gave the class name, such as `DuckFE`.
 - `engine="auto"`, `"numpy"` or `"duckdb"` replaces `fitter` and `demean_backend`. The old names raise an error. If either of them was `"duckdb"`, write `engine="duckdb"`. `model.resolved_engine` replaces `resolved_fitter` and `resolved_demean_backend`, also in `model.metadata`.
 - Each fit uses one engine from start to end. `engine="numpy"` loads all rows into memory; before, DuckDB could compress them first. See [engines](options.md#engines).
 - With DuckDB 1.x, OLS and fixed effects now drop rows where `log()` is not defined, with a warning, as with DuckDB 2. Before, `log(0)` stopped the fit with an error.
@@ -20,10 +22,10 @@ Follows `duckreg` 0.7.0. The new package name is still open.
 - With two-way clustering, first-stage and mediation standard errors change where the variance matrix has to be adjusted.
 - With two-way clustering and very few clusters, a negative variance now gives a standard error of `NaN`. Before, it was reported as zero.
 - HC3 and HC2 on DuckDB work with 40 and more regressors. Before, they stopped with an error.
-- These names are gone, without a deprecation period: `wls`, `wls_duckdb`, `NumpyFitter`, `DuckDBFitter`, `get_fitter` and `FitterResult`. Use `duckreg()` with `engine="numpy"` or `engine="duckdb"`. `duckreg()` has no weights yet.
+- These names are gone, without a deprecation period: `wls`, `wls_duckdb`, `NumpyFitter`, `DuckDBFitter`, `get_fitter` and `FitterResult`. Use `ols()` with `engine="numpy"` or `engine="duckdb"`. `ols()` has no weights yet.
 - `ridge_closed_form` and `ridge_closed_form_batch` are gone. There is no replacement for ridge regression.
 - `EquationSpec` is gone. No estimator used it.
-- The helper modules behind these functions are gone too: `duckreg.core.fitters`, `suffstats`, `residual_aggregates`, `sql_builders` and `transformers.fe_prep`, and `NumpyDemeanTransformer`.
+- The helper modules behind these functions are gone too: `omnireg.core.fitters`, `suffstats`, `residual_aggregates`, `sql_builders` and `transformers.fe_prep`, and `NumpyDemeanTransformer`.
 
 ## 0.7.0
 

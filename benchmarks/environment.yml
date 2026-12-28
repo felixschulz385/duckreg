@@ -1,4 +1,4 @@
-name: duckreg-bench
+name: omnireg-bench
 channels:
   - conda-forge
 dependencies:

@@ -137,7 +137,7 @@ class VcovContext:
 class VcovSpec:
     """
     Fully-parsed, validated vcov specification.
-    Created ONCE at the duckreg() API boundary.
+    Created ONCE at the ols() API boundary.
     Passed as a single typed object through all layers.
     Never re-parsed or re-defaulted downstream.
     """
@@ -164,7 +164,7 @@ class VcovSpec:
         When ``ssc_config`` is *None* (the default), SSC settings are
         auto-determined from formula properties via ``SSCConfig.for_formula()``.
         Pass an explicit ``ssc_config`` only for component-level testing or
-        legacy callers; the high-level ``duckreg()`` API no longer exposes it.
+        legacy callers; the high-level ``ols()`` API no longer exposes it.
         """
         vcov_type, vcov_detail, is_clustered, cluster_vars = \
             parse_vcov_specification(

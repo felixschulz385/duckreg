@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "description": "Plumbing check for the ooc profile (6 scenarios): 1M rows, all three packages, two memory caps.",
-  "packages": ["duckreg", "pyfixest", "fixest"],
+  "packages": ["omnireg", "pyfixest", "fixest"],
   "seed": 20260714,
   "warmups": 0,
   "repetitions": 1,

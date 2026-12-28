@@ -2,7 +2,7 @@
 
 ## Main options
 
-`duckreg()` exposes a concise top-level signature:
+`ols()` exposes a concise top-level signature:
 
 - `formula`: model specification string.
 - `data`: file path, directory, or supported in-memory table object.

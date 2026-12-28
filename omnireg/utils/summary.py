@@ -111,7 +111,7 @@ def format_model_summary(
     # Version and timestamp
     version_info = model_summary.get('version_info', {})
     if version_info:
-        lines.append(f"\nDuckReg Version: {version_info.get('duckreg_version', 'unknown')}")
+        lines.append(f"\nomnireg version: {version_info.get('omnireg_version', 'unknown')}")
         lines.append(f"Computed at: {version_info.get('computed_at', 'unknown')}")
     
     # Model specification

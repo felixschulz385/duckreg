@@ -7,10 +7,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg import DuckMediation, duckreg
-from duckreg.core.engines.array import ArrayEngine
-from duckreg.core.engines.duckdb_engine import DuckDBEngine
-from duckreg.core.transformers import IterativeDemeanTransformer
+from omnireg import DuckMediation, ols
+from omnireg.core.engines.array import ArrayEngine
+from omnireg.core.engines.duckdb_engine import DuckDBEngine
+from omnireg.core.transformers import IterativeDemeanTransformer
 from tests.helpers import absorb_frame
 
 
@@ -148,7 +148,7 @@ def test_s5_skip_failed_probe_join_and_reuse_dicts(solve_in_sql):
 
 
 def test_s5_stale_dict_fe_not_reused_when_probe_skipped(monkeypatch):
-    import duckreg.core.transformers.iterative_demean as idm
+    import omnireg.core.transformers.iterative_demean as idm
 
     monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
     df = _make_staggered_panel(n_units=30, window=4, n_periods=10)
@@ -251,8 +251,8 @@ def test_s6_twoway_crv1_sql_single_scan_matches_numpy():
         ("y ~ x1 + x2 | fe1 + fe2", -1),
         ("y ~ x1 | fe1 + fe2 | (endog ~ z)", -1),
     ):
-        m_sql = duckreg(formula, data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb", compression=compression)
-        m_np = duckreg(formula, data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy", compression=compression)
+        m_sql = ols(formula, data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb", compression=compression)
+        m_np = ols(formula, data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy", compression=compression)
         np.testing.assert_allclose(m_sql.point_estimate, m_np.point_estimate, rtol=1e-10, atol=1e-10)
         np.testing.assert_allclose(m_sql.vcov, m_np.vcov, rtol=1e-10, atol=1e-10)
 
@@ -281,13 +281,13 @@ def test_s7_fe_nesting_reused_across_backends_and_estimators():
     # End-to-end DuckFE (both FE orders, both demean backends, clustered and non-clustered)
     for fe_formula in ("firm + industry + year", "year + industry + firm"):
         for se in ("HC1", {"CRV1": "cluster"}):
-            m_duck = duckreg(f"y ~ x | {fe_formula}", data=df, se_method=se, engine="duckdb")
-            m_np = duckreg(f"y ~ x | {fe_formula}", data=df, se_method=se, engine="numpy")
+            m_duck = ols(f"y ~ x | {fe_formula}", data=df, se_method=se, engine="duckdb")
+            m_np = ols(f"y ~ x | {fe_formula}", data=df, se_method=se, engine="numpy")
             assert m_np.get_vcov_fe_params() == m_duck.get_vcov_fe_params()
             np.testing.assert_allclose(m_np.vcov, m_duck.vcov, rtol=1e-10, atol=1e-10)
 
     # Duck2SLS and DuckMediation count nesting as OLS does
-    iv_m = duckreg("y ~ x | firm + industry + year | (endog ~ z)", data=df, se_method="HC1", engine="numpy")
+    iv_m = ols("y ~ x | firm + industry + year | (endog ~ z)", data=df, se_method="HC1", engine="numpy")
     med_m = DuckMediation(
         db_name=":memory:",
         table_name="med_tbl",
@@ -301,9 +301,9 @@ def test_s7_fe_nesting_reused_across_backends_and_estimators():
     med_m.conn.register("med_tbl", df)
     med_m.fit(se_method="HC1")
     assert iv_m.point_estimate is not None and med_m.point_estimate is not None
-    ols = duckreg("y ~ x | firm + industry + year", data=df, se_method="HC1", engine="numpy")
-    assert iv_m.get_vcov_fe_params()[1:] == ols.get_vcov_fe_params()[1:]
-    assert med_m.get_vcov_fe_params()[1:] == ols.get_vcov_fe_params()[1:]
+    ols_m = ols("y ~ x | firm + industry + year", data=df, se_method="HC1", engine="numpy")
+    assert iv_m.get_vcov_fe_params()[1:] == ols_m.get_vcov_fe_params()[1:]
+    assert med_m.get_vcov_fe_params()[1:] == ols_m.get_vcov_fe_params()[1:]
 
 
 def test_s7_absorb_arrays_reports_nested_when_all_vars_constant():
@@ -329,10 +329,10 @@ def test_s7_bijective_and_3fe_chain():
         "y": rng.standard_normal(n) + 0.2 * firm,
     })
     for backend in ("duckdb", "numpy"):
-        m_bij = duckreg("y ~ x | firm + firm_bij", data=df, se_method="HC1", engine=backend)
+        m_bij = ols("y ~ x | firm + firm_bij", data=df, se_method="HC1", engine=backend)
         assert m_bij.get_vcov_fe_params() == (60, 2, 30, 1)
 
-        m_chain = duckreg("y ~ x | country + state + firm", data=df, se_method="HC1", engine=backend)
+        m_chain = ols("y ~ x | country + state + firm", data=df, se_method="HC1", engine=backend)
         assert m_chain.get_vcov_fe_params() == (39, 3, 9, 2)
 
 
@@ -355,7 +355,7 @@ def test_s8_duckfe_numpy_uncompressed_bypasses_compressed_view_fetch(se_method):
         ArrayEngine, "patterns",
         side_effect=AssertionError("DuckFE(numpy, compression=-1) must not call patterns when retain_compressed=False"),
     ):
-        m_np = duckreg(
+        m_np = ols(
             "y ~ x1 + x2 | unit + year",
             data=df,
             se_method=se_method,
@@ -363,7 +363,7 @@ def test_s8_duckfe_numpy_uncompressed_bypasses_compressed_view_fetch(se_method):
             compression=-1,
         )
 
-    m_duck = duckreg(
+    m_duck = ols(
         "y ~ x1 + x2 | unit + year",
         data=df,
         se_method=se_method,
@@ -401,11 +401,11 @@ def test_s8_duckfe_numpy_bypass_edge_cases():
             DuckDBEngine, "patterns",
             side_effect=AssertionError("Must not call DuckDBEngine.patterns when retain_compressed=False"),
         ):
-            m_np = duckreg(
+            m_np = ols(
                 formula, data=df, se_method=se,
                 engine="numpy", compression=comp,
             )
-        m_duck = duckreg(
+        m_duck = ols(
             formula, data=df, se_method=se,
             engine="duckdb", compression=comp,
         )
@@ -413,7 +413,7 @@ def test_s8_duckfe_numpy_bypass_edge_cases():
         np.testing.assert_allclose(m_np.vcov, m_duck.vcov, rtol=1e-10, atol=1e-10)
 
     # retain_compressed=True must NOT bypass df_compressed
-    m_ret = duckreg(
+    m_ret = ols(
         "y ~ x | unit", data=df, se_method="HC1",
         engine="numpy", compression=-1, retain_compressed=True,
     )

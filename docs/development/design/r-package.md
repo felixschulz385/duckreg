@@ -1,12 +1,12 @@
 # Plan: first R package
 
-Date: 2026-12-28. Status: **proposal, no code yet.** This is step 10 of the [roadmap](../roadmap.md#v010-exchangeable-engines). That R wraps the Python core is [already decided](architecture.md#languages). This plan settles how.
+Date: 2026-12-28. Status: **proposal, no code yet.** This is step 10 of the [roadmap](../roadmap.md#v080-exchangeable-engines). That R wraps the Python core is [already decided](architecture.md#languages). This plan settles how.
 
 ## What the user gets
 
 ```r
-library(duckreg)
-m <- duckreg(y ~ x + w | unit + year, "panel.parquet", vcov = ~unit)
+library(omnireg)
+m <- ols(y ~ x + w | unit + year, "panel.parquet", vcov = ~unit)
 summary(m)
 modelsummary::modelsummary(m)
 ```
@@ -25,7 +25,7 @@ R 4.4.3 called today's Python core through `reticulate`, with 1M rows, and compa
 - **Fast enough.** Handing over 1M rows takes 4 ms with Arrow and 1.3 s with pandas. A fit with 1,000 rows takes 3 ms. Starting Python takes 3 to 6 s, once per session.
 - **Not faster than `fixest` in memory.** Two-way effects with 1M rows took 0.5 s against 0.3 s. The gain for R users is data that do not fit in memory.
 - **pandas tables do not come back.** `reticulate` 1.44.1 could not convert a table of the installed pandas. Results must cross as plain lists.
-- **`pip install duckreg` installs another package.** That name on PyPI belongs to the original project, now at 0.4.3, which has a different interface.
+- **`pip install duckreg` installs another package.** That name on PyPI belongs to the original project, now at 0.4.3, which has a different interface. This is one reason for the new name `omnireg`, which was free on PyPI and CRAN on 2026-12-28.
 
 ## Decisions
 
@@ -58,7 +58,7 @@ A can be replaced by B later without changes for R users.
 
 ## Design
 
-- **One Python function as the border**, `duckreg.bridge.fit()`. It takes text, numbers and an Arrow table or a path, and returns a dictionary of lists: coefficients, variance matrix, sample sizes, dropped terms, first stage, warnings. Julia can use the same function.
+- **One Python function as the border**, `omnireg.bridge.fit()`. It takes text, numbers and an Arrow table or a path, and returns a dictionary of lists: coefficients, variance matrix, sample sizes, dropped terms, first stage, warnings. Julia can use the same function.
 - **Warnings and errors** become R warnings and errors. Dropped collinear terms must not go unnoticed.
 - **`vcov`** takes `"iid"`, `"hetero"`, `"HC1"` to `"HC3"`, `~g` or `~g1 + g2`, and is translated to `se_method`.
 - **Instruments** work with and without parentheses, `w ~ z` or `(w ~ z)`. The R side adds them.
@@ -66,17 +66,17 @@ A can be replaced by B later without changes for R users.
 
 ## Not in the first version
 
-CRAN, `predict` and `residuals`, `etable` from `fixest`, `i()` (comes to the core in v0.1.1), weights, and the options for the solver.
+CRAN, `predict` and `residuals`, `etable` from `fixest`, `i()` (comes to the core in v0.8.1), weights, and the options for the solver.
 
 ## Steps
 
-1. `duckreg.bridge.fit()` with Python tests. It returns nothing but plain data.
-2. The R package with `duckreg()`, the methods above and its help pages.
+1. `omnireg.bridge.fit()` with Python tests. It returns nothing but plain data.
+2. The R package with `ols()`, the methods above and its help pages.
 3. Tests in R against `fixest`: OLS, fixed effects, instruments, clustering, missing values in each column type.
 4. CI job for R on Linux, macOS and Windows.
 5. Add a release workflow that builds the wheel and attaches it.
 
-Steps 1 to 4 need no release: until then the R package installs the core from the repository. The first R version can only be published after v0.1.0, because it needs that wheel.
+Steps 1 to 4 need no release: until then the R package installs the core from the repository. The first R version can only be published after v0.8.0, because it needs that wheel.
 
 **Done when** a user with R and no Python can install the package, fit a model on a Parquet file and print it with `modelsummary`.
 

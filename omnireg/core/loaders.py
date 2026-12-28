@@ -18,7 +18,7 @@ import pandas as pd
 from .engines.array import ArrayEngine
 from .engines.duckdb_engine import DuckDBEngine
 
-VIEW_NAME = "_duckreg_data"  # an in-memory table inside DuckDB
+VIEW_NAME = "_omnireg_data"  # an in-memory table inside DuckDB
 
 
 @dataclass(frozen=True, eq=False)

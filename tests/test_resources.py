@@ -1,6 +1,6 @@
 import pytest
 
-from duckreg.utils import resources as R
+from omnireg.utils import resources as R
 
 GB, MB = R.GB, R.MB
 
@@ -32,7 +32,7 @@ def test_cluster_case_goes_to_a_file_with_free_disk_limit(tmp_path, monkeypatch)
 
 def test_no_disk_raises_before_any_query(tmp_path, monkeypatch):
     monkeypatch.setattr(R, "_free", lambda p: 1 * GB)
-    with pytest.raises(R.InsufficientResourcesError, match="DUCKREG_SCRATCH"):
+    with pytest.raises(R.InsufficientResourcesError, match="OMNIREG_SCRATCH"):
         R.plan_resources(100_000_000, 2, 6, cap=4 * GB, env={}, candidates=[tmp_path])
     assert not issubclass(R.InsufficientResourcesError, MemoryError)
 
@@ -50,7 +50,7 @@ def test_user_settings_win(tmp_path, monkeypatch):
     assert plan.mode == "memory" and plan.db_name is None  # the caller's own db is kept
 
 
-def test_pooled_ols_and_duckreg_scratch(tmp_path, monkeypatch):
+def test_pooled_ols_and_omnireg_scratch(tmp_path, monkeypatch):
     monkeypatch.setattr(R, "_free", lambda p: 500 * GB)
     # Pooled OLS (n_fe=0) has a much smaller working set than MAP and stays in memory at 32 GB.
     pooled = R.plan_resources(100_000_000, 0, 7, cap=32 * GB, env={}, candidates=[tmp_path])
@@ -58,8 +58,8 @@ def test_pooled_ols_and_duckreg_scratch(tmp_path, monkeypatch):
     fe = R.plan_resources(100_000_000, 2, 7, cap=32 * GB, env={}, candidates=[tmp_path])
     assert pooled.working_set < fe.working_set
     assert pooled.mode == "memory" and pooled_16.mode == "file" and fe.mode == "file"
-    # DUCKREG_SCRATCH takes priority over SLURM_TMPDIR.
-    cands = R.scratch_candidates({"DUCKREG_SCRATCH": "/a", "SLURM_TMPDIR": "/b", "TMPDIR": "/c"})
+    # OMNIREG_SCRATCH takes priority over SLURM_TMPDIR.
+    cands = R.scratch_candidates({"OMNIREG_SCRATCH": "/a", "SLURM_TMPDIR": "/b", "TMPDIR": "/c"})
     assert [str(p) for p in cands[:3]] == ["/a", "/b", "/c"]
 
 

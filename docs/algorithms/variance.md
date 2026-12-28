@@ -1,6 +1,6 @@
 # Variance of OLS estimates
 
-Status: built (on the engine core since v0.1.0).
+Status: built (on the engine core since v0.8.0).
 Last checked against the code: 2026-12-26.
 References: MacKinnon and White (1985) for HC2 and HC3; Cameron, Gelbach and Miller (2011) for two-way clustering. The small-sample corrections follow `fixest` and `pyfixest`.
 
@@ -79,4 +79,4 @@ t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `
 - Special cases: `test_econ_audit_batch1.py::test_single_cluster_raises_value_error`, `::test_saturated_n_le_dfk_warns_and_returns_nan_inference`, `test_engine_contract.py::test_leverage_is_floored`, `test_audit_v07.py::test_twoway_psd_warning_does_not_depend_on_units`
 - Cluster as regressor: `test_linear_engines.py::test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters`
 
-Code: the formulas are in `duckreg/core/vcov.py`; `M` comes from `meat` of each engine; `fit_linear` in `duckreg/estimators/linear.py` puts them together. [2SLS](2sls.md) and [mediation](mediation.md) use the same code.
+Code: the formulas are in `omnireg/core/vcov.py`; `M` comes from `meat` of each engine; `fit_linear` in `omnireg/estimators/linear.py` puts them together. [2SLS](2sls.md) and [mediation](mediation.md) use the same code.

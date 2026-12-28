@@ -5,25 +5,25 @@ The package uses a pipe-based formula syntax inspired by `lfe` / `fixest`.
 Basic OLS:
 
 ```python
-duckreg("y ~ x1 + x2", data=df)
+ols("y ~ x1 + x2", data=df)
 ```
 
 Fixed effects:
 
 ```python
-duckreg("y ~ x1 + x2 | unit + year", data=df, fe_method="demean")
+ols("y ~ x1 + x2 | unit + year", data=df, fe_method="demean")
 ```
 
 IV / 2SLS:
 
 ```python
-duckreg("y ~ x1 | unit + year | (endog ~ z1 + z2)", data=df)
+ols("y ~ x1 | unit + year | (endog ~ z1 + z2)", data=df)
 ```
 
 Mediation using `via(...)` in the covariate slot:
 
 ```python
-duckreg("y ~ x + c + via(m1, m2) | unit", data=df, fe_method="demean")
+ols("y ~ x + c + via(m1, m2) | unit", data=df, fe_method="demean")
 ```
 
 Supported formula features in the parser include:

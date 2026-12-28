@@ -2,8 +2,8 @@ import dataclasses
 
 import pytest
 
-from duckreg.core.spec import ModelSpec, SampleSpec, Term, columns, from_formula, from_json, to_json
-from duckreg.utils.formula_parser import FormulaParser
+from omnireg.core.spec import ModelSpec, SampleSpec, Term, columns, from_formula, from_json, to_json
+from omnireg.utils.formula_parser import FormulaParser
 
 
 def spec(formula, **kwargs):

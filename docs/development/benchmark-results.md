@@ -1,6 +1,6 @@
 # Benchmark results
 
-## v0.1.0: solving without trial rounds at 10M rows
+## v0.8.0: solving without trial rounds at 10M rows
 
 **Fits that need the solver take 34 to 57% less time when they skip the rounds of alternating means before a solve in memory.** Easy panels, which converged in those rounds, take 6 to 35% less, except one: a panel of 10,526 x 1,000 levels with 5% of cells missing takes 44% more on DuckDB (2.0 s).
 
@@ -41,7 +41,7 @@ NumPy needs up to 0.8 GB more on easy panels, because they now reach the solver.
 
 **Setup.** As for the comparison with v0.7.0 below.
 
-## v0.1.0: the faster solver at 10M rows
+## v0.8.0: the faster solver at 10M rows
 
 **No case is more than 2% slower than v0.7.0, and OLS fits that need the solver take 11 to 16% less time on DuckDB and 7 to 37% less on NumPy.** The comparison is with v0.7.0 (`7c0709e`), so it covers all changes to the core since then. The gain from the solver alone was not measured.
 
@@ -77,7 +77,7 @@ Coefficients and standard errors of the two versions agree to a relative differe
 
 **Setup.** The 10M-row panels of the `demean` profile, five covariates and a treatment, errors clustered by the first effect, four threads, 64 GB per job, DuckDB limited to 60% of that, DuckDB 2.0.1, December 2026. Both versions alternate on the same node, with data and temporary files on its own disk. The backend in the table is both `fitter` and `demean_backend`, except for 2SLS, where it is `demean_backend` and `fitter="duckdb"`. For OLS, the new core runs the whole fit on one engine: `fitter="duckdb"` with `demean_backend="numpy"` uses DuckDB throughout, while v0.7.0 absorbed with NumPy.
 
-## v0.1.0: the faster solver at 100M rows
+## v0.8.0: the faster solver at 100M rows
 
 **Every fit finishes, down to 4 GB, with about the same peak memory as v0.7.0 and 8 to 15% less processor time.** One pair per case, so the times are rough:
 
@@ -92,9 +92,9 @@ Do not read the elapsed times as a speed-up. The jobs shared one node, v0.7.0 al
 
 **Setup.** As for the 10M-row runs above, with 20M units, DuckDB as the backend and the memory limit in the table.
 
-## v0.1.0: the new core against v0.7.0
+## v0.8.0: the new core against v0.7.0
 
-**The new core passes the [stop rule](roadmap.md#v010-exchangeable-engines)** when temporary files are on the node's own disk: at most 4% more time in the median on 100M rows (the rule allows 10%), and every fit runs in 2 GB. On the shared network disk, large fixed effects at 8 GB and below were 13 to 37% slower. The cause of that gap is not established; see [below](#large-fixed-effects-on-the-shared-disk).
+**The new core passes the [stop rule](roadmap.md#v080-exchangeable-engines)** when temporary files are on the node's own disk: at most 4% more time in the median on 100M rows (the rule allows 10%), and every fit runs in 2 GB. On the shared network disk, large fixed effects at 8 GB and below were 13 to 37% slower. The cause of that gap is not established; see [below](#large-fixed-effects-on-the-shared-disk).
 
 Time of the new core (`a44a6ee`) relative to v0.7.0 (`7c0709e`), median of four pairs (three for large fixed effects at 16 GB):
 

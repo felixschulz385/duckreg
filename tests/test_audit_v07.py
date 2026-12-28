@@ -7,9 +7,9 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg import DuckMediation, duckreg
-from duckreg.core.vcov import parse_vcov_specification
-from duckreg.utils.resources import available_cpus, detect_memory_cap
+from omnireg import DuckMediation, ols
+from omnireg.core.vcov import parse_vcov_specification
+from omnireg.utils.resources import available_cpus, detect_memory_cap
 
 ENGINES = ["numpy", "duckdb"]
 
@@ -60,7 +60,7 @@ F1_CASES = {
 @pytest.mark.parametrize("formula", F1_CASES)
 def test_terms_differing_by_transform_are_kept(formula, fe, engine):
     df = _frame()
-    model = duckreg(formula + (" | g" if fe else ""), df, engine=engine)
+    model = ols(formula + (" | g" if fe else ""), df, engine=engine)
     expected = _ols(df.y, F1_CASES[formula](df), df.g if fe else None)
     np.testing.assert_allclose(np.ravel(model.results.coefficients), expected, rtol=1e-6)
     assert len(set(model.results.coef_names)) == len(expected)
@@ -68,14 +68,14 @@ def test_terms_differing_by_transform_are_kept(formula, fe, engine):
 
 def test_existing_coefficient_names_unchanged():
     df = _frame()
-    assert list(_coefs(duckreg("y ~ x:z + log(x)", df))) == ["Intercept", "log(x)", "x_x_z"]
-    assert list(_coefs(duckreg("y ~ log(x):z", df))) == ["Intercept", "x_x_z"]
+    assert list(_coefs(ols("y ~ x:z + log(x)", df))) == ["Intercept", "log(x)", "x_x_z"]
+    assert list(_coefs(ols("y ~ log(x):z", df))) == ["Intercept", "x_x_z"]
 
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_transformed_mediator_of_a_covariate(engine):
     df = _frame()
-    model = duckreg("y ~ m + via(log(m))", df, engine=engine)
+    model = ols("y ~ m + via(log(m))", df, engine=engine)
     eff = model.mediation_results.effects
     a = _ols(np.log(df.m), [df.m])
     b = _ols(df.y, [df.m, np.log(df.m)])
@@ -98,7 +98,7 @@ def test_iv_with_level_and_log_of_one_column(role, engine):
     Z = np.column_stack([np.ones(len(df)), *exog, *inst])
     fitted = Z @ np.linalg.lstsq(Z, endog, rcond=None)[0]
     expected = _ols(df.y, [*exog, fitted])
-    model = duckreg(formula, df, engine=engine)
+    model = ols(formula, df, engine=engine)
     np.testing.assert_allclose(np.ravel(model.results.coefficients), expected, rtol=1e-6)
 
 
@@ -132,8 +132,8 @@ def _assert_untouched(tmp_path, path):
 def test_existing_database_is_untouched(tmp_path, formula, engine):
     df = _frame()
     path = _user_db(tmp_path)
-    with_db = duckreg(formula, df, db_name=str(path), engine=engine)
-    without = duckreg(formula, df, engine=engine)
+    with_db = ols(formula, df, db_name=str(path), engine=engine)
+    without = ols(formula, df, engine=engine)
     np.testing.assert_allclose(with_db.results.coefficients, without.results.coefficients)
     _assert_untouched(tmp_path, path)
 
@@ -145,16 +145,16 @@ def test_existing_database_is_untouched(tmp_path, formula, engine):
 def test_no_scratch_files_when_the_fit_raises(tmp_path, formula):
     path = _user_db(tmp_path)
     with pytest.raises(Exception):
-        duckreg(formula, _frame(), db_name=path)
+        ols(formula, _frame(), db_name=path)
     _assert_untouched(tmp_path, path)
 
 
 @pytest.mark.parametrize("formula", F2_FORMULAS)
 def test_direct_scratch_names_are_prefixed(tmp_path, formula):
     """Estimator classes work inside the caller's database without touching generic names."""
-    from duckreg.estimators import Duck2SLS, DuckFE, DuckMediation, DuckRegression
-    from duckreg.core.vcov import VcovSpec
-    from duckreg.utils.formula_parser import FormulaParser
+    from omnireg.estimators import Duck2SLS, DuckFE, DuckMediation, DuckRegression
+    from omnireg.core.vcov import VcovSpec
+    from omnireg.utils.formula_parser import FormulaParser
 
     path = _user_db(tmp_path)
     parsed = FormulaParser().parse(formula)
@@ -178,7 +178,7 @@ def test_direct_scratch_names_are_prefixed(tmp_path, formula):
 
 def test_missing_database_is_still_created_and_kept(tmp_path):
     path = tmp_path / "new.db"
-    duckreg("y ~ x", _frame(), db_name=str(path)).close()
+    ols("y ~ x", _frame(), db_name=str(path)).close()
     assert path.exists()
 
 
@@ -213,7 +213,7 @@ def _finite_rows(df):
 def _fit_with_warnings(formula, data, **kwargs):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        model = duckreg(formula, data, **kwargs)
+        model = ols(formula, data, **kwargs)
     return model, [str(w.message) for w in caught if "non-finite" in str(w.message)]
 
 
@@ -281,7 +281,7 @@ def _stacked_effects_se(df, mediators, clusters, fe, model):
     """SEs from one influence function per effect, stacked over both equations.
 
     Each equation's influence function is scaled by the square root of its
-    small-sample factor, read off duckreg's own per-equation slope variances.
+    small-sample factor, read off omnireg's own per-equation slope variances.
     """
     cols = ["y", "x", *mediators]
     data = df[cols].astype(float)
@@ -331,7 +331,7 @@ def _stacked_effects_se(df, mediators, clusters, fe, model):
 def test_clustered_mediation_se_matches_stacked_influence(mediators, clusters, fe, engine):
     df = _frame_clustered()
     formula = f"y ~ x + via({', '.join(mediators)})" + (" | fe" if fe else "")
-    model = duckreg(formula, df, se_method={"CRV1": " + ".join(clusters)}, engine=engine)
+    model = ols(formula, df, se_method={"CRV1": " + ".join(clusters)}, engine=engine)
     eff = model.mediation_results.effects
     indirect, total_indirect, total = _stacked_effects_se(df, mediators, clusters, fe, model)
     np.testing.assert_allclose(np.ravel(eff.indirect_se), indirect, rtol=1e-6)
@@ -343,7 +343,7 @@ def test_clustered_mediation_se_matches_stacked_influence(mediators, clusters, f
 @pytest.mark.parametrize("se_method", ["iid", "HC1"])
 def test_unclustered_mediation_se_has_no_cross_equation_term(se_method, engine):
     df = _frame_clustered()
-    model = duckreg("y ~ x + via(m1)", df, se_method=se_method, engine=engine)
+    model = ols("y ~ x + via(m1)", df, se_method=se_method, engine=engine)
     res, eff = model.mediation_results, model.mediation_results.effects
     med, out = res.mediator_results["m1"], res.outcome_result
     a, b = med.coefficients.flat[1], out.coefficients.flat[2]
@@ -374,7 +374,7 @@ def test_integer_products_do_not_overflow(formula, fe, engine):
         "y ~ i8^2": [wide.i8 ** 2],
         "y ~ big^2": [wide.big ** 2],
     }[formula]
-    model = duckreg(formula + fe, df, engine=engine)
+    model = ols(formula + fe, df, engine=engine)
     got = np.ravel(model.results.coefficients)[0 if fe else 1:]
     expected = _ols(df.y, cols, df.g if fe else None)[0 if fe else 1:]
     np.testing.assert_allclose(got, expected, rtol=1e-6)
@@ -414,8 +414,8 @@ def test_arrow_files_and_foreign_relations(kind, tmp_path):
     else:
         data = tmp_path / ("d.feather" if kind == "feather" else "d.arrow")
         _write_arrow(df, data, kind)
-    model = duckreg("y ~ x | g", data)
-    expected = duckreg("y ~ x | g", df)
+    model = ols("y ~ x | g", data)
+    expected = ols("y ~ x | g", df)
     np.testing.assert_allclose(model.results.coefficients, expected.results.coefficients)
     assert model.n_obs == len(df)
     assert model._source_n_rows == expected._source_n_rows == len(df)  # sizes the resource plan
@@ -426,7 +426,7 @@ def test_arrow_file_without_pyarrow_names_the_package(tmp_path, monkeypatch):
     path.write_bytes(b"")
     monkeypatch.setitem(sys.modules, "pyarrow", None)
     with pytest.raises(ImportError, match="'pyarrow'"):
-        duckreg("y ~ x", path)
+        ols("y ~ x", path)
 
 
 # ---------------------------------------------------------------- F9: two-way warning
@@ -442,7 +442,7 @@ def _twoway_warns(seed, scale, engine):
     })
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        duckreg("y ~ x", df, se_method={"CRV1": "c1 + c2"}, engine=engine)
+        ols("y ~ x", df, se_method={"CRV1": "c1 + c2"}, engine=engine)
     return any("positive semi-definite" in str(w.message) for w in caught)
 
 
@@ -475,8 +475,8 @@ def _discrete_frame(n, seed=4):
 def test_discrete_transforms_are_compressed(formula, n, engine):
     df = _discrete_frame(n)
     se = {"CRV1": "cl"}
-    model = duckreg(formula, df, se_method=se, engine=engine)
-    full = duckreg(formula, df, se_method=se, engine=engine, compression=-1)
+    model = ols(formula, df, se_method=se, engine=engine)
+    full = ols(formula, df, se_method=se, engine=engine, compression=-1)
     assert model.resolved_compression is None
     assert model.n_compressed_rows < 400
     np.testing.assert_allclose(model.results.coefficients, full.results.coefficients, rtol=1e-10, atol=1e-10)
@@ -488,7 +488,7 @@ def test_discrete_transforms_are_compressed(formula, n, engine):
 def test_continuous_transforms_are_not_compressed(formula, n):
     df = _discrete_frame(n)
     df["d"] = 1
-    model = duckreg(formula, df)
+    model = ols(formula, df)
     assert model.resolved_compression == -1
 
 
@@ -505,7 +505,7 @@ def test_available_cpus_respects_slurm():
 @pytest.mark.parametrize("formula", ["y ~ d", "y ~ d | q", "y ~ d + via(c)"])
 def test_bare_crv1_is_rejected_with_the_right_form(formula, se):
     with pytest.raises(ValueError, match=r"\{'CRV1': 'cluster_col'\}"):
-        duckreg(formula, _discrete_frame(500), se_method=se)
+        ols(formula, _discrete_frame(500), se_method=se)
 
 
 def test_bare_crv1_works_with_a_separate_cluster():
@@ -547,7 +547,7 @@ def _fe_frame():
 def test_transformed_fixed_effects_match_a_column_made_by_hand(formula, by_hand, backend):
     df = _fe_frame()
     kwargs = dict(engine=backend, se_method="HC1")
-    model, hand = duckreg(formula, df, **kwargs), duckreg(by_hand, df, **kwargs)
+    model, hand = ols(formula, df, **kwargs), ols(by_hand, df, **kwargs)
     np.testing.assert_allclose(model.coef(), hand.coef(), rtol=1e-8)
     np.testing.assert_allclose(model.se(), hand.se(), rtol=1e-8)
 
@@ -570,9 +570,9 @@ def test_non_finite_fixed_effect_levels_are_dropped(formula):
 ])
 def test_factor_syntax_is_rejected_not_read_as_a_number(formula):
     with pytest.raises(NotImplementedError, match="Factor variables"):
-        duckreg(formula, _fe_frame())
+        ols(formula, _fe_frame())
 
 
 def test_capital_i_and_names_ending_in_i_still_work():
     df = _fe_frame().assign(i=lambda d: d.x)
-    np.testing.assert_allclose(duckreg("y ~ i + I(t > 2)", df).coef(), duckreg("y ~ x + I(t > 2)", df).coef())
+    np.testing.assert_allclose(ols("y ~ i + I(t > 2)", df).coef(), ols("y ~ x + I(t > 2)", df).coef())

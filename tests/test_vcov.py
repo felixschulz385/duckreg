@@ -27,7 +27,7 @@ import pytest
 from typing import Tuple
 
 # ── project imports ──────────────────────────────────────────────────────────
-from duckreg.core.vcov import (
+from omnireg.core.vcov import (
     SSCConfig,
     VcovContext,
     VcovSpec,
@@ -39,14 +39,14 @@ from duckreg.core.vcov import (
     compute_twoway_cluster_vcov,
     VcovTypeNotSupportedError,
 )
-from duckreg.core.linalg import safe_solve, safe_inv
+from omnireg.core.linalg import safe_solve, safe_inv
 
 
 # ============================================================================
 # HELPERS
 # ============================================================================
 
-def ols(X, y, weights=None):
+def reference_ols(X, y, weights=None):
     """Return theta, XtXinv, residuals, rss for WLS."""
     if weights is None:
         weights = np.ones(len(y))
@@ -377,7 +377,7 @@ class TestVcovParsing:
 def _pyfixest_ssc(ssc_dict, N, k, kfe, kfenested, nfe, nfefullynested, G, vcov_sign, vcov_type):
     pf = pytest.importorskip("pyfixest")
     pf_utils = pytest.importorskip("pyfixest.utils")
-    # Translate duckreg-style dict keys to the pyfixest-style keys expected by get_ssc
+    # Translate omnireg-style dict keys to the pyfixest-style keys expected by get_ssc
     pf_dict = {
         'k_adj':   ssc_dict.get('kadj',   ssc_dict.get('k_adj',   True)),
         'k_fixef': ssc_dict.get('kfixef', ssc_dict.get('k_fixef', 'nonnested')),
@@ -498,7 +498,7 @@ class TestIIDVcov:
 
     def test_compute_iid_vcov_no_fe(self, simple):
         X, y, n, k = simple['X'], simple['y'], simple['n'], simple['k']
-        theta, XtXinv, resid, rss = ols(X, y)
+        theta, XtXinv, resid, rss = reference_ols(X, y)
         ctx = VcovContext(N=n, k=k)
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'none'})
         vcov, meta = compute_iid_vcov(XtXinv, rss, ctx, cfg)
@@ -510,7 +510,7 @@ class TestIIDVcov:
     def test_compute_iid_vcov_with_fe(self, with_fe):
         X, y, n, k = with_fe['X'], with_fe['y'], with_fe['n'], with_fe['k']
         kfe, nfe = with_fe['kfe'], with_fe['nfe']
-        theta, XtXinv, resid, rss = ols(X, y)
+        theta, XtXinv, resid, rss = reference_ols(X, y)
         ctx = VcovContext(N=n, k=k, k_fe=kfe, n_fe=nfe)
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full'})
         vcov, meta = compute_iid_vcov(XtXinv, rss, ctx, cfg)
@@ -533,7 +533,7 @@ class TestIIDVcov:
     def test_compute_iid_vcov_weighted(self, weighted):
         X, y, w = weighted['X'], weighted['y'], weighted['w']
         n, k, nobs = weighted['n'], weighted['k'], weighted['nobs']
-        theta, XtXinv, resid, rss = ols(X, y, w)
+        theta, XtXinv, resid, rss = reference_ols(X, y, w)
         ctx = VcovContext(N=nobs, k=k)
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'none'})
         vcov, meta = compute_iid_vcov(XtXinv, rss, ctx, cfg)
@@ -543,7 +543,7 @@ class TestIIDVcov:
     @pytest.mark.parametrize("kfixef", ["none", "nonnested", "full"])
     def test_kfixef_affects_ssc(self, simple, kfixef):
         X, y, n, k = simple['X'], simple['y'], simple['n'], simple['k']
-        theta, XtXinv, _, rss = ols(X, y)
+        theta, XtXinv, _, rss = reference_ols(X, y)
         ctx = VcovContext(N=n, k=k, k_fe=40, n_fe=2)
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': kfixef})
         vcov, meta = compute_iid_vcov(XtXinv, rss, ctx, cfg)
@@ -558,7 +558,7 @@ class TestHeteroVcov:
 
     def _setup(self, data):
         X, y, w = data['X'], data['y'], data['w']
-        theta, XtXinv, resid, rss = ols(X, y)
+        theta, XtXinv, resid, rss = reference_ols(X, y)
         sc = scores(X, resid, w)
         return X, y, w, theta, XtXinv, resid, sc
 
@@ -580,7 +580,7 @@ class TestHeteroVcov:
     def test_compute_hetero_with_fe(self, with_fe):
         X, y, n, k = with_fe['X'], with_fe['y'], with_fe['n'], with_fe['k']
         kfe, nfe = with_fe['kfe'], with_fe['nfe']
-        theta, XtXinv, resid, _ = ols(X, y)
+        theta, XtXinv, resid, _ = reference_ols(X, y)
         sc = scores(X, resid)
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'nonnested'})
         vcov, meta = compute_hetero_vcov(
@@ -593,7 +593,7 @@ class TestHeteroVcov:
         X, y, n, k = with_fe['X'], with_fe['y'], with_fe['n'], with_fe['k']
         kfe, nfe = with_fe['kfe'], with_fe['nfe']
         kfenested = 10  # simulate some FE nesting
-        theta, XtXinv, resid, _ = ols(X, y)
+        theta, XtXinv, resid, _ = reference_ols(X, y)
         sc = scores(X, resid)
         cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'nonnested'})
 
@@ -619,7 +619,7 @@ class TestClusterVcov:
 
     def _setup(self, data):
         X, y, w = data['X'], data['y'], data['w']
-        theta, XtXinv, resid, rss = ols(X, y)
+        theta, XtXinv, resid, rss = reference_ols(X, y)
         sc = X * resid.reshape(-1, 1)   # unit weight scores
         return X, y, w, theta, XtXinv, resid, sc
 
@@ -669,7 +669,7 @@ class TestClusterVcov:
         rng_ = np.random.default_rng(7)
         cids = (np.arange(n) % 20)
         G = 20
-        theta, XtXinv, resid, _ = ols(X, y)
+        theta, XtXinv, resid, _ = reference_ols(X, y)
         sc = X * resid.reshape(-1, 1)
         cs, G_out = _cluster_sums(sc, cids)
         ctx = VcovContext(N=n, k=k, k_fe=kfe, n_fe=nfe)
@@ -731,7 +731,7 @@ class TestTwoWayCluster:
         X, y = two_way['X'], two_way['y']
         c1, c2 = two_way['cluster_df'][:, 0], two_way['cluster_df'][:, 1]
         n, k = two_way['n'], two_way['k']
-        theta, XtXinv, resid, _ = ols(X, y)
+        theta, XtXinv, resid, _ = reference_ols(X, y)
         sc = X * resid.reshape(-1, 1)
         cs1, g1 = _cluster_sums(sc, c1)
         cs2, g2 = _cluster_sums(sc, c2)
@@ -772,7 +772,7 @@ class TestTwoWayCluster:
 
     @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
     def test_negative_variance_gives_nan_not_zero(self, engine):
-        from duckreg import duckreg
+        from omnireg import ols
 
         def data(seed, n=240):
             r = np.random.default_rng(seed)
@@ -788,8 +788,8 @@ class TestTwoWayCluster:
             warnings.simplefilter("always")
             for seed in range(25):
                 d = data(seed)
-                fe = duckreg("y ~ x | f", data=d, **kw).tidy()
-                effects = duckreg("y ~ x + via(m)", data=d, **kw).mediation_results.effects.to_tidy_df()
+                fe = ols("y ~ x | f", data=d, **kw).tidy()
+                effects = ols("y ~ x + via(m)", data=d, **kw).mediation_results.effects.to_tidy_df()
                 for name, table in (("fe", fe), ("effect", effects)):
                     assert not (table["std_error"] == 0).any()
                     missing = table["std_error"].isna()
@@ -802,7 +802,7 @@ class TestTwoWayCluster:
     @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
     @pytest.mark.parametrize("compression", [None, -1])
     def test_e2e_pooled_ols_twoway_matches_oracle(self, engine, compression):
-        from duckreg import duckreg
+        from omnireg import ols
 
         rng = np.random.default_rng(101)
         n = 600
@@ -813,12 +813,12 @@ class TestTwoWayCluster:
         y = 1.0 + 1.5 * x1 - 0.8 * x2 + 0.3 * (c1 % 5) + rng.normal(size=n)
         df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "c1": c1, "c2": c2})
 
-        fit = duckreg(
+        fit = ols(
             "y ~ x1 + x2", data=df, se_method={"CRV1": "c1 + c2"},
             engine=engine, compression=compression,
         )
         X = np.column_stack([np.ones(n), x1, x2])
-        theta, _, resid, _ = ols(X, y)
+        theta, _, resid, _ = reference_ols(X, y)
         oracle_v, oracle_dft = _oracle_twoway_crv1(X, resid, c1, c2, dfk=3, Gdf="min")
         np.testing.assert_allclose(fit.coef().to_numpy(), theta, rtol=1e-10)
         np.testing.assert_allclose(fit.vcov, oracle_v, rtol=1e-9)
@@ -826,7 +826,7 @@ class TestTwoWayCluster:
 
     @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
     def test_e2e_twoway_fe_matches_oracle(self, engine):
-        from duckreg import duckreg
+        from omnireg import ols
 
         rng = np.random.default_rng(202)
         n_u, n_t = 25, 16
@@ -840,7 +840,7 @@ class TestTwoWayCluster:
         y = 1.2 * x1 - 0.7 * x2 + u_eff + t_eff + rng.normal(size=n) * 0.5
         df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "fe1": fe1, "fe2": fe2})
 
-        fit = duckreg(
+        fit = ols(
             "y ~ x1 + x2 | fe1 + fe2", data=df,
             se_method={"CRV1": "fe1 + fe2"},
             engine=engine,
@@ -859,7 +859,7 @@ class TestTwoWayCluster:
 
     @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
     def test_e2e_2sls_twoway_cluster(self, engine):
-        from duckreg import duckreg
+        from omnireg import ols
 
         rng = np.random.default_rng(303)
         n = 800
@@ -872,7 +872,7 @@ class TestTwoWayCluster:
         y = 1.5 * d - 0.6 * w + u
         df = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "c1": c1, "c2": c2})
 
-        fit = duckreg("y ~ w | c1 | (d ~ z)", data=df, se_method={"CRV1": "c1 + c2"}, engine=engine)
+        fit = ols("y ~ w | c1 | (d ~ z)", data=df, se_method={"CRV1": "c1 + c2"}, engine=engine)
         # Closed-form 2SLS CGM oracle after demeaning by c1
         D = pd.get_dummies(c1, drop_first=False, dtype=float).to_numpy()
         dm = lambda arr: arr - D @ np.linalg.lstsq(D, arr, rcond=None)[0]
@@ -911,7 +911,7 @@ class TestTwoWayCluster:
 
     @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
     def test_e2e_2sls_no_fe_twoway_cluster(self, engine):
-        from duckreg import duckreg
+        from omnireg import ols
 
         rng = np.random.default_rng(304)
         n = 800
@@ -924,7 +924,7 @@ class TestTwoWayCluster:
         y = 1.0 + 1.5 * d - 0.6 * w + u
         df = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "c1": c1, "c2": c2})
 
-        fit = duckreg("y ~ w | | (d ~ z)", data=df, se_method={"CRV1": "c1 + c2"}, engine=engine)
+        fit = ols("y ~ w | | (d ~ z)", data=df, se_method={"CRV1": "c1 + c2"}, engine=engine)
         Z = np.column_stack([np.ones(n), w, z])
         X = np.column_stack([np.ones(n), w, d])
         P_Z_X = Z @ np.linalg.lstsq(Z, X, rcond=None)[0]
@@ -957,7 +957,7 @@ class TestTwoWayCluster:
     @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
     def test_e2e_twoway_matches_pyfixest(self, engine):
         pf = pytest.importorskip("pyfixest")
-        from duckreg import duckreg
+        from omnireg import ols
 
         rng = np.random.default_rng(606)
         n = 600
@@ -976,12 +976,12 @@ class TestTwoWayCluster:
             ("y ~ w | fe1 | (d ~ z)", "y ~ w | fe1 | d ~ z"),
         ):
             ref = pf.feols(pf_formula, data=df, vcov={"CRV1": "fe1 + fe2"})
-            fit = duckreg(formula, data=df, se_method={"CRV1": "fe1 + fe2"}, engine=engine)
+            fit = ols(formula, data=df, se_method={"CRV1": "fe1 + fe2"}, engine=engine)
             np.testing.assert_allclose(fit.coef().to_numpy(), np.asarray(ref.coef()), rtol=1e-7)
             np.testing.assert_allclose(fit.se().to_numpy(), np.asarray(ref.se()), rtol=1e-7)
 
     def test_nested_cluster_edge_case_equals_coarser_cluster(self):
-        from duckreg import duckreg
+        from omnireg import ols
 
         rng = np.random.default_rng(404)
         n = 600
@@ -991,13 +991,13 @@ class TestTwoWayCluster:
         y = 1.0 + 2.0 * x + rng.normal(size=n)
         df = pd.DataFrame({"y": y, "x": x, "c1": c1, "c2": c2})
 
-        tw = duckreg("y ~ x", data=df, se_method={"CRV1": "c1 + c2"})
-        ow = duckreg("y ~ x", data=df, se_method={"CRV1": "c2"})
+        tw = ols("y ~ x", data=df, se_method={"CRV1": "c1 + c2"})
+        ow = ols("y ~ x", data=df, se_method={"CRV1": "c2"})
         np.testing.assert_allclose(tw.se().to_numpy(), ow.se().to_numpy(), rtol=1e-10)
         assert tw.results.df_t == ow.results.df_t
 
     def test_mediation_twoway_cluster(self):
-        from duckreg import duckreg
+        from omnireg import ols
 
         rng = np.random.default_rng(505)
         n = 600
@@ -1010,8 +1010,8 @@ class TestTwoWayCluster:
         y = 0.5 * x + 0.9 * m1 + 0.7 * m2 + rng.normal(0, 0.5, size=n)
         df = pd.DataFrame({"y": y, "x": x, "m1": m1, "m2": m2, "c1": c1, "c2": c2})
 
-        med_np = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
-        med_db = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb")
+        med_np = ols("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
+        med_db = ols("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb")
         assert med_np.as_dict()["model_spec"]["cluster_col"] == "c1 + c2"
         assert "Cluster  : c1 + c2" in med_np.summary()
         for attr in ("direct", "direct_se", "indirect", "indirect_se", "total_indirect", "total_indirect_se", "total", "total_se"):
@@ -1022,8 +1022,8 @@ class TestTwoWayCluster:
             )
 
         # Outcome equation matches OLS on the same regressors
-        ols = duckreg("y ~ x + m1 + m2", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
-        np.testing.assert_allclose(med_np.results.vcov, ols.vcov, rtol=1e-12)
+        ols_m = ols("y ~ x + m1 + m2", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
+        np.testing.assert_allclose(med_np.results.vcov, ols_m.vcov, rtol=1e-12)
 
         # Stacked CGM oracle for TIE SE (centered coordinates match fit_linear's PSD repair)
         X = np.column_stack([np.ones(n), x - x.mean()])
@@ -1077,8 +1077,8 @@ class TestTwoWayCluster:
         oracle_tie_se = float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A + 2 * B @ covAb @ A))
         np.testing.assert_allclose(float(np.ravel(med_np.mediation_results.effects.total_indirect_se)[0]), oracle_tie_se, rtol=1e-8)
 
-        med_fe_np = duckreg("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
-        med_fe_db = duckreg("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb")
+        med_fe_np = ols("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
+        med_fe_db = ols("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb")
         np.testing.assert_allclose(
             med_fe_np.mediation_results.effects.total_indirect_se,
             med_fe_db.mediation_results.effects.total_indirect_se,
@@ -1088,7 +1088,7 @@ class TestTwoWayCluster:
 
     @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
     def test_twoway_cluster_with_merged_fe(self, engine):
-        from duckreg import duckreg
+        from omnireg import ols
 
         rng = np.random.default_rng(707)
         n = 600
@@ -1098,7 +1098,7 @@ class TestTwoWayCluster:
         x = rng.normal(size=n)
         y = 1.0 + 2.0 * x + 0.4 * a - 0.3 * b + rng.normal(size=n)
         df = pd.DataFrame({"y": y, "x": x, "a": a, "b": b, "c": c})
-        fit = duckreg("y ~ x | a^b", data=df, se_method={"CRV1": "a^b + c"}, engine=engine)
+        fit = ols("y ~ x | a^b", data=df, se_method={"CRV1": "a^b + c"}, engine=engine)
         assert fit.vcov.shape == (1, 1)
         assert fit.results.df_t == 11
 

@@ -3,7 +3,7 @@
 """
 
 from ._version import __version__, get_version, get_version_info
-from .duckreg import duckreg, SEMethod
+from .api import ols, SEMethod
 from .utils.api import FEMethod
 from .estimators import DuckRegression, DuckMediation
 from .core.results import RegressionResults, FirstStageResults, ModelSummary, MediationResults, MediationEffects
@@ -14,7 +14,7 @@ __all__ = [
     "get_version",
     "get_version_info",
     # High-level API
-    "duckreg",
+    "ols",
     "SEMethod",
     "FEMethod",
     # Estimators

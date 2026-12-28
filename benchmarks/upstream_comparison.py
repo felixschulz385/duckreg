@@ -227,7 +227,7 @@ def _generate_scenarios(data_dir: Path, seed: int = 20260714) -> list[dict[str, 
 
 
 def _worker_fork(spec: dict[str, Any], arm: str) -> dict[str, Any]:
-    from duckreg import duckreg
+    from omnireg import ols
 
     se_method: Any = {"CRV1": spec["cluster"]} if spec["vcov"] == "CRV1" else spec["vcov"]
     kw: dict[str, Any] = {"se_method": se_method, "threads": 1}
@@ -241,7 +241,7 @@ def _worker_fork(spec: dict[str, Any], arm: str) -> dict[str, Any]:
     elif arm == "fork_mundlak_reject":
         kw["fe_method"] = "mundlak"
         try:
-            duckreg(spec["formula"], data=spec["parquet"], **kw)
+            ols(spec["formula"], data=spec["parquet"], **kw)
             return {"status": "unexpected_success", "error": "Expected ValueError on unbalanced panel"}
         except ValueError as exc:
             return {"status": "rejected_unbalanced", "error": str(exc), "peak_rss_mb": _peak_rss_mb()}
@@ -253,7 +253,7 @@ def _worker_fork(spec: dict[str, Any], arm: str) -> dict[str, Any]:
     last_mod = None
     for i in range(spec["reps"] + 1):
         t0 = time.perf_counter()
-        last_mod = duckreg(spec["formula"], data=spec["parquet"], **kw)
+        last_mod = ols(spec["formula"], data=spec["parquet"], **kw)
         elapsed = time.perf_counter() - t0
         if i > 0:
             times.append(elapsed)
@@ -297,7 +297,7 @@ def _worker_pyfixest(spec: dict[str, Any]) -> dict[str, Any]:
 def _worker_upstream(spec: dict[str, Any], arm: str, upstream_dir: str) -> dict[str, Any]:
     sys.path.insert(0, upstream_dir)
     import duckdb
-    from duckreg.estimators import DuckDoubleDemeaning, DuckMundlak, DuckRegression
+    from omnireg.estimators import DuckDoubleDemeaning, DuckMundlak, DuckRegression
 
     # Materialize parquet into a DuckDB file once (outside timed loop, fair to upstream)
     with tempfile.TemporaryDirectory(prefix="up_db_") as tmp:
@@ -486,7 +486,7 @@ def main() -> int:
     script_path = Path(__file__).resolve()
     rows: list[dict[str, Any]] = []
 
-    with tempfile.TemporaryDirectory(prefix="duckreg_upcmp_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="omnireg_upcmp_") as tmp:
         tmp_path = Path(tmp)
         upstream_dir = tmp_path / "upstream_v041"
         data_dir = tmp_path / "data"

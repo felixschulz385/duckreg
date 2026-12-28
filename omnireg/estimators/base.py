@@ -56,6 +56,8 @@ class DuckEstimator(ABC):
     This provides the minimal interface that all estimators must implement,
     plus shared DuckDB connection management.
     """
+
+    estimator_type = "OLS"  # shown in results
     
     def __init__(
         self,
@@ -124,8 +126,8 @@ class DuckEstimator(ABC):
         
         # State
         self._conn: Optional[duckdb.DuckDBPyConnection] = None
-        self._source = None  # set by duckreg(); DuckDB gets it when the connection opens
-        self._read_directly = False  # set by duckreg(): NumPy may read the source itself
+        self._source = None  # set by ols(); DuckDB gets it when the connection opens
+        self._read_directly = False  # set by ols(): NumPy may read the source itself
         self.point_estimate: Optional[np.ndarray] = None
         self.vcov: Optional[np.ndarray] = None
         self._se_type: Optional[str] = None
@@ -201,7 +203,7 @@ class DuckEstimator(ABC):
         reserved.update(getattr(self, "outcome_vars", []) or [])
         reserved.update(getattr(self, "covariates", []) or [])
         reserved.update(getattr(self, "_effective_cluster_cols", []) or [])
-        return "__duckreg_count__" if "count" in reserved else "count"
+        return "__omnireg_count__" if "count" in reserved else "count"
 
     def __enter__(self):
         return self

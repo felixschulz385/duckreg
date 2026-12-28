@@ -390,6 +390,35 @@ pub fn symmetrize(a: &mut [f64], n: usize) {
     }
 }
 
+const BLOCK: usize = 64;
+
+/// `row -= sum over the rows u of the block of u[pivot] * u[from..]`, four rows at a time.
+fn subtract_rows(row: &mut [f64], block: &[f64], r: usize, from: usize, pivot: usize) {
+    let mut fours = block.chunks_exact(4 * r);
+    for four in &mut fours {
+        let (u0, rest) = four.split_at(r);
+        let (u1, rest) = rest.split_at(r);
+        let (u2, u3) = rest.split_at(r);
+        subtract_four(row, [&u0[from..], &u1[from..], &u2[from..], &u3[from..]],
+            [u0[pivot], u1[pivot], u2[pivot], u3[pivot]]);
+    }
+    for u in fours.remainder().chunks_exact(r) {
+        let f = u[pivot];
+        for (x, &v) in row.iter_mut().zip(&u[from..]) {
+            *x -= f * v;
+        }
+    }
+}
+
+/// `row -= sum of f[i] * u[i]`. One pass for four rows saves most reads and writes of `row`.
+fn subtract_four(row: &mut [f64], u: [&[f64]; 4], f: [f64; 4]) {
+    let n = row.len();
+    let [u0, u1, u2, u3] = u.map(|x| &x[..n]);
+    for (j, x) in row.iter_mut().enumerate() {
+        *x -= f[0] * u0[j] + f[1] * u1[j] + f[2] * u2[j] + f[3] * u3[j];
+    }
+}
+
 /// Exact solve of `A * gamma = B` by complete pivoted Cholesky on scaled A,
 /// matching `two_way_solve.solve_reduced` (`dpstrf` with `tol = 1e-10`).
 /// `A` is `r x r` row-major symmetric PSD, `n_l` has length `r`, `b` is `r x k` row-major.
@@ -436,59 +465,51 @@ pub fn solve_reduced(
     let tol = 1e-10_f64;
     let mut rank = 0usize;
 
-    // Right-looking upper-triangular pivoted Cholesky in-place on `w`.
-    for step in 0..r {
-        if step & 15 == 0 {
-            timer.poll(conn)?;
-        }
-        let mut pvt = step;
-        let mut max_diag = diag[step];
-        for (idx, &d_val) in diag.iter().enumerate().take(r).skip(step + 1) {
-            if d_val > max_diag {
-                max_diag = d_val;
-                pvt = idx;
+    // Upper-triangular Cholesky with complete pivoting, in blocks as in LAPACK's `dpstrf`: a row
+    // is brought up to date when it becomes the pivot, the rest of the matrix after each block.
+    'blocks: for start in (0..r).step_by(BLOCK) {
+        timer.poll(conn)?;
+        let end = (start + BLOCK).min(r);
+        for step in start..end {
+            let mut pvt = step;
+            for idx in step + 1..r {
+                if diag[idx] > diag[pvt] {
+                    pvt = idx;
+                }
             }
-        }
-        if !max_diag.is_finite() || max_diag <= tol {
-            break;
-        }
-        if pvt != step {
-            // Symmetric swap in upper triangle (0..r, step < pvt) so stale lower-triangle entries are never read.
-            for row in 0..step {
-                w.swap(row * r + step, row * r + pvt);
+            if !diag[pvt].is_finite() || diag[pvt] <= tol {
+                break 'blocks;
             }
-            w.swap(step * r + step, pvt * r + pvt);
-            for k_idx in (step + 1)..pvt {
-                w.swap(step * r + k_idx, k_idx * r + pvt);
+            if pvt != step {
+                // Swap in the upper triangle only, so that stale entries below it are never read.
+                for row in 0..step {
+                    w.swap(row * r + step, row * r + pvt);
+                }
+                w.swap(step * r + step, pvt * r + pvt);
+                for k_idx in (step + 1)..pvt {
+                    w.swap(step * r + k_idx, k_idx * r + pvt);
+                }
+                for j in (pvt + 1)..r {
+                    w.swap(step * r + j, pvt * r + j);
+                }
+                piv.swap(step, pvt);
+                diag.swap(step, pvt);
             }
-            for j in (pvt + 1)..r {
-                w.swap(step * r + j, pvt * r + j);
+            let (head, tail) = w.split_at_mut(step * r);
+            let row = &mut tail[step + 1..r];
+            subtract_rows(row, &head[start * r..], r, step + 1, step);
+            let u_kk = diag[step].sqrt();
+            for (x, d) in row.iter_mut().zip(&mut diag[step + 1..]) {
+                *x /= u_kk;
+                *d -= *x * *x;
             }
-            piv.swap(step, pvt);
-            diag.swap(step, pvt);
+            tail[step] = u_kk;
+            rank += 1;
         }
-
-        let u_kk = w[step * r + step].sqrt();
-        w[step * r + step] = u_kk;
-        let inv_u = 1.0 / u_kk;
-        for j in (step + 1)..r {
-            w[step * r + j] *= inv_u;
+        let (head, tail) = w.split_at_mut(end * r);
+        for (i, row) in tail.chunks_mut(r).enumerate() {
+            subtract_rows(&mut row[end + i..], &head[start * r..], r, end + i, end + i);
         }
-
-        let (head, tail) = w.split_at_mut((step + 1) * r);
-        let row_k = &head[step * r..(step + 1) * r];
-        for i in (step + 1)..r {
-            let factor = row_k[i];
-            diag[i] -= factor * factor;
-            if factor == 0.0 {
-                continue;
-            }
-            let row_i = &mut tail[(i - (step + 1)) * r..(i - step) * r];
-            for j in i..r {
-                row_i[j] -= factor * row_k[j];
-            }
-        }
-        rank += 1;
     }
 
     let mut gamma = vec![0.0f64; r * k];
@@ -558,10 +579,13 @@ pub fn solve_reduced(
     Ok(gamma)
 }
 
-/// Build `A = diag(n_rest) - S^T S` from CSR `N` (L_a x R) and `n_a` (len L_a).
+/// Build `A = diag(n_rest) + G - N^T diag(1 / n_a) N`. `N` holds the rows per level of the
+/// eliminated effect (L_a) and per level of the others (R, stacked); `G` the rows per pair of
+/// levels of two different other effects, `None` if there is only one.
 pub fn build_reduced_matrix(
     conn: &mut dyn Interrupt,
     n_mat: &CsrMatrix,
+    g_mat: Option<&CsrMatrix>,
     n_a: &[f64],
     n_rest: &[f64],
 ) -> Result<Vec<f64>> {
@@ -571,6 +595,13 @@ pub fn build_reduced_matrix(
     let mut a = vec![0.0f64; r * r];
     for i in 0..r {
         a[i * r + i] = n_rest[i];
+    }
+    if let Some(g) = g_mat {
+        for row in 0..r {
+            for pos in g.row_ptr[row]..g.row_ptr[row + 1] {
+                a[row * r + g.col_idx[pos] as usize] += g.values[pos];
+            }
+        }
     }
 
     let dense_threshold = l_a.saturating_mul(r) / 4;
@@ -583,20 +614,11 @@ pub fn build_reduced_matrix(
                 s_row[n_mat.col_idx[pos] as usize] = n_mat.values[pos] * inv_sqrt;
             }
         }
-        for row in 0..l_a {
-            if row & 1023 == 0 {
-                timer.poll(conn)?;
-            }
-            let s_row = &s_dense[row * r..(row + 1) * r];
+        // Blocks of rows that stay in the cache while every row of `a` takes its share.
+        for block in s_dense.chunks(BLOCK * r) {
+            timer.poll(conn)?;
             for j in 0..r {
-                let sv = s_row[j];
-                if sv == 0.0 {
-                    continue;
-                }
-                let a_row = &mut a[j * r..(j + 1) * r];
-                for k in j..r {
-                    a_row[k] -= sv * s_row[k];
-                }
+                subtract_rows(&mut a[j * r + j..(j + 1) * r], block, r, j, j);
             }
         }
     } else {
@@ -675,23 +697,20 @@ fn subtract_cross_any(n_mat: &CsrMatrix, inv_na: &[f64], p: &[f64], ap: &mut [f6
     }
 }
 
-/// Jacobi-preconditioned CG for `A g = b` on all columns of `b` (r x k row-major) at once,
-/// matching `two_way_solve.pcg`.
+/// Solve `A g = b` by conjugate gradients with the matrices of [`build_reduced_matrix`] in memory.
+#[allow(clippy::too_many_arguments)]
 pub fn solve_pcg(
     conn: &mut dyn Interrupt,
     n_mat: &CsrMatrix,
+    g_mat: Option<&CsrMatrix>,
     n_a: &[f64],
     n_rest: &[f64],
     b_mat: &[f64],
     stop: &[f64],
     max_iter: usize,
 ) -> Result<Vec<f64>> {
-    let r = n_mat.ncols;
     let l_a = n_mat.nrows;
     let k = stop.len();
-    if r == 0 || k == 0 {
-        return Ok(vec![0.0; r * k]);
-    }
     let mut timer = InterruptTimer::new();
 
     // Jacobi diagonal: diag[l] = n_rest[l] - sum_a (N_{a, l}^2 / n_a)
@@ -709,19 +728,68 @@ pub fn solve_pcg(
         }
     }
 
-    let mut free = vec![false; r];
-    let mut inv_m = vec![0.0f64; r];
-    for l in 0..r {
-        if diag[l] > 1e-10 * n_rest[l] {
-            free[l] = true;
-            inv_m[l] = 1.0 / diag[l];
-        }
-    }
-
     let inv_na: Vec<f64> = n_a
         .iter()
         .map(|&v| if v > 0.0 { 1.0 / v } else { 0.0 })
         .collect();
+
+    pcg(&diag, n_rest, b_mat, stop, max_iter, |p, ap| {
+        timer.poll(conn)?;
+        // ap = (diag(n_rest) + G - N^T * diag(1 / n_a) * N) * p
+        for ((ap_row, p_row), &n) in ap.chunks_mut(k).zip(p.chunks(k)).zip(n_rest) {
+            for (x, &pv) in ap_row.iter_mut().zip(p_row) {
+                *x = n * pv;
+            }
+        }
+        if let Some(g) = g_mat {
+            for (row, ap_row) in ap.chunks_mut(k).enumerate() {
+                for pos in g.row_ptr[row]..g.row_ptr[row + 1] {
+                    let v = g.values[pos];
+                    for (x, &pv) in ap_row.iter_mut().zip(&p[g.col_idx[pos] as usize * k..]) {
+                        *x += v * pv;
+                    }
+                }
+            }
+        }
+        match k {
+            1 => subtract_cross::<1>(n_mat, &inv_na, p, ap),
+            2 => subtract_cross::<2>(n_mat, &inv_na, p, ap),
+            3 => subtract_cross::<3>(n_mat, &inv_na, p, ap),
+            4 => subtract_cross::<4>(n_mat, &inv_na, p, ap),
+            5 => subtract_cross::<5>(n_mat, &inv_na, p, ap),
+            6 => subtract_cross::<6>(n_mat, &inv_na, p, ap),
+            7 => subtract_cross::<7>(n_mat, &inv_na, p, ap),
+            8 => subtract_cross::<8>(n_mat, &inv_na, p, ap),
+            _ => subtract_cross_any(n_mat, &inv_na, p, ap, k),
+        }
+        Ok(())
+    })
+}
+
+/// Conjugate gradients with a Jacobi preconditioner for `A g = b`, on all columns of `b` (row-major,
+/// one column per entry of `stop`) at once. `apply(p, ap)` writes `A p` to `ap`, `diag` is the
+/// diagonal of `A`, `n_l` the rows per level. A column stops when `max |residual| / n_l <= stop`.
+pub fn pcg(
+    diag: &[f64],
+    n_l: &[f64],
+    b_mat: &[f64],
+    stop: &[f64],
+    max_iter: usize,
+    mut apply: impl FnMut(&[f64], &mut [f64]) -> Result<()>,
+) -> Result<Vec<f64>> {
+    let (r, k) = (n_l.len(), stop.len());
+    if r == 0 || k == 0 {
+        return Ok(vec![0.0; r * k]);
+    }
+    // Levels that the eliminated effect already determines are fixed at 0.
+    let mut free = vec![false; r];
+    let mut inv_m = vec![0.0f64; r];
+    for l in 0..r {
+        if diag[l] > 1e-10 * n_l[l] {
+            free[l] = true;
+            inv_m[l] = 1.0 / diag[l];
+        }
+    }
 
     let mut g = vec![0.0f64; r * k];
     let mut res = vec![0.0f64; r * k];
@@ -750,10 +818,9 @@ pub fn solve_pcg(
     let mut rz_new = vec![0.0f64; k];
 
     for _iter in 0..max_iter {
-        timer.poll(conn)?;
         max_rel.fill(0.0);
         for l in 0..r {
-            let nl = n_rest[l];
+            let nl = n_l[l];
             for c in 0..k {
                 let rel = res[l * k + c].abs() / nl;
                 if !rel.is_finite() {
@@ -767,23 +834,7 @@ pub fn solve_pcg(
             return Ok(g);
         }
 
-        // ap = (diag(n_rest) * p - N^T * diag(1 / n_a) * N * p) * free
-        for ((ap_row, p_row), &n) in ap.chunks_mut(k).zip(p.chunks(k)).zip(n_rest) {
-            for (x, &pv) in ap_row.iter_mut().zip(p_row) {
-                *x = n * pv;
-            }
-        }
-        match k {
-            1 => subtract_cross::<1>(n_mat, &inv_na, &p, &mut ap),
-            2 => subtract_cross::<2>(n_mat, &inv_na, &p, &mut ap),
-            3 => subtract_cross::<3>(n_mat, &inv_na, &p, &mut ap),
-            4 => subtract_cross::<4>(n_mat, &inv_na, &p, &mut ap),
-            5 => subtract_cross::<5>(n_mat, &inv_na, &p, &mut ap),
-            6 => subtract_cross::<6>(n_mat, &inv_na, &p, &mut ap),
-            7 => subtract_cross::<7>(n_mat, &inv_na, &p, &mut ap),
-            8 => subtract_cross::<8>(n_mat, &inv_na, &p, &mut ap),
-            _ => subtract_cross_any(n_mat, &inv_na, &p, &mut ap, k),
-        }
+        apply(&p, &mut ap)?;
         pap.fill(0.0);
         for ((ap_row, p_row), &is_free) in ap.chunks_mut(k).zip(p.chunks(k)).zip(&free) {
             if !is_free {
@@ -925,7 +976,7 @@ mod tests {
         let n_mat = from_triplets(4, 3, &triplets);
         let n_a = vec![4.0, 4.0, 4.0, 5.0];
         let n_rest = vec![3.0, 5.0, 9.0];
-        let a_mat = build_reduced_matrix(&mut conn, &n_mat, &n_a, &n_rest).unwrap();
+        let a_mat = build_reduced_matrix(&mut conn, &n_mat, None, &n_a, &n_rest).unwrap();
 
         // Consistent RHS: b = A * [1.5, -0.5, 2.0]^T (two columns)
         let g_true = [1.5, 0.3, -0.5, -0.7, 2.0, 1.1];
@@ -952,7 +1003,7 @@ mod tests {
         // Also test PCG on the same system (including a zero-RHS column)
         let b_pcg = [b[0], 0.0, b[2], 0.0, b[4], 0.0];
         let stop = [1e-11, 1e-11];
-        let g_pcg = solve_pcg(&mut conn, &n_mat, &n_a, &n_rest, &b_pcg, &stop, 200).unwrap();
+        let g_pcg = solve_pcg(&mut conn, &n_mat, None, &n_a, &n_rest, &b_pcg, &stop, 200).unwrap();
         assert_eq!(g_pcg[1], 0.0);
         assert_eq!(g_pcg[3], 0.0);
         assert_eq!(g_pcg[5], 0.0);
@@ -987,7 +1038,7 @@ mod tests {
             }
         }
         let n_mat = from_triplets(30, 12, &triplets);
-        let a_mat = build_reduced_matrix(&mut conn, &n_mat, &n_a, &n_rest).unwrap();
+        let a_mat = build_reduced_matrix(&mut conn, &n_mat, None, &n_a, &n_rest).unwrap();
         let g_true: Vec<f64> = (0..12).map(|i| (i as f64) * 0.7 - 2.0).collect();
         let mut b = vec![0.0; 12];
         for i in 0..12 {

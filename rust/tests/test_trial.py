@@ -305,6 +305,76 @@ def test_workers_firms_exact_and_pcg():
     assert res_pcg["method"] == "pcg-memory"
 
 
+def three_way(n=6000, levels=(300, 60, 20), seed=40):
+    rng = np.random.default_rng(seed)
+    f = [rng.integers(0, l, n) for l in levels]
+    df = pd.DataFrame({"x1": rng.normal(size=n) + 0.01 * f[0], "x2": rng.normal(size=n) + 0.1 * f[1],
+                       "f1": f[0], "f2": np.char.add("t", f[1].astype(str)), "f3": f[2],
+                       "f4": f[0] // 7, "f5": rng.integers(0, 5, n)})
+    df["y"] = df.x1 - df.x2 + 0.02 * f[0] + 0.1 * f[1] - 0.2 * f[2] + rng.normal(size=n)
+    return df
+
+
+def test_more_than_two_effects():
+    df = three_way()
+    for formula, method in [
+        ("y ~ x1 + x2 | f1 + f2 + f3", "direct"),
+        ("y ~ x1 + x2 | f3 + f5 + f1 + f2", "direct"),
+        ("y ~ x1 + x2 | f1 + f4 + f2", "direct"),  # f4 is spanned by f1
+        ("y ~ x1 + x2 | f1 + f4", "one-way"),
+    ]:
+        for se in ("iid", {"CRV1": "f1"}, {"CRV1": "f2 + f3"}):
+            assert compare_cores(df, formula, se_method=se, rtol=1e-7, atol=1e-9)["method"] == method
+    grid = pd.DataFrame(np.array(np.meshgrid(range(12), range(9), range(5))).reshape(3, -1).T, columns=["a", "b", "c"])
+    rng = np.random.default_rng(41)
+    grid["x"] = rng.normal(size=len(grid)) + grid.a
+    grid["y"] = grid.x + grid.b * grid.c + rng.normal(size=len(grid))
+    assert compare_cores(grid, "y ~ x | a + b + c", rtol=1e-8)["method"] == "balanced-panel"
+
+
+def test_more_than_two_effects_iterative():
+    df = three_way(n=20_000, levels=(4000, 2500, 30), seed=42)
+    df["f2"] = df.f2.str[1:].astype(int)
+    raw = compare_cores(df, "y ~ x1 + x2 | f1 + f2 + f3", se_method={"CRV1": "f1"}, rtol=1e-6, atol=1e-8)
+    assert raw["method"] == "pcg-memory"
+
+
+@pytest.mark.parametrize("formula", ["y ~ x1 + x2 | f1 + f2", "y ~ x1 + x2 | f1 + f2 + f3", "y ~ x1 | f2 + f1"])
+def test_solve_in_sql_when_memory_is_short(formula):
+    df = three_way(n=20_000, levels=(3000, 1500, 30), seed=43)
+    df["y"] += 1e6
+    spec = build_spec_json(formula, se_method={"CRV1": "f1"})
+    results = []
+    for limit in ("4GB", "70MB"):
+        con = duckdb.connect(config={"memory_limit": limit})
+        con.execute("CREATE TABLE t AS SELECT * FROM df")
+        results.append(json.loads(omnireg_core.fit(con, "t", spec)))
+        assert temp_objects(con) == []
+        con.close()
+    exact, sql = results
+    assert (exact["method"], sql["method"]) == ("direct", "pcg-sql")
+    np.testing.assert_allclose(sql["coefficients"], exact["coefficients"], rtol=1e-7)
+    np.testing.assert_allclose(sql["vcov"], exact["vcov"], rtol=1e-6, atol=1e-12)
+
+
+def test_iteration_cap_raises():
+    df = three_way(n=20_000, levels=(4000, 2500, 30), seed=42)
+    con = duckdb.connect()
+    con.register("t", df)
+    with pytest.raises(ValueError, match="did not converge after 2"):
+        omnireg_core.fit(con, "t", build_spec_json("y ~ x1 | f1 + f2"), '{"max_iterations": 2}')
+    assert temp_objects(con) == []
+
+
+def test_declared_nesting():
+    df = three_way()
+    compare_cores(df, "y ~ x1 | f1 %in% f4", se_method={"CRV1": "f4"}, rtol=1e-8)
+    con = duckdb.connect()
+    con.register("t", df)
+    with pytest.raises(ValueError, match="f1 is not nested in f3"):
+        omnireg_core.fit(con, "t", build_spec_json("y ~ x1 | f1 %in% f3"))
+
+
 def test_disconnected_graph():
     rng = np.random.default_rng(7)
     # Two completely disconnected bipartite components
@@ -537,16 +607,6 @@ def test_uncovered_features_raise():
         with pytest.raises(ValueError, match="mediators"):
             omnireg_core.fit(con, "t", spec_med)
 
-        # 3. More than two effects
-        spec_3fe = build_spec_json("y ~ x | f1 + f2 + f3", se_method="HC1")
-        with pytest.raises(ValueError, match="more than two effects"):
-            omnireg_core.fit(con, "t", spec_3fe)
-
-        # 4. Declared nesting
-        spec_nest = build_spec_json("y ~ x | f1 %in% f2", se_method="HC1")
-        with pytest.raises(ValueError, match="nested|nesting"):
-            omnireg_core.fit(con, "t", spec_nest)
-
         # 5. Clustering on three variables
         spec_3cl = json.loads(build_spec_json("y ~ x", se_method={"CRV1": "c1 + c2"}))
         spec_3cl["clusters"].append({"name": "f1", "expr": ["col", "f1"]})
@@ -557,22 +617,6 @@ def test_uncovered_features_raise():
         for se in ("HC2", "HC3"):
             with pytest.raises(ValueError, match=se):
                 omnireg_core.fit(con, "t", build_spec_json("y ~ x | f1", override_vcov=se))
-
-        # 7. Solve does not fit in memory (R=1500 -> 1500^2 * 16 = 36MB > 0.45 * 10MB)
-        con_small = duckdb.connect(":memory:", config={"memory_limit": "10MB"})
-        try:
-            con_small.execute(
-                "CREATE TEMP TABLE big_fe AS "
-                "SELECT (i % 2000)::INT AS f1, (i % 1500)::INT AS f2, "
-                "(i * 0.1)::DOUBLE AS x, (i * 0.2)::DOUBLE AS y "
-                "FROM range(6000) t(i)"
-            )
-            spec_big = build_spec_json("y ~ x | f1 + f2", se_method="HC1")
-            with pytest.raises(ValueError, match="memory"):
-                omnireg_core.fit(con_small, "big_fe", spec_big)
-            assert temp_objects(con_small) == []
-        finally:
-            con_small.close()
 
         assert temp_objects(con) == []
     finally:

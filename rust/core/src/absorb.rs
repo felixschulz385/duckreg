@@ -3,8 +3,8 @@ use std::collections::{HashMap, HashSet};
 use crate::engine::{
     as_numbers, as_texts, query_scalar_usize, SqlFrame, TempCleanup, TempKind,
 };
-use crate::host::{Connection, Error, Result};
-use crate::linalg::{build_reduced_matrix, solve_pcg, solve_reduced, CsrMatrix};
+use crate::host::{Column, Connection, Error, Result};
+use crate::linalg::{build_reduced_matrix, pcg, solve_pcg, solve_reduced, CsrMatrix};
 use crate::spec::{literal_f64, quote_ident, Options};
 
 const MAX_DENSE_LEVELS: usize = 2_000;
@@ -137,22 +137,22 @@ pub fn absorb(
         }
     }
 
-    // 3. Detect nested FEs (one FE spanned by the other)
+    // 3. An effect whose levels are unions of another one's levels (year in country-year) is
+    // spanned by the finer one.
     let mut redundant = HashSet::new();
-    if effects.len() == 2 {
-        for (ci, pi) in [(0usize, 1usize), (1usize, 0usize)] {
-            let child = &effects[ci];
-            let parent = &effects[pi];
-            if child == parent || redundant.contains(child) || redundant.contains(parent) {
+    for child in effects {
+        for parent in effects {
+            if child == parent
+                || redundant.contains(child)
+                || redundant.contains(parent)
+                || levels[parent] > levels[child]
+            {
                 continue;
             }
-            if levels[parent] > levels[child] {
-                continue;
-            }
-            let c_k = frame.k(child)?;
-            let p_k = frame.k(parent)?;
             let q = format!(
-                "SELECT 1.0::DOUBLE FROM {qwork} GROUP BY {c_k} HAVING COUNT(DISTINCT {p_k}) > 1 LIMIT 1"
+                "SELECT 1.0::DOUBLE FROM {qwork} GROUP BY {} HAVING COUNT(DISTINCT {}) > 1 LIMIT 1",
+                frame.k(child)?,
+                frame.k(parent)?
             );
             let res = conn.query(&q)?;
             if as_numbers(&res[0])?.is_empty() {
@@ -202,262 +202,53 @@ pub fn absorb(
         new_v_col.insert(c.clone(), rn.clone());
     }
 
-    let method: String;
+    let values: Vec<String> = cols
+        .iter()
+        .map(|c| match frame.v_col.get(c) {
+            Some(vc) => Ok(format!("src.{vc}")),
+            None => Ok(format!("CAST(src.{} AS DOUBLE)", frame.k(c)?)),
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut select_parts: Vec<String> = passthrough_cols
+        .iter()
+        .map(|(alias, expr)| format!("{expr} AS {alias}"))
+        .collect();
 
-    if active_fes.len() == 1 {
-        let fe_k = frame.k(&active_fes[0])?;
-        let mut select_parts: Vec<String> = passthrough_cols
-            .iter()
-            .map(|(alias, expr)| format!("{expr} AS {alias}"))
-            .collect();
-        for (c, rn) in cols.iter().zip(resid_names.iter()) {
-            let v = if let Some(vc) = frame.v_col.get(c) {
-                format!("src.{vc}")
-            } else {
-                format!("CAST(src.{} AS DOUBLE)", frame.k(c)?)
-            };
-            select_parts.push(format!(
-                "{v} - AVG({v}) OVER (PARTITION BY src.{fe_k}) AS {rn}"
-            ));
-        }
-        conn.execute(&format!(
-            "CREATE TEMP TABLE {qout} AS SELECT {} FROM {qwork} src",
-            select_parts.join(", ")
-        ))?;
-        method = "one-way".to_string();
-    } else if is_complete_cartesian_panel(conn, &frame, &active_fes, &levels, n_obs)? {
-        let fe0_k = frame.k(&active_fes[0])?;
-        let fe1_k = frame.k(&active_fes[1])?;
-        let mut select_parts: Vec<String> = passthrough_cols
-            .iter()
-            .map(|(alias, expr)| format!("{expr} AS {alias}"))
-            .collect();
-        for (c, rn) in cols.iter().zip(resid_names.iter()) {
-            let v = if let Some(vc) = frame.v_col.get(c) {
-                format!("src.{vc}")
-            } else {
-                format!("CAST(src.{} AS DOUBLE)", frame.k(c)?)
-            };
-            select_parts.push(format!(
-                "{v} - (AVG({v}) OVER (PARTITION BY src.{fe0_k}) + AVG({v}) OVER (PARTITION BY src.{fe1_k})) + AVG({v}) OVER () AS {rn}"
-            ));
-        }
-        conn.execute(&format!(
-            "CREATE TEMP TABLE {qout} AS SELECT {} FROM {qwork} src",
-            select_parts.join(", ")
-        ))?;
-        method = "balanced-panel".to_string();
-    } else {
-        // Two active FEs, general reduced solve.
-        let (fe_a, fe_b) = if levels[&active_fes[0]] >= levels[&active_fes[1]] {
-            (active_fes[0].clone(), active_fes[1].clone())
-        } else {
-            (active_fes[1].clone(), active_fes[0].clone())
-        };
-        let l_a = levels[&fe_a];
-        let r = levels[&fe_b];
-        let k = cols.len();
-        let exact = r <= MAX_DENSE_LEVELS;
-
-        let need_bytes: u128 = 64u128
-            .saturating_mul((n_obs as u128).min((l_a as u128).saturating_mul(r as u128)))
-            .saturating_add(if exact {
-                (r as u128).saturating_mul(r as u128).saturating_mul(16)
-            } else {
-                (l_a as u128).saturating_mul(k as u128).saturating_mul(16)
-            });
-
-        if let Some(limit_bytes) = query_memory_limit_bytes(conn)? {
-            if (need_bytes as f64) > 0.45 * (limit_bytes as f64) {
-                return Err(Error::Message(
-                    "fixed-effects solve does not fit in memory (out-of-core SQL PCG is not supported in omnireg-core)".into(),
-                ));
-            }
-        }
-
-        let dict_a = cleanup.name("dict_a");
-        let dict_b = cleanup.name("dict_b");
-        let cells_tbl = cleanup.name("cells");
-        cleanup.track(TempKind::Table, dict_a.clone());
-        cleanup.track(TempKind::Table, dict_b.clone());
-        cleanup.track(TempKind::Table, cells_tbl.clone());
-
-        let ka = frame.k(&fe_a)?.to_string();
-        let kb = frame.k(&fe_b)?.to_string();
-        let qda = quote_ident(&dict_a);
-        let qdb = quote_ident(&dict_b);
-        let qcells = quote_ident(&cells_tbl);
-
-        conn.execute(&format!(
-            "CREATE TEMP TABLE {qda} AS SELECT {ka}, CAST(ROW_NUMBER() OVER (ORDER BY {ka}) - 1 AS UINTEGER) AS code FROM (SELECT DISTINCT {ka} FROM {qwork}) t"
-        ))?;
-        conn.execute(&format!(
-            "CREATE TEMP TABLE {qdb} AS SELECT {kb}, CAST(ROW_NUMBER() OVER (ORDER BY {kb}) - 1 AS UINTEGER) AS code FROM (SELECT DISTINCT {kb} FROM {qwork}) t"
-        ))?;
-
-        let joins = format!(
-            "JOIN {qda} d0 ON src.{ka} = d0.{ka} JOIN {qdb} d1 ON src.{kb} = d1.{kb}"
-        );
-        conn.execute(&format!(
-            "CREATE TEMP TABLE {qcells} AS SELECT CAST(d0.code AS INTEGER) AS ca, CAST(d1.code AS INTEGER) AS l0, COUNT(*)::DOUBLE AS c FROM {qwork} src {joins} GROUP BY ALL"
-        ))?;
-
-        // Column means for centering before elimination
-        let mean_exprs = cols
-            .iter()
-            .map(|c| Ok(format!("CAST(AVG({}) AS DOUBLE)", frame.v(c)?)))
-            .collect::<Result<Vec<_>>>()?
-            .join(", ");
-        let mean_row = conn.query(&format!("SELECT {mean_exprs} FROM {qwork}"))?;
-        let means: Vec<f64> = (0..k)
-            .map(|j| {
-                let m = as_numbers(&mean_row[j])?[0];
-                Ok(if m.is_finite() { m } else { 0.0 })
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let centered: Vec<String> = cols
-            .iter()
-            .zip(means.iter())
-            .map(|(c, &m)| {
-                let v = if let Some(vc) = frame.v_col.get(c) {
-                    format!("src.{vc}")
-                } else {
-                    format!("CAST(src.{} AS DOUBLE)", frame.k(c)?)
-                };
-                Ok(format!("({v} - {})", literal_f64(m)))
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        // Right-hand side b (r x k)
-        let inner_b = centered
-            .iter()
-            .enumerate()
-            .map(|(j, x)| format!("{x} - AVG({x}) OVER (PARTITION BY d0.code) AS v{j}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let sums_b = (0..k)
-            .map(|j| format!("CAST(SUM(v{j}) AS DOUBLE) AS s{j}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let rhs_cols = conn.query(&format!(
-            "SELECT CAST(l0 AS DOUBLE) AS l, {sums_b} FROM (SELECT CAST(d1.code AS INTEGER) AS l0, {inner_b} FROM {qwork} src {joins}) t GROUP BY l0"
-        ))?;
-        let l_vals = as_numbers(&rhs_cols[0])?;
-        let mut b_mat = vec![0.0f64; r * k];
-        for (row_idx, &lv) in l_vals.iter().enumerate() {
-            let li = lv.round() as usize;
-            if li < r {
-                for j in 0..k {
-                    b_mat[li * k + j] = as_numbers(&rhs_cols[1 + j])?[row_idx];
-                }
-            }
-        }
-
-        // Fetch cell counts
-        let cell_cols = conn.query(&format!(
-            "SELECT CAST(ca AS DOUBLE), CAST(l0 AS DOUBLE), c FROM {qcells}"
-        ))?;
-        cleanup.drop_now(conn, TempKind::Table, &cells_tbl);
-
-        let ca_vals = as_numbers(&cell_cols[0])?;
-        let l0_vals = as_numbers(&cell_cols[1])?;
-        let c_vals = as_numbers(&cell_cols[2])?;
-
-        let mut n_a = vec![0.0f64; l_a];
-        let mut n_rest = vec![0.0f64; r];
-        for ((&a, &l), &count) in ca_vals.iter().zip(l0_vals).zip(c_vals) {
-            n_a[a as usize] += count;
-            n_rest[l as usize] += count;
-        }
-        let n_mat = CsrMatrix::from_cells(l_a, r, ca_vals, l0_vals, c_vals);
-        drop(cell_cols);
-
-        let gamma = if exact {
-            method = "direct".to_string();
-            let a_mat = build_reduced_matrix(conn, &n_mat, &n_a, &n_rest)?;
-            solve_reduced(conn, &a_mat, &n_rest, &b_mat, r, k)?
-        } else {
-            method = "pcg-memory".to_string();
-            let stop: Vec<f64> = sd_vec
+    let one_way = active_fes.len() == 1;
+    let method = if one_way || is_complete_cartesian_panel(conn, &frame, &active_fes, &levels, n_obs)? {
+        // Group means are exact here: subtract each and add back the overall mean.
+        for (v, rn) in values.iter().zip(&resid_names) {
+            let means = active_fes
                 .iter()
-                .map(|&s| 0.1 * options.tolerance * s)
-                .collect();
-            let max_iter = options.max_iterations.unwrap_or((2 * r).max(200));
-            solve_pcg(conn, &n_mat, &n_a, &n_rest, &b_mat, &stop, max_iter)?
-        };
-
-        // Register gamma (lvl, g0..g_{k-1}) and construct demeaned table
-        let reg_name = cleanup.name("eff");
-        let mut reg_cols: Vec<(String, Vec<f64>)> = Vec::with_capacity(1 + k);
-        let lvl_col: Vec<f64> = (0..r).map(|i| i as f64).collect();
-        reg_cols.push(("lvl".to_string(), lvl_col));
-        for j in 0..k {
-            let mut col_j = Vec::with_capacity(r);
-            for i in 0..r {
-                col_j.push(gamma[i * k + j]);
-            }
-            reg_cols.push((format!("g{j}"), col_j));
+                .map(|fe| Ok(format!("AVG({v}) OVER (PARTITION BY src.{})", frame.k(fe)?)))
+                .collect::<Result<Vec<_>>>()?
+                .join(" + ");
+            let back = if one_way {
+                String::new()
+            } else {
+                format!(" + {} * AVG({v}) OVER ()", active_fes.len() - 1)
+            };
+            select_parts.push(format!("{v} - ({means}){back} AS {rn}"));
         }
-
-        cleanup.track(TempKind::Registered, reg_name.clone());
-        conn.register(&reg_name, &reg_cols)?;
-
-        let mut select_parts: Vec<String> = passthrough_cols
-            .iter()
-            .map(|(alias, expr)| format!("{expr} AS {alias}"))
-            .collect();
-        for (j, rn) in resid_names.iter().enumerate() {
-            let e = format!("({} - g_tbl.g{j})", centered[j]);
-            select_parts.push(format!("{e} - AVG({e}) OVER (PARTITION BY d0.code) AS {rn}"));
-        }
-
-        let qreg = quote_ident(&reg_name);
         conn.execute(&format!(
-            "CREATE TEMP TABLE {qout} AS SELECT {} FROM {qwork} src {joins} JOIN {qreg} g_tbl ON CAST(d1.code AS INTEGER) = CAST(g_tbl.lvl AS INTEGER)",
+            "CREATE TEMP TABLE {qout} AS SELECT {} FROM {qwork} src",
             select_parts.join(", ")
         ))?;
-
-        cleanup.drop_now(conn, TempKind::Registered, &reg_name);
-        cleanup.drop_now(conn, TempKind::Table, &dict_a);
-        cleanup.drop_now(conn, TempKind::Table, &dict_b);
-
-        // Post-solve tolerance check reduced in SQL (1 row crosses boundary)
-        let avg_aliases: Vec<String> = (0..k).map(|j| format!("a{j}")).collect();
-        let inner_avgs = resid_names
-            .iter()
-            .zip(avg_aliases.iter())
-            .map(|(rn, al)| format!("AVG({rn}) AS {al}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let max_exprs = avg_aliases
-            .iter()
-            .map(|al| format!("CAST(MAX(ABS({al})) AS DOUBLE)"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let bad_expr = avg_aliases
-            .iter()
-            .map(|al| format!("NOT isfinite({al})"))
-            .collect::<Vec<_>>()
-            .join(" OR ");
-        let check_row = conn.query(&format!(
-            "SELECT {max_exprs}, CAST(COALESCE(BOOL_OR({bad_expr}), false) AS DOUBLE) FROM (SELECT {inner_avgs} FROM {qout} GROUP BY {kb}) _chk"
-        ))?;
-        let has_bad = as_numbers(&check_row[k])?[0] != 0.0;
-        let mut max_rel = 0.0f64;
-        for j in 0..k {
-            let rel = as_numbers(&check_row[j])?[0] / sd_vec[j];
-            if !rel.is_finite() || rel > max_rel {
-                max_rel = rel;
-            }
-        }
-        if has_bad || !max_rel.is_finite() || max_rel > options.tolerance {
-            return Err(Error::Message(format!(
-                "{method} solve left relative group means {max_rel:.2e} > {:.1e}",
-                options.tolerance
-            )));
-        }
+        if one_way { "one-way" } else { "balanced-panel" }
+    } else {
+        // The effect with most levels is eliminated.
+        let mut ordered = active_fes;
+        ordered.sort_by_key(|fe| std::cmp::Reverse(levels[fe]));
+        let problem = Reduced {
+            keys: ordered.iter().map(|fe| Ok(frame.k(fe)?.to_string())).collect::<Result<_>>()?,
+            levels: ordered.iter().map(|fe| levels[fe]).collect(),
+            values,
+            sd: sd_vec,
+            n_obs,
+        };
+        problem.absorb(conn, cleanup, &qwork, &qout, select_parts, &resid_names, options)?
     }
+    .to_string();
 
     // Drop pre-absorption working table immediately
     let old_kind = frame.temp_kind();
@@ -489,6 +280,349 @@ pub fn absorb(
     })
 }
 
+/// Two or more effects: eliminate the first and solve for the levels of the others, which are
+/// numbered through (`R` in total).
+struct Reduced {
+    /// Key columns and numbers of levels, most levels first.
+    keys: Vec<String>,
+    levels: Vec<usize>,
+    /// One expression per column to absorb, on the table alias `src`.
+    values: Vec<String>,
+    sd: Vec<f64>,
+    n_obs: usize,
+}
+
+impl Reduced {
+    /// Bytes for the cells and the level effects in memory.
+    fn bytes_needed(&self, exact: bool) -> f64 {
+        let (r, k) = (self.levels[1..].iter().sum::<usize>() as f64, self.values.len() as f64);
+        let mut cells = 0.0;
+        for (i, &a) in self.levels.iter().enumerate() {
+            for &b in &self.levels[i + 1..] {
+                cells += (self.n_obs as f64).min(a as f64 * b as f64);
+            }
+        }
+        64.0 * cells + 16.0 * if exact { r * r } else { self.levels[0] as f64 * k }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn absorb(
+        &self,
+        conn: &mut dyn Connection,
+        cleanup: &mut TempCleanup,
+        qwork: &str,
+        qout: &str,
+        mut select_parts: Vec<String>,
+        resid_names: &[String],
+        options: &Options,
+    ) -> Result<&'static str> {
+        let (m, k) = (self.levels.len() - 1, self.values.len());
+        let mut offsets = vec![0usize];
+        for l in &self.levels[1..] {
+            offsets.push(offsets[offsets.len() - 1] + l);
+        }
+        let r = offsets[m];
+        let exact = r <= MAX_DENSE_LEVELS;
+        let fits = match query_memory_limit_bytes(conn)? {
+            Some(limit) => self.bytes_needed(exact) <= 0.45 * limit as f64,
+            None => true,
+        };
+        let method = match (fits, exact) {
+            (false, _) => "pcg-sql",
+            (true, true) => "direct",
+            (true, false) => "pcg-memory",
+        };
+
+        // Number the levels of each effect; `l0`, `l1`, ... are numbered through.
+        let mut joins = String::new();
+        for (i, key) in self.keys.iter().enumerate() {
+            let dict = cleanup.name(&format!("dict{i}"));
+            cleanup.track(TempKind::Table, dict.clone());
+            let qdict = quote_ident(&dict);
+            conn.execute(&format!(
+                "CREATE TEMP TABLE {qdict} AS SELECT {key}, CAST(ROW_NUMBER() OVER (ORDER BY {key}) - 1 AS INTEGER) AS code FROM (SELECT DISTINCT {key} FROM {qwork}) t"
+            ))?;
+            joins += &format!(" JOIN {qdict} d{i} ON src.{key} = d{i}.{key}");
+        }
+        let level = |i: usize| format!("d{}.code + {}", i + 1, offsets[i]);
+        let level_select = (0..m)
+            .map(|i| format!("{} AS l{i}", level(i)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let cells_tbl = cleanup.name("cells");
+        cleanup.track(TempKind::Table, cells_tbl.clone());
+        let qcells = quote_ident(&cells_tbl);
+        // sorted, so that the many scans of the solve in SQL group by `ca` cheaply
+        let order = if fits { "" } else { " ORDER BY ca" };
+        conn.execute(&format!(
+            "CREATE TEMP TABLE {qcells} AS SELECT d0.code AS ca, {level_select}, COUNT(*)::DOUBLE AS c FROM {qwork} src{joins} GROUP BY ALL{order}"
+        ))?;
+
+        // Centre first: totals of values far from zero would cancel.
+        let avgs = self
+            .values
+            .iter()
+            .map(|v| format!("CAST(AVG({v}) AS DOUBLE)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let means = conn.query(&format!("SELECT {avgs} FROM {qwork} src"))?;
+        let mut centered = Vec::with_capacity(k);
+        for (v, mean) in self.values.iter().zip(&means) {
+            let mean = as_numbers(mean)?[0];
+            let mean = if mean.is_finite() { mean } else { 0.0 };
+            centered.push(format!("({v} - {})", literal_f64(mean)));
+        }
+
+        // Right-hand side: sums per level of the values without the means of the first effect.
+        let inner = centered
+            .iter()
+            .enumerate()
+            .map(|(j, x)| format!("{x} - AVG({x}) OVER (PARTITION BY d0.code) AS v{j}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sums = (0..k)
+            .map(|j| format!("CAST(SUM(v{j}) AS DOUBLE)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let per_effect = (0..m)
+            .map(|i| format!("SELECT CAST(l{i} AS DOUBLE), {sums} FROM t GROUP BY l{i}"))
+            .collect::<Vec<_>>()
+            .join(" UNION ALL ");
+        let materialized = if m > 1 { "MATERIALIZED " } else { "" };
+        let rows = conn.query(&format!(
+            "WITH t AS {materialized}(SELECT {level_select}, {inner} FROM {qwork} src{joins}) {per_effect}"
+        ))?;
+        let b = by_level(&rows, r, k)?;
+
+        let stop: Vec<f64> = self.sd.iter().map(|s| 0.1 * options.tolerance * s).collect();
+        let max_iter = options.max_iterations.unwrap_or((2 * r).max(200));
+        let effects_name = cleanup.name("eff");
+        cleanup.track(TempKind::Registered, effects_name.clone());
+        let gamma = if fits {
+            let cells = self.fetch_cells(conn, &qcells, &offsets)?;
+            cleanup.drop_now(conn, TempKind::Table, &cells_tbl);
+            let Cells { n_mat, g_mat, n_a, n_l } = &cells;
+            if exact {
+                let a = build_reduced_matrix(conn, n_mat, g_mat.as_ref(), n_a, n_l)?;
+                solve_reduced(conn, &a, n_l, &b, r, k)?
+            } else {
+                solve_pcg(conn, n_mat, g_mat.as_ref(), n_a, n_l, &b, &stop, max_iter)?
+            }
+        } else {
+            let g = pcg_in_sql(conn, cleanup, &qcells, &effects_name, &b, (m, r), &stop, max_iter)?;
+            cleanup.drop_now(conn, TempKind::Table, &cells_tbl);
+            g
+        };
+
+        register_effects(conn, &effects_name, &gamma, r, k)?;
+        let qeff = quote_ident(&effects_name);
+        for i in 0..m {
+            joins += &format!(" JOIN {qeff} g{i} ON {} = CAST(g{i}.lvl AS INTEGER)", level(i));
+        }
+        for (j, rn) in resid_names.iter().enumerate() {
+            let e = format!("({} - ({}))", centered[j], effect_sum(m, j));
+            select_parts.push(format!("{e} - AVG({e}) OVER (PARTITION BY d0.code) AS {rn}"));
+        }
+        conn.execute(&format!(
+            "CREATE TEMP TABLE {qout} AS SELECT {} FROM {qwork} src{joins}",
+            select_parts.join(", ")
+        ))?;
+        cleanup.drop_now(conn, TempKind::Registered, &effects_name);
+        for i in 0..=m {
+            let dict = cleanup.name(&format!("dict{i}"));
+            cleanup.drop_now(conn, TempKind::Table, &dict);
+        }
+
+        self.check(conn, qout, resid_names, method, options.tolerance)?;
+        Ok(method)
+    }
+
+    fn fetch_cells(&self, conn: &mut dyn Connection, qcells: &str, offsets: &[usize]) -> Result<Cells> {
+        let (l_a, m) = (self.levels[0], offsets.len() - 1);
+        let r = offsets[m];
+        if m == 1 {
+            let got = conn.query(&format!("SELECT CAST(ca AS DOUBLE), CAST(l0 AS DOUBLE), c FROM {qcells}"))?;
+            return Cells::new(m, l_a, r, [as_numbers(&got[0])?, as_numbers(&got[1])?, as_numbers(&got[2])?], None);
+        }
+        let mut pairs = |a: &str, b: &str, out: &mut [Vec<f64>; 3]| -> Result<()> {
+            let got = conn.query(&format!(
+                "SELECT CAST({a} AS DOUBLE), CAST({b} AS DOUBLE), CAST(SUM(c) AS DOUBLE) FROM {qcells} GROUP BY {a}, {b}"
+            ))?;
+            for (column, values) in out.iter_mut().zip(&got) {
+                column.extend_from_slice(as_numbers(values)?);
+            }
+            Ok(())
+        };
+        let (mut first, mut others): ([Vec<f64>; 3], [Vec<f64>; 3]) = Default::default();
+        for f in 0..m {
+            pairs("ca", &format!("l{f}"), &mut first)?;
+            for h in f + 1..m {
+                let (a, b) = (format!("l{f}"), format!("l{h}"));
+                pairs(&a, &b, &mut others)?;
+            }
+        }
+        // both triangles
+        let [rows, cols, counts] = others;
+        let g_mat = CsrMatrix::from_cells(
+            r,
+            r,
+            &[rows.as_slice(), &cols].concat(),
+            &[cols.as_slice(), &rows].concat(),
+            &[counts.as_slice(), &counts].concat(),
+        );
+        Cells::new(m, l_a, r, [&first[0], &first[1], &first[2]], Some(g_mat))
+    }
+
+    /// The group means that are left must be small relative to the spread of the input.
+    fn check(
+        &self,
+        conn: &mut dyn Connection,
+        qout: &str,
+        resid_names: &[String],
+        method: &str,
+        tolerance: f64,
+    ) -> Result<()> {
+        let k = resid_names.len();
+        let list = |f: &dyn Fn(usize) -> String, sep: &str| (0..k).map(f).collect::<Vec<_>>().join(sep);
+        let averages = list(&|j| format!("AVG({}) AS a{j}", resid_names[j]), ", ");
+        let largest = list(&|j| format!("CAST(MAX(ABS(a{j})) AS DOUBLE)"), ", ");
+        let bad = list(&|j| format!("NOT isfinite(a{j})"), " OR ");
+        for key in &self.keys[1..] {
+            let row = conn.query(&format!(
+                "SELECT {largest}, CAST(COALESCE(BOOL_OR({bad}), false) AS DOUBLE) FROM (SELECT {averages} FROM {qout} GROUP BY {key}) _chk"
+            ))?;
+            let mut worst = 0.0f64;
+            for (value, sd) in row.iter().zip(&self.sd) {
+                let rel = as_numbers(value)?[0] / sd;
+                if !rel.is_finite() || rel > worst {
+                    worst = rel;
+                }
+            }
+            if as_numbers(&row[k])?[0] != 0.0 || !worst.is_finite() || worst > tolerance {
+                return Err(Error::Message(format!(
+                    "{method} solve left relative group means {worst:.2e} > {tolerance:.1e}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Rows per level and pair of levels, in memory.
+struct Cells {
+    n_mat: CsrMatrix,
+    g_mat: Option<CsrMatrix>,
+    n_a: Vec<f64>,
+    n_l: Vec<f64>,
+}
+
+impl Cells {
+    fn new(m: usize, l_a: usize, r: usize, [rows, cols, counts]: [&[f64]; 3], g_mat: Option<CsrMatrix>) -> Result<Self> {
+        // each row counts once for every effect that is not eliminated
+        let (mut n_a, mut n_l) = (vec![0.0f64; l_a], vec![0.0f64; r]);
+        for ((&a, &l), &count) in rows.iter().zip(cols).zip(counts) {
+            n_a[a as usize] += count;
+            n_l[l as usize] += count;
+        }
+        n_a.iter_mut().for_each(|n| *n /= m as f64);
+        Ok(Self { n_mat: CsrMatrix::from_cells(l_a, r, rows, cols, counts), g_mat, n_a, n_l })
+    }
+}
+
+/// Level effects of column `j`, summed over the other effects.
+fn effect_sum(m: usize, j: usize) -> String {
+    (0..m).map(|i| format!("g{i}.g{j}")).collect::<Vec<_>>().join(" + ")
+}
+
+/// Rows of (level, k values) as an R x k matrix.
+fn by_level(rows: &[Column], r: usize, k: usize) -> Result<Vec<f64>> {
+    let mut out = vec![0.0f64; r * k];
+    let levels = as_numbers(&rows[0])?;
+    for j in 0..k {
+        for (&l, &v) in levels.iter().zip(as_numbers(&rows[1 + j])?) {
+            out[l as usize * k + j] = v;
+        }
+    }
+    Ok(out)
+}
+
+fn register_effects(conn: &mut dyn Connection, name: &str, g: &[f64], r: usize, k: usize) -> Result<()> {
+    let mut columns = vec![("lvl".to_string(), (0..r).map(|l| l as f64).collect::<Vec<f64>>())];
+    for j in 0..k {
+        columns.push((format!("g{j}"), g.iter().skip(j).step_by(k).copied().collect()));
+    }
+    conn.register(name, &columns)
+}
+
+/// The solve of `solve_pcg` with the cells on disk: only vectors with one entry per level are in
+/// memory, and each product with the matrix scans the cells twice.
+#[allow(clippy::too_many_arguments)]
+fn pcg_in_sql(
+    conn: &mut dyn Connection,
+    cleanup: &mut TempCleanup,
+    qcells: &str,
+    effects_name: &str,
+    b: &[f64],
+    (m, r): (usize, usize),
+    stop: &[f64],
+    max_iter: usize,
+) -> Result<Vec<f64>> {
+    let k = stop.len();
+    let (mut n_l, mut diag) = (vec![0.0f64; r], vec![0.0f64; r]);
+    for i in 0..m {
+        let got = conn.query(&format!(
+            "WITH na AS (SELECT ca, SUM(c) AS n FROM {qcells} GROUP BY ca) \
+             SELECT CAST(l{i} AS DOUBLE), CAST(SUM(nla) AS DOUBLE), CAST(SUM(nla * nla / n) AS DOUBLE) \
+             FROM (SELECT ca, l{i}, SUM(c) AS nla FROM {qcells} GROUP BY ca, l{i}) t JOIN na USING (ca) GROUP BY l{i}"
+        ))?;
+        let (n, cross) = (as_numbers(&got[1])?, as_numbers(&got[2])?);
+        for ((&l, &n), &cross) in as_numbers(&got[0])?.iter().zip(n).zip(cross) {
+            n_l[l as usize] = n;
+            diag[l as usize] = n - cross;
+        }
+    }
+
+    let qeff = quote_ident(effects_name);
+    let joins = (0..m)
+        .map(|i| format!(" JOIN {qeff} g{i} ON c.l{i} = CAST(g{i}.lvl AS INTEGER)"))
+        .collect::<String>();
+    let means_tbl = cleanup.name("pcg_means");
+    cleanup.track(TempKind::Table, means_tbl.clone());
+    let qmeans = quote_ident(&means_tbl);
+    let means = (0..k)
+        .map(|j| format!("SUM(c.c * ({})) / SUM(c.c) AS s{j}", effect_sum(m, j)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let sums = (0..k)
+        .map(|j| format!("CAST(SUM(c.c * (({}) - s.s{j})) AS DOUBLE)", effect_sum(m, j)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (level, grouping) = if m == 1 {
+        ("c.l0".to_string(), "c.l0".to_string())
+    } else {
+        let list = |f: &dyn Fn(usize) -> String| (0..m).map(f).collect::<Vec<_>>().join(", ");
+        (
+            format!("COALESCE({})", list(&|i| format!("c.l{i}"))),
+            format!("GROUPING SETS ({})", list(&|i| format!("(c.l{i})"))),
+        )
+    };
+    let gamma = pcg(&diag, &n_l, b, stop, max_iter, |p, ap| {
+        register_effects(conn, effects_name, p, r, k)?;
+        conn.execute(&format!(
+            "CREATE OR REPLACE TEMP TABLE {qmeans} AS SELECT c.ca, {means} FROM {qcells} c{joins} GROUP BY c.ca"
+        ))?;
+        let got = conn.query(&format!(
+            "SELECT CAST({level} AS DOUBLE), {sums} FROM {qcells} c{joins} JOIN {qmeans} s USING (ca) GROUP BY {grouping}"
+        ))?;
+        conn.unregister(effects_name)?;
+        ap.copy_from_slice(&by_level(&got, r, k)?);
+        Ok(())
+    })?;
+    cleanup.drop_now(conn, TempKind::Table, &means_tbl);
+    Ok(gamma)
+}
+
+/// Whether every combination of levels occurs exactly once.
 fn is_complete_cartesian_panel(
     conn: &mut dyn Connection,
     frame: &SqlFrame,
@@ -496,20 +630,15 @@ fn is_complete_cartesian_panel(
     levels: &HashMap<String, usize>,
     n_obs: usize,
 ) -> Result<bool> {
-    if active_fes.len() != 2 || n_obs == 0 {
+    let cells: f64 = active_fes.iter().map(|fe| levels[fe] as f64).product();
+    if cells != n_obs as f64 {
         return Ok(false);
     }
-    let l0 = levels[&active_fes[0]] as u128;
-    let l1 = levels[&active_fes[1]] as u128;
-    if l0.saturating_mul(l1) != (n_obs as u128) {
-        return Ok(false);
-    }
-    let k0 = frame.k(&active_fes[0])?;
-    let k1 = frame.k(&active_fes[1])?;
+    let keys = active_fes.iter().map(|fe| frame.k(fe)).collect::<Result<Vec<_>>>()?.join(", ");
     let combo_count = query_scalar_usize(
         conn,
         &format!(
-            "SELECT CAST(COUNT(*) AS DOUBLE) FROM (SELECT {k0}, {k1} FROM {} GROUP BY {k0}, {k1}) _c",
+            "SELECT CAST(COUNT(*) AS DOUBLE) FROM (SELECT 1 FROM {} GROUP BY {keys}) _c",
             quote_ident(&frame.table)
         ),
     )?;

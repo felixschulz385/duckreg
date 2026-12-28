@@ -69,6 +69,20 @@ fn slice_square(mat: &[f64], dim: usize, indices: &[usize]) -> Vec<f64> {
     out
 }
 
+/// Check the nesting that the user declared.
+pub fn check_nested(engine: &mut dyn Engine, spec: &ModelSpec) -> Result<()> {
+    for (child, parent) in &spec.nested {
+        let pairs = engine.count_groups(&[child.clone(), parent.name.clone()])?;
+        if pairs > engine.count_groups(std::slice::from_ref(child))? {
+            return Err(Error::Message(format!(
+                "{child} is not nested in {0}. Some {child} values map to multiple {0} values.",
+                parent.name
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn compute_fe_nesting_stats(
     engine: &mut dyn Engine,
     spec: &ModelSpec,

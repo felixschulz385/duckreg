@@ -62,6 +62,8 @@ pub struct ModelSpec {
     pub exogenous: Vec<Term>,
     pub effects: Vec<Term>,
     pub clusters: Vec<Term>,
+    /// Effects that the user declares to be nested in another variable, which is only checked.
+    pub nested: Vec<(String, Term)>,
     pub intercept: bool,
     pub vcov: String,
     pub sample: SampleSpec,
@@ -77,8 +79,6 @@ pub struct Options {
     pub tolerance: f64,
     /// `None`: as many as the size of the problem suggests.
     pub max_iterations: Option<usize>,
-    /// Set columns without variation to zero before the fixed effects are absorbed.
-    pub drop_constant: bool,
 }
 
 impl Default for Options {
@@ -89,7 +89,6 @@ impl Default for Options {
             collin_tol: 1e-12,
             tolerance: 1e-8,
             max_iterations: None,
-            drop_constant: false,
         }
     }
 }
@@ -153,7 +152,7 @@ struct RawModelSpec {
     #[serde(default)]
     clusters: Vec<RawTerm>,
     #[serde(default)]
-    nested: Vec<Value>,
+    nested: Vec<(String, RawTerm)>,
     #[serde(default = "default_true")]
     intercept: bool,
     #[serde(default = "default_vcov")]
@@ -322,16 +321,6 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
             "mediators are not supported in omnireg-core".into(),
         ));
     }
-    if !raw.nested.is_empty() {
-        return Err(Error::Message(
-            "declared nesting is not supported in omnireg-core".into(),
-        ));
-    }
-    if raw.effects.len() > 2 {
-        return Err(Error::Message(
-            "more than two effects are not supported in omnireg-core".into(),
-        ));
-    }
     if raw.clusters.len() > 2 {
         return Err(Error::Message(
             "clustering on three or more variables is not supported".into(),
@@ -400,6 +389,8 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
     }
     let effects = dedup_effects;
     let clusters = parse_terms(raw.clusters)?;
+    let (children, parents): (Vec<String>, Vec<RawTerm>) = raw.nested.into_iter().unzip();
+    let nested = children.into_iter().zip(parse_terms(parents)?).collect();
     let where_expr = raw.sample.where_expr.as_ref().map(parse_expr).transpose()?;
 
     if exogenous.is_empty() && !effects.is_empty() {
@@ -418,6 +409,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         exogenous,
         effects,
         clusters,
+        nested,
         intercept: raw.intercept,
         vcov,
         sample: SampleSpec {

@@ -20,7 +20,7 @@ use engine::{
 };
 use spec::{parse_and_validate_spec, source_relation_sql, ModelSpec, Term};
 pub use spec::{Compression, Options};
-use vcov::{compute_fe_nesting_stats, fit_linear, Sizes};
+use vcov::{check_nested, compute_fe_nesting_stats, fit_linear, Sizes};
 
 const COMPRESSION_RATIO_THRESHOLD: f64 = 0.75;
 
@@ -58,7 +58,8 @@ fn fit_inner(
 
     let mut all_keys = Vec::new();
     let mut seen_keys = HashSet::new();
-    for k in fe_names.iter().chain(clusters.iter()) {
+    let parents = spec.nested.iter().map(|(_, parent)| &parent.name);
+    for k in fe_names.iter().chain(clusters.iter()).chain(parents) {
         if seen_keys.insert(k.clone()) {
             all_keys.push(k.clone());
         }
@@ -69,6 +70,7 @@ fn fit_inner(
     all_terms.extend(spec.exogenous.iter().cloned());
     all_terms.extend(spec.effects.iter().cloned());
     all_terms.extend(spec.clusters.iter().cloned());
+    all_terms.extend(spec.nested.iter().map(|(_, parent)| parent.clone()));
 
     let is_fe = !fe_names.is_empty();
 
@@ -135,6 +137,10 @@ fn fit_inner(
     let method: String;
 
     if is_fe {
+        let mut engine = SqlEngine { conn: &mut *conn, frame };
+        check_nested(&mut engine, spec)?;
+        frame = engine.frame;
+
         let mut absorb_cols = Vec::with_capacity(1 + cov_names.len());
         absorb_cols.push(outcome_name.clone());
         absorb_cols.extend(cov_names.iter().cloned());

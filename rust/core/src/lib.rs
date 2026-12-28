@@ -4,6 +4,7 @@
 //! Plan: `docs/development/design/compiled-core.md`.
 
 mod absorb;
+mod arrays;
 mod engine;
 mod host;
 mod linalg;
@@ -12,11 +13,12 @@ mod vcov;
 
 use std::collections::{HashMap, HashSet};
 
+pub use arrays::ArrayColumn;
 pub use host::{Column, Connection, Error, Interrupt, Result};
 
 use engine::{
     compress_frame, describe_query, prepare_frame, query_scalar_usize, sample_distinct_ratio,
-    sample_filter_for_source, SqlEngine, TempCleanup,
+    sample_filter_for_source, Engine, SqlEngine, TempCleanup,
 };
 use spec::{parse_and_validate_spec, source_relation_sql, ModelSpec, Term};
 pub use spec::{Compression, Options};
@@ -24,33 +26,17 @@ use vcov::{check_nested, compute_fe_nesting_stats, fit_linear, Sizes};
 
 const COMPRESSION_RATIO_THRESHOLD: f64 = 0.75;
 
-/// Fit the model in `spec_json` (as written by `omnireg.core.spec.to_json`) on `relation`,
-/// a table name or a table expression in SQL such as `read_parquet('x.parquet')`.
-///
-/// Returns JSON: `coef_names`, `coefficients`, `vcov` (rows), `n_obs`, `df_t`, `se_type`,
-/// `dropped_collinear`, `method`, `warnings`. A number that is not finite is `null`.
-/// Every temporary object is dropped before it returns, also after an error.
-pub fn fit(
-    conn: &mut dyn Connection,
-    relation: &str,
-    spec_json: &str,
-    options: &Options,
-) -> Result<String> {
-    let spec = parse_and_validate_spec(spec_json)?;
-    let mut cleanup = TempCleanup::new();
-    let res = fit_inner(conn, &mut cleanup, relation, &spec, options);
-    cleanup.cleanup_all(conn);
-    res
+struct SpecLayout {
+    outcome_name: String,
+    cov_names: Vec<String>,
+    fe_names: Vec<String>,
+    clusters: Vec<String>,
+    all_keys: Vec<String>,
+    all_terms: Vec<Term>,
+    is_fe: bool,
 }
 
-fn fit_inner(
-    conn: &mut dyn Connection,
-    cleanup: &mut TempCleanup,
-    relation: &str,
-    spec: &ModelSpec,
-    options: &Options,
-) -> Result<String> {
-    let mut warnings: Vec<String> = Vec::new();
+fn spec_layout(spec: &ModelSpec) -> SpecLayout {
     let outcome_name = spec.outcomes[0].name.clone();
     let cov_names: Vec<String> = spec.exogenous.iter().map(|t| t.name.clone()).collect();
     let fe_names: Vec<String> = spec.effects.iter().map(|t| t.name.clone()).collect();
@@ -73,13 +59,179 @@ fn fit_inner(
     all_terms.extend(spec.nested.iter().map(|(_, parent)| parent.clone()));
 
     let is_fe = !fe_names.is_empty();
+    SpecLayout {
+        outcome_name,
+        cov_names,
+        fe_names,
+        clusters,
+        all_keys,
+        all_terms,
+        is_fe,
+    }
+}
+
+fn finish_fit(
+    engine: &mut dyn Engine,
+    spec: &ModelSpec,
+    sizes: Sizes,
+    options: &Options,
+    pre_demean_ss: Option<&HashMap<String, f64>>,
+    method: &str,
+    warnings: &mut Vec<String>,
+) -> Result<String> {
+    let res = fit_linear(
+        engine,
+        spec,
+        sizes,
+        options.collin_tol,
+        pre_demean_ss,
+        method,
+        warnings,
+    )?;
+    serde_json::to_string(&res)
+        .map_err(|e| Error::Message(format!("failed to serialize fit result: {e}")))
+}
+
+/// Fit the model in `spec_json` (as written by `omnireg.core.spec.to_json`) on `relation`,
+/// a table name or a table expression in SQL such as `read_parquet('x.parquet')`.
+///
+/// Returns JSON: `coef_names`, `coefficients`, `vcov` (rows), `n_obs`, `df_t`, `se_type`,
+/// `dropped_collinear`, `method`, `warnings`. A number that is not finite is `null`.
+/// Every temporary object is dropped before it returns, also after an error.
+pub fn fit(
+    conn: &mut dyn Connection,
+    relation: &str,
+    spec_json: &str,
+    options: &Options,
+) -> Result<String> {
+    let spec = parse_and_validate_spec(spec_json)?;
+    let mut cleanup = TempCleanup::new();
+    let res = fit_inner(conn, &mut cleanup, relation, &spec, options);
+    cleanup.cleanup_all(conn);
+    res
+}
+
+/// Fit the model in `spec_json` on columns already held in memory.
+pub fn fit_arrays(
+    host: &mut dyn Interrupt,
+    columns: &HashMap<String, ArrayColumn<'_>>,
+    spec_json: &str,
+    options: &Options,
+) -> Result<String> {
+    let spec = parse_and_validate_spec(spec_json)?;
+    let mut warnings: Vec<String> = Vec::new();
+    let layout = spec_layout(&spec);
+
+    let mut frame = arrays::prepare(
+        host,
+        columns,
+        layout.all_terms,
+        &spec,
+        &layout.fe_names,
+        &layout.all_keys,
+        &mut warnings,
+    )?;
+
+    if layout.is_fe && spec.sample.singletons != "keep" && frame.n_obs == 0 {
+        return Err(Error::Message(
+            "No observations remain for estimation after singleton pruning.".into(),
+        ));
+    }
+
+    let mut levels_map: HashMap<String, usize> = HashMap::new();
+    let mut redundant: HashSet<String> = HashSet::new();
+    let mut pre_demean_ss: Option<HashMap<String, f64>> = None;
+    let method: String;
+
+    if layout.is_fe {
+        let mut absorb_cols = Vec::with_capacity(1 + layout.cov_names.len());
+        absorb_cols.push(layout.outcome_name.clone());
+        absorb_cols.extend(layout.cov_names.iter().cloned());
+
+        check_nested(&mut frame, &spec)?;
+        let absorbed = arrays::absorb(frame, &layout.fe_names, &absorb_cols, options)?;
+        frame = absorbed.frame;
+        levels_map = absorbed.levels;
+        redundant = absorbed.redundant;
+        pre_demean_ss = Some(absorbed.ss_before);
+        method = absorbed.method;
+    } else {
+        method = "ols".to_string();
+    }
+
+    let nesting = compute_fe_nesting_stats(&mut frame, &spec, &levels_map, &redundant)?;
+
+    let should_compress = match options.compression {
+        Compression::Auto => {
+            if layout.cov_names.is_empty() && layout.clusters.is_empty() {
+                true
+            } else {
+                let ratio = arrays::distinct_ratio(
+                    &mut frame,
+                    &layout.cov_names,
+                    &layout.clusters,
+                    options.seed,
+                )?;
+                ratio <= COMPRESSION_RATIO_THRESHOLD
+            }
+        }
+        choice => choice != Compression::Never,
+    };
+
+    if should_compress {
+        if frame.n_obs == 0 {
+            return Err(Error::Message(
+                "No observations remain for estimation after filtering.".into(),
+            ));
+        }
+        frame = arrays::compress(
+            frame,
+            &layout.cov_names,
+            &[layout.outcome_name],
+            &layout.clusters,
+            match options.compression {
+                Compression::Digits(digits) => Some(digits),
+                _ => None,
+            },
+        )?;
+    }
+
+    let sizes = Sizes {
+        n_patterns: frame.rows(),
+        n_dropped_singletons: frame.dropped_singletons,
+        n_dropped_nonfinite: frame.dropped_nonfinite,
+        k_fe: levels_map.values().sum(),
+        k_fe_nested: nesting.0,
+        n_fe_fully_nested: nesting.1,
+    };
+
+    finish_fit(
+        &mut frame,
+        &spec,
+        sizes,
+        options,
+        pre_demean_ss.as_ref(),
+        &method,
+        &mut warnings,
+    )
+}
+
+fn fit_inner(
+    conn: &mut dyn Connection,
+    cleanup: &mut TempCleanup,
+    relation: &str,
+    spec: &ModelSpec,
+    options: &Options,
+) -> Result<String> {
+    let mut warnings: Vec<String> = Vec::new();
+    let layout = spec_layout(spec);
 
     // Pooled models decide on a sample of the source, before any table exists.
     let mut compress = match options.compression {
         Compression::Auto => None,
         choice => Some(choice != Compression::Never),
     };
-    if !is_fe && compress.is_none() {
+    if !layout.is_fe && compress.is_none() {
         let keys_sql: Vec<String> = spec
             .exogenous
             .iter()
@@ -118,14 +270,14 @@ fn fit_inner(
         conn,
         cleanup,
         relation,
-        all_terms,
+        layout.all_terms,
         spec,
-        &fe_names,
-        &all_keys,
+        &layout.fe_names,
+        &layout.all_keys,
         &mut warnings,
     )?;
 
-    if is_fe && spec.sample.singletons != "keep" && frame.query_n_obs(conn)? == 0 {
+    if layout.is_fe && spec.sample.singletons != "keep" && frame.query_n_obs(conn)? == 0 {
         return Err(Error::Message(
             "No observations remain for estimation after singleton pruning.".into(),
         ));
@@ -136,16 +288,16 @@ fn fit_inner(
     let mut pre_demean_ss: Option<HashMap<String, f64>> = None;
     let method: String;
 
-    if is_fe {
+    if layout.is_fe {
         let mut engine = SqlEngine { conn: &mut *conn, frame };
         check_nested(&mut engine, spec)?;
         frame = engine.frame;
 
-        let mut absorb_cols = Vec::with_capacity(1 + cov_names.len());
-        absorb_cols.push(outcome_name.clone());
-        absorb_cols.extend(cov_names.iter().cloned());
+        let mut absorb_cols = Vec::with_capacity(1 + layout.cov_names.len());
+        absorb_cols.push(layout.outcome_name.clone());
+        absorb_cols.extend(layout.cov_names.iter().cloned());
 
-        let absorbed = absorb::absorb(conn, cleanup, frame, &fe_names, &absorb_cols, options)?;
+        let absorbed = absorb::absorb(conn, cleanup, frame, &layout.fe_names, &absorb_cols, options)?;
         frame = absorbed.frame;
         levels_map = absorbed.levels;
         redundant = absorbed.redundant;
@@ -163,10 +315,10 @@ fn fit_inner(
         choice
     } else {
         let mut sample_keys = Vec::new();
-        for r in &cov_names {
+        for r in &layout.cov_names {
             sample_keys.push(frame.v(r)?);
         }
-        for c in &clusters {
+        for c in &layout.clusters {
             sample_keys.push(frame.k(c)?.to_string());
         }
         if sample_keys.is_empty() {
@@ -196,9 +348,9 @@ fn fit_inner(
             conn,
             cleanup,
             frame,
-            &cov_names,
-            &[outcome_name],
-            &clusters,
+            &layout.cov_names,
+            &[layout.outcome_name],
+            &layout.clusters,
             match options.compression {
                 Compression::Digits(digits) => Some(digits),
                 _ => None,
@@ -214,16 +366,13 @@ fn fit_inner(
         n_fe_fully_nested: nesting.1,
     };
 
-    let res = fit_linear(
+    finish_fit(
         &mut SqlEngine { conn, frame },
         spec,
         sizes,
-        options.collin_tol,
+        options,
         pre_demean_ss.as_ref(),
         &method,
         &mut warnings,
-    )?;
-
-    serde_json::to_string(&res)
-        .map_err(|e| Error::Message(format!("failed to serialize fit result: {e}")))
+    )
 }

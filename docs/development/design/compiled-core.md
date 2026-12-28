@@ -145,7 +145,8 @@ On branch `feature/rust-port-ols`, 28 December 2026. The Python package does not
 - [x] Three or more fixed effects and declared nesting.
 - [x] Solves that do not fit in memory. The iterative solver then keeps its data in DuckDB. It starts at once, while the Python core first tries up to eight sweeps over the rows.
 - [x] Faster dense solve. A fit with 1M rows and 2,000 levels in the smaller effect takes 1.3 s, against 1.5 s in the Python core (laptop, 4 threads, median of 3).
-- [ ] Data in memory, without DuckDB.
+- [x] Data in memory, without DuckDB, with one or two fixed effects. Fits with 1M rows took 11 to 32% of the time of the NumPy engine (laptop, median of 3).
+- [ ] Three or more fixed effects in memory.
 - [ ] Mundlak estimator, and access to the compressed data (`retain_compressed`).
 - [ ] The Python package calls the Rust core for OLS and fixed effects.
 - [x] Packaging, decided on 28 December 2026: `omnireg` stays one package and contains the core as `omnireg._core`. Each release has a wheel for Linux and Windows (x86-64) and for Intel and Apple Macs. One wheel serves every Python from 3.10 on. Other systems build from source and need Rust.

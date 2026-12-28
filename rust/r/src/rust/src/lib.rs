@@ -296,7 +296,7 @@ fn into_omni_result(res: std::thread::Result<Result<String>>) -> OmniResult {
                 sexp: ptr::null_mut(),
             }
         }
-        Ok(Err(Error::Message(msg))) => {
+        Ok(Err(Error::Message(msg) | Error::Unsupported(msg))) => {
             let (ptr, len) = alloc_bytes(msg);
             OmniResult {
                 status: STATUS_ERR_MESSAGE,

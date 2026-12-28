@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import tempfile
 import uuid
@@ -48,10 +49,25 @@ def _read_int(path: Path) -> Optional[int]:
         return None
 
 
+def _physical_memory() -> int:
+    if hasattr(os, "sysconf"):
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    import ctypes  # Windows
+
+    class MemoryStatus(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32), ("total", ctypes.c_uint64),
+                    ("other", ctypes.c_uint64 * 6)]
+
+    status = MemoryStatus(length=ctypes.sizeof(MemoryStatus))
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        raise ctypes.WinError()
+    return status.total
+
+
 def detect_memory_cap(root: str = "/", env: Optional[dict] = None) -> int:
     """Smallest of cgroup v2/v1 limits, Slurm's memory request and physical RAM, in bytes. `root` and `env` are test seams."""
     env, root_p = os.environ if env is None else env, Path(root)
-    caps = [os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")]
+    caps = [_physical_memory()]
     for rel in ("sys/fs/cgroup/memory.max", "sys/fs/cgroup/memory/memory.limit_in_bytes"):
         value = _read_int(root_p / rel)
         if value and value < 2**60:  # cgroup v1 reports ~2**63 for "unlimited"
@@ -67,7 +83,7 @@ def _rss_now() -> int:
     try:
         return int(Path("/proc/self/statm").read_text().split()[1]) * os.sysconf("SC_PAGE_SIZE")
     except (OSError, ValueError, IndexError):
-        return 0  # shortcut: no /proc (macOS); the reserve below still covers the interpreter
+        return 0  # shortcut: no /proc (macOS, Windows); the reserve below still covers the interpreter
 
 
 def estimate_working_set(n_rows: int, n_fe: int, n_cols: int) -> int:
@@ -80,8 +96,7 @@ def estimate_working_set(n_rows: int, n_fe: int, n_cols: int) -> int:
 
 
 def _free(path: Path) -> int:
-    st = os.statvfs(path)
-    return st.f_bavail * st.f_frsize
+    return shutil.disk_usage(path).free
 
 
 def available_cpus(env: Optional[dict] = None) -> int:
@@ -106,7 +121,7 @@ def plan_resources(
     candidates: Optional[Sequence[Path]] = None, cpus: Optional[int] = None,
 ) -> ResourcePlan:
     env = os.environ if env is None else env
-    physical = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    physical = _physical_memory()
     cap = cap or detect_memory_cap(env=env)
     reserve = max(512 * MB, int(0.15 * cap))
     duck = int(0.7 * (cap - _rss_now() - reserve))

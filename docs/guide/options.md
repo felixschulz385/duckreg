@@ -17,7 +17,7 @@
 - `retain_compressed`: keep compressed intermediate DataFrame on `model.df_compressed` (default `False`).
 - `resources`: `"auto"` (default, sizes DuckDB memory and scratch spill limits from dataset size and available RAM) or `"off"`.
 - `collin_tol`: relative variance tolerance for dropping collinear or FE-absorbed regressors with a `UserWarning` (default `1e-12`; dropped names are recorded on `model.results.dropped_collinear`).
-- `demean_kwargs`: optional dict of low-level FE solver knobs (`max_iterations`, `tolerance`, `singleton_pruning`, `fe_order`, `drop_constant_variables`).
+- `demean_kwargs`: optional dict of low-level FE solver knobs (`max_iterations`, `tolerance`, `singleton_pruning`, `fe_order`, `drop_constant_variables`). The last two only affect 2SLS and mediation.
 - DuckDB session `**kwargs`: `threads`, `memory_limit`, `max_temp_directory_size`, `seed`.
 
 ## Compression behavior

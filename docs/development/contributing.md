@@ -15,7 +15,7 @@ Within the package:
 - `omnireg/api.py` contains the main high-level API.
 - `omnireg/utils/formula_parser.py` implements formula parsing and SQL-safe expression handling.
 - `omnireg/estimators/` contains estimator implementations such as pooled OLS, FE, 2SLS, and mediation.
-- `rust/` contains the compiled core, installed as `omnireg._core`.
+- `rust/` contains the compiled core, installed as `omnireg._core`. It fits OLS and fixed effects; `omnireg/estimators/compiled.py` calls it.
 - `omnireg/core/` contains the model description, the engines, fixed-effect solvers, variance estimation, linear algebra helpers, and result containers.
 
 ## Development

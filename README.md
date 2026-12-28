@@ -11,8 +11,10 @@ On 100M-row Parquet files, v0.7.0 (still called `duckreg` in the figure) finishe
 ## Installation
 
 ```bash
-pip install .
+pip install https://github.com/felixschulz385/omnireg/releases/download/v0.8.0/omnireg-0.8.0-py3-none-any.whl
 ```
+
+The package is not on PyPI. For the development version, run `pip install .` in a clone.
 
 Python 3.10 to 3.13. Runtime dependencies: `duckdb`, `numpy`, `pandas`, `scipy`.
 

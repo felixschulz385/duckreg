@@ -1,6 +1,6 @@
 # Plan: the faster solver for fixed effects
 
-Date: 2026-12-26, updated 2026-12-27. Status: **both pull requests built.** The [stop rule](../roadmap.md#v080-exchangeable-engines) is passed.
+Date: 2026-12-26, updated 2026-12-27. Status: **finished, released with v0.8.0.** The [stop rule](../roadmap.md#v080-exchangeable-engines) is passed.
 
 ## Result to expect
 
@@ -14,7 +14,7 @@ Solver time for 1M rows, 200,000 units and 7 columns on an 8-core Intel Mac that
 | Workers and 10,000 firms, few movers | 3.5 to 3.9 s | 1.0 to 1.1 s | 253 MB | 194 MB |
 | Three-way, 5 periods per unit | 13.4 to 14.6 s | 1.1 to 1.5 s | 250 MB | 208 MB |
 
-With the solver shares in the [Rust note](rust-backend.md#where-the-time-goes), a full fit should be roughly 1.2, 1.8 and 3.7 times as fast. That is an estimate.
+With the solver shares in the [Rust note](../design/rust-backend.md#where-the-time-goes), a full fit should be roughly 1.2, 1.8 and 3.7 times as fast. That is an estimate.
 
 ## What the tests for this plan changed
 
@@ -76,7 +76,7 @@ At 10M rows, OLS fits that need the solver take 11 to 16% less time than v0.7.0 
 - Full fits on the three-way and the mobility panel with 10M rows on sciCORE are faster than v0.7.0, and no other case of that benchmark is more than 10% slower. Old and new run alternately on the same node, on its own disk.
 - The 100M-row staggered panel at 8 and 4 GB (`ooc_demean`) still finishes.
 
-The package `within` ([Rust note](rust-backend.md#when-to-look-again)) was not run. In DuckDB fits with 2M rows on the Mac, solving the small system takes 7 to 15% of the time, so a faster solver there cannot make a full fit twice as fast.
+The package `within` ([Rust note](../design/rust-backend.md#when-to-look-again)) was not run. In DuckDB fits with 2M rows on the Mac, solving the small system takes 7 to 15% of the time, so a faster solver there cannot make a full fit twice as fast.
 
 ## Open points
 

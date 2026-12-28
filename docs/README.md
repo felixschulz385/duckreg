@@ -37,12 +37,12 @@ Design documents:
 - [design/architecture.md](development/design/architecture.md): exchangeable languages, engines and data sources
 - [design/rust-backend.md](development/design/rust-backend.md): why we write no Rust code for now
 - [design/r-package.md](development/design/r-package.md): how the R package calls the core
-- [design/faster-solver.md](development/design/faster-solver.md): plan for the next solver for fixed effects
 - [design/algorithm-specs.md](development/design/algorithm-specs.md): which algorithm definitions we will write, and the template
 - [design/compiled-core.md](development/design/compiled-core.md): initial plan for a core without Python, shared by all languages
 
 Archive:
 
+- [archive/faster-solver.md](development/archive/faster-solver.md): the plan behind the v0.8.0 solver for fixed effects
 - [archive/demeaning-plan.md](development/archive/demeaning-plan.md): the plan and experiments behind the v0.6 solvers
 - [archive/demean-benchmark-plan.md](development/archive/demean-benchmark-plan.md): the benchmark that decided the removal of the old solver
 - [archive/upstream-pitch-v0.6.md](development/archive/upstream-pitch-v0.6.md): comparison with the original `duckreg`, v0.4.1

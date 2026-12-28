@@ -5,9 +5,9 @@
 `omnireg`:
 
 - reads data from files or in-memory tables,
-- builds the design matrix inside DuckDB,
-- compresses repeated rows into sufficient statistics,
-- fits weighted least squares on the compressed data,
+- computes with NumPy in memory, or with DuckDB when the data are too large for that,
+- can compress repeated rows into sufficient statistics,
+- fits least squares from sums of cross-products,
 - computes analytical standard errors.
 
 This helps when the data are too large to hold comfortably in memory, or when covariate patterns repeat often enough to shrink the data before estimation.

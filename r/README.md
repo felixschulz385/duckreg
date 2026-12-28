@@ -6,10 +6,10 @@ Linear regression with fixed effects, clustered standard errors, instruments and
 
 ```r
 # install.packages("remotes")
-remotes::install_github("felixschulz385/omnireg", subdir = "r")
+remotes::install_github("felixschulz385/omnireg", subdir = "r", ref = "v0.8.0")
 ```
 
-You do not need to install Python. On first use, `reticulate` downloads it together with the core, which needs an internet connection. The development version also needs `git`.
+You do not need to install Python. On first use, `reticulate` downloads it together with the core, which needs an internet connection. The development version (without `ref`) also needs `git`.
 
 On a cluster without internet access, install the Python package `omnireg` and `pyarrow` into an environment first, and point `reticulate` to it before you load the package:
 

@@ -55,10 +55,10 @@ Package versions are derived automatically from Git tags (`vX.Y.Z`) via `setupto
 
 ```bash
 git tag -a vX.Y.Z -m "vX.Y.Z"
-git push origin master --tags
+git push origin vX.Y.Z
 ```
 
-Before the tag, set `Version` in `r/DESCRIPTION` to `X.Y.Z`; the R package installs the core of the same version. Afterwards set it to `X.Y.Z.9000`, which installs the core from `master`.
+The tag builds the wheel and creates the GitHub release. Before the tag, set `Version` in `r/DESCRIPTION` to `X.Y.Z`; the R package installs the core of the same version. Afterwards set it to `X.Y.Z.9000`, which installs the core from `master`.
 
 ## Writing documentation
 

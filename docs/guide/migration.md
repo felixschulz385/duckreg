@@ -2,7 +2,7 @@
 
 What to check when you update. The full list of changes is in the [release history](../development/release-history.md).
 
-## 0.8.0 (not released)
+## 0.8.0
 
 - **The package is now called `omnireg`, and `duckreg()` is now `ols()`.** Write `from omnireg import ols`. The arguments stay the same. The old names are gone, without a transition period.
 - The environment variable `DUCKREG_SCRATCH` is now `OMNIREG_SCRATCH`. The old one is ignored.

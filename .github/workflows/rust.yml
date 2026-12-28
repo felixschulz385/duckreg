@@ -57,8 +57,12 @@ jobs:
     steps:
     - uses: actions/checkout@v4
     - run: rustup toolchain install stable --profile minimal
+    # Rust 1.101 uses the thread storage of Windows, which the linker in Rtools45 (2.43.1)
+    # gets wrong: any Rust panic then stops R. Go back to stable when Rtools has a newer linker.
     - if: runner.os == 'Windows'
-      run: rustup target add x86_64-pc-windows-gnu
+      run: |
+        rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-gnu
+        rustup default 1.100.0
     - name: Bundle the core and its dependencies
       shell: bash
       run: sh rust/r/tools/bundle.sh
@@ -78,15 +82,3 @@ jobs:
     - if: failure()
       shell: bash
       run: cat rust/r/check/*.Rcheck/00install.out
-    # testthat prints nothing if R itself stops, so name the test that does it
-    - if: failure() && runner.os == 'Windows'
-      shell: bash
-      run: |
-        L=$(cygpath -m "$(ls -d rust/r/check/*.Rcheck)")
-        run() { echo "== $1"; Rscript -e ".libPaths(c('$L', .libPaths())); library(omniregcore); con <- DBI::dbConnect(duckdb::duckdb()); $2; cat('fine\n')" || echo "exit $?"; }
-        run query "print(omniregcore:::.test_query(con, 'SELECT 1::DOUBLE AS x'))"
-        run error "try(omniregcore:::.test_query(con, 'SELECT * FROM nothing'))"
-        run callback "try(omniregcore:::.test_callback_error(con))"
-        run panic "try(omniregcore:::.test_panic('x'))"
-        run register "omniregcore:::.test_register(con, 'r', list(v = c(1, 2))); omniregcore:::.test_unregister(con, 'r')"
-        run check "omniregcore:::.test_check_interrupt(con)"

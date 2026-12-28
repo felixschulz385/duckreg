@@ -29,8 +29,14 @@ impl fmt::Debug for Error {
     }
 }
 
+/// Lets long computations stop when the user asks for it.
+pub trait Interrupt {
+    /// Called regularly in long computations without a query; fails if the user pressed Ctrl-C.
+    fn check_interrupt(&mut self) -> Result<()>;
+}
+
 /// The DuckDB connection of the calling language.
-pub trait Connection {
+pub trait Connection: Interrupt {
     /// Run a statement and ignore its result.
     fn execute(&mut self, sql: &str) -> Result<()>;
     /// Run a query and fetch all columns in order. Only DOUBLE and VARCHAR columns are allowed.
@@ -38,6 +44,4 @@ pub trait Connection {
     /// Make numeric columns of equal length readable in SQL as `name`.
     fn register(&mut self, name: &str, columns: &[(String, Vec<f64>)]) -> Result<()>;
     fn unregister(&mut self, name: &str) -> Result<()>;
-    /// Called regularly in long computations without a query; fails if the user pressed Ctrl-C.
-    fn check_interrupt(&mut self) -> Result<()>;
 }

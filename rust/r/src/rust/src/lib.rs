@@ -7,7 +7,7 @@ use std::str;
 use std::thread;
 use std::time::Duration;
 
-use omnireg_core::{fit, Column, Connection, Error, Options, Result};
+use omnireg_core::{fit, Column, Connection, Error, Interrupt, Options, Result};
 
 const STATUS_OK: c_int = 0;
 const STATUS_ERR_MESSAGE: c_int = 1;
@@ -191,6 +191,14 @@ unsafe extern "C" fn push_str_val(ctx: *mut c_void, ptr: *const u8, len: usize) 
     }
 }
 
+impl Interrupt for RConnection {
+    fn check_interrupt(&mut self) -> Result<()> {
+        let mut err = HostErr::default();
+        let status = unsafe { ((*self.ops).check_interrupt)(self.host, &mut err) };
+        self.check_status(status, err)
+    }
+}
+
 impl Connection for RConnection {
     fn execute(&mut self, sql: &str) -> Result<()> {
         let mut err = HostErr::default();
@@ -253,12 +261,6 @@ impl Connection for RConnection {
         let mut err = HostErr::default();
         let status =
             unsafe { ((*self.ops).unregister)(self.host, name.as_ptr(), name.len(), &mut err) };
-        self.check_status(status, err)
-    }
-
-    fn check_interrupt(&mut self) -> Result<()> {
-        let mut err = HostErr::default();
-        let status = unsafe { ((*self.ops).check_interrupt)(self.host, &mut err) };
         self.check_status(status, err)
     }
 }

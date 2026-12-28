@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use crate::host::{Connection, Error, Result};
+use crate::host::{Error, Interrupt, Result};
 
 const FALLBACK_RIDGE: f64 = 1e-7;
 const INTERRUPT_INTERVAL: Duration = Duration::from_millis(150);
@@ -98,7 +98,7 @@ impl InterruptTimer {
     }
 
     #[inline]
-    pub fn poll(&mut self, conn: &mut dyn Connection) -> Result<()> {
+    pub fn poll(&mut self, conn: &mut dyn Interrupt) -> Result<()> {
         if self.last.elapsed() >= INTERRUPT_INTERVAL {
             conn.check_interrupt()?;
             self.last = Instant::now();
@@ -394,7 +394,7 @@ pub fn symmetrize(a: &mut [f64], n: usize) {
 /// matching `two_way_solve.solve_reduced` (`dpstrf` with `tol = 1e-10`).
 /// `A` is `r x r` row-major symmetric PSD, `n_l` has length `r`, `b` is `r x k` row-major.
 pub fn solve_reduced(
-    conn: &mut dyn Connection,
+    conn: &mut dyn Interrupt,
     a_mat: &[f64],
     n_l: &[f64],
     b_mat: &[f64],
@@ -560,7 +560,7 @@ pub fn solve_reduced(
 
 /// Build `A = diag(n_rest) - S^T S` from CSR `N` (L_a x R) and `n_a` (len L_a).
 pub fn build_reduced_matrix(
-    conn: &mut dyn Connection,
+    conn: &mut dyn Interrupt,
     n_mat: &CsrMatrix,
     n_a: &[f64],
     n_rest: &[f64],
@@ -678,7 +678,7 @@ fn subtract_cross_any(n_mat: &CsrMatrix, inv_na: &[f64], p: &[f64], ap: &mut [f6
 /// Jacobi-preconditioned CG for `A g = b` on all columns of `b` (r x k row-major) at once,
 /// matching `two_way_solve.pcg`.
 pub fn solve_pcg(
-    conn: &mut dyn Connection,
+    conn: &mut dyn Interrupt,
     n_mat: &CsrMatrix,
     n_a: &[f64],
     n_rest: &[f64],
@@ -833,7 +833,6 @@ pub fn solve_pcg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::host::Column;
 
     #[test]
     fn fixed_and_any_width_agree() {
@@ -855,19 +854,7 @@ mod tests {
     }
 
     struct DummyConn;
-    impl Connection for DummyConn {
-        fn execute(&mut self, _sql: &str) -> Result<()> {
-            Ok(())
-        }
-        fn query(&mut self, _sql: &str) -> Result<Vec<Column>> {
-            Ok(Vec::new())
-        }
-        fn register(&mut self, _name: &str, _columns: &[(String, Vec<f64>)]) -> Result<()> {
-            Ok(())
-        }
-        fn unregister(&mut self, _name: &str) -> Result<()> {
-            Ok(())
-        }
+    impl Interrupt for DummyConn {
         fn check_interrupt(&mut self) -> Result<()> {
             Ok(())
         }

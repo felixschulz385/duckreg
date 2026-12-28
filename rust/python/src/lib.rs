@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use core_rs::{Column, Connection, Error as CoreError, Result as CoreResult};
+use core_rs::{Column, Connection, Error as CoreError, Interrupt, Result as CoreResult};
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
@@ -28,6 +28,12 @@ impl<'py> PyDuckConn<'py> {
             con,
             sql_registered: HashSet::new(),
         }
+    }
+}
+
+impl<'py> Interrupt for PyDuckConn<'py> {
+    fn check_interrupt(&mut self) -> CoreResult<()> {
+        self.py.check_signals().map_err(host_err)
     }
 }
 
@@ -222,10 +228,6 @@ impl<'py> Connection for PyDuckConn<'py> {
             .call_method1("unregister", (name,))
             .map_err(host_err)?;
         Ok(())
-    }
-
-    fn check_interrupt(&mut self) -> CoreResult<()> {
-        self.py.check_signals().map_err(host_err)
     }
 }
 

@@ -12,7 +12,7 @@ mod vcov;
 
 use std::collections::{HashMap, HashSet};
 
-pub use host::{Column, Connection, Error, Result};
+pub use host::{Column, Connection, Error, Interrupt, Result};
 
 use engine::{
     compress_frame, describe_query, prepare_frame, query_scalar_usize, sample_distinct_ratio,

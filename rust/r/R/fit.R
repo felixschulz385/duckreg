@@ -116,3 +116,8 @@ fit_spec <- function(con, relation, spec_json) {
   .check_scalar_string(msg, "msg")
   .unwrap_result(.Call(C_test_panic, msg))
 }
+
+.test_callback_error <- function(con) {
+  .check_con(con)
+  invisible(.unwrap_result(.Call(C_test_callback_error, con, .host_callbacks)))
+}

@@ -13,7 +13,7 @@ rm -rf "$CRATE_DIR/core/target"
 mkdir -p "$CRATE_DIR/.cargo"
 (
   cd "$CRATE_DIR"
-  cargo vendor --locked vendor >/dev/null 2>&1 || cargo vendor vendor >/dev/null
+  cargo vendor --locked vendor >/dev/null
   COPYFILE_DISABLE=1 tar -cJf vendor.tar.xz vendor
   rm -rf vendor
 )

@@ -97,24 +97,31 @@ extern OmniResult omnireg_r_test_unregister(void *host, const HostOps *ops,
 extern OmniResult omnireg_r_test_check_interrupt(void *host, const HostOps *ops);
 extern OmniResult omnireg_r_test_interrupt_loop(void *host, const HostOps *ops, size_t iters);
 extern OmniResult omnireg_r_test_panic(const uint8_t *msg, size_t msg_len);
+extern OmniResult omnireg_r_test_callback_error(void *host, const HostOps *ops);
 
 typedef struct {
     SEXP con;
     SEXP callbacks;
-    SEXP slot;
+    int force_longjmp;
 } HostCtx;
 
 typedef struct {
-    SEXP call;
-    SEXP slot;
-} ToplevelEval;
-
-static void eval_into_slot(void *data) {
-    ToplevelEval *ev = (ToplevelEval *)data;
-    SEXP res = PROTECT(Rf_eval(ev->call, R_BaseEnv));
-    SET_VECTOR_ELT(ev->slot, 0, res);
-    UNPROTECT(1);
-}
+    HostCtx *ctx;
+    int fn_idx;
+    const uint8_t *str1;
+    size_t len1;
+    const uint8_t *const *col_names;
+    const size_t *col_name_lens;
+    const double *const *col_ptrs;
+    size_t n_cols;
+    size_t n_rows;
+    void *col_ctx;
+    PushNumColFn push_num;
+    BeginStrColFn begin_str;
+    PushStrValFn push_str;
+    int rc;
+    HostErr *out_err;
+} HostCallArgs;
 
 static SEXP utf8_scalar_sexp(const uint8_t *ptr, size_t len) {
     if (len > (size_t)INT_MAX) {
@@ -123,173 +130,207 @@ static SEXP utf8_scalar_sexp(const uint8_t *ptr, size_t len) {
     return Rf_ScalarString(Rf_mkCharLenCE((const char *)ptr, (int)len, CE_UTF8));
 }
 
-/* Calls callback fn_idx inside R_ToplevelExec. On success, leaves the return
-   value in VECTOR_ELT(ctx->slot, 0) for the caller to consume and clear. */
-static int call_r_host(HostCtx *ctx, int fn_idx, SEXP arg1, SEXP arg2, HostErr *out_err) {
+/* Runs the entire R interaction inside R_ToplevelExec so no R allocation or
+   error can longjmp across Rust frames. */
+static void host_toplevel_body(void *data) {
+    HostCallArgs *a = (HostCallArgs *)data;
     int n_prot = 0;
-    SEXP fn = VECTOR_ELT(ctx->callbacks, fn_idx);
+
+    if (a->ctx->force_longjmp) {
+        PROTECT(Rf_ScalarInteger(1));
+        Rf_error("forced R error outside tryCatch");
+    }
+
+    SEXP fn = VECTOR_ELT(a->ctx->callbacks, a->fn_idx);
     SEXP call = R_NilValue;
 
-    if (fn_idx == CB_CHECK_INTERRUPT) {
+    if (a->fn_idx == CB_CHECK_INTERRUPT) {
         call = PROTECT(Rf_lang1(fn));
         n_prot++;
-    } else if (arg2 == R_NilValue) {
-        call = PROTECT(Rf_lang3(fn, ctx->con, arg1));
+    } else if (a->fn_idx == CB_REGISTER) {
+        if (a->n_rows > (size_t)INT_MAX) {
+            a->rc = HOST_ERR_BAD_DF;
+            return;
+        }
+        SEXP name_sexp = PROTECT(utf8_scalar_sexp(a->str1, a->len1));
+        SEXP df = PROTECT(Rf_allocVector(VECSXP, (R_xlen_t)a->n_cols));
+        SEXP names = PROTECT(Rf_allocVector(STRSXP, (R_xlen_t)a->n_cols));
+        n_prot += 3;
+
+        for (size_t j = 0; j < a->n_cols; j++) {
+            size_t nlen = a->col_name_lens[j];
+            if (nlen > (size_t)INT_MAX) {
+                UNPROTECT(n_prot);
+                a->rc = HOST_ERR_BAD_DF;
+                return;
+            }
+            SET_STRING_ELT(names, (R_xlen_t)j,
+                           Rf_mkCharLenCE((const char *)a->col_names[j], (int)nlen, CE_UTF8));
+            SEXP vec = PROTECT(Rf_allocVector(REALSXP, (R_xlen_t)a->n_rows));
+            if (a->n_rows > 0) {
+                memcpy(REAL(vec), a->col_ptrs[j], a->n_rows * sizeof(double));
+            }
+            SET_VECTOR_ELT(df, (R_xlen_t)j, vec);
+            UNPROTECT(1);
+        }
+
+        SEXP rn = PROTECT(Rf_allocVector(INTSXP, 2));
+        INTEGER(rn)[0] = NA_INTEGER;
+        INTEGER(rn)[1] = -(int)a->n_rows;
+        SEXP cls = PROTECT(Rf_mkString("data.frame"));
+        n_prot += 2;
+
+        Rf_setAttrib(df, R_NamesSymbol, names);
+        Rf_setAttrib(df, R_RowNamesSymbol, rn);
+        Rf_setAttrib(df, R_ClassSymbol, cls);
+
+        call = PROTECT(Rf_lang4(fn, a->ctx->con, name_sexp, df));
         n_prot++;
     } else {
-        call = PROTECT(Rf_lang4(fn, ctx->con, arg1, arg2));
-        n_prot++;
+        SEXP arg1 = PROTECT(utf8_scalar_sexp(a->str1, a->len1));
+        call = PROTECT(Rf_lang3(fn, a->ctx->con, arg1));
+        n_prot += 2;
     }
 
-    SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-    ToplevelEval ev = { call, ctx->slot };
-    Rboolean ok = R_ToplevelExec(eval_into_slot, &ev);
-    UNPROTECT(n_prot);
+    SEXP res = PROTECT(Rf_eval(call, R_BaseEnv));
+    n_prot++;
 
-    if (!ok) {
-        SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-        return HOST_ERR_LONGJMP;
-    }
-
-    SEXP res = VECTOR_ELT(ctx->slot, 0);
     if (TYPEOF(res) != VECSXP || Rf_length(res) != 2) {
-        SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-        return HOST_ERR_LONGJMP;
+        UNPROTECT(n_prot);
+        a->rc = HOST_ERR_LONGJMP;
+        return;
     }
 
     SEXP status_sexp = VECTOR_ELT(res, 0);
     if (TYPEOF(status_sexp) != INTSXP || Rf_length(status_sexp) != 1) {
-        SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-        return HOST_ERR_LONGJMP;
+        UNPROTECT(n_prot);
+        a->rc = HOST_ERR_LONGJMP;
+        return;
     }
 
     int status = INTEGER(status_sexp)[0];
-    if (status == 0) {
-        return HOST_OK;
+    if (status != 0) {
+        SEXP cond = VECTOR_ELT(res, 1);
+        R_PreserveObject(cond);
+        a->out_err->kind = (status == 2) ? HOST_ERR_R_INTERRUPT : HOST_ERR_R_ERROR;
+        a->out_err->sexp = (void *)cond;
+        UNPROTECT(n_prot);
+        a->rc = a->out_err->kind;
+        return;
     }
 
-    SEXP cond = VECTOR_ELT(res, 1);
-    R_PreserveObject(cond);
-    out_err->kind = (status == 2) ? HOST_ERR_R_INTERRUPT : HOST_ERR_R_ERROR;
-    out_err->sexp = (void *)cond;
-    SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-    return out_err->kind;
+    if (a->fn_idx == CB_QUERY) {
+        SEXP df = VECTOR_ELT(res, 1);
+        if (TYPEOF(df) != VECSXP) {
+            UNPROTECT(n_prot);
+            a->rc = HOST_ERR_BAD_DF;
+            return;
+        }
+        R_xlen_t ncols = Rf_xlength(df);
+        for (R_xlen_t j = 0; j < ncols; j++) {
+            SEXP col = VECTOR_ELT(df, j);
+            if (Rf_isObject(col)) {
+                UNPROTECT(n_prot);
+                a->rc = HOST_ERR_BAD_TYPE;
+                return;
+            }
+            if (TYPEOF(col) == REALSXP) {
+                R_xlen_t n = Rf_xlength(col);
+                a->push_num(a->col_ctx, n > 0 ? REAL(col) : NULL, (size_t)n);
+            } else if (TYPEOF(col) == STRSXP) {
+                R_xlen_t n = Rf_xlength(col);
+                a->begin_str(a->col_ctx, (size_t)n);
+                const void *vmax = vmaxget();
+                for (R_xlen_t i = 0; i < n; i++) {
+                    SEXP elt = STRING_ELT(col, i);
+                    if (elt == NA_STRING) {
+                        a->push_str(a->col_ctx, NULL, 0);
+                    } else {
+                        const char *utf8 = Rf_translateCharUTF8(elt);
+                        a->push_str(a->col_ctx, (const uint8_t *)utf8, strlen(utf8));
+                    }
+                }
+                vmaxset(vmax);
+            } else {
+                UNPROTECT(n_prot);
+                a->rc = HOST_ERR_BAD_TYPE;
+                return;
+            }
+        }
+    }
+
+    UNPROTECT(n_prot);
+    a->rc = HOST_OK;
+}
+
+static int run_host_toplevel(HostCallArgs *a) {
+    a->rc = HOST_ERR_LONGJMP;
+    if (!R_ToplevelExec(host_toplevel_body, a)) {
+        return HOST_ERR_LONGJMP;
+    }
+    return a->rc;
 }
 
 static int host_execute(void *host, const uint8_t *sql, size_t sql_len, HostErr *out_err) {
-    HostCtx *ctx = (HostCtx *)host;
-    SEXP sql_sexp = PROTECT(utf8_scalar_sexp(sql, sql_len));
-    int rc = call_r_host(ctx, CB_EXECUTE, sql_sexp, R_NilValue, out_err);
-    SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-    UNPROTECT(1);
-    return rc;
+    HostCallArgs args = {0};
+    args.ctx = (HostCtx *)host;
+    args.fn_idx = CB_EXECUTE;
+    args.str1 = sql;
+    args.len1 = sql_len;
+    args.out_err = out_err;
+    return run_host_toplevel(&args);
 }
 
 static int host_query(void *host, const uint8_t *sql, size_t sql_len, void *col_ctx,
                       PushNumColFn push_num, BeginStrColFn begin_str, PushStrValFn push_str,
                       HostErr *out_err) {
-    HostCtx *ctx = (HostCtx *)host;
-    SEXP sql_sexp = PROTECT(utf8_scalar_sexp(sql, sql_len));
-    int rc = call_r_host(ctx, CB_QUERY, sql_sexp, R_NilValue, out_err);
-    UNPROTECT(1);
-    if (rc != HOST_OK) {
-        return rc;
-    }
-
-    SEXP res = VECTOR_ELT(ctx->slot, 0);
-    SEXP df = VECTOR_ELT(res, 1);
-    if (TYPEOF(df) != VECSXP) {
-        SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-        return HOST_ERR_BAD_DF;
-    }
-
-    R_xlen_t ncols = Rf_xlength(df);
-    for (R_xlen_t j = 0; j < ncols; j++) {
-        SEXP col = VECTOR_ELT(df, j);
-        if (Rf_isObject(col)) {
-            SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-            return HOST_ERR_BAD_TYPE;
-        }
-        if (TYPEOF(col) == REALSXP) {
-            R_xlen_t n = Rf_xlength(col);
-            push_num(col_ctx, n > 0 ? REAL(col) : NULL, (size_t)n);
-        } else if (TYPEOF(col) == STRSXP) {
-            R_xlen_t n = Rf_xlength(col);
-            begin_str(col_ctx, (size_t)n);
-            const void *vmax = vmaxget();
-            for (R_xlen_t i = 0; i < n; i++) {
-                SEXP elt = STRING_ELT(col, i);
-                if (elt == NA_STRING) {
-                    push_str(col_ctx, NULL, 0);
-                } else {
-                    const char *utf8 = Rf_translateCharUTF8(elt);
-                    push_str(col_ctx, (const uint8_t *)utf8, strlen(utf8));
-                }
-            }
-            vmaxset(vmax);
-        } else {
-            SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-            return HOST_ERR_BAD_TYPE;
-        }
-    }
-
-    SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-    return HOST_OK;
+    HostCallArgs args = {0};
+    args.ctx = (HostCtx *)host;
+    args.fn_idx = CB_QUERY;
+    args.str1 = sql;
+    args.len1 = sql_len;
+    args.col_ctx = col_ctx;
+    args.push_num = push_num;
+    args.begin_str = begin_str;
+    args.push_str = push_str;
+    args.out_err = out_err;
+    return run_host_toplevel(&args);
 }
 
 static int host_register(void *host, const uint8_t *name, size_t name_len,
                        const uint8_t *const *col_names, const size_t *col_name_lens,
                        const double *const *col_ptrs, size_t n_cols, size_t n_rows,
                        HostErr *out_err) {
-    HostCtx *ctx = (HostCtx *)host;
-    if (n_rows > (size_t)INT_MAX) {
-        return HOST_ERR_BAD_DF;
-    }
-
-    SEXP name_sexp = PROTECT(utf8_scalar_sexp(name, name_len));
-    SEXP df = PROTECT(Rf_allocVector(VECSXP, (R_xlen_t)n_cols));
-    SEXP names = PROTECT(Rf_allocVector(STRSXP, (R_xlen_t)n_cols));
-
-    for (size_t j = 0; j < n_cols; j++) {
-        SET_STRING_ELT(names, (R_xlen_t)j,
-                       Rf_mkCharLenCE((const char *)col_names[j], (int)col_name_lens[j], CE_UTF8));
-        SEXP vec = PROTECT(Rf_allocVector(REALSXP, (R_xlen_t)n_rows));
-        if (n_rows > 0) {
-            memcpy(REAL(vec), col_ptrs[j], n_rows * sizeof(double));
-        }
-        SET_VECTOR_ELT(df, (R_xlen_t)j, vec);
-        UNPROTECT(1);
-    }
-
-    SEXP rn = PROTECT(Rf_allocVector(INTSXP, 2));
-    INTEGER(rn)[0] = NA_INTEGER;
-    INTEGER(rn)[1] = -(int)n_rows;
-
-    SEXP cls = PROTECT(Rf_mkString("data.frame"));
-    Rf_setAttrib(df, R_NamesSymbol, names);
-    Rf_setAttrib(df, R_RowNamesSymbol, rn);
-    Rf_setAttrib(df, R_ClassSymbol, cls);
-
-    int rc = call_r_host(ctx, CB_REGISTER, name_sexp, df, out_err);
-    SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-    UNPROTECT(5);
-    return rc;
+    HostCallArgs args = {0};
+    args.ctx = (HostCtx *)host;
+    args.fn_idx = CB_REGISTER;
+    args.str1 = name;
+    args.len1 = name_len;
+    args.col_names = col_names;
+    args.col_name_lens = col_name_lens;
+    args.col_ptrs = col_ptrs;
+    args.n_cols = n_cols;
+    args.n_rows = n_rows;
+    args.out_err = out_err;
+    return run_host_toplevel(&args);
 }
 
 static int host_unregister(void *host, const uint8_t *name, size_t name_len, HostErr *out_err) {
-    HostCtx *ctx = (HostCtx *)host;
-    SEXP name_sexp = PROTECT(utf8_scalar_sexp(name, name_len));
-    int rc = call_r_host(ctx, CB_UNREGISTER, name_sexp, R_NilValue, out_err);
-    SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-    UNPROTECT(1);
-    return rc;
+    HostCallArgs args = {0};
+    args.ctx = (HostCtx *)host;
+    args.fn_idx = CB_UNREGISTER;
+    args.str1 = name;
+    args.len1 = name_len;
+    args.out_err = out_err;
+    return run_host_toplevel(&args);
 }
 
 static int host_check_interrupt(void *host, HostErr *out_err) {
-    HostCtx *ctx = (HostCtx *)host;
-    int rc = call_r_host(ctx, CB_CHECK_INTERRUPT, R_NilValue, R_NilValue, out_err);
-    SET_VECTOR_ELT(ctx->slot, 0, R_NilValue);
-    return rc;
+    HostCallArgs args = {0};
+    args.ctx = (HostCtx *)host;
+    args.fn_idx = CB_CHECK_INTERRUPT;
+    args.out_err = out_err;
+    return run_host_toplevel(&args);
 }
 
 static void host_release_sexp(void *sexp) {
@@ -350,7 +391,7 @@ static HostCtx make_host_ctx(SEXP con, SEXP callbacks) {
     HostCtx ctx;
     ctx.con = con;
     ctx.callbacks = callbacks;
-    ctx.slot = PROTECT(Rf_allocVector(VECSXP, 1));
+    ctx.force_longjmp = 0;
     return ctx;
 }
 
@@ -360,9 +401,7 @@ SEXP C_fit_spec(SEXP con, SEXP relation, SEXP spec_json, SEXP callbacks) {
     const uint8_t *rel = sexp_utf8(relation, &rel_len);
     const uint8_t *spec = sexp_utf8(spec_json, &spec_len);
     OmniResult res = omnireg_r_fit_spec(&ctx, &HOST_OPS, rel, rel_len, spec, spec_len);
-    SEXP out = PROTECT(wrap_omni_result(res, R_NilValue));
-    UNPROTECT(2);
-    return out;
+    return wrap_omni_result(res, R_NilValue);
 }
 
 SEXP C_raise_interrupt(void) {
@@ -380,9 +419,7 @@ SEXP C_test_execute(SEXP con, SEXP sql, SEXP callbacks) {
     size_t sql_len = 0;
     const uint8_t *sql_ptr = sexp_utf8(sql, &sql_len);
     OmniResult res = omnireg_r_test_execute(&ctx, &HOST_OPS, sql_ptr, sql_len);
-    SEXP out = PROTECT(wrap_omni_result(res, R_NilValue));
-    UNPROTECT(2);
-    return out;
+    return wrap_omni_result(res, R_NilValue);
 }
 
 SEXP C_test_query(SEXP con, SEXP sql, SEXP callbacks) {
@@ -396,9 +433,7 @@ SEXP C_test_query(SEXP con, SEXP sql, SEXP callbacks) {
         q.result.text = NULL;
         q.result.text_len = 0;
         omnireg_r_free_query_result(q);
-        SEXP out = PROTECT(wrap_omni_result(r, R_NilValue));
-        UNPROTECT(2);
-        return out;
+        return wrap_omni_result(r, R_NilValue);
     }
 
     SEXP cols = PROTECT(Rf_allocVector(VECSXP, (R_xlen_t)q.n_cols));
@@ -434,7 +469,7 @@ SEXP C_test_query(SEXP con, SEXP sql, SEXP callbacks) {
     omnireg_r_free_query_result(q);
 
     SEXP out = PROTECT(wrap_omni_result(r, cols));
-    UNPROTECT(3);
+    UNPROTECT(2);
     return out;
 }
 
@@ -463,9 +498,7 @@ SEXP C_test_register(SEXP con, SEXP name, SEXP col_names, SEXP col_list, SEXP ca
 
     OmniResult res = omnireg_r_test_register(
         &ctx, &HOST_OPS, name_ptr, name_len, cnames, clens, cptrs, n_cols, n_rows);
-    SEXP out = PROTECT(wrap_omni_result(res, R_NilValue));
-    UNPROTECT(2);
-    return out;
+    return wrap_omni_result(res, R_NilValue);
 }
 
 SEXP C_test_unregister(SEXP con, SEXP name, SEXP callbacks) {
@@ -473,32 +506,33 @@ SEXP C_test_unregister(SEXP con, SEXP name, SEXP callbacks) {
     size_t name_len = 0;
     const uint8_t *name_ptr = sexp_utf8(name, &name_len);
     OmniResult res = omnireg_r_test_unregister(&ctx, &HOST_OPS, name_ptr, name_len);
-    SEXP out = PROTECT(wrap_omni_result(res, R_NilValue));
-    UNPROTECT(2);
-    return out;
+    return wrap_omni_result(res, R_NilValue);
 }
 
 SEXP C_test_check_interrupt(SEXP con, SEXP callbacks) {
     HostCtx ctx = make_host_ctx(con, callbacks);
     OmniResult res = omnireg_r_test_check_interrupt(&ctx, &HOST_OPS);
-    SEXP out = PROTECT(wrap_omni_result(res, R_NilValue));
-    UNPROTECT(2);
-    return out;
+    return wrap_omni_result(res, R_NilValue);
 }
 
 SEXP C_test_interrupt_loop(SEXP con, SEXP iters, SEXP callbacks) {
     HostCtx ctx = make_host_ctx(con, callbacks);
     size_t n = (size_t)Rf_asInteger(iters);
     OmniResult res = omnireg_r_test_interrupt_loop(&ctx, &HOST_OPS, n);
-    SEXP out = PROTECT(wrap_omni_result(res, R_NilValue));
-    UNPROTECT(2);
-    return out;
+    return wrap_omni_result(res, R_NilValue);
 }
 
 SEXP C_test_panic(SEXP msg) {
     size_t msg_len = 0;
     const uint8_t *msg_ptr = sexp_utf8(msg, &msg_len);
     OmniResult res = omnireg_r_test_panic(msg_ptr, msg_len);
+    return wrap_omni_result(res, R_NilValue);
+}
+
+SEXP C_test_callback_error(SEXP con, SEXP callbacks) {
+    HostCtx ctx = make_host_ctx(con, callbacks);
+    ctx.force_longjmp = 1;
+    OmniResult res = omnireg_r_test_callback_error(&ctx, &HOST_OPS);
     return wrap_omni_result(res, R_NilValue);
 }
 
@@ -513,6 +547,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"C_test_check_interrupt", (DL_FUNC)&C_test_check_interrupt, 2},
     {"C_test_interrupt_loop", (DL_FUNC)&C_test_interrupt_loop, 3},
     {"C_test_panic", (DL_FUNC)&C_test_panic, 1},
+    {"C_test_callback_error", (DL_FUNC)&C_test_callback_error, 2},
     {NULL, NULL, 0}
 };
 

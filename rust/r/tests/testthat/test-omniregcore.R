@@ -127,6 +127,22 @@ test_that("a Rust panic becomes an R error", {
   expect_error(omniregcore:::.test_panic("boom from rust"), "boom from rust")
 })
 
+test_that("an R longjmp inside callback outside tryCatch becomes a normal R error and leaves connection usable", {
+  con <- new_test_con()
+  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
+
+  for (i in seq_len(10L)) {
+    expect_error(
+      omniregcore:::.test_callback_error(con),
+      "unexpected R error"
+    )
+  }
+  expect_identical(
+    omniregcore:::.test_query(con, "SELECT 77::DOUBLE AS ok")[[1L]],
+    77.0
+  )
+})
+
 test_that("1,000 calls survive gctorture2", {
   con <- new_test_con()
   on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)

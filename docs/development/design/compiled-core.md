@@ -99,6 +99,34 @@ It passes if
 
 If it fails, the Python core and the thin packages stay.
 
+### Results (28 December 2026)
+
+The code is in `rust/` on `feature/rust-trial`: `core` (the shared core), `python` and `r` (the two bindings), `tests`.
+
+Time and memory of the Rust core relative to the Python core, 10M rows, 5 regressors, 4 cores, 8 GB, median of 3 alternating pairs on one cluster node:
+
+| Model | Python core | Time ratio | Memory ratio |
+| --- | ---: | ---: | ---: |
+| Pooled, `HC1` | 2.1 s | 0.79 | 0.99 |
+| Pooled, clustered | 2.1 s | 0.78 | 1.04 |
+| Pooled, discrete regressors | 0.5 s | 0.67 | 1.00 |
+| One fixed effect | 1.5 s | 0.86 | 0.92 |
+| Two fixed effects, small | 2.8 s | 0.91 | 1.06 |
+| Two fixed effects, 100,000 and 20,000 levels | 18.7 s | 0.69 | 0.93 |
+| Two fixed effects, staggered panel | 8.6 s | 0.90 | 0.98 |
+
+Coefficients and standard errors agree to 12 digits in all seven. At 2 GB, pooled OLS takes 0.79 of the time and 1.07 of the memory (6 pairs), and the small model with two fixed effects 0.81 and 1.00 (1 pair).
+
+2,690 random small models with moderately scaled data were also compared. 10 differ by more than 1e-7: 6 contain collinear regressors that both cores fail to drop, and 4 are rounding. With badly scaled data (means of 1e6), 26 of 905 differ. Ill-conditioning is the likely cause, but not every case was examined.
+
+The R source package is 0.7 MB with its dependencies bundled.
+
+What the trial leaves open:
+
+- **Solves that do not fit in memory.** The Rust core stops with an error. The Python core falls back to SQL, which it needed at 2 GB for the last two models in the table. The port has to add this.
+- **Dense solve with 2,000 levels.** It takes about 0.7 s longer than LAPACK in the Python core. This shows at 1M rows (1.7 s against 1.0 s) and disappears at 10M.
+- **Rust 1.101 and Rtools45.** On Windows, a Rust panic stops R when the package is built with Rust 1.101, because the linker in Rtools45 (binutils 2.43.1) mishandles the thread storage this version uses. Rust 1.100 works, and CI uses it.
+
 ## Port
 
 One pull request per step. Each deletes the Python version it replaces, as in the last rebuild, so no estimator has two versions for long.

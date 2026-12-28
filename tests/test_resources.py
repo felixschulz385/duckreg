@@ -60,7 +60,7 @@ def test_pooled_ols_and_omnireg_scratch(tmp_path, monkeypatch):
     assert pooled.mode == "memory" and pooled_16.mode == "file" and fe.mode == "file"
     # OMNIREG_SCRATCH takes priority over SLURM_TMPDIR.
     cands = R.scratch_candidates({"OMNIREG_SCRATCH": "/a", "SLURM_TMPDIR": "/b", "TMPDIR": "/c"})
-    assert [str(p) for p in cands[:3]] == ["/a", "/b", "/c"]
+    assert [p.as_posix() for p in cands[:3]] == ["/a", "/b", "/c"]
 
 
 def test_small_disk_keeps_positive_max_temp(tmp_path, monkeypatch):

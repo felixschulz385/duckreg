@@ -519,8 +519,11 @@ class DuckDBEngine:
                            for c, b in scores.resid.items()) or "0"
             f = "1"
             if scores.leverage is not None:
-                h = " + ".join(f"{_literal(float(scores.leverage[i, j]))} * {a} * {b}"
-                               for i, a in enumerate(s) for j, b in enumerate(s))
+                # nested sums: one flat sum of k^2 terms exceeds DuckDB's expression depth limit
+                h = " + ".join(
+                    f"{a} * (" + " + ".join(f"{_literal(float(scores.leverage[i, j]))} * {b}"
+                                            for j, b in enumerate(s)) + ")"
+                    for i, a in enumerate(s))
                 f = f"pow(greatest(1 - ({h}), {_literal(1e-10)}), {_literal(-float(scores.power))})"
             return s, f"({e})", f
 

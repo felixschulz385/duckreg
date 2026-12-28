@@ -63,7 +63,7 @@ t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `
 | Same variable named twice as cluster | one-way clustering |
 | Cluster is also a regressor | grouped by the original value, never by a rounded or demeaned one |
 | Leverage of 1 | `1 - h_i` is set to at least 1e-10 |
-| Two-way matrix with negative eigenvalues | set to zero, with a warning if they exceed rounding error. The warning does not depend on the units of the regressors |
+| Two-way matrix with negative eigenvalues | set to zero, with a warning if they exceed rounding error. The warning does not depend on the units of the regressors. A coefficient whose variance is negative and would become zero gets `NaN` |
 | `se_method="none"` | no variance is computed |
 
 ## 7. Differences

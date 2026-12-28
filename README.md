@@ -38,14 +38,14 @@ model.tidy()
 - general multi-way fixed-effects absorption (`fe_method="demean"`: exact Cholesky, NumPy/SQL Jacobi-PCG, singleton removal, nested-FE pruning, strict convergence checks),
 - balanced-panel Mundlak regression (`fe_method="mundlak"` for verified 1-way and 2-way balanced panels with analytic `CRV1`, raising `ValueError` on unbalanced panels),
 - 2SLS / instrumental-variables regression and mediation models (`via(...)`),
-- automatic DuckDB memory/scratch resource planning (`resources="auto"`) alongside explicit `numpy` and out-of-core `duckdb` fitters,
+- automatic DuckDB memory/scratch resource planning (`resources="auto"`) alongside explicit `numpy` and out-of-core `duckdb` engines,
 - collinearity and FE-absorbed regressor dropping with `UserWarning` (parity with `fixest`/`pyfixest`),
 - analytical `iid`, `HC1`, `HC2`, `HC3`, one-way `CRV1`, and two-way Cameron–Gelbach–Miller `CRV1` standard errors,
 - tests, generated API docs, and reproducible benchmark suites.
 
 ## Documentation
 
-- **Use it:** [getting started](docs/guide/getting-started.md), [formulas](docs/guide/formulas.md), [standard errors](docs/guide/standard-errors.md), [options and backends](docs/guide/options.md)
+- **Use it:** [getting started](docs/guide/getting-started.md), [formulas](docs/guide/formulas.md), [standard errors](docs/guide/standard-errors.md), [options and engines](docs/guide/options.md)
 - **Compare it:** [features of `fixest`, `pyfixest` and `duckreg`](docs/development/surveys/fixest-feature-survey.md)
 - **Work on it:** [roadmap](docs/development/roadmap.md), [contributing](docs/development/contributing.md), [benchmark suite](benchmarks/README.md)
 - [All documentation](docs/README.md)

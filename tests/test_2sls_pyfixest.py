@@ -24,10 +24,10 @@ def _frame(n=1200, seed=11):
     ))
 
 
-def _check(df, fe, iv, se, fitter, endog):
+def _check(df, fe, iv, se, engine, endog):
     """``iv`` is ``endog ~ instruments``; pyfixest takes one endogenous variable only,
     so with two the reference is the closed form on absorbed data."""
-    model = duckreg(f"y ~ x | {fe or '0'} | ({iv})", data=df, se_method=se, fitter=fitter)
+    model = duckreg(f"y ~ x | {fe or '0'} | ({iv})", data=df, se_method=se, engine=engine)
     if len(endog) == 1:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -38,19 +38,19 @@ def _check(df, fe, iv, se, fitter, endog):
     return model
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("se", ["iid", "HC1", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}])
 @pytest.mark.parametrize("fe", ["", "f1", "f1 + f2", "f1 + f2 + f3"])
 @pytest.mark.parametrize("iv", ["d1 ~ z1", "d1 ~ z1 + z2 + z3"])
-def test_one_endogenous_matches_pyfixest(fitter, se, fe, iv):
-    _check(_frame(), fe, iv, se, fitter, ["d1"])
+def test_one_endogenous_matches_pyfixest(engine, se, fe, iv):
+    _check(_frame(), fe, iv, se, engine, ["d1"])
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("fe", ["", "f1", "f1 + f2", "f1 + f2 + f3"])
-def test_two_endogenous_matches_closed_form(fitter, fe):
+def test_two_endogenous_matches_closed_form(engine, fe):
     df = _frame()
-    model = _check(df, fe, "d1 + d2 ~ z1 + z2 + z3", "HC1", fitter, ["d1", "d2"])
+    model = _check(df, fe, "d1 + d2 ~ z1 + z2 + z3", "HC1", engine, ["d1", "d2"])
     cols = ["y", "x", "d1", "d2", "z1", "z2", "z3"]
     data = df[cols].to_numpy()
     if fe:  # least-squares dummy variables
@@ -75,26 +75,26 @@ def test_two_endogenous_matches_closed_form(fitter, fe):
     np.testing.assert_allclose(model.se(), np.sqrt(ssc * np.diag(bread @ scores.T @ scores @ bread)), rtol=1e-6)
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("fe", ["", "f1 + f2"])
-def test_large_mean_regressor(fitter, fe):
+def test_large_mean_regressor(engine, fe):
     df = _frame()
     shifted = df.assign(x=df.x + 1e8)
-    a = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=df, se_method={"CRV1": "c1"}, fitter=fitter)
-    b = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=shifted, se_method={"CRV1": "c1"}, fitter=fitter)
+    a = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=df, se_method={"CRV1": "c1"}, engine=engine)
+    b = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=shifted, se_method={"CRV1": "c1"}, engine=engine)
     np.testing.assert_allclose(b.coef()[["x", "d1"]], a.coef()[["x", "d1"]], rtol=1e-6)
     np.testing.assert_allclose(b.se()[["x", "d1"]], a.se()[["x", "d1"]], rtol=1e-5)
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_collinear_and_absorbed_instruments_are_dropped(fitter):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_collinear_and_absorbed_instruments_are_dropped(engine):
     df = _frame()
     df["copy"] = 2 * df.z1
     df["absorbed"] = df.f1 * 1.0
     for fe, extra in (("", "copy"), ("f1", "absorbed")):
-        base = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=df, fitter=fitter)
+        base = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=df, engine=engine)
         with pytest.warns(UserWarning, match=f"dropped: \\['{extra}'\\]"):
-            model = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1 + {extra})", data=df, fitter=fitter)
+            model = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1 + {extra})", data=df, engine=engine)
         assert model.dropped_collinear == [extra]
         assert model.first_stage["d1"].instrument_names == ["z1"]
         np.testing.assert_allclose(model.point_estimate, base.point_estimate, rtol=1e-10)

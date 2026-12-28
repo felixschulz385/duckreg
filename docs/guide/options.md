@@ -1,4 +1,4 @@
-# Options, compression and backends
+# Options, compression and engines
 
 ## Main options
 
@@ -12,9 +12,8 @@
 - `subset`: SQL `WHERE` filter applied before estimation.
 - `cache_dir`: location for DuckDB cache files for file-backed inputs.
 - `db_name`: DuckDB database path. A missing file is created and kept; an existing file is never opened or changed (the fit uses a temporary database next to it, deleted afterwards).
-- `fitter`: `"auto"` (default), `"numpy"`, or `"duckdb"`.
+- `engine`: `"auto"` (default), `"numpy"`, or `"duckdb"`. See [engines](#engines).
 - `compression`: `"auto"` (default), `None`, rounding digits `int >= 0`, or `-1`.
-- `demean_backend`: `"auto"` (default), `"numpy"`, or `"duckdb"`.
 - `retain_compressed`: keep compressed intermediate DataFrame on `model.df_compressed` (default `False`).
 - `resources`: `"auto"` (default, sizes DuckDB memory and scratch spill limits from dataset size and available RAM) or `"off"`.
 - `collin_tol`: relative variance tolerance for dropping collinear or FE-absorbed regressors with a `UserWarning` (default `1e-12`; dropped names are recorded on `model.results.dropped_collinear`).
@@ -32,19 +31,17 @@ Compression is one of the core ideas in the project.
 
 Rounding can materially reduce the number of unique strata in continuous-data settings and improve memory use. The tradeoff is approximation in the compression stage, so it should be chosen deliberately and validated for the application.
 
-## Backends
+## Engines
 
-**OLS and fixed effects** run on one engine from start to end, NumPy (in memory) or DuckDB (out of core). `model.resolved_fitter` tells which one was used.
+Every fit (OLS, fixed effects, 2SLS and mediation) runs on one engine from start to end, NumPy (in memory) or DuckDB (out of core). `model.resolved_engine` tells which one was used.
 
-| `fitter` and `demean_backend` | Engine |
+| `engine` | What happens |
 |---|---|
-| either is `"duckdb"` | DuckDB |
-| otherwise, either is `"numpy"` | NumPy, for all rows. A `MemoryError` is not caught |
-| both `"auto"` (default) | chosen as below |
+| `"duckdb"` | DuckDB |
+| `"numpy"` | NumPy, for all rows. A `MemoryError` is not caught |
+| `"auto"` (default) | chosen as below |
 
 The automatic choice is NumPy if its estimated memory fits the budget, which is at most 2 GB. Without fixed effects, NumPy also needs a source with fewer than 50,000 rows. If NumPy runs out of memory, the fit is repeated with DuckDB.
-
-All estimators (OLS, fixed effects, 2SLS, and mediation) follow this rule.
 
 **Reading the data.** NumPy reads pandas, Polars and Arrow tables and Parquet files itself, without opening DuckDB. For Parquet and Polars this needs `pyarrow`. DuckDB still reads the data for a NumPy fit, with the same results, if
 

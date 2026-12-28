@@ -27,29 +27,15 @@ def _sample_df(n: int = 300, seed: int = 7) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
-# 1. Engine choice table (Point 3)
+# 1. Engine choice
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("fitter", ["auto", "numpy", "duckdb"])
-@pytest.mark.parametrize("demean_backend", ["auto", "numpy", "duckdb"])
-def test_engine_choice_table_point3(fitter, demean_backend):
-    df = _sample_df(240)
-    expected = (
-        "duckdb"
-        if (fitter == "duckdb" or demean_backend == "duckdb")
-        else "numpy"
-        if (fitter == "numpy" or demean_backend == "numpy")
-        else "numpy"
-    )
-    expected_pooled_demean = None if demean_backend == "auto" else demean_backend
-
-    m_ols = duckreg("y ~ x1 + x2", data=df, se_method="HC1", fitter=fitter, demean_backend=demean_backend)
-    assert m_ols.resolved_fitter == expected
-    assert m_ols.resolved_demean_backend == expected_pooled_demean
-
-    m_fe = duckreg("y ~ x1 + x2 | f1 + f2", data=df, se_method="HC1", fitter=fitter, demean_backend=demean_backend)
-    assert m_fe.resolved_fitter == expected
-    assert m_fe.resolved_demean_backend == expected
+@pytest.mark.parametrize("engine", ["auto", "numpy", "duckdb"])
+@pytest.mark.parametrize("formula", ["y ~ x1 + x2", "y ~ x1 + x2 | f1 + f2"])
+def test_engine_choice(engine, formula):
+    model = duckreg(formula, data=_sample_df(240), se_method="HC1", engine=engine)
+    expected = "numpy" if engine == "auto" else engine
+    assert model.resolved_engine == model.metadata["resolved_engine"] == expected
 
 
 def test_auto_pooled_threshold_and_memory_budget():
@@ -67,28 +53,27 @@ def test_auto_pooled_threshold_and_memory_budget():
         m_large_comp = duckreg("y ~ g", data=df_large, se_method="HC1", compression=None)
         m_large_auto = duckreg("y ~ g", data=df_large, se_method="HC1", compression="auto")
         m_large_round = duckreg("y ~ x", data=df_large, se_method="HC1", compression=2)
-    assert m_large_comp.resolved_fitter == "duckdb"
-    assert m_large_auto.resolved_fitter == "duckdb"
-    assert m_large_round.resolved_fitter == "duckdb"
+    assert m_large_comp.resolved_engine == "duckdb"
+    assert m_large_auto.resolved_engine == "duckdb"
+    assert m_large_round.resolved_engine == "duckdb"
 
     # Below 50k rows fits in memory -> numpy; if memory_limit is tiny -> duckdb
     df_small = df_large.iloc[:49_999].copy()
     m_small = duckreg("y ~ x", data=df_small, se_method="none", compression=-1)
-    assert m_small.resolved_fitter == "numpy"
+    assert m_small.resolved_engine == "numpy"
 
     m_tight = duckreg(
         "y ~ x", data=df_small, se_method="none", compression=-1,
         memory_limit="1MB", resources="off",
     )
-    assert m_tight.resolved_fitter == "duckdb"
+    assert m_tight.resolved_engine == "duckdb"
 
 
 def test_auto_fe_falls_back_to_duckdb_under_tight_memory(monkeypatch):
     df = _sample_df(240)
     monkeypatch.setattr("duckreg.estimators.linear.duckdb_memory_budget", lambda conn: 1000)
     m_tight = duckreg("y ~ x1 + x2 | f1 + f2", data=df, se_method="HC1")
-    assert m_tight.resolved_fitter == "duckdb"
-    assert m_tight.resolved_demean_backend == "duckdb"
+    assert m_tight.resolved_engine == "duckdb"
 
 
 # ---------------------------------------------------------------------------
@@ -111,7 +96,7 @@ def test_auto_fe_falls_back_to_duckdb_under_tight_memory(monkeypatch):
 def test_memory_error_fallback_at_every_stage(monkeypatch, stage_target, is_fe, expected_flag):
     df = _sample_df(240)
     formula = "y ~ x2 | f1 + f2" if is_fe else "y ~ x2"
-    ref = duckreg(formula, data=df, se_method="HC1", fitter="duckdb", compression=None)
+    ref = duckreg(formula, data=df, se_method="HC1", engine="duckdb", compression=None)
 
     cls, method = stage_target
 
@@ -122,11 +107,9 @@ def test_memory_error_fallback_at_every_stage(monkeypatch, stage_target, is_fe, 
     # NumPy fetches from DuckDB only when DuckDB has to read the source, as for this subset
     subset = "x2 BETWEEN 0 AND 3" if method == "fetch" else None
     got = duckreg(
-        formula, data=df, se_method="HC1", fitter="auto", demean_backend="auto", compression=None, subset=subset
+        formula, data=df, se_method="HC1", engine="auto", compression=None, subset=subset
     )
-    assert got.resolved_fitter == "duckdb"
-    if is_fe:
-        assert got.resolved_demean_backend == "duckdb"
+    assert got.resolved_engine == "duckdb"
     assert got.metadata.get(expected_flag) is True
     np.testing.assert_allclose(got.point_estimate, ref.point_estimate, rtol=1e-10)
     np.testing.assert_allclose(got.vcov, ref.vcov, rtol=1e-10)
@@ -134,21 +117,20 @@ def test_memory_error_fallback_at_every_stage(monkeypatch, stage_target, is_fe, 
 
 def test_mundlak_memory_error_fallback(monkeypatch):
     df = _sample_df(240)
-    ref = duckreg("y ~ x1 + x2 | f1 + f2", data=df, se_method="HC1", fe_method="mundlak", fitter="duckdb")
+    ref = duckreg("y ~ x1 + x2 | f1 + f2", data=df, se_method="HC1", fe_method="mundlak", engine="duckdb")
     monkeypatch.setattr(ArrayEngine, "gram", lambda *a, **kw: (_ for _ in ()).throw(MemoryError("oom")))
-    got = duckreg("y ~ x1 + x2 | f1 + f2", data=df, se_method="HC1", fe_method="mundlak", fitter="auto")
-    assert got.resolved_fitter == "duckdb"
+    got = duckreg("y ~ x1 + x2 | f1 + f2", data=df, se_method="HC1", fe_method="mundlak", engine="auto")
+    assert got.resolved_engine == "duckdb"
     assert got.metadata.get("numpy_memory_fallback") is True
     np.testing.assert_allclose(got.point_estimate, ref.point_estimate, rtol=1e-10)
     np.testing.assert_allclose(got.vcov, ref.vcov, rtol=1e-10)
 
 
-@pytest.mark.parametrize("kw", [{"fitter": "numpy"}, {"demean_backend": "numpy"}])
-def test_explicit_numpy_does_not_fall_back(monkeypatch, kw):
+def test_explicit_numpy_does_not_fall_back(monkeypatch):
     df = _sample_df(120)
     monkeypatch.setattr(ArrayEngine, "gram", lambda *a, **kw: (_ for _ in ()).throw(MemoryError("oom")))
     with pytest.raises(MemoryError):
-        duckreg("y ~ x1 | f1", data=df, se_method="HC1", **kw)
+        duckreg("y ~ x1 | f1", data=df, se_method="HC1", engine="numpy")
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +168,7 @@ def test_no_scratch_objects_left_in_user_db_on_success(tmp_path, formula, fe_met
         table_name="src",
         seed=42,
         formula=parsed,
-        fitter="duckdb",
+        engine="duckdb",
         compression=comp,
         retain_compressed=retain,
         keep_connection_open=True,
@@ -246,7 +228,7 @@ def test_no_scratch_objects_left_after_error_at_each_stage(tmp_path, monkeypatch
         seed=42,
         formula=parsed,
         subset=subset,
-        fitter="duckdb",
+        engine="duckdb",
         compression=None,
         keep_connection_open=True,
         **extra,
@@ -307,7 +289,7 @@ def test_parquet_source_scans_per_fit(tmp_path):
             table_name=f"read_parquet('{pq_path}')",
             seed=42,
             formula=parsed,
-            fitter="duckdb",
+            engine="duckdb",
             compression=comp,
             keep_connection_open=True,
         )
@@ -332,9 +314,9 @@ def test_parquet_source_scans_per_fit(tmp_path):
 # 5. Survivors from deliberate mistakes
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("formula", ["y ~ x + z", "y ~ x + z | f"])
-def test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters(fitter, formula):
+def test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters(engine, formula):
     rng = np.random.default_rng(88)
     n = 200
     x = rng.normal(size=n)
@@ -343,15 +325,15 @@ def test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters(f
     y = 1.0 + 1.5 * x - 0.8 * z + 0.2 * f + rng.normal(0, 0.3, size=n)
     df = pd.DataFrame({"y": y, "x": x, "z": z, "f": f})
 
-    m_comp = duckreg(formula, data=df, se_method={"CRV1": "x"}, fitter=fitter, compression=1)
-    m_raw = duckreg(formula, data=df, se_method={"CRV1": "x"}, fitter=fitter, compression=-1)
+    m_comp = duckreg(formula, data=df, se_method={"CRV1": "x"}, engine=engine, compression=1)
+    m_raw = duckreg(formula, data=df, se_method={"CRV1": "x"}, engine=engine, compression=-1)
     assert m_comp.vcov_meta["n_clusters"] == n
     assert m_comp.vcov_meta["dft"] == n - 1
     assert m_raw.vcov_meta["n_clusters"] == n
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted(fitter):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted(engine):
     rng = np.random.default_rng(99)
     n_firms, n_t = 40, 6
     firm = np.repeat(np.arange(n_firms), n_t)
@@ -362,8 +344,8 @@ def test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted(fitter):
     y = 2.0 * x + 0.1 * firm + 0.2 * year + rng.normal(0, 0.3, size=len(firm))
     df = pd.DataFrame({"y": y, "x": x, "firm": firm, "industry": industry, "year": year, "cluster": cluster})
 
-    m = duckreg("y ~ x | firm + industry + year", data=df, se_method={"CRV1": "cluster"}, fitter=fitter)
-    m_no_ind = duckreg("y ~ x | firm + year", data=df, se_method={"CRV1": "cluster"}, fitter=fitter)
+    m = duckreg("y ~ x | firm + industry + year", data=df, se_method={"CRV1": "cluster"}, engine=engine)
+    m_no_ind = duckreg("y ~ x | firm + year", data=df, se_method={"CRV1": "cluster"}, engine=engine)
     assert m.get_vcov_fe_params() == (40 + 10 + 6, 3, 40 + 10, 2)
     assert m.vcov_meta["dfk"] == m_no_ind.vcov_meta["dfk"]
     np.testing.assert_allclose(m.se().to_numpy(), m_no_ind.se().to_numpy(), rtol=1e-10)
@@ -389,7 +371,7 @@ def test_mundlak_merged_effect_with_a_comma_in_its_type(tmp_path, fe):
     duckdb.execute(f"""COPY (SELECT t, (u % 4)::DECIMAL(10,2) AS d, u // 4 AS b,
         sin(u * 7.1 + t * 3.3) AS x, 2 * x + 0.3 * u + cos(u * t * 1.7) AS y
         FROM range(16) a(u), range(10) c(t)) TO '{path}' (FORMAT PARQUET)""")
-    a, b = (duckreg(f"y ~ x | {fe}", path, se_method="HC1", fe_method="mundlak", fitter=f)
+    a, b = (duckreg(f"y ~ x | {fe}", path, se_method="HC1", fe_method="mundlak", engine=f)
             for f in ("numpy", "duckdb"))
     np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-9)
     np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-8)
@@ -409,7 +391,7 @@ def test_array_combine_large_product_no_int32_overflow():
 
 
 def test_duckreg_twoway_cluster_large_product_no_int32_overflow():
-    """Public duckreg(fitter='numpy', CRV1='a + b') with level product > 2^32 matches duckdb."""
+    """Public duckreg(engine='numpy', CRV1='a + b') with level product > 2^32 matches duckdb."""
     rng = np.random.default_rng(12)
     n = 65_537
     # Factorize preserves first-seen order -> code 0 and code 65536 on `a`, stride 65536 on `b`.
@@ -420,8 +402,8 @@ def test_duckreg_twoway_cluster_large_product_no_int32_overflow():
     y = 1.0 + 2.0 * x + rng.normal(size=n)
     df = pd.DataFrame({"y": y, "x": x, "a": a, "b": b})
 
-    m_np = duckreg("y ~ x", data=df, se_method={"CRV1": "a + b"}, fitter="numpy", compression=-1)
-    m_db = duckreg("y ~ x", data=df, se_method={"CRV1": "a + b"}, fitter="duckdb", compression=-1)
+    m_np = duckreg("y ~ x", data=df, se_method={"CRV1": "a + b"}, engine="numpy", compression=-1)
+    m_db = duckreg("y ~ x", data=df, se_method={"CRV1": "a + b"}, engine="duckdb", compression=-1)
     np.testing.assert_allclose(m_np.vcov, m_db.vcov, rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-10, atol=1e-12)
 
@@ -448,8 +430,8 @@ def test_duckreg_fe_nesting_large_product_no_int32_overflow():
     )
     assert arr_eng.count_groups(af, ["f1", "f2"]) == 65_539
 
-    m_np = duckreg("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, fitter="numpy")
-    m_db = duckreg("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, fitter="duckdb")
+    m_np = duckreg("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, engine="numpy")
+    m_db = duckreg("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, engine="duckdb")
     assert m_np.get_vcov_fe_params() == m_db.get_vcov_fe_params()
     np.testing.assert_allclose(m_np.vcov, m_db.vcov, rtol=1e-7, atol=1e-9)
 

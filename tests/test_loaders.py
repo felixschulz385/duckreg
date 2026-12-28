@@ -54,7 +54,7 @@ def _as(kind, d, tmp_path):
 def _fit(data, formula, direct=True, **kw):
     """(model, whether DuckDB was opened, warnings)"""
     opened = []
-    kw = {"fitter": "numpy", "retain_compressed": True, **kw}
+    kw = {"engine": "numpy", "retain_compressed": True, **kw}
     with pytest.MonkeyPatch.context() as mp, warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         real = session.duckdb.connect
@@ -83,10 +83,10 @@ def _same(data, formula, **kw):
 
 @pytest.mark.parametrize("kind", SOURCES)
 @pytest.mark.parametrize("formula", MODELS)
-@pytest.mark.parametrize("fitter", ["numpy", "auto"])
-def test_fits_without_duckdb(tmp_path, kind, formula, fitter):
+@pytest.mark.parametrize("engine", ["numpy", "auto"])
+def test_fits_without_duckdb(tmp_path, kind, formula, engine):
     data = _as(kind, _frame(), tmp_path)
-    assert not _same(data, formula, fitter=fitter, se_method={"CRV1": "f"})
+    assert not _same(data, formula, engine=engine, se_method={"CRV1": "f"})
 
 
 def test_subset_and_transformations():
@@ -192,7 +192,7 @@ def test_error_messages_stay(tmp_path):
 @pytest.mark.parametrize("setting", ["memory_limit", "max_temp_directory_size"])
 def test_wrong_duckdb_setting_is_reported(setting):
     with pytest.raises(session.duckdb.Error):
-        duckreg("y ~ x", _frame(), fitter="numpy", resources="off", **{setting: "much"})
+        duckreg("y ~ x", _frame(), engine="numpy", resources="off", **{setting: "much"})
     assert not _fit(_frame(), "y ~ x", **{setting: "2GB"})[1]
 
 

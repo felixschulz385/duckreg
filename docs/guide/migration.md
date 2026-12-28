@@ -4,11 +4,12 @@ What to check when you update. The full list of changes is in the [release histo
 
 ## 0.8.0 (not released)
 
-- OLS and fixed effects use one engine per fit. If `fitter` or `demean_backend` is `"duckdb"`, both steps run in DuckDB. `fitter="numpy"` loads all rows into memory; before, DuckDB could compress them first. See [backends](options.md#backends).
+- `engine="auto"`, `"numpy"` or `"duckdb"` replaces `fitter` and `demean_backend`. The old names raise an error. If either of them was `"duckdb"`, write `engine="duckdb"`. `model.resolved_engine` replaces `resolved_fitter` and `resolved_demean_backend`, also in `model.metadata`.
+- Each fit uses one engine from start to end. `engine="numpy"` loads all rows into memory; before, DuckDB could compress them first. See [engines](options.md#engines).
 - With DuckDB 1.x, OLS and fixed effects now drop rows where `log()` is not defined, with a warning, as with DuckDB 2. Before, `log(0)` stopped the fit with an error.
 - `I(-x^2)` had the wrong sign. It was computed as `(-x)^2`.
 - `compression=<digits>` without fixed effects: a cluster variable that is also a regressor is no longer rounded before clustering. The number of clusters and the standard errors were wrong.
-- NumPy fits read tables in memory and Parquet files without DuckDB, see [backends](options.md#backends). `model.metadata` then has no `threads`, `memory_limit` or `max_temp_directory_size`.
+- NumPy fits read tables in memory and Parquet files without DuckDB, see [engines](options.md#engines). `model.metadata` then has no `threads`, `memory_limit` or `max_temp_directory_size`.
 - With `compression="auto"`, NumPy fits draw the sample of rows in NumPy. Near the threshold the choice can differ from before. Estimates stay the same, because automatic compression never rounds.
 - `model.agg_query` is gone, and so is the class `DuckLinearModel`.
 - 2SLS and mediation now choose the engine as OLS does.
@@ -17,7 +18,7 @@ What to check when you update. The full list of changes is in the [release histo
 - With two-way clustering, first-stage and mediation standard errors change where the variance matrix has to be adjusted.
 - With two-way clustering and very few clusters, a negative variance now gives a standard error of `NaN`. Before, it was reported as zero.
 - HC3 and HC2 on DuckDB work with 40 and more regressors. Before, they stopped with an error.
-- These names are gone, without a deprecation period: `wls`, `wls_duckdb`, `NumpyFitter`, `DuckDBFitter`, `get_fitter` and `FitterResult`. Use `duckreg()` with `fitter="numpy"` or `fitter="duckdb"`. `duckreg()` has no weights yet.
+- These names are gone, without a deprecation period: `wls`, `wls_duckdb`, `NumpyFitter`, `DuckDBFitter`, `get_fitter` and `FitterResult`. Use `duckreg()` with `engine="numpy"` or `engine="duckdb"`. `duckreg()` has no weights yet.
 - `ridge_closed_form` and `ridge_closed_form_batch` are gone. There is no replacement for ridge regression.
 - `EquationSpec` is gone. No estimator used it.
 - The helper modules behind these functions are gone too: `duckreg.core.fitters`, `suffstats`, `residual_aggregates`, `sql_builders` and `transformers.fe_prep`, and `NumpyDemeanTransformer`.

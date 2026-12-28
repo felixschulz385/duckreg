@@ -188,7 +188,7 @@ def test_duckreg_result_adapter_supports_iv_result_nobs():
 
     class FakeIV:
         results = FakeResults()
-        resolved_fitter = "duckdb"
+        resolved_engine = "duckdb"
 
         def coef(self):
             return pd.Series({"D": 1.5})

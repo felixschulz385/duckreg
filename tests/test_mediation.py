@@ -103,7 +103,7 @@ def fit_mediation(
     fe_method: str = "demean",
     cluster_col: str = None,
     se_method: str = "HC1",
-    fitter: str = "numpy",
+    engine: str = "numpy",
 ) -> DuckMediation:
     med = DuckMediation(
         db_name=":memory:",
@@ -115,7 +115,7 @@ def fit_mediation(
         fe_cols=fe_cols or [],
         fe_method=fe_method,
         cluster_col=cluster_col,
-        fitter=fitter,
+        engine=engine,
         seed=42,
     )
     # Register the data in the estimator's own connection
@@ -165,7 +165,7 @@ class TestNoFENumpy:
 class TestNoFEDuckDB:
     def test_fit_duckdb(self, df_no_fe):
         med = fit_mediation(df_no_fe, fe_cols=[], fe_method=None,
-                            fitter="duckdb")
+                            engine="duckdb")
         assert med.mediation_results is not None
         assert med.n_obs == len(df_no_fe)
 
@@ -706,25 +706,25 @@ def _stacked_influence_ses(df, mediators, se_method, fe_cols, model):
     return se[:-2], float(se[-2]), float(se[-1])
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("fe_cols", [[], ["f1"], ["f1", "f2"]])
 @pytest.mark.parametrize("mediators", [["m1"], ["m1", "m2", "m3"]])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "g1"}, {"CRV1": "g1 + g2"}])
-def test_mediation_equations_and_stacked_ses(fitter, fe_cols, mediators, se_method):
+def test_mediation_equations_and_stacked_ses(engine, fe_cols, mediators, se_method):
     from duckreg import duckreg
 
     df = _engine_core_panel()
     fe_part = f" | {' + '.join(fe_cols)}" if fe_cols else ""
     med_part = ", ".join(mediators)
-    model = duckreg(f"y ~ x + via({med_part}){fe_part}", data=df, se_method=se_method, fitter=fitter, demean_backend=fitter)
+    model = duckreg(f"y ~ x + via({med_part}){fe_part}", data=df, se_method=se_method, engine=engine)
 
     # Every equation equals duckreg OLS/FE on the same sample
     for m in mediators:
-        ols_m = duckreg(f"{m} ~ x{fe_part}", data=df, se_method=se_method, fitter=fitter, demean_backend=fitter)
+        ols_m = duckreg(f"{m} ~ x{fe_part}", data=df, se_method=se_method, engine=engine)
         res_m = model.mediation_results.mediator_results[m]
         np.testing.assert_allclose(res_m.coefficients.ravel(), ols_m.results.coefficients.ravel(), rtol=1e-10)
         np.testing.assert_allclose(res_m.vcov, ols_m.vcov, rtol=1e-10)
-    ols_y = duckreg(f"y ~ x + {' + '.join(mediators)}{fe_part}", data=df, se_method=se_method, fitter=fitter, demean_backend=fitter)
+    ols_y = duckreg(f"y ~ x + {' + '.join(mediators)}{fe_part}", data=df, se_method=se_method, engine=engine)
     np.testing.assert_allclose(model.results.coefficients.ravel(), ols_y.results.coefficients.ravel(), rtol=1e-10)
     np.testing.assert_allclose(model.results.vcov, ols_y.vcov, rtol=1e-10)
 
@@ -736,15 +736,15 @@ def test_mediation_equations_and_stacked_ses(fitter, fe_cols, mediators, se_meth
     np.testing.assert_allclose(eff.total_se, [te_se], rtol=1e-6)
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("fe_part", ["", " | f1"])
 @pytest.mark.parametrize("se_method", ["HC1", {"CRV1": "g1"}])
-def test_mediation_mean_1e8_exposure(fitter, fe_part, se_method):
+def test_mediation_mean_1e8_exposure(engine, fe_part, se_method):
     from duckreg import duckreg
 
     df = _engine_core_panel()
-    ref = duckreg(f"y ~ x + via(m1, m2){fe_part}", data=df, se_method=se_method, fitter=fitter, demean_backend=fitter)
-    big = duckreg(f"y ~ x_1e8 + via(m1, m2){fe_part}", data=df, se_method=se_method, fitter=fitter, demean_backend=fitter)
+    ref = duckreg(f"y ~ x + via(m1, m2){fe_part}", data=df, se_method=se_method, engine=engine)
+    big = duckreg(f"y ~ x_1e8 + via(m1, m2){fe_part}", data=df, se_method=se_method, engine=engine)
 
     for attr in ("direct", "direct_se", "indirect", "indirect_se", "total_indirect", "total_indirect_se", "total", "total_se"):
         np.testing.assert_allclose(
@@ -754,13 +754,13 @@ def test_mediation_mean_1e8_exposure(fitter, fe_part, se_method):
         )
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_mediation_direct_class_expression_and_step_errors(fitter):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_mediation_direct_class_expression_and_step_errors(engine):
     df = _engine_core_panel(n=200, seed=11)
     df["col"] = np.where(df["x"] > 0, 190, 100)
     med = DuckMediation(
         db_name=":memory:", table_name="data", outcome="y",
-        exposures=["(col == 190)"], mediators=["m1", "m2"], fitter=fitter, seed=1,
+        exposures=["(col == 190)"], mediators=["m1", "m2"], engine=engine, seed=1,
     )
     med.conn.register("data", df)
     med.fit(se_method="HC1")
@@ -770,14 +770,14 @@ def test_mediation_direct_class_expression_and_step_errors(fitter):
             getattr(med, method_name)()
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("se_method", ["HC2", "HC3"])
-def test_mediation_multi_mediator_hc2_hc3(fitter, se_method):
+def test_mediation_multi_mediator_hc2_hc3(engine, se_method):
     from duckreg import duckreg
 
     df = _engine_core_panel(n=300, seed=19)
-    m_np = duckreg("y ~ x + via(m1, m2, m3)", data=df, se_method=se_method, fitter="numpy")
-    m_fit = duckreg("y ~ x + via(m1, m2, m3)", data=df, se_method=se_method, fitter=fitter)
+    m_np = duckreg("y ~ x + via(m1, m2, m3)", data=df, se_method=se_method, engine="numpy")
+    m_fit = duckreg("y ~ x + via(m1, m2, m3)", data=df, se_method=se_method, engine=engine)
     for attr in ("direct_se", "indirect_se", "total_indirect_se", "total_se"):
         np.testing.assert_allclose(
             getattr(m_fit.mediation_results.effects, attr),
@@ -786,13 +786,13 @@ def test_mediation_multi_mediator_hc2_hc3(fitter, se_method):
         )
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_mediation_case_insensitive_cluster_and_cell_cluster_col(fitter):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_mediation_case_insensitive_cluster_and_cell_cluster_col(engine):
     from duckreg import duckreg
 
     df = _engine_core_panel(n=300, seed=23)
-    m_dup = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "g1 + G1"}, fitter=fitter)
-    m_one = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "g1"}, fitter=fitter)
+    m_dup = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "g1 + G1"}, engine=engine)
+    m_one = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "g1"}, engine=engine)
     for attr in ("direct_se", "indirect_se", "total_indirect_se", "total_se"):
         np.testing.assert_allclose(
             getattr(m_dup.mediation_results.effects, attr),
@@ -802,12 +802,12 @@ def test_mediation_case_insensitive_cluster_and_cell_cluster_col(fitter):
 
     med_cell = DuckMediation(
         db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
-        mediators=["m1"], cluster_col="g1^g2", fitter=fitter, seed=1,
+        mediators=["m1"], cluster_col="g1^g2", engine=engine, seed=1,
     )
     med_cell.conn.register("data", df)
     med_cell.fit(se_method="CRV1")
     df_cell = df.assign(g1_g2=df["g1"].astype(str) + "_" + df["g2"].astype(str))
-    ref_cell = duckreg("y ~ x + via(m1)", data=df_cell, se_method={"CRV1": "g1_g2"}, fitter=fitter)
+    ref_cell = duckreg("y ~ x + via(m1)", data=df_cell, se_method={"CRV1": "g1_g2"}, engine=engine)
     np.testing.assert_allclose(
         med_cell.mediation_results.effects.total_se,
         ref_cell.mediation_results.effects.total_se,
@@ -815,13 +815,13 @@ def test_mediation_case_insensitive_cluster_and_cell_cluster_col(fitter):
     )
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_mediation_control_dropped_only_in_outcome_eq(fitter):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_mediation_control_dropped_only_in_outcome_eq(engine):
     df = _engine_core_panel(n=300, seed=29)
     df["c_med_only"] = df["m1"]  # collinear with m1 in outcome eq, non-collinear in mediator eq
     med = DuckMediation(
         db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
-        mediators=["m1", "m2"], controls=["c_med_only"], fitter=fitter, seed=1,
+        mediators=["m1", "m2"], controls=["c_med_only"], engine=engine, seed=1,
     )
     med.conn.register("data", df)
     with pytest.warns(UserWarning, match="c_med_only"):

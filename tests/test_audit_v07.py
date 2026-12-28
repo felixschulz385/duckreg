@@ -11,7 +11,7 @@ from duckreg import DuckMediation, duckreg
 from duckreg.core.vcov import parse_vcov_specification
 from duckreg.utils.resources import available_cpus, detect_memory_cap
 
-FITTERS = ["numpy", "duckdb"]
+ENGINES = ["numpy", "duckdb"]
 
 
 def _frame(n=600, seed=0):
@@ -55,12 +55,12 @@ F1_CASES = {
 }
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("fe", [False, True])
 @pytest.mark.parametrize("formula", F1_CASES)
-def test_terms_differing_by_transform_are_kept(formula, fe, fitter):
+def test_terms_differing_by_transform_are_kept(formula, fe, engine):
     df = _frame()
-    model = duckreg(formula + (" | g" if fe else ""), df, fitter=fitter)
+    model = duckreg(formula + (" | g" if fe else ""), df, engine=engine)
     expected = _ols(df.y, F1_CASES[formula](df), df.g if fe else None)
     np.testing.assert_allclose(np.ravel(model.results.coefficients), expected, rtol=1e-6)
     assert len(set(model.results.coef_names)) == len(expected)
@@ -72,10 +72,10 @@ def test_existing_coefficient_names_unchanged():
     assert list(_coefs(duckreg("y ~ log(x):z", df))) == ["Intercept", "x_x_z"]
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
-def test_transformed_mediator_of_a_covariate(fitter):
+@pytest.mark.parametrize("engine", ENGINES)
+def test_transformed_mediator_of_a_covariate(engine):
     df = _frame()
-    model = duckreg("y ~ m + via(log(m))", df, fitter=fitter)
+    model = duckreg("y ~ m + via(log(m))", df, engine=engine)
     eff = model.mediation_results.effects
     a = _ols(np.log(df.m), [df.m])
     b = _ols(df.y, [df.m, np.log(df.m)])
@@ -83,9 +83,9 @@ def test_transformed_mediator_of_a_covariate(fitter):
     np.testing.assert_allclose(np.ravel(eff.indirect), [a[1] * b[2]], rtol=1e-6)
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("role", ["instrument", "endogenous"])
-def test_iv_with_level_and_log_of_one_column(role, fitter):
+def test_iv_with_level_and_log_of_one_column(role, engine):
     df = _frame()
     formula = {
         "instrument": "y ~ x | 0 | (m ~ log(x))",
@@ -98,7 +98,7 @@ def test_iv_with_level_and_log_of_one_column(role, fitter):
     Z = np.column_stack([np.ones(len(df)), *exog, *inst])
     fitted = Z @ np.linalg.lstsq(Z, endog, rcond=None)[0]
     expected = _ols(df.y, [*exog, fitted])
-    model = duckreg(formula, df, fitter=fitter)
+    model = duckreg(formula, df, engine=engine)
     np.testing.assert_allclose(np.ravel(model.results.coefficients), expected, rtol=1e-6)
 
 
@@ -127,13 +127,13 @@ def _assert_untouched(tmp_path, path):
     assert [p.name for p in tmp_path.iterdir()] == ["user.db"]
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("formula", F2_FORMULAS)
-def test_existing_database_is_untouched(tmp_path, formula, fitter):
+def test_existing_database_is_untouched(tmp_path, formula, engine):
     df = _frame()
     path = _user_db(tmp_path)
-    with_db = duckreg(formula, df, db_name=str(path), fitter=fitter)
-    without = duckreg(formula, df, fitter=fitter)
+    with_db = duckreg(formula, df, db_name=str(path), engine=engine)
+    without = duckreg(formula, df, engine=engine)
     np.testing.assert_allclose(with_db.results.coefficients, without.results.coefficients)
     _assert_untouched(tmp_path, path)
 
@@ -217,14 +217,13 @@ def _fit_with_warnings(formula, data, **kwargs):
     return model, [str(w.message) for w in caught if "non-finite" in str(w.message)]
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
-@pytest.mark.parametrize("backend", FITTERS)
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("case", F3_CASES)
-def test_non_finite_transforms_are_dropped(case, backend, fitter, tmp_path):
+def test_non_finite_transforms_are_dropped(case, engine, tmp_path):
     df = _frame_nonpositive()
     path = tmp_path / "data.parquet"  # DuckDB once folded isnan() away on parquet scans
     df.to_parquet(path)
-    kwargs = dict(fitter=fitter, demean_backend=backend, se_method="HC1")
+    kwargs = dict(engine=engine, se_method="HC1")
     model, messages = _fit_with_warnings(F3_CASES[case], str(path), **kwargs)
     hand, none = _fit_with_warnings(F3_CASES[case], _finite_rows(df), **kwargs)
 
@@ -239,24 +238,24 @@ def test_non_finite_transforms_are_dropped(case, backend, fitter, tmp_path):
     np.testing.assert_allclose(model.results.std_errors, hand.results.std_errors, rtol=1e-6)
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
-def test_non_finite_transforms_are_dropped_under_mundlak(fitter):
+@pytest.mark.parametrize("engine", ENGINES)
+def test_non_finite_transforms_are_dropped_under_mundlak(engine):
     df = _frame().iloc[:400].copy()
     df["g"] = np.repeat(np.arange(40), 10)
     df["x0"] = df.x.where(df.g > 1, 0.0)  # whole groups, so the panel stays balanced
-    model, messages = _fit_with_warnings("y ~ log(x0) | g", df, fe_method="mundlak", fitter=fitter)
-    hand, _ = _fit_with_warnings("y ~ log(x0) | g", df[df.x0 > 0], fe_method="mundlak", fitter=fitter)
+    model, messages = _fit_with_warnings("y ~ log(x0) | g", df, fe_method="mundlak", engine=engine)
+    hand, _ = _fit_with_warnings("y ~ log(x0) | g", df[df.x0 > 0], fe_method="mundlak", engine=engine)
     assert len(messages) == 1 and model.n_obs == hand.n_obs == 380
     np.testing.assert_allclose(model.results.coefficients, hand.results.coefficients, rtol=1e-6)
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("formula", ["y ~ x + I(w / d)", "y ~ x + z:log(x0)"])
-def test_non_finite_expressions_and_interaction_parts_are_dropped(formula, fitter):
+def test_non_finite_expressions_and_interaction_parts_are_dropped(formula, engine):
     df = _frame_nonpositive()
-    model, messages = _fit_with_warnings(formula, df, fitter=fitter)
+    model, messages = _fit_with_warnings(formula, df, engine=engine)
     keep = df[df.d != 0] if "I(" in formula else df[df.x0 > 0]
-    hand, _ = _fit_with_warnings(formula, keep, fitter=fitter)
+    hand, _ = _fit_with_warnings(formula, keep, engine=engine)
     assert model.n_obs == len(keep) and len(messages) == 1
     np.testing.assert_allclose(model.results.coefficients, hand.results.coefficients, rtol=1e-6)
 
@@ -325,14 +324,14 @@ def _stacked_effects_se(df, mediators, clusters, fe, model):
     return se[:-2], se[-2], se[-1]
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("fe", [False, True])
 @pytest.mark.parametrize("clusters", [["g1"], ["g1", "g2"]])
 @pytest.mark.parametrize("mediators", [["m1"], ["m1", "m2"]])
-def test_clustered_mediation_se_matches_stacked_influence(mediators, clusters, fe, fitter):
+def test_clustered_mediation_se_matches_stacked_influence(mediators, clusters, fe, engine):
     df = _frame_clustered()
     formula = f"y ~ x + via({', '.join(mediators)})" + (" | fe" if fe else "")
-    model = duckreg(formula, df, se_method={"CRV1": " + ".join(clusters)}, fitter=fitter)
+    model = duckreg(formula, df, se_method={"CRV1": " + ".join(clusters)}, engine=engine)
     eff = model.mediation_results.effects
     indirect, total_indirect, total = _stacked_effects_se(df, mediators, clusters, fe, model)
     np.testing.assert_allclose(np.ravel(eff.indirect_se), indirect, rtol=1e-6)
@@ -340,11 +339,11 @@ def test_clustered_mediation_se_matches_stacked_influence(mediators, clusters, f
     np.testing.assert_allclose(eff.total_se, [total], rtol=1e-6)
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("se_method", ["iid", "HC1"])
-def test_unclustered_mediation_se_has_no_cross_equation_term(se_method, fitter):
+def test_unclustered_mediation_se_has_no_cross_equation_term(se_method, engine):
     df = _frame_clustered()
-    model = duckreg("y ~ x + via(m1)", df, se_method=se_method, fitter=fitter)
+    model = duckreg("y ~ x + via(m1)", df, se_method=se_method, engine=engine)
     res, eff = model.mediation_results, model.mediation_results.effects
     med, out = res.mediator_results["m1"], res.outcome_result
     a, b = med.coefficients.flat[1], out.coefficients.flat[2]
@@ -354,10 +353,10 @@ def test_unclustered_mediation_se_has_no_cross_equation_term(se_method, fitter):
 
 # ---------------------------------------------------------------- F5: integer products
 
-@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("fe", ["", " | g"])
 @pytest.mark.parametrize("formula", ["y ~ big:big2", "y ~ i8*i8b", "y ~ i8^2", "y ~ big^2"])
-def test_integer_products_do_not_overflow(formula, fe, fitter):
+def test_integer_products_do_not_overflow(formula, fe, engine):
     r = np.random.default_rng(1)
     n = 400
     df = pd.DataFrame({
@@ -375,7 +374,7 @@ def test_integer_products_do_not_overflow(formula, fe, fitter):
         "y ~ i8^2": [wide.i8 ** 2],
         "y ~ big^2": [wide.big ** 2],
     }[formula]
-    model = duckreg(formula + fe, df, fitter=fitter)
+    model = duckreg(formula + fe, df, engine=engine)
     got = np.ravel(model.results.coefficients)[0 if fe else 1:]
     expected = _ols(df.y, cols, df.g if fe else None)[0 if fe else 1:]
     np.testing.assert_allclose(got, expected, rtol=1e-6)
@@ -432,7 +431,7 @@ def test_arrow_file_without_pyarrow_names_the_package(tmp_path, monkeypatch):
 
 # ---------------------------------------------------------------- F9: two-way warning
 
-def _twoway_warns(seed, scale, fitter):
+def _twoway_warns(seed, scale, engine):
     r = np.random.default_rng(seed)
     n = 60
     df = pd.DataFrame({
@@ -443,17 +442,17 @@ def _twoway_warns(seed, scale, fitter):
     })
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        duckreg("y ~ x", df, se_method={"CRV1": "c1 + c2"}, fitter=fitter)
+        duckreg("y ~ x", df, se_method={"CRV1": "c1 + c2"}, engine=engine)
     return any("positive semi-definite" in str(w.message) for w in caught)
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
-def test_twoway_psd_warning_does_not_depend_on_units(fitter):
+@pytest.mark.parametrize("engine", ENGINES)
+def test_twoway_psd_warning_does_not_depend_on_units(engine):
     seeds = range(30)
-    base = [_twoway_warns(s, 1.0, fitter) for s in seeds]
+    base = [_twoway_warns(s, 1.0, engine) for s in seeds]
     assert any(base) and not all(base)
     for scale in (1e6, 1e-6):
-        assert [_twoway_warns(s, scale, fitter) for s in seeds] == base
+        assert [_twoway_warns(s, scale, engine) for s in seeds] == base
 
 
 # ---------------------------------------------------------------- F12: compression
@@ -470,14 +469,14 @@ def _discrete_frame(n, seed=4):
     return df
 
 
-@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("n", [2_000, 250_000])  # above 200k rows the sample is by block
 @pytest.mark.parametrize("formula", ["y ~ log(q) + d", "y ~ I(q == 3) + d", "y ~ q:d"])
-def test_discrete_transforms_are_compressed(formula, n, fitter):
+def test_discrete_transforms_are_compressed(formula, n, engine):
     df = _discrete_frame(n)
     se = {"CRV1": "cl"}
-    model = duckreg(formula, df, se_method=se, fitter=fitter)
-    full = duckreg(formula, df, se_method=se, fitter=fitter, compression=-1)
+    model = duckreg(formula, df, se_method=se, engine=engine)
+    full = duckreg(formula, df, se_method=se, engine=engine, compression=-1)
     assert model.resolved_compression is None
     assert model.n_compressed_rows < 400
     np.testing.assert_allclose(model.results.coefficients, full.results.coefficients, rtol=1e-10, atol=1e-10)
@@ -547,7 +546,7 @@ def _fe_frame():
 ])
 def test_transformed_fixed_effects_match_a_column_made_by_hand(formula, by_hand, backend):
     df = _fe_frame()
-    kwargs = dict(fitter=backend, demean_backend=backend, se_method="HC1")
+    kwargs = dict(engine=backend, se_method="HC1")
     model, hand = duckreg(formula, df, **kwargs), duckreg(by_hand, df, **kwargs)
     np.testing.assert_allclose(model.coef(), hand.coef(), rtol=1e-8)
     np.testing.assert_allclose(model.se(), hand.se(), rtol=1e-8)

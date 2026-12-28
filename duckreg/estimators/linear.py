@@ -740,7 +740,7 @@ class _LinearEstimator(DuckEstimator):
         compression: Any = "auto",
         duckdb_kwargs: dict = None,
         subset: str = None,
-        fitter: str = "numpy",
+        engine: str = "numpy",
         remove_singletons: bool = True,
         vcov_spec: Optional[VcovSpec] = None,
         **kwargs,
@@ -754,7 +754,7 @@ class _LinearEstimator(DuckEstimator):
             seed=seed,
             compression=compression,
             duckdb_kwargs=duckdb_kwargs,
-            fitter=fitter,
+            engine=engine,
             remove_singletons=remove_singletons,
             **kwargs,
         )
@@ -933,11 +933,7 @@ class _LinearEstimator(DuckEstimator):
         return pd.DataFrame(data)
 
     def _explicit_engine(self) -> Optional[str]:
-        if self.fitter == "duckdb" or self.demean_backend == "duckdb":
-            return "duckdb"
-        if self.fitter == "numpy" or self.demean_backend == "numpy":
-            return "numpy"
-        return None
+        return None if self.engine == "auto" else self.engine
 
     def _source_row_count(self) -> int:
         n_rows = getattr(self, "_source_n_rows", None)
@@ -1295,16 +1291,13 @@ class _LinearEstimator(DuckEstimator):
             self.vcov = fit_res.vcov
             self.vcov_meta = fit_res.vcov_meta
             self._se_type = fit_res.se_type
-            self.resolved_fitter = engine_name
-            if is_fe:
-                self.resolved_demean_backend = engine_name
+            self.resolved_engine = engine_name
             if self.n_obs:
                 comp_rows = self.n_compressed_rows or self.n_obs
                 self.compression_ratio = comp_rows / self.n_obs
             self.metadata.update({
-                "resolved_fitter": self.resolved_fitter,
+                "resolved_engine": self.resolved_engine,
                 "resolved_compression": self.resolved_compression,
-                "resolved_demean_backend": self.resolved_demean_backend,
                 "estimated_memory": self.estimated_memory,
                 "compression_ratio": self.compression_ratio,
                 "map_iterations": self.map_iterations,

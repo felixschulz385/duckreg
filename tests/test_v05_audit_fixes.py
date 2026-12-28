@@ -26,12 +26,12 @@ def test_compressed_numpy_se_matches_duckdb_and_uncompressed():
 
     for se_method in ("HC1", "iid"):
         m_auto = duckreg("y ~ treated", data=df, se_method=se_method)
-        m_duckdb = duckreg("y ~ treated", data=df, se_method=se_method, fitter="duckdb")
+        m_duckdb = duckreg("y ~ treated", data=df, se_method=se_method, engine="duckdb")
         m_uncompressed = duckreg(
-            "y ~ treated", data=df, se_method=se_method, fitter="numpy", compression=-1
+            "y ~ treated", data=df, se_method=se_method, engine="numpy", compression=-1
         )
         assert m_auto.resolved_compression is None
-        assert m_auto.resolved_fitter == "numpy"
+        assert m_auto.resolved_engine == "numpy"
         assert np.all(m_auto.se().to_numpy() > 0.01)
         np.testing.assert_allclose(m_auto.se().to_numpy(), m_duckdb.se().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(
@@ -52,8 +52,8 @@ def test_hc2_hc3_match_across_backends():
 
     ses = {}
     for hc in ("HC1", "HC2", "HC3"):
-        np_m = duckreg("y ~ x1 + x2", data=df, se_method=hc, fitter="numpy")
-        db_m = duckreg("y ~ x1 + x2", data=df, se_method=hc, fitter="duckdb")
+        np_m = duckreg("y ~ x1 + x2", data=df, se_method=hc, engine="numpy")
+        db_m = duckreg("y ~ x1 + x2", data=df, se_method=hc, engine="duckdb")
         np.testing.assert_allclose(db_m.vcov, np_m.vcov, rtol=1e-6, atol=1e-9)
         ses[hc] = db_m.se().to_numpy()
 
@@ -62,7 +62,7 @@ def test_hc2_hc3_match_across_backends():
 
 
 def test_interactions_kept_in_fe_and_duckdb_fitter():
-    """Finding 6: x1 * x2 must not be dropped in DuckFE or DuckDB fitter."""
+    """Finding 6: x1 * x2 must not be dropped in DuckFE or DuckDB engine."""
     rng = np.random.default_rng(19)
     n_units, n_t = 30, 10
     n = n_units * n_t
@@ -74,8 +74,8 @@ def test_interactions_kept_in_fe_and_duckdb_fitter():
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "unit": unit})
 
     for formula in ("y ~ x1 * x2", "y ~ x1 * x2 | unit"):
-        m_np = duckreg(formula, data=df, se_method="HC1", fitter="numpy")
-        m_db = duckreg(formula, data=df, se_method="HC1", fitter="duckdb")
+        m_np = duckreg(formula, data=df, se_method="HC1", engine="numpy")
+        m_db = duckreg(formula, data=df, se_method="HC1", engine="duckdb")
         assert "x1_x_x2" in m_np.coef_names_
         assert m_db.coef_names_ == m_np.coef_names_
         np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-6)
@@ -157,7 +157,7 @@ def test_numpy_demean_validates_nesting_and_handles_nulls():
         "year": [2020, 2021, 2020, 2021, 2020, 2021, 2020, 2021],
     })
     with pytest.raises(ValueError, match="not nested"):
-        duckreg("y ~ x | unit %in% region + region^year", data=bad_df, demean_backend="numpy")
+        duckreg("y ~ x | unit %in% region + region^year", data=bad_df, engine="numpy")
 
     null_df = pd.DataFrame({
         "y": [1.0, 2.0, 3.0, 4.0, 5.0],
@@ -165,7 +165,7 @@ def test_numpy_demean_validates_nesting_and_handles_nulls():
         "fe1": [0.0, 0.0, 1.0, 1.0, np.nan],
     })
     for backend in ("numpy", "duckdb"):
-        m = duckreg("y ~ x | fe1", data=null_df, se_method="none", demean_backend=backend)
+        m = duckreg("y ~ x | fe1", data=null_df, se_method="none", engine=backend)
         assert m.n_obs == 4
 
 
@@ -255,9 +255,9 @@ def test_intercept_only_model_matches_mean_and_se():
     expected_mean = float(np.mean(y))
     expected_se = float(np.std(y, ddof=1) / np.sqrt(len(y)))
 
-    for fitter in ("numpy", "duckdb"):
+    for engine in ("numpy", "duckdb"):
         for compression in (None, -1):
-            m = duckreg("y ~ 1", data=df, se_method="iid", fitter=fitter, compression=compression)
+            m = duckreg("y ~ 1", data=df, se_method="iid", engine=engine, compression=compression)
             assert m.coef_names_ == ["Intercept"]
             assert len(m.point_estimate.flatten()) == 1
             np.testing.assert_allclose(m.coef()["Intercept"], expected_mean, rtol=1e-6)
@@ -279,8 +279,8 @@ def test_null_in_external_cluster_col_consistent_across_fitters():
     df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog, "m": m_var, "fe": fe, "c": c})
 
     for formula in ("y ~ x", "y ~ x | fe", "y ~ x | | (endog ~ z)"):
-        m_np = duckreg(formula, data=df, se_method={"CRV1": "c"}, fitter="numpy")
-        m_db = duckreg(formula, data=df, se_method={"CRV1": "c"}, fitter="duckdb")
+        m_np = duckreg(formula, data=df, se_method={"CRV1": "c"}, engine="numpy")
+        m_db = duckreg(formula, data=df, se_method={"CRV1": "c"}, engine="duckdb")
         assert m_np.n_obs == m_db.n_obs == n - 5
         np.testing.assert_allclose(m_np.coef().to_numpy(), m_db.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-5)
@@ -303,8 +303,8 @@ def test_sql_reserved_keywords_work_across_estimators_and_compression():
 
     for formula in ("y ~ order", "y ~ order | group", "y ~ order | group | (endog ~ z)"):
         for se in ("HC1", {"CRV1": "group"}):
-            m_np = duckreg(formula, data=df, se_method=se, fitter="numpy", compression="auto")
-            m_db = duckreg(formula, data=df, se_method=se, fitter="duckdb", compression="auto")
+            m_np = duckreg(formula, data=df, se_method=se, engine="numpy", compression="auto")
+            m_db = duckreg(formula, data=df, se_method=se, engine="duckdb", compression="auto")
             np.testing.assert_allclose(m_np.coef().to_numpy(), m_db.coef().to_numpy(), rtol=1e-5)
             np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-4)
 
@@ -324,8 +324,8 @@ def test_2sls_preserves_exogenous_interactions():
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "z": z, "endog": endog, "unit": unit})
 
     for formula in ("y ~ x1 * x2 | | (endog ~ z)", "y ~ x1 * x2 | unit | (endog ~ z)"):
-        m_np = duckreg(formula, data=df, se_method="HC1", fitter="numpy")
-        m_db = duckreg(formula, data=df, se_method="HC1", fitter="duckdb")
+        m_np = duckreg(formula, data=df, se_method="HC1", engine="numpy")
+        m_db = duckreg(formula, data=df, se_method="HC1", engine="duckdb")
         assert "x1_x_x2" in m_np.coef_names_
         assert m_db.coef_names_ == m_np.coef_names_
         np.testing.assert_allclose(m_np.coef().to_numpy(), m_db.coef().to_numpy(), rtol=1e-5)
@@ -357,7 +357,7 @@ def test_empty_sample_raises_value_error_for_2sls_and_mediation():
 
 
 def test_direct_duckdb_estimator_closes_connection_and_respects_autofetch_cap(tmp_path):
-    """Items 11 & 12: direct DuckRegression/DuckFE(fitter='duckdb') closes conn & respects row cap."""
+    """Items 11 & 12: direct DuckRegression/DuckFE(engine='duckdb') closes conn & respects row cap."""
     from duckreg.estimators import DuckFE, DuckRegression
 
     rng = np.random.default_rng(67)
@@ -370,10 +370,10 @@ def test_direct_duckdb_estimator_closes_connection_and_respects_autofetch_cap(tm
     df.to_parquet(p, index=False)
     table = f"read_parquet('{p}')"
 
-    # Item 12: direct instantiation with fitter="duckdb" must close connection after fit()
+    # Item 12: direct instantiation with engine="duckdb" must close connection after fit()
     fe_model = DuckFE(
         db_name=":memory:", table_name=table, seed=42,
-        formula=FormulaParser().parse("y ~ x | fe"), fitter="duckdb",
+        formula=FormulaParser().parse("y ~ x | fe"), engine="duckdb",
     )
     fe_model.fit(se_method="HC1")
     assert fe_model.conn is None and fe_model._closed
@@ -381,7 +381,7 @@ def test_direct_duckdb_estimator_closes_connection_and_respects_autofetch_cap(tm
     # Item 11: DuckRegression keeps df_compressed lazy when keep_connection_open=True
     reg_model = DuckRegression(
         db_name=":memory:", table_name=table, seed=42,
-        formula=FormulaParser().parse("y ~ x"), fitter="duckdb",
+        formula=FormulaParser().parse("y ~ x"), engine="duckdb",
         keep_connection_open=True,
     )
     try:
@@ -431,8 +431,8 @@ def test_duckdb_2sls_discrete_instrument_se_matches_numpy():
     df = pd.DataFrame({"y": y, "d": d, "z": z})
 
     for se in ("iid", "HC1"):
-        m_np = duckreg("y ~ 1 | 0 | (d ~ z)", data=df, se_method=se, fitter="numpy")
-        m_db = duckreg("y ~ 1 | 0 | (d ~ z)", data=df, se_method=se, fitter="duckdb")
+        m_np = duckreg("y ~ 1 | 0 | (d ~ z)", data=df, se_method=se, engine="numpy")
+        m_db = duckreg("y ~ 1 | 0 | (d ~ z)", data=df, se_method=se, engine="duckdb")
         assert np.all(m_db.se().to_numpy() > 0.05)
         np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-6)
@@ -490,14 +490,14 @@ def test_2sls_memory_error_fallback_recovers_on_duckdb(monkeypatch):
     df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog, "unit": unit})
 
     for formula in ("y ~ x | 0 | (endog ~ z)", "y ~ x | unit | (endog ~ z)"):
-        expected = duckreg(formula, data=df, se_method="HC1", fitter="duckdb")
+        expected = duckreg(formula, data=df, se_method="HC1", engine="duckdb")
 
         def boom(self, *args, **kwargs):
             raise MemoryError
 
         monkeypatch.setattr(ArrayEngine, "gram", boom)
-        actual = duckreg(formula, data=df, se_method="HC1", fitter="auto")
-        assert actual.resolved_fitter == "duckdb"
+        actual = duckreg(formula, data=df, se_method="HC1", engine="auto")
+        assert actual.resolved_engine == "duckdb"
         assert actual.metadata.get("numpy_memory_fallback") is True
         np.testing.assert_allclose(actual.coef().to_numpy(), expected.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(actual.se().to_numpy(), expected.se().to_numpy(), rtol=1e-5)
@@ -547,17 +547,17 @@ def test_count_column_and_cluster_on_regressor():
 
     for formula_c, formula_r in [("y ~ count + x1", "y ~ cnt_renamed + x1"),
                                  ("y ~ count + x1 | fe", "y ~ cnt_renamed + x1 | fe")]:
-        for fitter in ("numpy", "duckdb"):
-            mc = duckreg(formula_c, data=df, se_method="HC1", fitter=fitter)
-            mr = duckreg(formula_r, data=df_renamed, se_method="HC1", fitter=fitter)
+        for engine in ("numpy", "duckdb"):
+            mc = duckreg(formula_c, data=df, se_method="HC1", engine=engine)
+            mr = duckreg(formula_r, data=df_renamed, se_method="HC1", engine=engine)
             assert mc.n_obs == n
             np.testing.assert_allclose(mc.coef().to_numpy(), mr.coef().to_numpy(), rtol=1e-6)
             np.testing.assert_allclose(mc.se().to_numpy(), mr.se().to_numpy(), rtol=1e-6)
 
     # Clustering on a covariate (both pooled and FE)
     for formula in ("y ~ x1 + count", "y ~ x1 + count | fe"):
-        m_np = duckreg(formula, data=df, se_method={"CRV1": "count"}, fitter="numpy")
-        m_db = duckreg(formula, data=df, se_method={"CRV1": "count"}, fitter="duckdb")
+        m_np = duckreg(formula, data=df, se_method={"CRV1": "count"}, engine="numpy")
+        m_db = duckreg(formula, data=df, se_method={"CRV1": "count"}, engine="duckdb")
         np.testing.assert_allclose(m_np.coef().to_numpy(), m_db.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-5)
 
@@ -626,8 +626,8 @@ def test_small_scale_regressor_not_shrunk_by_default_alpha():
     y = 2.0 + 3.0e6 * x + rng.normal(0.0, 1e-4, size=n)
     df = pd.DataFrame({"y": y, "x": x})
 
-    for fitter in ("numpy", "duckdb"):
-        m = duckreg("y ~ x", data=df, se_method="HC1", fitter=fitter)
+    for engine in ("numpy", "duckdb"):
+        m = duckreg("y ~ x", data=df, se_method="HC1", engine=engine)
         np.testing.assert_allclose(m.coef()["x"], 3.0e6, rtol=1e-2)
 
 
@@ -647,7 +647,7 @@ def test_2sls_merged_fe_cluster():
     df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog, "a": a, "b": b})
 
     # Merged FE clustering in 2SLS must not fail in raw-table WHERE clause
-    m_crv = duckreg("y ~ x | a^b | (endog ~ z)", data=df, se_method={"CRV1": "a^b"}, fitter="duckdb")
+    m_crv = duckreg("y ~ x | a^b | (endog ~ z)", data=df, se_method={"CRV1": "a^b"}, engine="duckdb")
     assert m_crv.vcov is not None
 
 
@@ -663,7 +663,7 @@ def test_numpy_demean_converged_flag():
     })
 
     m = duckreg(
-        "y ~ x | fe", data=df, demean_backend="numpy",
+        "y ~ x | fe", data=df, engine="numpy",
         demean_kwargs=dict(max_iterations=1), se_method="HC1",
     )
     assert m.as_dict()["estimation_info"]["converged"] is True
@@ -687,8 +687,8 @@ def test_large_mean_y_no_catastrophic_cancellation_duckdb():
 
     for df_case, comp in ((df_cont, -1), (df_comp, None)):
         for se in ("iid", "HC1"):
-            m_np = duckreg("y ~ x", data=df_case, fitter="numpy", compression=comp, se_method=se)
-            m_db = duckreg("y ~ x", data=df_case, fitter="duckdb", compression=comp, se_method=se)
+            m_np = duckreg("y ~ x", data=df_case, engine="numpy", compression=comp, se_method=se)
+            m_db = duckreg("y ~ x", data=df_case, engine="duckdb", compression=comp, se_method=se)
             se_np = m_np.se().to_numpy()
             se_db = m_db.se().to_numpy()
             assert np.all(np.isfinite(se_db)) and np.all(se_db > 0)
@@ -706,14 +706,14 @@ def test_int32_large_values_no_overflow():
     df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog})
 
     for formula in ("y ~ x", "y ~ x | | (endog ~ z)"):
-        m_np = duckreg(formula, data=df, fitter="numpy", se_method="HC1")
-        m_db = duckreg(formula, data=df, fitter="duckdb", se_method="HC1")
+        m_np = duckreg(formula, data=df, engine="numpy", se_method="HC1")
+        m_db = duckreg(formula, data=df, engine="duckdb", se_method="HC1")
         np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-5)
 
 
 def test_coef_names_parity_duckdb_vs_numpy():
-    """Finding 3: fitter='duckdb' and fitter='numpy' produce identical coef_names_."""
+    """Finding 3: engine='duckdb' and engine='numpy' produce identical coef_names_."""
     rng = np.random.default_rng(203)
     n = 200
     df = pd.DataFrame({
@@ -724,8 +724,8 @@ def test_coef_names_parity_duckdb_vs_numpy():
     })
 
     for formula in ("y ~ log(x1) + I(x2^2)", "y ~ log(x1) + I(x2^2) | fe"):
-        m_np = duckreg(formula, data=df, fitter="numpy")
-        m_db = duckreg(formula, data=df, fitter="duckdb")
+        m_np = duckreg(formula, data=df, engine="numpy")
+        m_db = duckreg(formula, data=df, engine="duckdb")
         assert m_db.coef_names_ == m_np.coef_names_
         np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-8)
 
@@ -740,17 +740,17 @@ def test_sql_reserved_words_across_roles():
     order = 1.5 * endog + 0.5 * x + rng.normal(0, 0.3, size=n)
     df = pd.DataFrame({"order": order, "group": group, "x": x, "endog": endog})
 
-    m_ols = duckreg("order ~ x + group", data=df, fitter="duckdb", se_method="HC1")
+    m_ols = duckreg("order ~ x + group", data=df, engine="duckdb", se_method="HC1")
     assert "group" in m_ols.coef_names_
 
-    m_iv = duckreg("order ~ x | | (endog ~ group)", data=df, fitter="duckdb", se_method="HC1")
+    m_iv = duckreg("order ~ x | | (endog ~ group)", data=df, engine="duckdb", se_method="HC1")
     assert "endog" in m_iv.coef_names_
 
-    m_iv2 = duckreg("y ~ x | | (order ~ group)", data=df.rename(columns={"endog": "y"}), fitter="duckdb")
+    m_iv2 = duckreg("y ~ x | | (order ~ group)", data=df.rename(columns={"endog": "y"}), engine="duckdb")
     assert "order" in m_iv2.coef_names_
 
     for med_fitter in ("numpy", "duckdb"):
-        m_med = duckreg("group ~ x + via(order)", data=df, fitter=med_fitter, se_method="HC1")
+        m_med = duckreg("group ~ x + via(order)", data=df, engine=med_fitter, se_method="HC1")
         assert "order" in m_med.mediation_results.mediator_results
 
 
@@ -787,7 +787,7 @@ def test_formula_parser_literals_scinotation_compound_collisions_and_merged_fe()
     # Finding 8: ("new_york", "tech") and ("new", "york_tech") must remain 2 distinct FE groups
     df_fe = df.copy()
     df_fe["y"] = np.where(df_fe["a"] == "new_york", 100.0, -100.0) + 2.0 * df_fe["x"] + rng.normal(0, 0.1, size=n)
-    m_mfe = duckreg("y ~ x | a^b", data=df_fe, demean_backend="duckdb")
+    m_mfe = duckreg("y ~ x | a^b", data=df_fe, engine="duckdb")
     np.testing.assert_allclose(m_mfe.coef()["x"], 2.0, atol=0.1)
 
 
@@ -822,7 +822,7 @@ def test_combined_via_and_iv_raises_not_implemented():
 
 
 def test_crv1_duckdb_out_of_core_and_mediation_duckdb_parity():
-    """Finding 11: DuckDB CRV1 and DuckMediation(fitter='duckdb') match NumPy."""
+    """Finding 11: DuckDB CRV1 and DuckMediation(engine='duckdb') match NumPy."""
     rng = np.random.default_rng(207)
     G, rep = 20, 15
     n = G * rep
@@ -836,18 +836,18 @@ def test_crv1_duckdb_out_of_core_and_mediation_duckdb_parity():
 
     # CRV1 DuckDB vs NumPy (OLS and FE)
     for formula in ("y ~ x + c", "y ~ x + c | fe"):
-        m_np = duckreg(formula, data=df, fitter="numpy", se_method={"CRV1": "cl"})
-        m_db = duckreg(formula, data=df, fitter="duckdb", se_method={"CRV1": "cl"})
+        m_np = duckreg(formula, data=df, engine="numpy", se_method={"CRV1": "cl"})
+        m_db = duckreg(formula, data=df, engine="duckdb", se_method={"CRV1": "cl"})
         np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-7)
         np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-6)
 
-    # DuckMediation(fitter='duckdb') vs NumPy (no FE and with FE, HC1 and CRV1)
+    # DuckMediation(engine='duckdb') vs NumPy (no FE and with FE, HC1 and CRV1)
     for formula, se in (
         ("y ~ x + c + via(m1)", "HC1"),
         ("y ~ x + c + via(m1) | fe", {"CRV1": "cl"}),
     ):
-        med_np = duckreg(formula, data=df, fitter="numpy", se_method=se)
-        med_db = duckreg(formula, data=df, fitter="duckdb", se_method=se)
+        med_np = duckreg(formula, data=df, engine="numpy", se_method=se)
+        med_db = duckreg(formula, data=df, engine="duckdb", se_method=se)
         np.testing.assert_allclose(
             med_db.mediation_results.outcome_result.coefficients.flatten(),
             med_np.mediation_results.outcome_result.coefficients.flatten(),
@@ -897,7 +897,7 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, 
     assert explicit_db.exists()
 
     # Post-fit release of working state (retained=False releases df_compressed)
-    m_fe = duckreg("y ~ x | fe", data=df, demean_backend="numpy")
+    m_fe = duckreg("y ~ x | fe", data=df, engine="numpy")
     assert m_fe._retained_state is None and m_fe._df_compressed is None
     with pytest.raises(RuntimeError, match="retain_compressed=True"):
         _ = m_fe.df_compressed
@@ -913,7 +913,7 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, 
 
     monkeypatch.setattr(DuckDBEngine, "absorb", spy_absorb)
     m_med = duckreg(
-        "y ~ x + via(m1) | fe", data=df, demean_backend="duckdb",
+        "y ~ x + via(m1) | fe", data=df, engine="duckdb",
         demean_kwargs=dict(
             singleton_pruning="one_pass", fe_order="descending_groups",
             drop_constant_variables=True, tolerance=1e-6, max_iterations=45,
@@ -925,7 +925,7 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, 
 
     seen.clear()
     m_iv = duckreg(
-        "y ~ x | fe | (endog ~ z)", data=df, demean_backend="duckdb",
+        "y ~ x | fe | (endog ~ z)", data=df, engine="duckdb",
         demean_kwargs=dict(
             singleton_pruning="one_pass", fe_order="ascending_groups",
             drop_constant_variables=True, tolerance=1e-6, max_iterations=40,

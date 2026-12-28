@@ -24,17 +24,17 @@ def _balanced_panel(n_u: int = 20, n_t: int = 8, seed: int = 17) -> pd.DataFrame
     })
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "u"}, {"CRV1": "cl"}])
-def test_oneway_mundlak_matches_demean_and_pyfixest(fitter, se_method):
+def test_oneway_mundlak_matches_demean_and_pyfixest(engine, se_method):
     pf = pytest.importorskip("pyfixest")
     df = _balanced_panel()
     formula = "y ~ x1 + x2 | u"
-    m_mk = duckreg(formula, data=df, se_method=se_method, fe_method="mundlak", fitter=fitter)
-    m_dm = duckreg(formula, data=df, se_method=se_method, fe_method="demean", fitter=fitter)
+    m_mk = duckreg(formula, data=df, se_method=se_method, fe_method="mundlak", engine=engine)
+    m_dm = duckreg(formula, data=df, se_method=se_method, fe_method="demean", engine=engine)
     ref = pf.feols(formula, data=df, vcov=se_method)
 
-    assert m_mk.n_compressed_rows < m_mk.n_obs or fitter in ("numpy", "duckdb")
+    assert m_mk.n_compressed_rows < m_mk.n_obs or engine in ("numpy", "duckdb")
     np.testing.assert_allclose(m_mk.coef().to_numpy(), m_dm.coef().to_numpy(), rtol=1e-10)
     np.testing.assert_allclose(m_mk.se().to_numpy(), m_dm.se().to_numpy(), rtol=1e-10)
     np.testing.assert_allclose(m_mk.coef().to_numpy(), np.asarray(ref.coef()), rtol=1e-10)
@@ -42,14 +42,14 @@ def test_oneway_mundlak_matches_demean_and_pyfixest(fitter, se_method):
     assert m_mk.results.df_t == m_dm.results.df_t
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "u"}, {"CRV1": "u + t"}])
-def test_twoway_mundlak_matches_demean_and_pyfixest(fitter, se_method):
+def test_twoway_mundlak_matches_demean_and_pyfixest(engine, se_method):
     pf = pytest.importorskip("pyfixest")
     df = _balanced_panel()
     formula = "y ~ x1 + x2 | u + t"
-    m_mk = duckreg(formula, data=df, se_method=se_method, fe_method="mundlak", fitter=fitter)
-    m_dm = duckreg(formula, data=df, se_method=se_method, fe_method="demean", fitter=fitter)
+    m_mk = duckreg(formula, data=df, se_method=se_method, fe_method="mundlak", engine=engine)
+    m_dm = duckreg(formula, data=df, se_method=se_method, fe_method="demean", engine=engine)
     ref = pf.feols(formula, data=df, vcov=se_method)
 
     np.testing.assert_allclose(m_mk.coef().to_numpy(), m_dm.coef().to_numpy(), rtol=1e-10)
@@ -59,8 +59,8 @@ def test_twoway_mundlak_matches_demean_and_pyfixest(fitter, se_method):
     assert m_mk.results.df_t == m_dm.results.df_t
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_discrete_mundlak_compresses_and_matches_exact(fitter):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_discrete_mundlak_compresses_and_matches_exact(engine):
     pf = pytest.importorskip("pyfixest")
     rng = np.random.default_rng(23)
     n_u, n_t = 100, 4
@@ -71,7 +71,7 @@ def test_discrete_mundlak_compresses_and_matches_exact(fitter):
     df = pd.DataFrame({"y": y, "x": x, "u": u, "t": t})
 
     for formula, vcov in [("y ~ x | u", "iid"), ("y ~ x | u + t", "HC1"), ("y ~ x | u + t", {"CRV1": "u"})]:
-        m_mk = duckreg(formula, data=df, se_method=vcov, fe_method="mundlak", fitter=fitter)
+        m_mk = duckreg(formula, data=df, se_method=vcov, fe_method="mundlak", engine=engine)
         ref = pf.feols(formula, data=df, vcov=vcov)
         if not isinstance(vcov, dict):
             assert m_mk.n_compressed_rows < m_mk.n_obs
@@ -85,7 +85,7 @@ def test_mundlak_collinearity_and_fe_absorbed_drop():
     formula = "y ~ x1 + a_only | u + t"
     ref = pf.feols(formula, data=df, vcov="HC1")
     with pytest.warns(UserWarning, match="a_only"):
-        m_mk = duckreg(formula, data=df, se_method="HC1", fe_method="mundlak", fitter="duckdb")
+        m_mk = duckreg(formula, data=df, se_method="HC1", fe_method="mundlak", engine="duckdb")
     assert m_mk.dropped_collinear == ["a_only"]
     assert list(m_mk.coef().index) == ["x1"]
     np.testing.assert_allclose(m_mk.coef().to_numpy(), np.asarray(ref.coef()), rtol=1e-10)

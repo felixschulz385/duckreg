@@ -53,6 +53,7 @@ py-limited-api = "cp310"
 
 [tool.cibuildwheel]
 build = "cp310-*"
+skip = "*-musllinux*"
 test-command = "python -c \"import omnireg._core as c; c.fit\""
 
 [tool.cibuildwheel.linux]

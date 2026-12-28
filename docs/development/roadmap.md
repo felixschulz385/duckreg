@@ -53,7 +53,7 @@ The [architecture](design/architecture.md) document describes the target. Each s
 - [x] 7. Run the engine tests on SQLite, in the test suite only.
 - [x] 8. Merge `fitter` and `demean_backend` into one `engine` option. The old names raise an error, without a transition period.
 - [x] 9. Rename the package to `omnireg` and `duckreg()` to `ols()`. The version numbers go on: `omnireg` 0.8.0 follows `duckreg` 0.7.0.
-- [ ] 10. First R package around the core ([plan](design/r-package.md)). Julia follows the same way later.
+- [x] 10. First R package around the core ([plan](design/r-package.md)). Julia follows the same way later.
 
 Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.md) for what they move.
 

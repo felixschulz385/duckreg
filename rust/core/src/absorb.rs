@@ -49,6 +49,114 @@ fn query_memory_limit_bytes(conn: &mut dyn Connection) -> Result<Option<u128>> {
     Ok(raw.and_then(|text| parse_memory_limit_bytes(&text)))
 }
 
+/// A frame that is still a view (e.g. with `singletons = "keep"`) becomes a table, so that several
+/// queries do not scan the source again.
+fn materialize(conn: &mut dyn Connection, cleanup: &mut TempCleanup, frame: &mut SqlFrame) -> Result<()> {
+    if !frame.is_view {
+        return Ok(());
+    }
+    let work_name = cleanup.name("work");
+    cleanup.track(TempKind::Table, work_name.clone());
+    let old_view = std::mem::replace(&mut frame.table, work_name.clone());
+    conn.execute(&format!(
+        "CREATE TEMP TABLE {} AS SELECT * FROM {}",
+        quote_ident(&work_name),
+        quote_ident(&old_view)
+    ))?;
+    cleanup.drop_now(conn, TempKind::View, &old_view);
+    frame.is_view = false;
+    Ok(())
+}
+
+/// The design of Mundlak on a balanced panel: the outcome is demeaned and the group means of the
+/// regressors become columns. Returns the levels per effect and the names of the group means.
+pub fn add_group_means(
+    conn: &mut dyn Connection,
+    cleanup: &mut TempCleanup,
+    frame: &mut SqlFrame,
+    effects: &[String],
+    outcome: &str,
+    regressors: &[String],
+) -> Result<(HashMap<String, usize>, Vec<String>)> {
+    materialize(conn, cleanup, frame)?;
+    let n_obs = frame.query_n_obs(conn)?;
+    let qwork = quote_ident(&frame.table);
+    let mut sizes = Vec::with_capacity(effects.len());
+    for fe in effects {
+        let key = frame.k(fe)?;
+        let got = conn.query(&format!(
+            "SELECT CAST(COUNT(*) AS DOUBLE), CAST(MIN(c) AS DOUBLE), CAST(MAX(c) AS DOUBLE) \
+             FROM (SELECT COUNT(*) AS c FROM {qwork} GROUP BY {key})"
+        ))?;
+        sizes.push((as_numbers(&got[0])?[0], as_numbers(&got[1])?[0], as_numbers(&got[2])?[0]));
+    }
+    let levels: HashMap<String, usize> =
+        effects.iter().zip(&sizes).map(|(fe, s)| (fe.clone(), s.0 as usize)).collect();
+    let equal = n_obs > 0 && sizes.iter().all(|s| s.1 == s.2 && s.1 >= 2.0);
+    let balanced =
+        equal && (effects.len() == 1 || is_complete_cartesian_panel(conn, frame, effects, &levels, n_obs)?);
+    check_balanced(balanced, effects.len())?;
+
+    let y = frame.v(outcome)?;
+    let mut demeaned = y.clone();
+    let mut select = Vec::new();
+    let mut names = Vec::new();
+    for (i, fe) in effects.iter().enumerate() {
+        let over = format!("OVER (PARTITION BY {})", frame.k(fe)?);
+        demeaned += &format!(" - AVG({y}) {over}");
+        for (j, x) in regressors.iter().enumerate() {
+            let column = format!("_mean_{i}_{j}");
+            select.push(format!("AVG({}) {over} AS {column}", frame.v(x)?));
+            names.push((group_mean_name(&frame.position, i, j), column));
+        }
+    }
+    if effects.len() == 2 {
+        demeaned += &format!(" + AVG({y}) OVER ()");
+    }
+    select.push(format!("{demeaned} AS _demeaned"));
+    let table = cleanup.name("mundlak");
+    cleanup.track(TempKind::Table, table.clone());
+    conn.execute(&format!(
+        "CREATE TEMP TABLE {} AS SELECT *, {} FROM {qwork}",
+        quote_ident(&table),
+        select.join(", ")
+    ))?;
+    let old = std::mem::replace(&mut frame.table, table);
+    cleanup.drop_now(conn, TempKind::Table, &old);
+
+    frame.v_col.insert(outcome.to_string(), "_demeaned".into());
+    for (name, column) in &names {
+        frame.position.insert(name.clone(), frame.position.len());
+        frame.numeric.insert(name.clone());
+        frame.cols.push(name.clone());
+        frame.v_col.insert(name.clone(), column.clone());
+    }
+    Ok((levels, names.into_iter().map(|n| n.0).collect()))
+}
+
+/// A name for the mean of regressor `j` within effect `i` that no column has.
+pub fn group_mean_name(taken: &HashMap<String, usize>, i: usize, j: usize) -> String {
+    let mut name = format!("_m_fe{i}_{j}");
+    while taken.contains_key(&name) {
+        name.insert(0, '_');
+    }
+    name
+}
+
+pub fn check_balanced(balanced: bool, n_effects: usize) -> Result<()> {
+    let needs = match (balanced, n_effects) {
+        (true, _) => return Ok(()),
+        (_, 1) => "a balanced panel without singletons (equal group sizes >= 2)",
+        _ => {
+            "a complete balanced 2-way panel \
+             (COUNT(*) == nFE1 * nFE2 == distinct pairs, nFE >= 2)"
+        }
+    };
+    Err(Error::Message(format!(
+        "fe_method='mundlak' requires {needs}; use fe_method='demean' for unbalanced panels."
+    )))
+}
+
 pub fn absorb(
     conn: &mut dyn Connection,
     cleanup: &mut TempCleanup,
@@ -64,22 +172,7 @@ pub fn absorb(
         ));
     }
 
-    // If frame is still a TEMP VIEW (e.g. singletons="keep"), materialize once into a TEMP TABLE
-    // so multi-query absorption does not re-scan Parquet / views, then drop the view.
-    if frame.is_view {
-        let work_name = cleanup.name("work");
-        cleanup.track(TempKind::Table, work_name.clone());
-        let old_view = frame.table.clone();
-        conn.execute(&format!(
-            "CREATE TEMP TABLE {} AS SELECT * FROM {}",
-            quote_ident(&work_name),
-            quote_ident(&old_view)
-        ))?;
-        cleanup.drop_now(conn, TempKind::View, &old_view);
-        frame.table = work_name;
-        frame.is_view = false;
-    }
-
+    materialize(conn, cleanup, &mut frame)?;
     let qwork = quote_ident(&frame.table);
 
     // 1. Pre-demean sum of squares and SDs

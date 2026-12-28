@@ -70,9 +70,12 @@ fn spec_layout(spec: &ModelSpec) -> SpecLayout {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_fit(
     engine: &mut dyn Engine,
     spec: &ModelSpec,
+    regressors: &[String],
+    n_group_means: Option<usize>,
     sizes: Sizes,
     options: &Options,
     pre_demean_ss: Option<&HashMap<String, f64>>,
@@ -82,6 +85,8 @@ fn finish_fit(
     let res = fit_linear(
         engine,
         spec,
+        regressors,
+        n_group_means,
         sizes,
         options.collin_tol,
         pre_demean_ss,
@@ -90,6 +95,21 @@ fn finish_fit(
     )?;
     serde_json::to_string(&res)
         .map_err(|e| Error::Message(format!("failed to serialize fit result: {e}")))
+}
+
+fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
+    let mut spec = parse_and_validate_spec(spec_json)?;
+    if options.mundlak {
+        if !(1..=2).contains(&spec.effects.len()) {
+            return Err(Error::Message(format!(
+                "fe_method='mundlak' supports 1 or 2 fixed effects; got {}. Use fe_method='demean' instead.",
+                spec.effects.len()
+            )));
+        }
+        // a panel with singletons is not balanced: that is an error, not a smaller sample
+        spec.sample.singletons = "keep".into();
+    }
+    Ok(spec)
 }
 
 /// Fit the model in `spec_json` (as written by `omnireg.core.spec.to_json`) on `relation`,
@@ -104,7 +124,7 @@ pub fn fit(
     spec_json: &str,
     options: &Options,
 ) -> Result<String> {
-    let spec = parse_and_validate_spec(spec_json)?;
+    let spec = read_spec(spec_json, options)?;
     let mut cleanup = TempCleanup::new();
     let res = fit_inner(conn, &mut cleanup, relation, &spec, options);
     cleanup.cleanup_all(conn);
@@ -118,7 +138,7 @@ pub fn fit_arrays(
     spec_json: &str,
     options: &Options,
 ) -> Result<String> {
-    let spec = parse_and_validate_spec(spec_json)?;
+    let spec = read_spec(spec_json, options)?;
     let mut warnings: Vec<String> = Vec::new();
     let layout = spec_layout(&spec);
 
@@ -141,6 +161,8 @@ pub fn fit_arrays(
     let mut levels_map: HashMap<String, usize> = HashMap::new();
     let mut redundant: HashSet<String> = HashSet::new();
     let mut pre_demean_ss: Option<HashMap<String, f64>> = None;
+    let mut regressors = layout.cov_names.clone();
+    let mut n_group_means = None;
     let method: String;
 
     if layout.is_fe {
@@ -149,12 +171,21 @@ pub fn fit_arrays(
         absorb_cols.extend(layout.cov_names.iter().cloned());
 
         check_nested(&mut frame, &spec)?;
-        let absorbed = arrays::absorb(frame, &layout.fe_names, &absorb_cols, options)?;
-        frame = absorbed.frame;
-        levels_map = absorbed.levels;
-        redundant = absorbed.redundant;
-        pre_demean_ss = Some(absorbed.ss_before);
-        method = absorbed.method;
+        if options.mundlak {
+            let (levels, names) =
+                arrays::add_group_means(&mut frame, &layout.fe_names, &layout.outcome_name, &regressors)?;
+            levels_map = levels;
+            n_group_means = Some(names.len());
+            regressors.splice(..0, names);
+            method = "mundlak".to_string();
+        } else {
+            let absorbed = arrays::absorb(frame, &layout.fe_names, &absorb_cols, options)?;
+            frame = absorbed.frame;
+            levels_map = absorbed.levels;
+            redundant = absorbed.redundant;
+            pre_demean_ss = Some(absorbed.ss_before);
+            method = absorbed.method;
+        }
     } else {
         method = "ols".to_string();
     }
@@ -163,12 +194,12 @@ pub fn fit_arrays(
 
     let should_compress = match options.compression {
         Compression::Auto => {
-            if layout.cov_names.is_empty() && layout.clusters.is_empty() {
+            if regressors.is_empty() && layout.clusters.is_empty() {
                 true
             } else {
                 let ratio = arrays::distinct_ratio(
                     &mut frame,
-                    &layout.cov_names,
+                    &regressors,
                     &layout.clusters,
                     options.seed,
                 )?;
@@ -186,7 +217,7 @@ pub fn fit_arrays(
         }
         frame = arrays::compress(
             frame,
-            &layout.cov_names,
+            &regressors,
             &[layout.outcome_name],
             &layout.clusters,
             match options.compression {
@@ -208,6 +239,8 @@ pub fn fit_arrays(
     finish_fit(
         &mut frame,
         &spec,
+        &regressors,
+        n_group_means,
         sizes,
         options,
         pre_demean_ss.as_ref(),
@@ -286,6 +319,8 @@ fn fit_inner(
     let mut levels_map: HashMap<String, usize> = HashMap::new();
     let mut redundant: HashSet<String> = HashSet::new();
     let mut pre_demean_ss: Option<HashMap<String, f64>> = None;
+    let mut regressors = layout.cov_names.clone();
+    let mut n_group_means = None;
     let method: String;
 
     if layout.is_fe {
@@ -297,12 +332,22 @@ fn fit_inner(
         absorb_cols.push(layout.outcome_name.clone());
         absorb_cols.extend(layout.cov_names.iter().cloned());
 
-        let absorbed = absorb::absorb(conn, cleanup, frame, &layout.fe_names, &absorb_cols, options)?;
-        frame = absorbed.frame;
-        levels_map = absorbed.levels;
-        redundant = absorbed.redundant;
-        pre_demean_ss = Some(absorbed.ss_before);
-        method = absorbed.method;
+        if options.mundlak {
+            let (levels, names) = absorb::add_group_means(
+                conn, cleanup, &mut frame, &layout.fe_names, &layout.outcome_name, &regressors,
+            )?;
+            levels_map = levels;
+            n_group_means = Some(names.len());
+            regressors.splice(..0, names);
+            method = "mundlak".to_string();
+        } else {
+            let absorbed = absorb::absorb(conn, cleanup, frame, &layout.fe_names, &absorb_cols, options)?;
+            frame = absorbed.frame;
+            levels_map = absorbed.levels;
+            redundant = absorbed.redundant;
+            pre_demean_ss = Some(absorbed.ss_before);
+            method = absorbed.method;
+        }
     } else {
         method = "ols".to_string();
     }
@@ -315,7 +360,7 @@ fn fit_inner(
         choice
     } else {
         let mut sample_keys = Vec::new();
-        for r in &layout.cov_names {
+        for r in &regressors {
             sample_keys.push(frame.v(r)?);
         }
         for c in &layout.clusters {
@@ -348,7 +393,7 @@ fn fit_inner(
             conn,
             cleanup,
             frame,
-            &layout.cov_names,
+            &regressors,
             &[layout.outcome_name],
             &layout.clusters,
             match options.compression {
@@ -369,6 +414,8 @@ fn fit_inner(
     finish_fit(
         &mut SqlEngine { conn, frame },
         spec,
+        &regressors,
+        n_group_means,
         sizes,
         options,
         pre_demean_ss.as_ref(),

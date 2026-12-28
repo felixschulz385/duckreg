@@ -70,6 +70,7 @@ def compare_cores(
     rtol: float = 1e-9,
     atol: float = 1e-12,
     parquet_path: Path | None = None,
+    mundlak: bool = False,
 ):
     remove_singletons = singletons != "keep"
     py_data = str(parquet_path) if parquet_path is not None else df
@@ -80,6 +81,7 @@ def compare_cores(
         subset=subset,
         remove_singletons=remove_singletons,
         engine="duckdb",
+        fe_method="mundlak" if mundlak else "auto",
         demean_kwargs={"singleton_pruning": singletons},
     )
 
@@ -93,7 +95,7 @@ def compare_cores(
         spec_json = build_spec_json(
             formula, se_method=se_method, subset=subset, singletons=singletons
         )
-        rust_raw = omnireg_core.fit(con, relation, spec_json)
+        rust_raw = omnireg_core.fit(con, relation, spec_json, json.dumps({"mundlak": mundlak}))
         rust_res = json.loads(rust_raw)
         assert temp_objects(con) == []
     finally:
@@ -364,6 +366,53 @@ def test_iteration_cap_raises():
     with pytest.raises(ValueError, match="did not converge after 2"):
         omnireg_core.fit(con, "t", build_spec_json("y ~ x1 | f1 + f2"), '{"max_iterations": 2}')
     assert temp_objects(con) == []
+
+
+def balanced_panel(n_u=40, n_t=8, seed=17):
+    rng = np.random.default_rng(seed)
+    u, t = np.repeat(np.arange(n_u), n_t), np.tile(np.arange(n_t), n_u)
+    df = pd.DataFrame({"x1": rng.normal(size=len(u)) + 0.4 * (u % 9), "x2": rng.integers(0, 3, len(u)),
+                       "of_u": (u % 4).astype(float), "u": np.char.add("u", u.astype(str)), "t": t, "cl": u // 2})
+    df["y"] = 1e3 + u + t + 2.2 * df.x1 - 1.3 * df.x2 + rng.normal(size=len(u))
+    return df
+
+
+MUNDLAK_ERRORS = ("iid", "HC1", "none", {"CRV1": "u"}, {"CRV1": "cl"}, {"CRV1": "u + t"})
+MUNDLAK_FORMULAS = ("y ~ x1 + x2 | u", "y ~ x2 | u + t", "y ~ of_u + x1 + x2 | u + t", "y ~ x1 | u %in% cl")
+
+
+@pytest.mark.parametrize("formula", MUNDLAK_FORMULAS)
+def test_mundlak(formula):
+    for se in MUNDLAK_ERRORS:
+        raw = compare_cores(balanced_panel(), formula, se_method=se, mundlak=True, rtol=1e-8, atol=1e-11)
+        assert raw["method"] == "mundlak"
+
+
+def mundlak_fails(fit):
+    """`fit(data, formula)` must refuse every panel that is not balanced."""
+    df = balanced_panel()
+    for data, formula, message in [
+        (df.iloc[1:], "y ~ x1 | u", "requires a balanced panel"),
+        (df.iloc[1:], "y ~ x1 | u + t", "requires a complete balanced 2-way panel"),
+        (df.assign(t=[1] + df.t.tolist()[1:]), "y ~ x1 | u + t", "requires a complete balanced 2-way panel"),
+        (df[df.t == 0], "y ~ x1 | u", "requires a balanced panel"),
+        (df, "y ~ x1 | u + t + cl", "supports 1 or 2 fixed effects; got 3"),
+        (df, "y ~ of_u | u", "absorbed by fixed effects"),
+    ]:
+        with pytest.raises(ValueError, match=message):
+            fit(data, formula)
+
+
+def test_mundlak_needs_a_balanced_panel():
+    def fit(data, formula):
+        con = duckdb.connect()
+        con.register("t", data)
+        try:
+            omnireg_core.fit(con, "t", build_spec_json(formula), '{"mundlak": true}')
+        finally:
+            assert temp_objects(con) == []
+
+    mundlak_fails(fit)
 
 
 def test_declared_nesting():

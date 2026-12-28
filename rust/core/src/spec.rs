@@ -79,6 +79,9 @@ pub struct Options {
     pub tolerance: f64,
     /// `None`: as many as the size of the problem suggests.
     pub max_iterations: Option<usize>,
+    /// Fixed effects through the group means of the regressors, on balanced panels, instead of
+    /// demeaning.
+    pub mundlak: bool,
 }
 
 impl Default for Options {
@@ -89,6 +92,7 @@ impl Default for Options {
             collin_tol: 1e-12,
             tolerance: 1e-8,
             max_iterations: None,
+            mundlak: false,
         }
     }
 }

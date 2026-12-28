@@ -123,10 +123,14 @@ pub fn compute_fe_nesting_stats(
     Ok((k_fe_nested, n_fe_fully_nested))
 }
 
+/// `regressors` start with `n_group_means` group means (`Some` for Mundlak), which are estimated
+/// with an intercept but not reported.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_linear(
     engine: &mut dyn Engine,
     spec: &ModelSpec,
+    regressors: &[String],
+    n_group_means: Option<usize>,
     sizes: Sizes,
     collin_tol: f64,
     pre_demean_ss: Option<&HashMap<String, f64>>,
@@ -134,7 +138,6 @@ pub fn fit_linear(
     warnings: &mut Vec<String>,
 ) -> Result<FitResultJson> {
     let outcome = &spec.outcomes[0].name;
-    let regressors: Vec<String> = spec.exogenous.iter().map(|t| t.name.clone()).collect();
     let mut cols = Vec::with_capacity(1 + regressors.len());
     cols.push(outcome.clone());
     cols.extend(regressors.iter().cloned());
@@ -161,7 +164,9 @@ pub fn fit_linear(
     }
 
     let has_fe = !spec.effects.is_empty();
-    let intercept_in_ols = spec.intercept && !has_fe;
+    let intercept_in_ols = spec.intercept && !has_fe || n_group_means.is_some();
+    // columns before this one, with the intercept, are not reported
+    let first_reported = n_group_means.map_or(0, |n| 1 + n);
     let n_dbl = n_obs as f64;
 
     let (kept_names, dropped, theta, bread, shift, score_cols, centers, resid) = if intercept_in_ols {
@@ -181,12 +186,13 @@ pub fn fit_linear(
             .into_iter()
             .collect();
         let kept: Vec<usize> = (0..dim).filter(|i| !bad.contains(i)).collect();
-        if kept.is_empty() {
+        let reported = &full_names[first_reported..];
+        if kept.is_empty() || !reported.is_empty() && kept.iter().all(|&i| i < first_reported) {
             return Err(Error::Message(format!(
-                "All regressors are perfectly collinear: {full_names:?}."
+                "All regressors are perfectly collinear or absorbed by fixed effects: {reported:?}."
             )));
         }
-        let mut bad_sorted: Vec<usize> = bad.iter().copied().collect();
+        let mut bad_sorted: Vec<usize> = bad.iter().copied().filter(|&i| i >= first_reported).collect();
         bad_sorted.sort_unstable();
         let dropped: Vec<String> = bad_sorted.iter().map(|&i| full_names[i].clone()).collect();
         if !dropped.is_empty() {
@@ -349,8 +355,17 @@ pub fn fit_linear(
         )
     };
 
+    // the group means and their intercept come first
+    let dim = theta.len();
+    let hidden = if first_reported == 0 {
+        0
+    } else {
+        let means = &regressors[..first_reported - 1];
+        1 + kept_names[1..].iter().take_while(|n| means.contains(n)).count()
+    };
+    let kept_names = kept_names[hidden..].to_vec();
     let k_eff = kept_names.len();
-    let coefs_json: Vec<Option<f64>> = theta.iter().copied().map(opt_f64).collect();
+    let coefs_json: Vec<Option<f64>> = theta[hidden..].iter().copied().map(opt_f64).collect();
 
     if spec.vcov == "none" {
         return Ok(FitResultJson {
@@ -385,13 +400,14 @@ pub fn fit_linear(
         (k_eff + k_fe_adj + n_fe_fully_nested).saturating_sub(k_fe_nested)
     };
 
+    let reported: Vec<usize> = (hidden..dim).collect();
     let scores = Scores { cols: &score_cols, resid: &resid, centers: &centers, leverage: None };
     let sandwich = |scale: f64, meat: &[f64]| -> Vec<f64> {
-        let bm = matmul(&bread, meat, k_eff, k_eff, k_eff);
-        let mut v = matmul(&bm, &bread, k_eff, k_eff, k_eff);
+        let bm = matmul(&bread, meat, dim, dim, dim);
+        let mut v = matmul(&bm, &bread, dim, dim, dim);
         v.iter_mut().for_each(|x| *x *= scale);
-        symmetrize(&mut v, k_eff);
-        v
+        symmetrize(&mut v, dim);
+        slice_square(&v, dim, &reported)
     };
     let adj_value = ssc_adj_value(n_obs, dfk, &spec.vcov, warnings);
     let mut meta = VcovMeta {
@@ -437,7 +453,7 @@ pub fn fit_linear(
             meta.n_clusters_by_var = Some([m1.n_groups, m2.n_groups]);
             meta.n_clusters_intersection = Some(m12.n_groups);
             let combine = |sign: f64| -> Vec<f64> {
-                (0..k_eff * k_eff)
+                (0..dim * dim)
                     .map(|i| m1.matrix[i] + m2.matrix[i] + sign * m12.matrix[i])
                     .collect()
             };
@@ -452,8 +468,8 @@ pub fn fit_linear(
             meta.vcov_type = "iid";
             meta.sigma2 = opt_f64(sigma2);
             let mut v: Vec<f64> = bread.iter().map(|b| adj_value * sigma2 * b).collect();
-            symmetrize(&mut v, k_eff);
-            v
+            symmetrize(&mut v, dim);
+            slice_square(&v, dim, &reported)
         }
         (kind, _) => {
             let leverage = match kind {
@@ -466,7 +482,7 @@ pub fn fit_linear(
         }
     };
 
-    if let Some(ref x_means) = shift {
+    if let (Some(x_means), 0) = (&shift, hidden) {
         uncentre_intercept(&mut vcov_mat, x_means);
     }
 

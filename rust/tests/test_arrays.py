@@ -9,9 +9,11 @@ import omnireg._core as omnireg_core
 from omnireg import ols
 
 try:
-    from test_trial import build_spec_json
+    from test_trial import MUNDLAK_ERRORS, MUNDLAK_FORMULAS, balanced_panel, build_spec_json, mundlak_fails
 except ImportError:
-    from rust.tests.test_trial import build_spec_json
+    from rust.tests.test_trial import (
+        MUNDLAK_ERRORS, MUNDLAK_FORMULAS, balanced_panel, build_spec_json, mundlak_fails,
+    )
 
 
 def df_to_arrays(df: pd.DataFrame) -> dict:
@@ -51,6 +53,7 @@ def compare_arrays(
     compression: tuple = ("auto", "auto"),
     rtol: float = 1e-8,
     atol: float = 1e-11,
+    mundlak: bool = False,
 ):
     rust_comp, py_comp = compression
     remove_singletons = singletons != "keep"
@@ -64,6 +67,7 @@ def compare_arrays(
             remove_singletons=remove_singletons,
             engine="numpy",
             compression=py_comp,
+            fe_method="mundlak" if mundlak else "auto",
             demean_kwargs={"singleton_pruning": singletons},
         )
 
@@ -71,7 +75,7 @@ def compare_arrays(
     spec_json = build_spec_json(
         formula, se_method=se_method, subset=subset, singletons=singletons
     )
-    opts_json = json.dumps({"compression": rust_comp})
+    opts_json = json.dumps({"compression": rust_comp, "mundlak": mundlak})
     rust_res = json.loads(omnireg_core.fit_arrays(cols, spec_json, opts_json))
 
     assert rust_res["coef_names"] == list(py_res.coef_names_)
@@ -382,6 +386,20 @@ def test_three_and_more_effects():
     grid.loc[0, "a"] = 1
     res = compare_arrays(grid, "y ~ x | a + b + c + d", se_method="HC1", rtol=1e-6, atol=1e-9)
     assert res["method"] == "direct"
+
+
+@pytest.mark.parametrize("formula", MUNDLAK_FORMULAS)
+def test_mundlak(formula):
+    for se in MUNDLAK_ERRORS:
+        res = compare_arrays(balanced_panel(), formula, se_method=se, mundlak=True, rtol=1e-8, atol=1e-11)
+        assert res["method"] == "mundlak"
+    for compression in (("never", -1), ("exact", None), ({"digits": 1}, 1)):
+        compare_arrays(balanced_panel(), formula, compression=compression, mundlak=True, rtol=1e-8, atol=1e-11)
+
+
+def test_mundlak_needs_a_balanced_panel():
+    mundlak_fails(lambda data, formula: omnireg_core.fit_arrays(
+        df_to_arrays(data), build_spec_json(formula), '{"mundlak": true}'))
 
 
 def test_large_mean_collinear_constant_and_empty():

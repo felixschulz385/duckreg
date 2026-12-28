@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
+use crate::absorb::{check_balanced, group_mean_name};
 use crate::engine::{dedupe_terms, Engine, Gram, Meat, Scores};
 use crate::host::{Error, Interrupt, Result};
 use crate::linalg::{
@@ -1527,6 +1528,80 @@ pub fn compress<'a, 'h>(
     })
 }
 
+fn column_mean(host: &mut dyn Interrupt, values: &[f64]) -> Result<f64> {
+    let mut timer = InterruptTimer::new();
+    let mut sum = 0.0f64;
+    for block in values.chunks(BLOCK_ROWS) {
+        timer.poll(host)?;
+        sum += sum_unrolled8(block);
+    }
+    Ok(sum / values.len() as f64)
+}
+
+fn count_levels(host: &mut dyn Interrupt, codes: &[u32], n_levels: usize) -> Result<Vec<f64>> {
+    let mut timer = InterruptTimer::new();
+    let mut counts = vec![0.0f64; n_levels];
+    for block in codes.chunks(65536) {
+        timer.poll(host)?;
+        for &c in block {
+            counts[c as usize] += 1.0;
+        }
+    }
+    Ok(counts)
+}
+
+/// `absorb::add_group_means` in memory.
+pub fn add_group_means(
+    frame: &mut ArrayFrame<'_, '_>,
+    effects: &[String],
+    outcome: &str,
+    regressors: &[String],
+) -> Result<(HashMap<String, usize>, Vec<String>)> {
+    frame.ensure_x(outcome)?;
+    for x in regressors {
+        frame.ensure_x(x)?;
+    }
+    let mut counts = Vec::with_capacity(effects.len());
+    for fe in effects {
+        frame.ensure_codes(fe)?;
+        let (codes, n_levels) = &frame.codes[fe];
+        counts.push(count_levels(frame.host, codes, *n_levels)?);
+    }
+    let levels = effects.iter().cloned().zip(counts.iter().map(Vec::len)).collect();
+    let all = Levels::new(effects.iter().zip(&counts).map(|(fe, n)| (frame.codes[fe].0.as_slice(), n.as_slice())));
+    let equal = frame.n_obs > 0 && counts.iter().all(|c| c[0] >= 2.0 && c.iter().all(|&n| n == c[0]));
+    let balanced = equal && (effects.len() == 1 || is_complete_grid(frame.host, &all, frame.n_obs)?);
+    check_balanced(balanced, effects.len())?;
+
+    // Only the outcome is centred: means of integers stay exact, so equal means stay equal.
+    let mean = column_mean(frame.host, &frame.x[outcome])?;
+    let mut columns = vec![frame.x[outcome].iter().map(|v| v - mean).collect::<Vec<f64>>()];
+    columns.extend(regressors.iter().map(|x| frame.x[x].to_vec()));
+    let k = columns.len();
+    let means = all.means(all.pass(frame.host, &mut columns, None)?);
+    let mut demeaned = columns.swap_remove(0);
+    drop(columns);
+    let mut added = Vec::new();
+    for (i, &(codes, first)) in all.codes.iter().enumerate() {
+        for (y, &c) in demeaned.iter_mut().zip(codes) {
+            *y -= means[(first + c as usize) * k];
+        }
+        for j in 0..regressors.len() {
+            let column: Vec<f64> = codes.iter().map(|&c| means[(first + c as usize) * k + 1 + j]).collect();
+            added.push((group_mean_name(&frame.position, i, j), column));
+        }
+    }
+    frame.x.insert(outcome.to_string(), Cow::Owned(demeaned));
+    let mut names = Vec::with_capacity(added.len());
+    for (name, column) in added {
+        frame.position.insert(name.clone(), frame.position.len());
+        frame.numeric.insert(name.clone());
+        frame.x.insert(name.clone(), Cow::Owned(column));
+        names.push(name);
+    }
+    Ok((levels, names))
+}
+
 pub fn absorb<'a, 'h>(
     mut frame: ArrayFrame<'a, 'h>,
     effects: &[String],
@@ -1579,13 +1654,7 @@ pub fn absorb<'a, 'h>(
     let mut means_all = Vec::with_capacity(uniq_cols.len());
     for c in &uniq_cols {
         let s = frame.x[c].as_ref();
-        let mut sum = 0.0f64;
-        for start in (0..n_obs).step_by(BLOCK_ROWS) {
-            timer.poll(frame.host)?;
-            let end = (start + BLOCK_ROWS).min(n_obs);
-            sum += sum_unrolled8(&s[start..end]);
-        }
-        let m = sum / n_dbl;
+        let m = column_mean(frame.host, s)?;
         means_all.push(m);
         let mut ss = 0.0f64;
         for start in (0..n_obs).step_by(BLOCK_ROWS) {
@@ -1623,13 +1692,7 @@ pub fn absorb<'a, 'h>(
     let mut counts_list: Vec<Vec<f64>> = Vec::with_capacity(uniq_effects.len());
     for e in &uniq_effects {
         let (ref code, n_lv) = frame.codes[e];
-        let mut cnt = vec![0.0f64; n_lv];
-        for (i, &c) in code.iter().enumerate() {
-            if i & 65535 == 0 {
-                timer.poll(frame.host)?;
-            }
-            cnt[c as usize] += 1.0;
-        }
+        let cnt = count_levels(frame.host, code, n_lv)?;
         levels.insert(e.clone(), n_lv);
         counts_list.push(cnt);
     }
@@ -1676,12 +1739,7 @@ pub fn absorb<'a, 'h>(
         ));
     }
     let number = |effects: &[usize]| {
-        let (mut codes, mut counts) = (Vec::new(), Vec::new());
-        for &i in effects {
-            codes.push((frame.codes[&uniq_effects[i]].0.as_slice(), counts.len()));
-            counts.extend_from_slice(&counts_list[i]);
-        }
-        Levels { codes, counts }
+        Levels::new(effects.iter().map(|&i| (frame.codes[&uniq_effects[i]].0.as_slice(), counts_list[i].as_slice())))
     };
 
     // Centre first: totals of values far from zero would cancel.
@@ -1729,7 +1787,17 @@ struct Levels<'a> {
     counts: Vec<f64>,
 }
 
-impl Levels<'_> {
+impl<'a> Levels<'a> {
+    /// From the codes and the rows per level of each effect.
+    fn new<'c>(effects: impl Iterator<Item = (&'a [u32], &'c [f64])>) -> Self {
+        let mut out = Self { codes: Vec::new(), counts: Vec::new() };
+        for (codes, counts) in effects {
+            out.codes.push((codes, out.counts.len()));
+            out.counts.extend_from_slice(counts);
+        }
+        out
+    }
+
     /// Subtract the level effects in `minus` from every row, then sum the rows per level of `self`
     /// (levels x columns).
     fn pass(

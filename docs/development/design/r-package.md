@@ -1,6 +1,6 @@
 # Plan: first R package
 
-Date: 2026-12-28. Status: **step 1 is built, the R package is not.** The recommended options below were accepted on 2026-12-28. This is step 10 of the [roadmap](../roadmap.md#v080-exchangeable-engines). That R wraps the Python core is [already decided](architecture.md#languages). This plan settles how.
+Date: 2026-12-28. Status: **built, not released.** The R package is in [`r/`](../../../r/README.md). The recommended options below were accepted on 2026-12-28. This is step 10 of the [roadmap](../roadmap.md#v080-exchangeable-engines). That R wraps the Python core is [already decided](architecture.md#languages). This plan settles how.
 
 ## What the user gets
 
@@ -71,10 +71,10 @@ CRAN, `predict` and `residuals`, `etable` from `fixest`, `i()` (comes to the cor
 ## Steps
 
 1. Done: [`omnireg.bridge.fit()`](../../../omnireg/bridge.py) with Python tests. It returns nothing but plain data.
-2. The R package with `ols()`, the methods above and its help pages.
-3. Tests in R against `fixest`: OLS, fixed effects, instruments, clustering, missing values in each column type.
-4. CI job for R on Linux, macOS and Windows.
-5. Add a release workflow that builds the wheel and attaches it.
+2. Done: the R package with `ols()`, the methods above and its help pages.
+3. Done: tests in R against `fixest`: OLS, fixed effects, instruments, clustering, missing values in each column type.
+4. Done: CI job for R on Linux, macOS and Windows.
+5. Done: a [release workflow](../../../.github/workflows/release.yml) that builds the wheel and attaches it. It runs for the first time with v0.8.0.
 
 Steps 1 to 4 need no release: until then the R package installs the core from the repository. The first R version can only be published after v0.8.0, because it needs that wheel.
 

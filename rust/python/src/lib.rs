@@ -1,7 +1,13 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 
-use core_rs::{Column, Connection, Error as CoreError, Interrupt, Result as CoreResult};
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use core_rs::{ArrayColumn, Column, Connection, Error as CoreError, Interrupt, Result as CoreResult};
+use numpy::datetime::{units, Datetime};
+use numpy::{
+    dtype, PyArray1, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyUntypedArray,
+    PyUntypedArrayMethods,
+};
+use pyo3::exceptions::{PyNotImplementedError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList, PyTuple};
 
@@ -231,6 +237,52 @@ impl<'py> Connection for PyDuckConn<'py> {
     }
 }
 
+struct PyInterrupt<'py>(Python<'py>);
+
+impl Interrupt for PyInterrupt<'_> {
+    fn check_interrupt(&mut self) -> CoreResult<()> {
+        self.0.check_signals().map_err(host_err)
+    }
+}
+
+enum PyExtracted<'py> {
+    Float(PyReadonlyArray1<'py, f64>),
+    Integer(PyReadonlyArray1<'py, i64>),
+    Bool(PyReadonlyArray1<'py, bool>),
+    Factor {
+        codes: PyReadonlyArray1<'py, i32>,
+        levels: Vec<String>,
+    },
+    Time(PyReadonlyArray1<'py, i64>),
+}
+
+impl<'py> PyExtracted<'py> {
+    fn as_array_column(&self) -> PyResult<ArrayColumn<'_>> {
+        match self {
+            Self::Float(ro) => Ok(ArrayColumn::Float(ro.as_slice()?)),
+            Self::Integer(ro) => Ok(ArrayColumn::Integer(ro.as_slice()?)),
+            Self::Bool(ro) => Ok(ArrayColumn::Bool(ro.as_slice()?)),
+            Self::Factor { codes, levels } => Ok(ArrayColumn::Factor {
+                codes: Cow::Borrowed(codes.as_slice()?),
+                levels: levels.clone(),
+            }),
+            Self::Time(ro) => Ok(ArrayColumn::Time(ro.as_slice()?)),
+        }
+    }
+}
+
+fn core_result_to_py(result: CoreResult<String>) -> PyResult<String> {
+    match result {
+        Ok(json) => Ok(json),
+        Err(CoreError::Message(msg)) => Err(PyValueError::new_err(msg)),
+        Err(CoreError::Unsupported(msg)) => Err(PyNotImplementedError::new_err(msg)),
+        Err(CoreError::Host(boxed)) => match boxed.downcast::<PyErr>() {
+            Ok(py_err) => Err(*py_err),
+            Err(_) => Err(PyRuntimeError::new_err("unknown host error")),
+        },
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (con, relation, spec_json, options_json = "{}"))]
 fn fit(
@@ -243,18 +295,106 @@ fn fit(
     let mut host = PyDuckConn::new(py, con);
     let result = core_rs::Options::from_json(options_json)
         .and_then(|options| core_rs::fit(&mut host, relation, spec_json, &options));
-    match result {
-        Ok(json) => Ok(json),
-        Err(CoreError::Message(msg)) => Err(PyValueError::new_err(msg)),
-        Err(CoreError::Host(boxed)) => match boxed.downcast::<PyErr>() {
-            Ok(py_err) => Err(*py_err),
-            Err(_) => Err(PyRuntimeError::new_err("unknown host error")),
-        },
+    core_result_to_py(result)
+}
+
+#[pyfunction]
+#[pyo3(signature = (columns, spec_json, options_json = "{}"))]
+fn fit_arrays(
+    py: Python<'_>,
+    columns: Bound<'_, PyDict>,
+    spec_json: &str,
+    options_json: &str,
+) -> PyResult<String> {
+    let options = match core_rs::Options::from_json(options_json) {
+        Ok(opt) => opt,
+        Err(err) => return core_result_to_py(Err(err)),
+    };
+
+    let mut extracted: Vec<(String, PyExtracted<'_>)> = Vec::with_capacity(columns.len());
+    for (k, v) in columns.iter() {
+        let name: String = k.extract()?;
+        if let Ok(tup) = v.cast::<PyTuple>() {
+            if tup.len() != 2 {
+                return Err(PyTypeError::new_err(format!(
+                    "column '{name}' tuple must be (codes, levels)"
+                )));
+            }
+            let codes_arr = tup.get_item(0)?.cast_into::<PyArray1<i32>>()?;
+            let codes_ro = codes_arr.try_readonly()?;
+            let _ = codes_ro.as_slice()?;
+            let levels_list = tup.get_item(1)?.cast_into::<PyList>()?;
+            let mut levels = Vec::with_capacity(levels_list.len());
+            for item in levels_list.iter() {
+                levels.push(item.extract::<String>()?);
+            }
+            extracted.push((
+                name,
+                PyExtracted::Factor {
+                    codes: codes_ro,
+                    levels,
+                },
+            ));
+            continue;
+        }
+
+        let arr = v.cast::<PyUntypedArray>().map_err(|_| {
+            PyTypeError::new_err(format!(
+                "column '{name}' must be a NumPy array or (codes, levels) tuple"
+            ))
+        })?;
+        if arr.ndim() != 1 {
+            return Err(PyTypeError::new_err(format!(
+                "column '{name}' must be 1-dimensional"
+            )));
+        }
+        let dt = arr.dtype();
+        if dt.is_equiv_to(&dtype::<f64>(py)) {
+            let typed = arr.cast::<PyArray1<f64>>()?;
+            let ro = typed.try_readonly()?;
+            let _ = ro.as_slice()?;
+            extracted.push((name, PyExtracted::Float(ro)));
+        } else if dt.is_equiv_to(&dtype::<i64>(py)) {
+            let typed = arr.cast::<PyArray1<i64>>()?;
+            let ro = typed.try_readonly()?;
+            let _ = ro.as_slice()?;
+            extracted.push((name, PyExtracted::Integer(ro)));
+        } else if dt.is_equiv_to(&dtype::<bool>(py)) {
+            let typed = arr.cast::<PyArray1<bool>>()?;
+            let ro = typed.try_readonly()?;
+            let _ = ro.as_slice()?;
+            extracted.push((name, PyExtracted::Bool(ro)));
+        } else if dt.is_equiv_to(&dtype::<Datetime<units::Microseconds>>(py)) {
+            let typed = arr.cast::<PyArray1<Datetime<units::Microseconds>>>()?;
+            let ro_dt = typed.try_readonly()?;
+            let _ = ro_dt.as_slice()?;
+            drop(ro_dt);
+            let i64_view = arr
+                .as_any()
+                .call_method1("view", ("int64",))?
+                .cast_into::<PyArray1<i64>>()?;
+            let ro = i64_view.try_readonly()?;
+            let _ = ro.as_slice()?;
+            extracted.push((name, PyExtracted::Time(ro)));
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "unsupported dtype '{dt}' for column '{name}'"
+            )));
+        }
     }
+
+    let mut col_map: HashMap<String, ArrayColumn<'_>> = HashMap::with_capacity(extracted.len());
+    for (name, ext) in &extracted {
+        col_map.insert(name.clone(), ext.as_array_column()?);
+    }
+
+    let mut host = PyInterrupt(py);
+    core_result_to_py(core_rs::fit_arrays(&mut host, &col_map, spec_json, &options))
 }
 
 #[pymodule]
 fn omnireg_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fit, m)?)?;
+    m.add_function(wrap_pyfunction!(fit_arrays, m)?)?;
     Ok(())
 }

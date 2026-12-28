@@ -35,11 +35,11 @@ docs/
 Design documents:
 
 - [design/architecture.md](development/design/architecture.md): exchangeable languages, engines and data sources
-- [design/rust-backend.md](development/design/rust-backend.md): why we write no Rust code for now
+- [design/rust-backend.md](development/design/rust-backend.md): why Rust would not make fits faster
 - [design/r-package.md](development/design/r-package.md): how the R package calls the core
 - [design/faster-solver.md](development/design/faster-solver.md): plan for the next solver for fixed effects
 - [design/algorithm-specs.md](development/design/algorithm-specs.md): which algorithm definitions we will write, and the template
-- [design/compiled-core.md](development/design/compiled-core.md): initial plan for a core without Python, shared by all languages
+- [design/compiled-core.md](development/design/compiled-core.md): plan for a core in Rust, without Python, shared by all languages
 
 Archive:
 

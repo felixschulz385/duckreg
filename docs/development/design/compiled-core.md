@@ -1,6 +1,6 @@
 # Plan: a compiled core for Python, R and Julia
 
-Date: 2026-12-28. Status: **initial plan, not decided.** When the decision falls is in the [roadmap](../roadmap.md).
+Date: 2026-12-28. Status: **the language is decided (Rust), the start is not.** When that decision falls is in the [roadmap](../roadmap.md).
 
 ## Purpose
 
@@ -36,16 +36,45 @@ The part that moves has 8,500 lines. A rough guess for the new code is 9,000 to 
      SQL through the DuckDB connection of the calling language
 ```
 
-- **The core does not contain DuckDB.** It writes SQL, and the calling language runs it on its own DuckDB connection. `SQLEngine` already needs only `execute`, `register` and `unregister` from a connection, plus fetching results. This keeps builds small. Whether it works equally well in R is the first thing to test.
+- **The core does not contain DuckDB.** It writes SQL, and the calling language runs it on its own DuckDB connection. `SQLEngine` already needs only `execute`, `register` and `unregister` from a connection, plus fetching results. This keeps builds small. It also works in R, see [the test](#test-our-sql-on-a-duckdb-connection-in-r).
 - **Arrays:** the core also needs an engine for data in memory, because small fits are much faster without DuckDB. It replaces the NumPy engine.
 - **Engine contract:** unchanged. The [algorithm definitions](../../algorithms/) are the specification.
 
-## Which language?
+## Language: Rust
+
+Decided on 2026-12-28. An earlier version of this plan preferred C++.
 
 | Option | Gain | Cost |
 |---|---|---|
-| **C++ with a C interface (preferred for the trial)** | R's usual build tools compile it. Eigen covers sparse and dense matrices | Memory errors are easier to make |
-| Rust with a C interface | Safer memory handling, good package tools | CRAN builds need Rust, and dependencies [should be bundled](https://cloud.r-project.org/web/packages/using_rust.html), which makes the package larger |
+| **Rust with a C interface (chosen)** | The compiler catches most memory errors. Good package tools. Well suited to a parser, a planner and SQL generation, which are a large part of the code | CRAN builds need Rust, and dependencies [should be bundled](https://cloud.r-project.org/web/packages/using_rust.html), which makes the package larger |
+| C++ with a C interface | R's usual build tools compile it. Eigen covers sparse and dense matrices | Memory errors are easier to make |
+
+We expect no difference in speed between the two. `within`, a Rust solver for fixed effects under the MIT licence, already has an [R package](https://py-econometrics.r-universe.dev/withinr). It shows that the route to R works, and it is a candidate for the solver in memory.
+
+Open: whether the package with bundled dependencies stays within CRAN's size limit. The trial measures it.
+
+## Test: our SQL on a DuckDB connection in R
+
+**R runs the SQL of our fits on its own DuckDB connection and returns the same numbers, at a small extra cost in time.** Tested on 2026-12-28.
+
+We recorded every query and every registered table of three fits in Python and ran them again from R and from Python. Seconds, two runs each:
+
+| Fit, 500,000 rows | Queries | Python | R |
+|---|---:|---:|---:|
+| OLS | 24 | 0.13, 0.13 | 0.25, 0.23 |
+| Two-way fixed effects, direct solver | 54 | 0.80, 0.81 | 1.02, 0.92 |
+| Two-way fixed effects, iterative solver in SQL, first part | 501 | 10.60, 10.75 | 11.51, 11.50 |
+
+- **Results:** they agree to a relative difference below 1e-13. The exceptions are means and sums that are zero up to rounding, which differ by at most 7e-9 in absolute terms.
+- **Errors and interrupts:** R reports a failed query as a normal error. Ctrl-C stops a running query at once. The connection still works after both.
+- **Time per query:** 1.2 ms in R against 0.2 ms in Python for `SELECT 1`. The 501 queries of the iterative solver took 7 to 9% longer in R. The extra time per query should matter less as the queries themselves get longer; we did not test larger data.
+
+The core has to respect two differences:
+
+1. The number of rows that a `DELETE` removed comes from `dbExecute()` in R, and from the result of the query in Python. The interface needs a separate call for it.
+2. R returns `BIGINT` as a double by default, so whole numbers above 2^53 lose digits. Large identifiers must stay in DuckDB or be fetched as text or `integer64`.
+
+**Limits.** The queries came from a finished fit, so R did not steer the solver. No compiled code was involved: errors and interrupts that pass through Rust are still to be tested. One laptop, four threads, DuckDB 1.5.4 on both sides, no memory limit.
 
 ## Conditions for starting
 
@@ -64,6 +93,8 @@ It passes if
 - coefficients and standard errors match the Python core within the tolerances of the current tests,
 - 10M-row fits take at most 10% more time and memory than the Python core,
 - R fits a model on a Parquet file without Python installed,
+- errors and Ctrl-C during a query pass through Rust and leave the connection usable,
+- the R source package, with its dependencies bundled, meets CRAN's size limit,
 - CI builds it on Linux, macOS and Windows.
 
 If it fails, the Python core and the thin packages stay.

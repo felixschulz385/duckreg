@@ -12,7 +12,8 @@
 | Mediation, small fixed effects | 2 GB | 2 | 1,433 s | 944 s | 0.68 | 0.68 | 1.7 GB | 1.4 GB |
 | 2SLS, two-way, 5 periods per unit | 8 GB | 1 | 1,603 s | 1,430 s | 0.89 | 0.92 | 5.5 GB | 5.5 GB |
 | Mediation, two-way, 5 periods per unit | 8 GB | 1 | 890 s | 703 s | 0.79 | 0.83 | 5.4 GB | 5.4 GB |
-| Mediation, large fixed effects (1M and 200,000 levels) | 8 GB | 1 | 5,157 s | 4,191 s | 0.81 | 0.99 | 5.0 GB | 5.1 GB |
+| 2SLS, large fixed effects (1M and 200,000 levels) | 8 GB | 1 | 8,758 s | 7,279 s | 0.83 | 0.99 | 5.2 GB | 5.1 GB |
+| Mediation, large fixed effects | 8 GB | 1 | 5,157 s | 4,191 s | 0.81 | 0.99 | 5.0 GB | 5.1 GB |
 
 Coefficients and standard errors agree to a relative difference of at most 6e-11.
 

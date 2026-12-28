@@ -171,6 +171,45 @@ pub struct Meat {
     pub n_groups: usize,
 }
 
+/// Score j = (col_j - center_j) * e, with e the sum over `resid` of coef * (col - center).
+/// Centres default to 0. With `leverage = (B, power)`, e is multiplied by (1 - h)^(-power),
+/// h = s' B s, and 1 - h is floored at 1e-10: power 0.5 is HC2, 1 is HC3.
+pub struct Scores<'a> {
+    pub cols: &'a [String],
+    pub resid: &'a [(String, f64)],
+    pub centers: &'a HashMap<String, f64>,
+    pub leverage: Option<(&'a [f64], f64)>,
+}
+
+/// What estimation needs from a prepared (absorbed, compressed) frame, whatever holds the rows.
+/// The specification is `omnireg/core/engines/contract.py`.
+pub trait Engine {
+    fn gram(&mut self, cols: &[String]) -> Result<Gram>;
+    fn count_groups(&mut self, keys: &[String]) -> Result<usize>;
+    /// One meat per grouping, in the order of `by`; an empty grouping sums over observations.
+    /// Leverage is only defined for the empty grouping.
+    fn meat(&mut self, scores: &Scores, by: &[Vec<String>]) -> Result<Vec<Meat>>;
+}
+
+pub struct SqlEngine<'a> {
+    pub conn: &'a mut dyn Connection,
+    pub frame: SqlFrame,
+}
+
+impl Engine for SqlEngine<'_> {
+    fn gram(&mut self, cols: &[String]) -> Result<Gram> {
+        gram(self.conn, &mut self.frame, cols)
+    }
+
+    fn count_groups(&mut self, keys: &[String]) -> Result<usize> {
+        count_groups(self.conn, &mut self.frame, keys)
+    }
+
+    fn meat(&mut self, scores: &Scores, by: &[Vec<String>]) -> Result<Vec<Meat>> {
+        meat(self.conn, &mut self.frame, scores, by)
+    }
+}
+
 pub fn as_numbers(col: &Column) -> Result<&[f64]> {
     match col {
         Column::Number(v) => Ok(v),
@@ -903,7 +942,7 @@ pub fn compress_frame(
     })
 }
 
-pub fn gram(conn: &mut dyn Connection, frame: &mut SqlFrame, cols: &[String]) -> Result<Gram> {
+fn gram(conn: &mut dyn Connection, frame: &mut SqlFrame, cols: &[String]) -> Result<Gram> {
     let k = cols.len();
     if k == 0 {
         let n = frame.query_n_obs(conn)?;
@@ -1081,7 +1120,7 @@ pub fn gram(conn: &mut dyn Connection, frame: &mut SqlFrame, cols: &[String]) ->
     Ok(Gram { n, means, cross })
 }
 
-pub fn count_groups(conn: &mut dyn Connection, frame: &mut SqlFrame, keys: &[String]) -> Result<usize> {
+fn count_groups(conn: &mut dyn Connection, frame: &mut SqlFrame, keys: &[String]) -> Result<usize> {
     if keys.is_empty() {
         return Ok(if frame.query_n_obs(conn)? > 0 { 1 } else { 0 });
     }
@@ -1097,149 +1136,217 @@ pub fn count_groups(conn: &mut dyn Connection, frame: &mut SqlFrame, keys: &[Str
     query_scalar_usize(conn, &q)
 }
 
-pub fn meat(
+/// Symmetric k x k matrix from its upper triangle, one single-row column per entry.
+fn unpack_symmetric(cols: &[Column], k: usize, row: usize) -> Result<Vec<f64>> {
+    let mut mat = vec![0.0f64; k * k];
+    let mut idx = 0;
+    for i in 0..k {
+        for j in i..k {
+            let val = as_numbers(&cols[idx])?[row];
+            let v = if val.is_finite() { val } else { 0.0 };
+            mat[i * k + j] = v;
+            mat[j * k + i] = v;
+            idx += 1;
+        }
+    }
+    Ok(mat)
+}
+
+fn meat(
     conn: &mut dyn Connection,
     frame: &mut SqlFrame,
-    score_cols: &[String],
-    resid: &[(String, f64)],
-    centers: &HashMap<String, f64>,
-    by: Option<&str>,
-) -> Result<Meat> {
-    let k = score_cols.len();
-    let s: Vec<String> = score_cols
+    scores: &Scores,
+    by: &[Vec<String>],
+) -> Result<Vec<Meat>> {
+    let center = |c: &String| scores.centers.get(c).copied().unwrap_or(0.0);
+    let s: Vec<String> = scores
+        .cols
         .iter()
-        .map(|c| frame.centred(c, centers.get(c).copied().unwrap_or(0.0)))
+        .map(|c| frame.centred(c, center(c)))
         .collect::<Result<Vec<_>>>()?;
-
-    let e_parts: Vec<String> = resid
+    let e_parts: Vec<String> = scores
+        .resid
         .iter()
-        .map(|(c, b)| {
-            let centred = frame.centred(c, centers.get(c).copied().unwrap_or(0.0))?;
-            Ok(format!("{} * {centred}", literal_f64(*b)))
-        })
+        .map(|(c, b)| Ok(format!("{} * {}", literal_f64(*b), frame.centred(c, center(c))?)))
         .collect::<Result<Vec<_>>>()?;
     let e_expr = if e_parts.is_empty() {
         "0".to_string()
     } else {
         format!("({})", e_parts.join(" + "))
     };
+
+    let groupings: Vec<&[String]> = by.iter().map(Vec::as_slice).filter(|g| !g.is_empty()).collect();
+    if scores.leverage.is_some() && !groupings.is_empty() {
+        return Err(Error::Message("leverage is not defined for grouped scores".into()));
+    }
+    let mut grouped = if groupings.is_empty() {
+        Vec::new()
+    } else {
+        grouped_meats(conn, frame, &s, &e_expr, &groupings)?
+    }
+    .into_iter();
+    by.iter()
+        .map(|g| {
+            if g.is_empty() {
+                ungrouped_meat(conn, frame, scores, &s, &e_expr)
+            } else {
+                grouped
+                    .next()
+                    .ok_or_else(|| Error::Message("missing grouped meat".into()))
+            }
+        })
+        .collect()
+}
+
+/// Scores summed per group first; several groupings share one scan.
+fn grouped_meats(
+    conn: &mut dyn Connection,
+    frame: &SqlFrame,
+    s: &[String],
+    e_expr: &str,
+    groupings: &[&[String]],
+) -> Result<Vec<Meat>> {
+    let k = s.len();
+    let mut keys: Vec<&String> = Vec::new();
+    for key in groupings.iter().copied().flatten() {
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+    }
+    let mut sub_proj = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| Ok(format!("{} AS _k{i}", frame.k(key)?)))
+        .collect::<Result<Vec<_>>>()?;
+    sub_proj.extend(s.iter().enumerate().map(|(i, sc)| format!("{sc} AS _s1_{i}")));
     let w = frame.weight();
-    let qtable = quote_ident(&frame.table);
+    sub_proj.push(if w == "1" {
+        format!("{e_expr} AS _we1")
+    } else {
+        format!("{w} * {e_expr} AS _we1")
+    });
 
-    let mut pairs = Vec::with_capacity(k * (k + 1) / 2);
-    for i in 0..k {
-        for j in i..k {
-            pairs.push((i, j));
+    // Bit i of a grouping id is set when key i is not part of the grouping.
+    let id = |g: &[String]| -> usize {
+        keys.iter()
+            .enumerate()
+            .filter(|(_, key)| !g.contains(key))
+            .map(|(i, _)| 1 << (keys.len() - 1 - i))
+            .sum()
+    };
+    let mut sets: Vec<(usize, String)> = Vec::new();
+    for g in groupings {
+        if !sets.iter().any(|(gid, _)| *gid == id(g)) {
+            let cols: Vec<String> = keys
+                .iter()
+                .enumerate()
+                .filter(|(_, key)| g.contains(key))
+                .map(|(i, _)| format!("_k{i}"))
+                .collect();
+            sets.push((id(g), format!("({})", cols.join(", "))));
         }
     }
+    let gid_sql = if sets.len() == 1 {
+        "0".to_string()
+    } else {
+        let refs: Vec<String> = (0..keys.len()).map(|i| format!("_k{i}")).collect();
+        format!("GROUPING({})", refs.join(", "))
+    };
+    let group_sql = if sets.len() == 1 {
+        sets[0].1.trim_matches(['(', ')']).to_string()
+    } else {
+        let list: Vec<&str> = sets.iter().map(|(_, cols)| cols.as_str()).collect();
+        format!("GROUPING SETS ({})", list.join(", "))
+    };
 
-    if let Some(cluster_name) = by {
-        let k_col = frame.k(cluster_name)?;
-        let s_names: Vec<String> = (0..k).map(|i| format!("_s1_{i}")).collect();
-        let a_names: Vec<String> = (0..k).map(|i| format!("a{i}")).collect();
-
-        let mut sub_proj = vec![format!("{k_col} AS _k0")];
-        for (sc, sn) in s.iter().zip(s_names.iter()) {
-            sub_proj.push(format!("{sc} AS {sn}"));
-        }
-        let we1 = if w == "1" {
-            e_expr.clone()
-        } else {
-            format!("{w} * {e_expr}")
-        };
-        sub_proj.push(format!("{we1} AS _we1"));
-
-        let inner = s_names
-            .iter()
-            .zip(a_names.iter())
-            .map(|(sn, an)| format!("SUM({sn} * _we1) AS {an}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let outer = pairs
-            .iter()
-            .map(|&(i, j)| format!("CAST(SUM({} * {}) AS DOUBLE)", a_names[i], a_names[j]))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        let query = format!(
-            "SELECT CAST(COUNT(*) AS DOUBLE), {outer} FROM (SELECT {inner} FROM (SELECT {} FROM {qtable}) GROUP BY _k0)",
-            sub_proj.join(", ")
-        );
-        let row = conn.query(&query)?;
-        let n_groups = as_numbers(&row[0])?[0].round() as usize;
-        let mut mat = vec![0.0f64; k * k];
-        for (idx, &(i, j)) in pairs.iter().enumerate() {
-            let val = as_numbers(&row[1 + idx])?[0];
-            let v = if val.is_finite() { val } else { 0.0 };
-            mat[i * k + j] = v;
-            mat[j * k + i] = v;
-        }
-        return Ok(Meat {
-            matrix: mat,
-            n_groups,
-        });
-    }
-
-    // Ungrouped meat
-    let a_names: Vec<String> = (0..k).map(|i| format!("a{i}")).collect();
-    let mut within_terms: Vec<String> = Vec::new();
-    for (c, x) in resid {
-        if c == INTERCEPT_MARKER {
-            continue;
-        }
-        for (d, y) in resid {
-            if d == INTERCEPT_MARKER {
-                continue;
+    let inner = (0..k)
+        .map(|i| format!("SUM(_s1_{i} * _we1) AS a{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let outer = (0..k)
+        .flat_map(|i| (i..k).map(move |j| format!("CAST(SUM(a{i} * a{j}) AS DOUBLE)")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let rows = conn.query(&format!(
+        "SELECT CAST(_gid AS DOUBLE), CAST(COUNT(*) AS DOUBLE), {outer} FROM (SELECT {gid_sql} AS _gid, {inner} FROM (SELECT {} FROM {}) GROUP BY {group_sql}) GROUP BY _gid",
+        sub_proj.join(", "),
+        quote_ident(&frame.table)
+    ))?;
+    let gids = as_numbers(&rows[0])?;
+    groupings
+        .iter()
+        .map(|g| {
+            let gid = if sets.len() == 1 { 0 } else { id(g) };
+            match gids.iter().position(|&v| v == gid as f64) {
+                Some(row) => Ok(Meat {
+                    matrix: unpack_symmetric(&rows[2..], k, row)?,
+                    n_groups: as_numbers(&rows[1])?[row].round() as usize,
+                }),
+                None => Ok(Meat { matrix: vec![0.0; k * k], n_groups: 0 }),
             }
-            if let Some(wt) = frame.within(c, d) {
-                within_terms.push(format!("{} * {wt}", literal_f64(x * y)));
-            }
-        }
-    }
+        })
+        .collect()
+}
 
-    let base_direct = if w == "1" {
+fn ungrouped_meat(
+    conn: &mut dyn Connection,
+    frame: &mut SqlFrame,
+    scores: &Scores,
+    s: &[String],
+    e_expr: &str,
+) -> Result<Meat> {
+    let k = s.len();
+    let w = frame.weight();
+    let mut q_parts = vec![if w == "1" {
         format!("{e_expr} * {e_expr}")
     } else {
         format!("{w} * {e_expr} * {e_expr}")
-    };
-    let q_direct = if within_terms.is_empty() {
-        base_direct
-    } else {
-        let mut all_t = vec![base_direct];
-        all_t.extend(within_terms);
-        format!("({})", all_t.join(" + "))
-    };
-
-    let mut inner: Vec<String> = s
+    }];
+    for (c, x) in scores.resid {
+        for (d, y) in scores.resid {
+            if c == INTERCEPT_MARKER || d == INTERCEPT_MARKER {
+                continue;
+            }
+            if let Some(wt) = frame.within(c, d) {
+                q_parts.push(format!("{} * {wt}", literal_f64(x * y)));
+            }
+        }
+    }
+    let inner = s
         .iter()
-        .zip(a_names.iter())
-        .map(|(sc, an)| format!("{sc} AS {an}"))
-        .collect();
-    inner.push(format!("{q_direct} AS q"));
-
-    let outer = pairs
-        .iter()
-        .map(|&(i, j)| format!("CAST(SUM({} * {} * q) AS DOUBLE)", a_names[i], a_names[j]))
+        .enumerate()
+        .map(|(i, sc)| format!("{sc} AS a{i}"))
         .collect::<Vec<_>>()
         .join(", ");
-
-    let n_obs = frame.query_n_obs(conn)?;
-    let query = format!(
-        "SELECT {outer} FROM (SELECT {} FROM {qtable})",
-        inner.join(", ")
+    let mut source = format!(
+        "SELECT {inner}, ({}) AS q FROM {}",
+        q_parts.join(" + "),
+        quote_ident(&frame.table)
     );
-    let row = conn.query(&query)?;
-    let mut mat = vec![0.0f64; k * k];
-    for (idx, &(i, j)) in pairs.iter().enumerate() {
-        let val = as_numbers(&row[idx])?[0];
-        let v = if val.is_finite() { val } else { 0.0 };
-        mat[i * k + j] = v;
-        mat[j * k + i] = v;
+    if let Some((bread, power)) = scores.leverage {
+        // nested sums: one flat sum of k^2 terms exceeds DuckDB's expression depth limit
+        let h = (0..k)
+            .map(|i| {
+                let row = (0..k)
+                    .map(|j| format!("{} * a{j}", literal_f64(bread[i * k + j])))
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+                format!("a{i} * ({row})")
+            })
+            .collect::<Vec<_>>()
+            .join(" + ");
+        // both scores of a pair carry the factor (1 - h)^(-power)
+        source = format!(
+            "SELECT * REPLACE (q * pow(greatest(1 - ({h}), {}), {}) AS q) FROM ({source})",
+            literal_f64(1e-10),
+            literal_f64(-2.0 * power)
+        );
     }
-
-    Ok(Meat {
-        matrix: mat,
-        n_groups: n_obs,
-    })
+    let outer = (0..k)
+        .flat_map(|i| (i..k).map(move |j| format!("CAST(SUM(a{i} * a{j} * q) AS DOUBLE)")))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let n_groups = frame.query_n_obs(conn)?;
+    let row = conn.query(&format!("SELECT {outer} FROM ({source})"))?;
+    Ok(Meat { matrix: unpack_symmetric(&row, k, 0)?, n_groups })
 }

@@ -2,9 +2,9 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
-use crate::engine::{count_groups, gram, meat, SqlFrame};
-use crate::host::{Connection, Error, Result};
-use crate::linalg::{collinear_columns, matmul, safe_inv, safe_solve, symmetrize};
+use crate::engine::{Engine, Meat, Scores};
+use crate::host::{Error, Result};
+use crate::linalg::{collinear_columns, eigh, matmul, safe_inv, safe_solve, symmetrize};
 use crate::spec::{ModelSpec, INTERCEPT_MARKER};
 
 #[derive(Serialize)]
@@ -15,9 +15,24 @@ pub struct FitResultJson {
     pub n_obs: usize,
     pub df_t: Option<i64>,
     pub se_type: String,
+    pub vcov_meta: Option<VcovMeta>,
     pub dropped_collinear: Vec<String>,
     pub method: String,
     pub warnings: Vec<String>,
+}
+
+/// How the variance was computed; the fields of `vcov_meta` in the Python package.
+#[derive(Serialize, Default)]
+pub struct VcovMeta {
+    pub ssc: Option<f64>,
+    pub dfk: usize,
+    pub dft: i64,
+    pub vcov_type: &'static str,
+    pub vcov_type_detail: String,
+    pub sigma2: Option<f64>,
+    pub n_clusters: Option<usize>,
+    pub n_clusters_by_var: Option<[usize; 2]>,
+    pub n_clusters_intersection: Option<usize>,
 }
 
 fn opt_f64(v: f64) -> Option<f64> {
@@ -40,8 +55,7 @@ fn slice_square(mat: &[f64], dim: usize, indices: &[usize]) -> Vec<f64> {
 }
 
 pub fn compute_fe_nesting_stats(
-    conn: &mut dyn Connection,
-    frame: &mut SqlFrame,
+    engine: &mut dyn Engine,
     spec: &ModelSpec,
     levels_map: &HashMap<String, usize>,
     redundant: &HashSet<String>,
@@ -62,18 +76,18 @@ pub fn compute_fe_nesting_stats(
             }
         }
     }
-    if let Some(c_name) = spec.clusters.first().map(|c| c.name.as_str()) {
-        for fe in &spec.effects {
-            if already_nested.contains(&fe.name) {
-                continue;
-            }
-            let fe_lvl = levels_map.get(&fe.name).copied().unwrap_or(0);
-            if fe.name == c_name
-                || count_groups(conn, frame, &[fe.name.clone(), c_name.to_string()])? == fe_lvl
+    for fe in &spec.effects {
+        if already_nested.contains(&fe.name) {
+            continue;
+        }
+        let fe_lvl = levels_map.get(&fe.name).copied().unwrap_or(0);
+        for c in &spec.clusters {
+            if fe.name == c.name
+                || engine.count_groups(&[fe.name.clone(), c.name.clone()])? == fe_lvl
             {
-                already_nested.insert(fe.name.clone());
                 n_fe_fully_nested += 1;
                 k_fe_nested += fe_lvl;
+                break;
             }
         }
     }
@@ -82,12 +96,10 @@ pub fn compute_fe_nesting_stats(
 
 #[allow(clippy::too_many_arguments)]
 pub fn fit_linear(
-    conn: &mut dyn Connection,
-    frame: &mut SqlFrame,
+    engine: &mut dyn Engine,
     spec: &ModelSpec,
     levels_map: &HashMap<String, usize>,
-    k_fe_nested: usize,
-    n_fe_fully_nested: usize,
+    (k_fe_nested, n_fe_fully_nested): (usize, usize),
     pre_demean_ss: Option<&HashMap<String, f64>>,
     method: &str,
     warnings: &mut Vec<String>,
@@ -98,7 +110,7 @@ pub fn fit_linear(
     cols.push(outcome.clone());
     cols.extend(regressors.iter().cloned());
 
-    let g = gram(conn, frame, &cols)?;
+    let g = engine.gram(&cols)?;
     let n_obs = g.n;
     if n_obs == 0 {
         return Err(Error::Message(
@@ -124,7 +136,7 @@ pub fn fit_linear(
     let collin_tol = 1e-12_f64;
     let n_dbl = n_obs as f64;
 
-    let (kept_names, dropped, theta, bread, t_mat, score_cols, centers, resid) = if intercept_in_ols {
+    let (kept_names, dropped, theta, bread, shift, score_cols, centers, resid) = if intercept_in_ols {
         let mut full_names = Vec::with_capacity(1 + p);
         full_names.push("Intercept".to_string());
         full_names.extend(regressors.iter().cloned());
@@ -190,14 +202,6 @@ pub fn fit_linear(
                     b_c[(1 + i) * k_dim + (1 + j)] = b_11[i * m + j];
                 }
             }
-            let mut t_mat = vec![0.0f64; k_dim * k_dim];
-            for i in 0..k_dim {
-                t_mat[i * k_dim + i] = 1.0;
-            }
-            for j in 0..m {
-                t_mat[1 + j] = -x_means_k[j];
-            }
-
             let mut score_cols = Vec::with_capacity(k_dim);
             score_cols.push(INTERCEPT_MARKER.to_string());
             score_cols.extend(kept_x.iter().cloned());
@@ -219,7 +223,7 @@ pub fn fit_linear(
                 dropped,
                 theta,
                 b_c,
-                Some(t_mat),
+                Some(x_means_k),
                 score_cols,
                 centers,
                 resid,
@@ -328,6 +332,7 @@ pub fn fit_linear(
             n_obs,
             df_t: None,
             se_type: "none".to_string(),
+            vcov_meta: None,
             dropped_collinear: dropped,
             method: method.to_string(),
             warnings: warnings.clone(),
@@ -347,8 +352,6 @@ pub fn fit_linear(
         k_fe
     };
 
-    let cluster_name = spec.clusters.first().map(|c| c.name.as_str());
-
     let dfk = if n_fe == 0 {
         k_eff
     } else if k_fe_nested == 0 {
@@ -357,66 +360,89 @@ pub fn fit_linear(
         (k_eff + k_fe_adj + n_fe_fully_nested).saturating_sub(k_fe_nested)
     };
 
-    let mut vcov_mat = vec![0.0f64; k_eff * k_eff];
-    let df_t: i64 = if spec.vcov == "CRV1" {
-        let cname = cluster_name
-            .ok_or_else(|| Error::Message("CRV1 requires a cluster variable".into()))?;
-        let m_res = meat(conn, frame, &score_cols, &resid, &centers, Some(cname))?;
-        let g_clusters = m_res.n_groups;
-        if g_clusters < 2 {
-            return Err(Error::Message(
-                "Cluster-robust standard errors require at least 2 clusters.".into(),
-            ));
+    let scores = Scores { cols: &score_cols, resid: &resid, centers: &centers, leverage: None };
+    let sandwich = |scale: f64, meat: &[f64]| -> Vec<f64> {
+        let bm = matmul(&bread, meat, k_eff, k_eff, k_eff);
+        let mut v = matmul(&bm, &bread, k_eff, k_eff, k_eff);
+        v.iter_mut().for_each(|x| *x *= scale);
+        symmetrize(&mut v, k_eff);
+        v
+    };
+    let adj_value = ssc_adj_value(n_obs, dfk, &spec.vcov, warnings);
+    let mut meta = VcovMeta {
+        ssc: opt_f64(adj_value),
+        dfk,
+        dft: (n_obs as i64) - (dfk as i64),
+        vcov_type: "hetero",
+        vcov_type_detail: spec.vcov.clone(),
+        ..VcovMeta::default()
+    };
+    let mut vcov_mat = match (spec.vcov.as_str(), spec.clusters.as_slice()) {
+        ("CRV1", [cluster]) => {
+            let m = one(engine.meat(&scores, &[vec![cluster.name.clone()]])?)?;
+            if m.n_groups < 2 {
+                return Err(Error::Message(
+                    "Cluster-robust standard errors require at least 2 clusters.".into(),
+                ));
+            }
+            let ssc = adj_value * cluster_adj(m.n_groups);
+            meta.vcov_type = "cluster";
+            meta.ssc = opt_f64(ssc);
+            meta.dft = (m.n_groups as i64) - 1;
+            meta.n_clusters = Some(m.n_groups);
+            sandwich(ssc, &m.matrix)
         }
-        let adj_value = ssc_adj_value(n_obs, dfk, "CRV1", warnings);
-        let g_adj = (g_clusters as f64) / ((g_clusters - 1) as f64);
-        let ssc = adj_value * g_adj;
-        let bm = matmul(&bread, &m_res.matrix, k_eff, k_eff, k_eff);
-        let bmb = matmul(&bm, &bread, k_eff, k_eff, k_eff);
-        for i in 0..(k_eff * k_eff) {
-            vcov_mat[i] = ssc * bmb[i];
+        ("CRV1", [c1, c2]) => {
+            let (a, b) = (c1.name.clone(), c2.name.clone());
+            let parts = engine.meat(&scores, &[vec![a.clone()], vec![b.clone()], vec![a, b]])?;
+            let [m1, m2, m12] = <[Meat; 3]>::try_from(parts)
+                .map_err(|_| Error::Message("expected three meats".into()))?;
+            let g_min = m1.n_groups.min(m2.n_groups);
+            if g_min < 2 {
+                return Err(Error::Message(
+                    "Two-way cluster-robust standard errors require at least 2 clusters in each dimension.".into(),
+                ));
+            }
+            // all three terms use the smaller number of clusters, as fixest does
+            let ssc = adj_value * cluster_adj(g_min);
+            meta.vcov_type = "cluster";
+            meta.ssc = opt_f64(ssc);
+            meta.dft = (g_min as i64) - 1;
+            meta.n_clusters = Some(g_min);
+            meta.n_clusters_by_var = Some([m1.n_groups, m2.n_groups]);
+            meta.n_clusters_intersection = Some(m12.n_groups);
+            let combine = |sign: f64| -> Vec<f64> {
+                (0..k_eff * k_eff)
+                    .map(|i| m1.matrix[i] + m2.matrix[i] + sign * m12.matrix[i])
+                    .collect()
+            };
+            // the same meats added up give a positive scale for each coefficient
+            let scale = sandwich(ssc.abs(), &combine(1.0));
+            clamp_negative(sandwich(ssc, &combine(-1.0)), &scale, k_eff, warnings)
         }
-        (g_clusters as i64) - 1
-    } else if spec.vcov == "iid" {
-        let rss_m = meat(
-            conn,
-            frame,
-            &[INTERCEPT_MARKER.to_string()],
-            &resid,
-            &centers,
-            None,
-        )?;
-        let rss = rss_m.matrix[0];
-        let adj_value = ssc_adj_value(n_obs, dfk, "iid", warnings);
-        let sigma2 = rss / (n_obs.saturating_sub(1).max(1) as f64);
-        for i in 0..(k_eff * k_eff) {
-            vcov_mat[i] = adj_value * sigma2 * bread[i];
+        ("iid", _) => {
+            let only_e = [INTERCEPT_MARKER.to_string()];
+            let rss = one(engine.meat(&Scores { cols: &only_e, ..scores }, &[vec![]])?)?.matrix[0];
+            let sigma2 = rss / (n_obs.saturating_sub(1).max(1) as f64);
+            meta.vcov_type = "iid";
+            meta.sigma2 = opt_f64(sigma2);
+            let mut v: Vec<f64> = bread.iter().map(|b| adj_value * sigma2 * b).collect();
+            symmetrize(&mut v, k_eff);
+            v
         }
-        (n_obs as i64) - (dfk as i64)
-    } else {
-        // HC1 or hetero
-        let m_res = meat(conn, frame, &score_cols, &resid, &centers, None)?;
-        let adj_value = ssc_adj_value(n_obs, dfk, &spec.vcov, warnings);
-        let bm = matmul(&bread, &m_res.matrix, k_eff, k_eff, k_eff);
-        let bmb = matmul(&bm, &bread, k_eff, k_eff, k_eff);
-        for i in 0..(k_eff * k_eff) {
-            vcov_mat[i] = adj_value * bmb[i];
+        (kind, _) => {
+            let leverage = match kind {
+                "HC2" => Some((bread.as_slice(), 0.5)),
+                "HC3" => Some((bread.as_slice(), 1.0)),
+                _ => None,
+            };
+            let m = one(engine.meat(&Scores { leverage, ..scores }, &[vec![]])?)?;
+            sandwich(adj_value, &m.matrix)
         }
-        (n_obs as i64) - (dfk as i64)
     };
 
-    symmetrize(&mut vcov_mat, k_eff);
-    if let Some(ref t) = t_mat {
-        // T @ vcov @ T.T
-        let mut t_trans = vec![0.0f64; k_eff * k_eff];
-        for i in 0..k_eff {
-            for j in 0..k_eff {
-                t_trans[j * k_eff + i] = t[i * k_eff + j];
-            }
-        }
-        let tv = matmul(t, &vcov_mat, k_eff, k_eff, k_eff);
-        vcov_mat = matmul(&tv, &t_trans, k_eff, k_eff, k_eff);
-        symmetrize(&mut vcov_mat, k_eff);
+    if let Some(ref x_means) = shift {
+        uncentre_intercept(&mut vcov_mat, x_means);
     }
 
     let mut vcov_rows = Vec::with_capacity(k_eff);
@@ -433,12 +459,82 @@ pub fn fit_linear(
         coefficients: coefs_json,
         vcov: Some(vcov_rows),
         n_obs,
-        df_t: Some(df_t),
+        df_t: Some(meta.dft),
         se_type: spec.vcov.clone(),
+        vcov_meta: Some(meta),
         dropped_collinear: dropped,
         method: method.to_string(),
         warnings: warnings.clone(),
     })
+}
+
+fn one(parts: Vec<Meat>) -> Result<Meat> {
+    parts.into_iter().next().ok_or_else(|| Error::Message("the engine returned no meat".into()))
+}
+
+fn cluster_adj(groups: usize) -> f64 {
+    groups as f64 / (groups - 1) as f64
+}
+
+/// The variance in the user's coordinates from the one with centred regressors: the intercept is
+/// the centred one minus `x_means` times the slopes. Slopes keep their values, also NaN.
+fn uncentre_intercept(v: &mut [f64], x_means: &[f64]) {
+    let dim = 1 + x_means.len();
+    let old: Vec<f64> = v.to_vec();
+    let mut var = old[0];
+    for (p, mp) in x_means.iter().enumerate() {
+        var -= 2.0 * mp * old[1 + p];
+        for (q, mq) in x_means.iter().enumerate() {
+            var += mp * mq * old[(1 + p) * dim + 1 + q];
+        }
+    }
+    v[0] = var;
+    for j in 1..dim {
+        let shift: f64 = x_means.iter().enumerate().map(|(p, m)| m * old[(1 + p) * dim + j]).sum();
+        v[j] = old[j] - shift;
+        v[j * dim] = v[j];
+    }
+}
+
+/// Two-way clustering can give a variance matrix that is not positive semi-definite: negative
+/// eigenvalues become zero, and a coefficient whose negative variance would become zero gets NaN,
+/// because a standard error of zero would claim certainty.
+fn clamp_negative(vcov: Vec<f64>, scale: &[f64], k: usize, warnings: &mut Vec<String>) -> Vec<f64> {
+    if k == 0 || !vcov.iter().all(|x| x.is_finite()) {
+        return vcov;
+    }
+    let d2: Vec<f64> = (0..k)
+        .map(|i| if scale[i * k + i] > 0.0 { scale[i * k + i] } else { 1.0 })
+        .collect();
+    // unit-free: judge negativity after scaling out the units of each regressor
+    let unit: Vec<f64> = (0..k * k).map(|i| vcov[i] / (d2[i / k] * d2[i % k]).sqrt()).collect();
+    if eigh(&unit, k).0.iter().any(|&w| w < -1e-10) {
+        warnings.push(
+            "Two-way cluster variance-covariance matrix is not positive semi-definite; negative eigenvalues have been clamped to zero.".into(),
+        );
+    }
+    let (values, vectors) = eigh(&vcov, k);
+    if values.iter().all(|&w| w >= 0.0) {
+        return vcov;
+    }
+    let mut out = vec![0.0f64; k * k];
+    for i in 0..k {
+        for j in 0..k {
+            out[i * k + j] =
+                (0..k).map(|l| vectors[i * k + l] * values[l].max(0.0) * vectors[j * k + l]).sum();
+        }
+    }
+    symmetrize(&mut out, k);
+    let lost: Vec<usize> = (0..k)
+        .filter(|&i| vcov[i * k + i] < -1e-10 * d2[i] && out[i * k + i] <= 1e-12 * d2[i])
+        .collect();
+    for &i in &lost {
+        for j in 0..k {
+            out[i * k + j] = f64::NAN;
+            out[j * k + i] = f64::NAN;
+        }
+    }
+    out
 }
 
 fn ssc_adj_value(n_obs: usize, dfk: usize, vcov_type: &str, warnings: &mut Vec<String>) -> f64 {
@@ -448,7 +544,7 @@ fn ssc_adj_value(n_obs: usize, dfk: usize, vcov_type: &str, warnings: &mut Vec<S
         ));
         return f64::NAN;
     }
-    if matches!(vcov_type, "HC1" | "hetero") {
+    if matches!(vcov_type, "HC1" | "HC2" | "HC3" | "hetero") {
         (n_obs as f64) / ((n_obs - dfk) as f64)
     } else {
         ((n_obs - 1) as f64) / ((n_obs - dfk) as f64)

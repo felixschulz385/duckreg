@@ -2,7 +2,7 @@ name: Rust trial
 
 on:
   push:
-    branches: [ feature/rust-trial ]
+    branches: [ feature/rust-trial, 'feature/rust-port-*' ]
   workflow_dispatch:
 
 concurrency:

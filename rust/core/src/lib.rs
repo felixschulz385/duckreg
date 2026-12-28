@@ -16,7 +16,7 @@ pub use host::{Column, Connection, Error, Result};
 
 use engine::{
     compress_frame, describe_query, prepare_frame, query_scalar_usize, sample_distinct_ratio,
-    sample_filter_for_source, TempCleanup,
+    sample_filter_for_source, SqlEngine, TempCleanup,
 };
 use spec::{parse_and_validate_spec, source_relation_sql, ModelSpec, Term};
 use vcov::{compute_fe_nesting_stats, fit_linear};
@@ -140,8 +140,9 @@ fn fit_inner(
         method = "ols".to_string();
     }
 
-    let (k_fe_nested, n_fe_fully_nested) =
-        compute_fe_nesting_stats(conn, &mut frame, spec, &levels_map, &redundant)?;
+    let mut engine = SqlEngine { conn: &mut *conn, frame };
+    let nesting = compute_fe_nesting_stats(&mut engine, spec, &levels_map, &redundant)?;
+    frame = engine.frame;
 
     let should_compress = if let Some(pc) = pooled_compress {
         pc
@@ -187,12 +188,10 @@ fn fit_inner(
     }
 
     let res = fit_linear(
-        conn,
-        &mut frame,
+        &mut SqlEngine { conn, frame },
         spec,
         &levels_map,
-        k_fe_nested,
-        n_fe_fully_nested,
+        nesting,
         pre_demean_ss.as_ref(),
         &method,
         &mut warnings,

@@ -280,9 +280,9 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
             "more than two effects are not supported in omnireg-core".into(),
         ));
     }
-    if raw.clusters.len() > 1 {
+    if raw.clusters.len() > 2 {
         return Err(Error::Message(
-            "two-way clustering is not supported in omnireg-core".into(),
+            "clustering on three or more variables is not supported".into(),
         ));
     }
     if raw.outcomes.len() != 1 {
@@ -294,7 +294,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
 
     let vcov = raw.vcov.trim().to_string();
     match vcov.as_str() {
-        "iid" | "HC1" | "hetero" => {
+        "iid" | "HC1" | "HC2" | "HC3" | "hetero" => {
             if !raw.clusters.is_empty() {
                 return Err(Error::Message(format!(
                     "cluster variable(s) provided with non-clustering vcov '{vcov}'"
@@ -309,16 +309,17 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
             }
         }
         "none" => {}
-        "HC2" | "HC3" => {
-            return Err(Error::Message(format!(
-                "{vcov} standard errors are not supported in omnireg-core"
-            )));
-        }
         other => {
             return Err(Error::Message(format!(
                 "unsupported vcov type '{other}' in omnireg-core"
             )));
         }
+    }
+
+    if matches!(vcov.as_str(), "HC2" | "HC3") && !raw.effects.is_empty() {
+        return Err(Error::Message(format!(
+            "{vcov} standard errors are not supported for regressions with fixed effects."
+        )));
     }
 
     let singletons = raw.sample.singletons;

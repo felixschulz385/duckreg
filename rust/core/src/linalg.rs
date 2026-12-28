@@ -332,6 +332,54 @@ pub fn matmul(a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> Vec<f64> {
     out
 }
 
+/// Eigenvalues and eigenvectors (columns) of a symmetric matrix by cyclic Jacobi rotations.
+/// Meant for variance matrices, which have one row per coefficient.
+pub fn eigh(a_in: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut a = a_in.to_vec();
+    let mut v = vec![0.0f64; n * n];
+    for i in 0..n {
+        v[i * n + i] = 1.0;
+    }
+    for _ in 0..60 {
+        let mut rotated = false;
+        for p in 0..n {
+            for q in (p + 1)..n {
+                let apq = a[p * n + q];
+                let (app, aqq) = (a[p * n + p], a[q * n + q]);
+                if apq == 0.0 || apq.abs() <= f64::EPSILON * 1e-2 * (app.abs() * aqq.abs()).sqrt() {
+                    continue;
+                }
+                rotated = true;
+                let theta = (aqq - app) / (2.0 * apq);
+                let t = theta.signum() / (theta.abs() + theta.hypot(1.0));
+                let c = 1.0 / t.hypot(1.0);
+                let s = t * c;
+                for i in 0..n {
+                    let (x, y) = (a[i * n + p], a[i * n + q]);
+                    a[i * n + p] = c * x - s * y;
+                    a[i * n + q] = s * x + c * y;
+                }
+                for i in 0..n {
+                    let (x, y) = (a[p * n + i], a[q * n + i]);
+                    a[p * n + i] = c * x - s * y;
+                    a[q * n + i] = s * x + c * y;
+                }
+                a[p * n + q] = 0.0;
+                a[q * n + p] = 0.0;
+                for i in 0..n {
+                    let (x, y) = (v[i * n + p], v[i * n + q]);
+                    v[i * n + p] = c * x - s * y;
+                    v[i * n + q] = s * x + c * y;
+                }
+            }
+        }
+        if !rotated {
+            break;
+        }
+    }
+    ((0..n).map(|i| a[i * n + i]).collect(), v)
+}
+
 pub fn symmetrize(a: &mut [f64], n: usize) {
     for i in 0..n {
         for j in (i + 1)..n {
@@ -839,6 +887,22 @@ mod tests {
         let pre = [Some(10.0), Some(10.0)];
         let bad2 = collinear_columns(&xtx2, 2, 1e-12, Some(&pre)).unwrap();
         assert_eq!(bad2, vec![0]);
+    }
+
+    #[test]
+    fn eigh_rebuilds_the_matrix() {
+        // scales far apart, a zero diagonal and an indefinite block
+        let a = [4e8, 2e3, 0.0, 1.0, 2e3, 1.0, 0.5, 0.0, 0.0, 0.5, 0.0, 3.0, 1.0, 0.0, 3.0, -2.0];
+        let (w, v) = eigh(&a, 4);
+        for i in 0..4 {
+            for j in 0..4 {
+                let back: f64 = (0..4).map(|k| v[i * 4 + k] * w[k] * v[j * 4 + k]).sum();
+                let dot: f64 = (0..4).map(|k| v[k * 4 + i] * v[k * 4 + j]).sum();
+                assert!((back - a[i * 4 + j]).abs() < 1e-6, "{i} {j}: {back}");
+                assert!((dot - f64::from(u8::from(i == j))).abs() < 1e-13);
+            }
+        }
+        assert!(w.iter().any(|&x| x < 0.0));
     }
 
     #[test]

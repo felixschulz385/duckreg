@@ -4,6 +4,7 @@ import signal
 import subprocess
 import sys
 import time
+import warnings
 from pathlib import Path
 
 import duckdb
@@ -159,6 +160,73 @@ def test_discrete_compressed_and_continuous_and_large_mean():
     df_cont = pd.DataFrame({"y": y_cont, "x": x_cont, "z": z_cont, "g": g})
     for se in ("iid", "HC1", {"CRV1": "g"}):
         compare_cores(df_cont, "y ~ x + z", se_method=se, rtol=1e-9)
+
+
+def check_meta(df, formula, se, raw):
+    """`vcov_meta` of the Rust core equals the one of the Python core."""
+    expected = ols(formula, df, se_method=se, engine="duckdb").vcov_meta
+    for key, value in raw["vcov_meta"].items():
+        if value is None:
+            assert expected.get(key) is None or np.isnan(expected[key]), key
+        elif isinstance(value, float):
+            np.testing.assert_allclose(value, expected[key], rtol=1e-9, err_msg=key)
+        else:
+            assert value == expected[key], key
+
+
+@pytest.mark.parametrize("se", ["HC2", "HC3"])
+def test_leverage_corrected_errors(se):
+    rng = np.random.default_rng(20)
+    n = 1500
+    df = pd.DataFrame({"x": rng.normal(5, 1, n), "d": rng.integers(0, 4, n), "z": rng.integers(0, 3, n)})
+    df["y"] = 1 + 0.5 * df.x - df.d + rng.normal(size=n) * (1 + df.d)
+    df.loc[0, "x"] = 400.0  # one observation with a leverage near 1
+    for formula in ("y ~ x + d", "y ~ 0 + x + d", "y ~ d + z", "y ~ 0 + d + z", "y ~ 1"):
+        check_meta(df, formula, se, compare_cores(df, formula, se_method=se, rtol=1e-9))
+
+
+def test_leverage_with_many_regressors():
+    # one flat sum of k^2 terms would exceed DuckDB's limit on the depth of an expression
+    rng = np.random.default_rng(21)
+    X = rng.normal(size=(600, 40))
+    df = pd.DataFrame(X, columns=[f"x{i}" for i in range(40)])
+    df["y"] = X[:, 0] + rng.normal(size=600)
+    compare_cores(df, "y ~ " + " + ".join(df.columns[:-1]), se_method="HC3", rtol=1e-8)
+
+
+def test_two_way_clustering():
+    rng = np.random.default_rng(22)
+    n = 4000
+    a, b = rng.integers(0, 40, n), rng.integers(0, 25, n)
+    df = pd.DataFrame({"x": rng.normal(size=n) + 0.1 * a, "d": rng.integers(0, 4, n), "a": a, "b": b,
+                       "state": a // 4, "txt": np.char.add("s", (b // 2).astype(str))})
+    df["y"] = 0.5 * df.x + df.d + rng.normal(size=40)[a] + rng.normal(size=25)[b] + rng.normal(size=n)
+    for formula in ("y ~ x + d", "y ~ 0 + x + d", "y ~ d", "y ~ x + d | a", "y ~ x + d | a + b"):
+        for clusters in ("a + b", "state + txt", "a + state", "d + b"):
+            se = {"CRV1": clusters}
+            raw = compare_cores(df, formula, se_method=se, rtol=1e-7, atol=1e-10)
+            check_meta(df, formula, se, raw)
+
+
+@pytest.mark.parametrize("formula", ["y ~ 0 + x", "y ~ 0 + x + z", "y ~ x + z"])
+def test_two_way_clustering_negative_variance(formula):
+    negative, lost = 0, 0
+    for seed in range(30):
+        rng = np.random.default_rng(seed)
+        n = 60
+        df = pd.DataFrame({"x": rng.normal(size=n), "z": rng.normal(size=n),
+                           "a": rng.integers(0, 3, n), "b": rng.integers(0, 3, n)})
+        df["y"] = df.x + rng.normal(size=n)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            raw = compare_cores(df, formula, se_method={"CRV1": "a + b"}, rtol=1e-6, atol=1e-9)
+        text = "not positive semi-definite"
+        warned = any(text in str(w.message) for w in caught)
+        assert warned == any(text in w for w in raw["warnings"])
+        negative += warned
+        lost += raw["vcov"][0][0] is None
+    assert negative
+    assert lost or formula != "y ~ 0 + x"  # a single negative variance has no estimate
 
 
 def test_one_effect():
@@ -479,16 +547,16 @@ def test_uncovered_features_raise():
         with pytest.raises(ValueError, match="nested|nesting"):
             omnireg_core.fit(con, "t", spec_nest)
 
-        # 5. Two-way clustering
-        spec_2cl = build_spec_json("y ~ x", se_method={"CRV1": "c1 + c2"})
-        with pytest.raises(ValueError, match="two-way clustering"):
-            omnireg_core.fit(con, "t", spec_2cl)
+        # 5. Clustering on three variables
+        spec_3cl = json.loads(build_spec_json("y ~ x", se_method={"CRV1": "c1 + c2"}))
+        spec_3cl["clusters"].append({"name": "f1", "expr": ["col", "f1"]})
+        with pytest.raises(ValueError, match="three or more"):
+            omnireg_core.fit(con, "t", json.dumps(spec_3cl))
 
-        # 6. HC2 and HC3
+        # 6. HC2 and HC3 with fixed effects
         for se in ("HC2", "HC3"):
-            spec_hc = build_spec_json("y ~ x", override_vcov=se)
             with pytest.raises(ValueError, match=se):
-                omnireg_core.fit(con, "t", spec_hc)
+                omnireg_core.fit(con, "t", build_spec_json("y ~ x | f1", override_vcov=se))
 
         # 7. Solve does not fit in memory (R=1500 -> 1500^2 * 16 = 36MB > 0.45 * 10MB)
         con_small = duckdb.connect(":memory:", config={"memory_limit": "10MB"})

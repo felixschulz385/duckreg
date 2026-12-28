@@ -1,6 +1,6 @@
 # Plan: the faster solver for fixed effects
 
-Date: 2026-12-26, updated 2026-12-27. Status: **both pull requests built.** The [stop rule](../roadmap.md#v080-exchangeable-engines) is passed.
+Date: 2026-12-26, updated 2026-12-27. Status: **both pull requests built.** The [stop rule](../roadmap.md#v010-exchangeable-engines) is passed.
 
 ## Result to expect
 
@@ -67,7 +67,7 @@ Way 3 stays as it is, because it is what makes very large effects possible with 
 
 ### Result
 
-At 10M rows, OLS fits that need the solver take 11 to 16% less time than v0.7.0 on DuckDB and 7 to 37% less on NumPy, and no case is more than 2% slower. At 100M rows, the staggered panel still finishes at 8 and 4 GB. The comparison covers all changes to the core since v0.7.0, not the solver alone. Tables: [benchmark results](../benchmark-results.md#v080-the-faster-solver-at-10m-rows).
+At 10M rows, OLS fits that need the solver take 11 to 16% less time than v0.7.0 on DuckDB and 7 to 37% less on NumPy, and no case is more than 2% slower. At 100M rows, the staggered panel still finishes at 8 and 4 GB. The comparison covers all changes to the core since v0.7.0, not the solver alone. Tables: [benchmark results](../benchmark-results.md#v010-the-faster-solver-at-10m-rows).
 
 ## Done when
 
@@ -85,4 +85,4 @@ The package `within` ([Rust note](rust-backend.md#when-to-look-again)) was not r
 
 ## Not part of this
 
-Weights (v0.8.1), a better preconditioner for the iterative solver, and moving 2SLS to the new core.
+Weights (v0.1.1), a better preconditioner for the iterative solver, and moving 2SLS to the new core.

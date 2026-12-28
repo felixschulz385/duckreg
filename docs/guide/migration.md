@@ -2,7 +2,9 @@
 
 What to check when you update. The full list of changes is in the [release history](../development/release-history.md).
 
-## 0.8.0 (not released)
+## 0.1.0 of the new package (not released)
+
+Follows `duckreg` 0.7.0. The new package name is still open.
 
 - `engine="auto"`, `"numpy"` or `"duckdb"` replaces `fitter` and `demean_backend`. The old names raise an error. If either of them was `"duckdb"`, write `engine="duckdb"`. `model.resolved_engine` replaces `resolved_fitter` and `resolved_demean_backend`, also in `model.metadata`.
 - Each fit uses one engine from start to end. `engine="numpy"` loads all rows into memory; before, DuckDB could compress them first. See [engines](options.md#engines).

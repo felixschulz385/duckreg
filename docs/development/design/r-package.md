@@ -1,6 +1,6 @@
 # Plan: first R package
 
-Date: 2026-12-28. Status: **proposal, no code yet.** This is step 9 of the [roadmap](../roadmap.md#v080-exchangeable-engines). That R wraps the Python core is [already decided](architecture.md#languages). This plan settles how.
+Date: 2026-12-28. Status: **proposal, no code yet.** This is step 10 of the [roadmap](../roadmap.md#v010-exchangeable-engines). That R wraps the Python core is [already decided](architecture.md#languages). This plan settles how.
 
 ## What the user gets
 
@@ -66,7 +66,7 @@ A can be replaced by B later without changes for R users.
 
 ## Not in the first version
 
-CRAN, `predict` and `residuals`, `etable` from `fixest`, `i()` (comes to the core in v0.8.1), weights, and the options for the solver.
+CRAN, `predict` and `residuals`, `etable` from `fixest`, `i()` (comes to the core in v0.1.1), weights, and the options for the solver.
 
 ## Steps
 
@@ -76,7 +76,7 @@ CRAN, `predict` and `residuals`, `etable` from `fixest`, `i()` (comes to the cor
 4. CI job for R on Linux, macOS and Windows.
 5. Add a release workflow that builds the wheel and attaches it.
 
-Steps 1 to 4 need no release: until then the R package installs the core from the repository. The first R version can only be published after v0.8.0, because it needs that wheel.
+Steps 1 to 4 need no release: until then the R package installs the core from the repository. The first R version can only be published after v0.1.0, because it needs that wheel.
 
 **Done when** a user with R and no Python can install the package, fit a model on a Parquet file and print it with `modelsummary`.
 

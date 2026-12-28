@@ -1,6 +1,6 @@
 # Variance of OLS estimates
 
-Status: built (on the engine core since v0.8.0).
+Status: built (on the engine core since v0.1.0).
 Last checked against the code: 2026-12-26.
 References: MacKinnon and White (1985) for HC2 and HC3; Cameron, Gelbach and Miller (2011) for two-way clustering. The small-sample corrections follow `fixest` and `pyfixest`.
 

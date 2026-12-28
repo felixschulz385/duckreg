@@ -137,6 +137,23 @@ One pull request per step. Each deletes the Python version it replaces, as in th
 4. Formula parser and choice of engine.
 5. The R package calls the core directly and no longer needs Python. Then Julia.
 
+### Progress of step 1
+
+On branch `feature/rust-port-ols`, 28 December 2026. The Python package does not use the Rust core yet.
+
+- [x] Every kind of standard error on DuckDB, with HC2, HC3 and two-way clustering.
+- [x] Three or more fixed effects and declared nesting.
+- [x] Solves that do not fit in memory. The iterative solver then keeps its data in DuckDB. It starts at once, while the Python core first tries up to eight sweeps over the rows.
+- [x] Faster dense solve. A fit with 1M rows and 2,000 levels in the smaller effect takes 1.3 s, against 1.5 s in the Python core (laptop, 4 threads, median of 3).
+- [ ] Data in memory, without DuckDB.
+- [ ] Mundlak estimator, and access to the compressed data (`retain_compressed`).
+- [ ] The Python package calls the Rust core for OLS and fixed effects.
+- [ ] Python wheels for each platform.
+
+The Python functions `fit_linear` and both engines stay until step 3, because 2SLS and mediation use them. Step 1 can delete only the code that prepares and runs OLS and fixed effects.
+
+`fe_order` and `drop_constant_variables` are not options of the Rust core. The solvers order the effects by size, and a constant column is dropped as collinear either way.
+
 ## What we do until then
 
 - Only formula text, plain data and Arrow cross the border to R and Julia.

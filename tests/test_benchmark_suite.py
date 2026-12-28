@@ -8,6 +8,8 @@ import pytest
 if sys.version_info < (3, 10):
     pytest.skip("The benchmark environment requires Python 3.11", allow_module_level=True)
 
+pytest.importorskip("resource", reason="the benchmark suite needs Linux or macOS")
+
 from benchmarks import benchlib
 
 

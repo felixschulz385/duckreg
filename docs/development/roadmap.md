@@ -20,7 +20,7 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 | When to rebuild the core? | Right after v0.7.0, before new features. Otherwise each feature is written once per backend and then moved | [architecture](design/architecture.md) |
 | New name? | `omnireg`, outside the `duckreg` fork (decided 2026-12-28) | The code shares little with the original, which owns the name on PyPI |
 | Which functions? | One per numerical class: `ols()` now, `ppml()` with v0.8.6. The formula decides between OLS, 2SLS and mediation (decided 2026-12-28) | Matches how the core is built. A function called `poisson()` would break `glm(family = poisson)` in R |
-| How do R and Julia connect? | Thin packages around the Python core. A [compiled core](design/compiled-core.md) in Rust may replace it later; we decide after v0.8.1 | [architecture](design/architecture.md#languages) |
+| How do R and Julia connect? | Thin packages around the Python core. A [compiled core](design/compiled-core.md) in Rust may replace it later. The trial runs now; we decide on the port after v0.8.1 | [architecture](design/architecture.md#languages) |
 | Which further backend? | None yet. SQLite runs in the tests only, to keep the SQL portable | [architecture](design/architecture.md) |
 | Own Rust code for speed? | No. Faster SciPy solver first | [Rust note](design/rust-backend.md) |
 | Library of algorithm definitions? | Yes, about eight short pages, each written when its algorithm next changes | [algorithm definitions](design/algorithm-specs.md) |
@@ -59,6 +59,13 @@ Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.m
 
 **Stop rule:** after step 2, compare speed and memory with v0.7 on the sciCORE suites. If the 100M-row runs need more than 10% more time or no longer fit in 2 GB, revise the contract before going on.
 
+## Now: trial of the compiled core
+
+Moved ahead of v0.8.1 on 2026-12-28, because it needs neither factor variables nor weights. It stays on the branch `feature/rust-trial`. The [plan](design/compiled-core.md#trial) lists what it must pass.
+
+- [x] Test that R can run our SQL on its own DuckDB connection.
+- [ ] Trial in Rust: OLS and two-way fixed effects on DuckDB, called from Python and R. (L)
+
 ## v0.8.1: everyday regression
 
 - [ ] Factor variables: `i(f)`, `i(f, x)`, `C(f)`, text columns, reference level. Gives simple event studies. (M)
@@ -71,11 +78,9 @@ Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.m
 
 ## v0.9.0: compiled core, if needed
 
-Decided after v0.8.1, when the R package has users and weights have settled the engine contract. The [plan](design/compiled-core.md) lists the conditions. If they hold, this comes before v0.8.2, whose features and all later ones are then written in the new core and renumbered. If not, v0.8.2 is next.
+If the trial passes, the port is decided after v0.8.1, when the R package has users and weights have settled the engine contract. The [plan](design/compiled-core.md) lists the conditions. If they hold, this comes before v0.8.2, whose features and all later ones are then written in the new core and renumbered. If not, v0.8.2 is next.
 
 - [ ] Check whether Python is a real obstacle for R users. If not, stop here.
-- [x] Test that R can run our SQL on its own DuckDB connection.
-- [ ] Trial in Rust: OLS and two-way fixed effects on DuckDB, called from Python and R. (L)
 - [ ] Port the estimators, then the formula parser. (several L)
 - [ ] R package without Python, then Julia. (M each)
 

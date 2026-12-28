@@ -1,6 +1,6 @@
 # Plan: a compiled core for Python, R and Julia
 
-Date: 2026-12-28. Status: **the language is decided (Rust), the start is not.** When that decision falls is in the [roadmap](../roadmap.md).
+Date: 2026-12-28. Status: **the language is decided (Rust) and the trial is running. The port is not decided.** The order of work is in the [roadmap](../roadmap.md).
 
 ## Purpose
 
@@ -76,7 +76,7 @@ The core has to respect two differences:
 
 **Limits.** The queries came from a finished fit, so R did not steer the solver. No compiled code was involved: errors and interrupts that pass through Rust are still to be tested. One laptop, four threads, DuckDB 1.5.4 on both sides, no memory limit.
 
-## Conditions for starting
+## Conditions for the port
 
 1. The thin R package has been released, and Python is a real obstacle for its users: they cannot install it, or they need a CRAN package that works without it.
 2. Factor variables and weights are finished. Weights change the solvers and every variance, so porting earlier means porting twice.

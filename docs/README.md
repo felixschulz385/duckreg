@@ -1,4 +1,4 @@
-# duckreg documentation
+# omnireg documentation
 
 | I want to… | Read |
 |---|---|
@@ -9,7 +9,7 @@
 | update old code | [guide/migration.md](guide/migration.md) |
 | know exactly what is computed | [algorithms/](algorithms/): [absorption](algorithms/absorption.md), [variance](algorithms/variance.md), [2SLS](algorithms/2sls.md), [mediation](algorithms/mediation.md), [compression](algorithms/compression.md) |
 | know what comes next | [development/roadmap.md](development/roadmap.md) |
-| compare `fixest`, `pyfixest` and `duckreg` | [development/surveys/fixest-feature-survey.md](development/surveys/fixest-feature-survey.md) |
+| compare `fixest`, `pyfixest` and `omnireg` | [development/surveys/fixest-feature-survey.md](development/surveys/fixest-feature-survey.md) |
 | contribute or cut a release | [development/contributing.md](development/contributing.md) |
 
 The function reference is generated from the docstrings with `pdoc` and published on the project website. It is not stored in git.

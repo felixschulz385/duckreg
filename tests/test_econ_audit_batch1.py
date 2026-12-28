@@ -7,18 +7,18 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg import DuckMediation, duckreg
-from duckreg.core.linalg import collinear_columns
-from duckreg.core.results import FirstStageResults, RegressionResults
-from duckreg.core.transformers.iterative_demean import IterativeDemeanTransformer
-from duckreg.core.vcov import (
+from omnireg import DuckMediation, ols
+from omnireg.core.linalg import collinear_columns
+from omnireg.core.results import FirstStageResults, RegressionResults
+from omnireg.core.transformers.iterative_demean import IterativeDemeanTransformer
+from omnireg.core.vcov import (
     SSCConfig,
     VcovContext,
     compute_cluster_vcov,
     compute_ssc,
     compute_twoway_cluster_vcov,
 )
-from duckreg.utils.formula_parser import FormulaParser
+from omnireg.utils.formula_parser import FormulaParser
 
 
 # --------------------------------------------------------------------------- E1
@@ -37,13 +37,13 @@ def test_near_balanced_2fe_probe_drops_absorbed_sum(engine, monkeypatch):
     df["y"] = 1.5 * df["x"] + a + b + rng.normal(0, 0.2, size=len(df))
 
     with pytest.warns(UserWarning, match="ab"):
-        m = duckreg(
+        m = ols(
             "y ~ x + ab | u + t",
             data=df,
             se_method="HC1",
             engine=engine,
         )
-    ref = duckreg(
+    ref = ols(
         "y ~ x | u + t",
         data=df,
         se_method="HC1",
@@ -77,13 +77,13 @@ def test_3fe_pcg_drops_absorbed_sum(engine):
     df["y"] = -0.8 * df["x"] + a + b + c + rng.normal(0, 0.2, size=len(df))
 
     with pytest.warns(UserWarning, match="abc"):
-        m = duckreg(
+        m = ols(
             "y ~ x + abc | u + t + s",
             data=df,
             se_method="HC1",
             engine=engine,
         )
-    ref = duckreg(
+    ref = ols(
         "y ~ x | u + t + s",
         data=df,
         se_method="HC1",
@@ -115,13 +115,13 @@ def test_staggered_2fe_a_only_pre_probe_sd_does_not_trip_guard(engine, fe_formul
     df["y"] = 2.0 * df["x"] + u_eff + t_eff + rng.normal(0, 0.2, size=len(df))
 
     with pytest.warns(UserWarning, match="a_only"):
-        m = duckreg(
+        m = ols(
             f"y ~ x + a_only | {fe_formula}",
             data=df,
             se_method="HC1",
             engine=engine,
         )
-    ref = duckreg(
+    ref = ols(
         f"y ~ x | {fe_formula}",
         data=df,
         se_method="HC1",
@@ -145,7 +145,7 @@ def test_mixed_scale_and_tiny_sole_regressor_kept(engine, with_fe):
     y_mix = 1.0 + 1e-13 * x_big + 2.0 * x_one + 0.3 * (fe % 5) + rng.normal(0, 0.1, size=n)
     df_mix = pd.DataFrame({"y": y_mix, "x_big": x_big, "x_one": x_one, "fe": fe})
     f_mix = "y ~ x_big + x_one | fe" if with_fe else "y ~ x_big + x_one"
-    m_mix = duckreg(f_mix, data=df_mix, se_method="HC1", engine=engine)
+    m_mix = ols(f_mix, data=df_mix, se_method="HC1", engine=engine)
     assert m_mix.results.dropped_collinear == []
     np.testing.assert_allclose(m_mix.coef()["x_big"], 1e-13, rtol=1e-1, atol=0.0)
     np.testing.assert_allclose(m_mix.coef()["x_one"], 2.0, rtol=1e-2)
@@ -154,7 +154,7 @@ def test_mixed_scale_and_tiny_sole_regressor_kept(engine, with_fe):
     y_tiny = 1.0 + 3e13 * x_tiny + (0.3 * (fe % 5) if with_fe else 0.0) + rng.normal(0, 0.1, size=n)
     df_tiny = pd.DataFrame({"y": y_tiny, "x_tiny": x_tiny, "fe": fe})
     f_tiny = "y ~ x_tiny | fe" if with_fe else "y ~ x_tiny"
-    m_tiny = duckreg(f_tiny, data=df_tiny, se_method="HC1", engine=engine)
+    m_tiny = ols(f_tiny, data=df_tiny, se_method="HC1", engine=engine)
     assert m_tiny.results.dropped_collinear == []
     np.testing.assert_allclose(m_tiny.coef()["x_tiny"], 3e13, rtol=1e-3)
 
@@ -184,16 +184,16 @@ def test_2sls_and_mediation_2fe_absorbed_variables(engine):
 
     # Absorbed endogenous variable raises
     with pytest.raises(ValueError, match="collinear|absorbed|underidentified"):
-        duckreg("y ~ w | u + t | (ab ~ z)", data=df, engine=engine)
+        ols("y ~ w | u + t | (ab ~ z)", data=df, engine=engine)
 
     # Absorbed exogenous regressor in 2SLS is dropped with warning
     with pytest.warns(UserWarning, match="ab"):
-        iv_exog = duckreg("y ~ w + ab | u + t | (d ~ z)", data=df, engine=engine)
+        iv_exog = ols("y ~ w + ab | u + t | (d ~ z)", data=df, engine=engine)
     assert iv_exog.results.dropped_collinear == ["ab"]
 
     # Absorbed instrument in 2SLS raises underidentified
     with pytest.raises(ValueError, match="underidentified|collinear|absorbed"):
-        duckreg("y ~ w | u + t | (d ~ ab)", data=df, engine=engine)
+        ols("y ~ w | u + t | (d ~ ab)", data=df, engine=engine)
 
     # Absorbed control in 2FE mediation is dropped with warning
     med = DuckMediation(
@@ -273,7 +273,7 @@ def test_allowed_zero_and_minus_one_inside_parens_or_fe():
         "y": [1.0, 2.0, 3.0, 4.0, 5.0],
         "x": [1.0, 2.0, 3.0, 0.0, 5.0],
     })
-    m = duckreg("y ~ (x == 0)", data=df, se_method="iid")
+    m = ols("y ~ (x == 0)", data=df, se_method="iid")
     assert np.all(np.isfinite(m.coef().to_numpy()))
 
 
@@ -300,9 +300,9 @@ def test_single_cluster_raises_value_error(engine):
         "g2": [1, 2, 1, 2],
     })
     with pytest.raises(ValueError, match="at least 2 clusters"):
-        duckreg("y ~ x", data=df, se_method={"CRV1": "g1"}, engine=engine)
+        ols("y ~ x", data=df, se_method={"CRV1": "g1"}, engine=engine)
     with pytest.raises(ValueError, match="at least 2 clusters"):
-        duckreg("y ~ x", data=df, se_method={"CRV1": "g1 + g2"}, engine=engine)
+        ols("y ~ x", data=df, se_method={"CRV1": "g1 + g2"}, engine=engine)
 
 
 @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
@@ -317,7 +317,7 @@ def test_saturated_n_le_dfk_warns_and_returns_nan_inference(engine, se_method):
         "g2": [0, 1, 0, 1],
     })
     with pytest.warns(UserWarning, match="degrees of freedom"):
-        m = duckreg("y ~ x1 + x2 + x3", data=df, se_method=se_method, engine=engine)
+        m = ols("y ~ x1 + x2 + x3", data=df, se_method=se_method, engine=engine)
     assert np.all(np.isnan(m.se().to_numpy()))
     assert np.all(np.isnan(m.pvalue().to_numpy()))
     assert np.all(np.isnan(m.confint().to_numpy()))
@@ -406,7 +406,7 @@ def test_2sls_rss_uses_actual_x(engine, with_fe):
     df = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "fe": fe})
 
     formula = "y ~ w | fe | (d ~ z)" if with_fe else "y ~ w | 0 | (d ~ z)"
-    m = duckreg(formula, data=df, se_method="HC1", engine=engine)
+    m = ols(formula, data=df, se_method="HC1", engine=engine)
     beta = m.coef().to_numpy()
 
     if with_fe:
@@ -421,6 +421,6 @@ def test_2sls_rss_uses_actual_x(engine, with_fe):
         y_vec = df["y"].to_numpy()
 
     expected_rss = float(np.sum((y_vec - X_actual @ beta) ** 2))
-    m_iid = duckreg(formula, data=df, se_method="iid", engine=engine)
+    m_iid = ols(formula, data=df, se_method="iid", engine=engine)
     rss = m_iid.vcov_meta["sigma2"] * (m_iid.n_obs - 1)
     np.testing.assert_allclose(rss, expected_rss, rtol=1e-10)

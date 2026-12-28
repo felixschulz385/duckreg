@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Command-line interface for the DuckReg benchmark suite."""
+"""Command-line interface for the omnireg benchmark suite."""
 
 from __future__ import annotations
 
@@ -27,7 +27,7 @@ from benchmarks.benchlib import (
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Reproducible DuckReg benchmarks")
+    parser = argparse.ArgumentParser(description="Reproducible omnireg benchmarks")
     commands = parser.add_subparsers(dest="command", required=True)
 
     run = commands.add_parser("run", help="Run a profile locally")

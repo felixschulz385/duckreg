@@ -1,6 +1,6 @@
 """Tests for package version metadata."""
 
-from duckreg import __version__, get_version, get_version_info
+from omnireg import __version__, get_version, get_version_info
 
 
 def test_version_exports():

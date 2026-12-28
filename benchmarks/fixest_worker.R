@@ -1,4 +1,4 @@
-# Time R fixest on a parquet file for the DuckReg benchmark suite.
+# Time R fixest on a parquet file for the omnireg benchmark suite.
 # Usage: Rscript fixest_worker.R request.json   (written by benchlib.run_fixest)
 # Each timed iteration reads the parquet file and fits the model, matching the
 # Python packages, whose timers also start from the file.

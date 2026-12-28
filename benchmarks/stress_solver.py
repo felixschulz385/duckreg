@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from benchlib import generate_data
-from duckreg.core.transformers.two_way_solve import demean_reduced
+from omnireg.core.transformers.two_way_solve import demean_reduced
 
 
 def main() -> int:

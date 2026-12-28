@@ -117,7 +117,7 @@ def _scratch_db_path(directory: Path, key: str) -> str:
     """Unique per-run database path inside *directory*."""
     key_hash = hashlib.md5(key.encode()).hexdigest()[:8]
     run_id = f"{os.getpid()}_{uuid.uuid4().hex[:8]}"
-    return str(directory / f"duckreg_{key_hash}_{run_id}.db")
+    return str(directory / f"omnireg_{key_hash}_{run_id}.db")
 
 
 def _resolve_data_source(

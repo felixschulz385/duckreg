@@ -2,8 +2,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg import duckreg
-from duckreg.core.engines.array import ArrayEngine
+from omnireg import ols
+from omnireg.core.engines.array import ArrayEngine
 
 
 @pytest.fixture
@@ -25,7 +25,7 @@ def test_none_is_strict_and_iv_diagnostics_are_unset(upgrade_data, monkeypatch):
         raise AssertionError("VCOV work must not run")
 
     monkeypatch.setattr(ArrayEngine, "meat", forbidden)
-    model = duckreg(
+    model = ols(
         "y ~ x | | (endog ~ z)", upgrade_data,
         se_method="none", engine="numpy", compression=-1,
     )
@@ -36,14 +36,14 @@ def test_none_is_strict_and_iv_diagnostics_are_unset(upgrade_data, monkeypatch):
 
 
 def test_resources_close_retention_and_thread_one(upgrade_data):
-    model = duckreg("y ~ x", upgrade_data, se_method="none", threads=1, engine="duckdb")
+    model = ols("y ~ x", upgrade_data, se_method="none", threads=1, engine="duckdb")
     assert model._closed and model.conn is None
     assert int(model.metadata["threads"]) == 1
     model.close()
     with pytest.raises(RuntimeError, match="retain_compressed=True"):
         _ = model.df_compressed
 
-    retained = duckreg(
+    retained = ols(
         "y ~ x", upgrade_data, se_method="none", retain_compressed=True
     )
     assert retained._closed
@@ -51,14 +51,14 @@ def test_resources_close_retention_and_thread_one(upgrade_data):
 
 
 def test_automatic_compression_decisions(upgrade_data):
-    categorical = duckreg("y ~ period", upgrade_data, se_method="none")
-    continuous = duckreg("y ~ x", upgrade_data, se_method="none")
+    categorical = ols("y ~ period", upgrade_data, se_method="none")
+    continuous = ols("y ~ x", upgrade_data, se_method="none")
     assert categorical.resolved_compression is None
     assert continuous.resolved_compression == -1
 
 
 def test_automatic_numpy_memory_fallback(upgrade_data, monkeypatch):
-    expected = duckreg(
+    expected = ols(
         "y ~ x", upgrade_data, se_method="none", engine="duckdb", compression=-1
     ).point_estimate
 
@@ -66,7 +66,7 @@ def test_automatic_numpy_memory_fallback(upgrade_data, monkeypatch):
         raise MemoryError
 
     monkeypatch.setattr(ArrayEngine, "gram", out_of_memory)
-    actual = duckreg(
+    actual = ols(
         "y ~ x", upgrade_data, se_method="none", engine="auto", compression=-1
     )
     np.testing.assert_allclose(actual.point_estimate, expected)
@@ -76,11 +76,11 @@ def test_automatic_numpy_memory_fallback(upgrade_data, monkeypatch):
 
 def test_numpy_map_matches_duckdb(upgrade_data):
     kwargs = dict(se_method="HC1", compression=-1)
-    numpy_model = duckreg(
+    numpy_model = ols(
         "y ~ x | group + period", upgrade_data,
         engine="numpy", **kwargs,
     )
-    duckdb_model = duckreg(
+    duckdb_model = ols(
         "y ~ x | group + period", upgrade_data,
         engine="duckdb", **kwargs,
     )

@@ -4,14 +4,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg.core.engines.contract import Scores
-from duckreg.core.engines.duckdb_engine import DuckDBEngine
-from duckreg.core.spec import SampleSpec, Term
-from duckreg import duckreg
+from omnireg.core.engines.contract import Scores
+from omnireg.core.engines.duckdb_engine import DuckDBEngine
+from omnireg.core.spec import SampleSpec, Term
+from omnireg import ols
 
 
 def _se(df, formula="y ~ x", **kw):
-    return duckreg(formula, data=df, **kw).se().to_numpy()
+    return ols(formula, data=df, **kw).se().to_numpy()
 
 
 # ---------------------------------------------------------------- finding 1
@@ -23,7 +23,7 @@ def test_large_mean_outcome_ses_match_raw_ols(engine, se_method):
     x = rng.integers(0, 3, size=n).astype(float)
     y = 1e8 + 2.0 * x + rng.normal(0.0, 0.2, size=n)
     X = np.column_stack([np.ones(n), x])
-    yc = y - 1e8  # exact oracle: centred y, plain lstsq (not duckreg)
+    yc = y - 1e8  # exact oracle: centred y, plain lstsq (not omnireg)
     b = np.linalg.lstsq(X, yc, rcond=None)[0]
     e = yc - X @ b
     inv = np.linalg.inv(X.T @ X)
@@ -46,8 +46,8 @@ def test_dummy_trap_drops_with_warning(engine, se_method):
     df = pd.DataFrame({"a": a, "b": 1.0 - a, "x": rng.normal(size=n)})
     df["y"] = 1.0 + 2.0 * df["a"] + df["x"] + rng.normal(size=n)
     with pytest.warns(UserWarning, match="b"):
-        m = duckreg("y ~ a + b + x", data=df, se_method=se_method, engine=engine)
-    ref = duckreg("y ~ a + x", data=df, se_method=se_method, engine=engine)
+        m = ols("y ~ a + b + x", data=df, se_method=se_method, engine=engine)
+    ref = ols("y ~ a + x", data=df, se_method=se_method, engine=engine)
     assert list(m.coef_names_) == ["Intercept", "a", "x"]
     assert m.results.dropped_collinear == ["b"]
     assert "Dropped (collinear): b" in m.summary()
@@ -66,8 +66,8 @@ def test_time_invariant_regressor_with_unit_fe_drops_with_warning(engine):
         "female": female, "id": ids,
     })
     with pytest.warns(UserWarning, match="female"):
-        m = duckreg("y ~ x + female | id", data=df, se_method="HC1", engine=engine)
-    ref = duckreg("y ~ x | id", data=df, se_method="HC1", engine=engine)
+        m = ols("y ~ x + female | id", data=df, se_method="HC1", engine=engine)
+    ref = ols("y ~ x | id", data=df, se_method="HC1", engine=engine)
     assert list(m.coef_names_) == ["x"]
     assert m.results.dropped_collinear == ["female"]
     np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
@@ -82,7 +82,7 @@ def test_all_regressors_absorbed_by_fe_raises(engine):
     female = (rng.random(200) < 0.5).astype(float)[ids]
     df = pd.DataFrame({"y": rng.normal(size=ids.size), "female": female, "id": ids})
     with pytest.raises(ValueError, match="collinear|absorbed"):
-        duckreg("y ~ female | id", data=df, se_method="HC1", engine=engine)
+        ols("y ~ female | id", data=df, se_method="HC1", engine=engine)
 
 
 # ---------------------------------------------------------------- finding 5
@@ -115,7 +115,7 @@ def test_float_nan_rows_dropped_identically_by_both_fitters(tmp_path):
     keep = ~np.isnan(y)
     ref = np.polyfit(x[keep], y[keep], 1)[::-1]  # [intercept, slope]
     for engine in ("numpy", "duckdb"):
-        m = duckreg("y ~ x", data=str(path), se_method="iid", engine=engine)
+        m = ols("y ~ x", data=str(path), se_method="iid", engine=engine)
         np.testing.assert_allclose(m.coef().to_numpy(), ref, rtol=1e-8)
         assert m.n_obs == keep.sum()
 
@@ -130,7 +130,7 @@ def test_fe_nesting_detected_in_either_fe_order(order):
     x = rng.normal(size=firm.size)
     y = x + rng.normal(size=firm.size)
     df = pd.DataFrame({"y": y, "x": x, "firm": firm, "industry": industry, "year": year})
-    m = duckreg(f"y ~ x | {order} + year", data=df, se_method="HC1", engine="duckdb")
+    m = ols(f"y ~ x | {order} + year", data=df, se_method="HC1", engine="duckdb")
     k_fe, n_fe, k_nested, n_nested = m.get_vcov_fe_params()
     assert (k_nested, n_nested) == (10, 1)  # industry (10 levels) is spanned by firm
     assert k_fe == 100 + 10 + 8 and n_fe == 3
@@ -170,7 +170,7 @@ def test_leverage_with_many_regressors_on_duckdb(se_method):
     k = 60  # 40 already exceeded DuckDB's expression depth limit
     df = pd.DataFrame(np.random.default_rng(3).normal(size=(400, k + 1)), columns=["y", *(f"x{i}" for i in range(k))])
     formula = "y ~ " + " + ".join(df.columns[1:])
-    a, b = (duckreg(formula, data=df, se_method=se_method, engine=f) for f in ("numpy", "duckdb"))
+    a, b = (ols(formula, data=df, se_method=se_method, engine=f) for f in ("numpy", "duckdb"))
     np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-9, atol=1e-14)
 
 
@@ -234,7 +234,7 @@ def _oracle_tie_se(df, se_method):
 @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
 def test_total_indirect_se_includes_cross_mediator_covariance(engine, se_method):
-    from duckreg import DuckMediation
+    from omnireg import DuckMediation
 
     df = _corr_mediator_df()
     med = DuckMediation(
@@ -252,7 +252,7 @@ def test_total_indirect_se_includes_cross_mediator_covariance(engine, se_method)
 @pytest.mark.parametrize("se_method", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
 def test_single_mediator_total_indirect_se_matches_indirect_se(engine, se_method):
     """With one mediator, total indirect SE must equal the specific indirect SE."""
-    from duckreg import DuckMediation
+    from omnireg import DuckMediation
 
     df = _corr_mediator_df(n=1500)
     med = DuckMediation(
@@ -276,9 +276,9 @@ def test_time_invariant_regressor_with_two_way_fe_on_unbalanced_panel_drops(engi
     df["x"] = rng.normal(size=len(df))
     df["y"] = df["x"] + rng.normal(size=len(df))
     with pytest.warns(UserWarning, match="female"):
-        m = duckreg("y ~ x + female | id + year", data=df, se_method="HC1",
+        m = ols("y ~ x + female | id + year", data=df, se_method="HC1",
                     engine=engine)
-    ref = duckreg("y ~ x | id + year", data=df, se_method="HC1",
+    ref = ols("y ~ x | id + year", data=df, se_method="HC1",
                   engine=engine)
     assert list(m.coef_names_) == ["x"]
     assert m.results.dropped_collinear == ["female"]
@@ -295,7 +295,7 @@ def test_single_absorbed_regressor_with_two_way_fe_raises(engine):
     df["female"] = (rng.random(150) < 0.5).astype(float)[df["id"]]
     df["y"] = rng.normal(size=len(df))
     with pytest.raises(ValueError, match="collinear|absorbed"):
-        duckreg("y ~ female | id + year", data=df, se_method="HC1",
+        ols("y ~ female | id + year", data=df, se_method="HC1",
                 engine=engine)
 
 
@@ -308,8 +308,8 @@ def test_redundant_instrument_drops_with_warning_in_2sls(engine):
     df = pd.DataFrame({"y": x + rng.normal(size=n), "x": x, "z": z, "z2": 2 * z,
                        "w": rng.normal(size=n), "g": rng.integers(0, 10, n)})
     with pytest.warns(UserWarning, match="z2"):
-        m = duckreg("y ~ w | g | (x ~ z + z2)", data=df, engine=engine)
-    ref = duckreg("y ~ w | g | (x ~ z)", data=df, engine=engine)
+        m = ols("y ~ w | g | (x ~ z + z2)", data=df, engine=engine)
+    ref = ols("y ~ w | g | (x ~ z)", data=df, engine=engine)
     assert m.results.dropped_collinear == ["z2"]
     np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
     np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
@@ -324,11 +324,11 @@ def test_2sls_custom_collin_tol_consistent_across_stages(engine):
     z_near = z + 1e-7 * rng.normal(size=n)
     x = z + rng.normal(size=n)
     df = pd.DataFrame({"y": x + rng.normal(size=n), "x": x, "z": z, "z_near": z_near, "w": rng.normal(size=n)})
-    m = duckreg("y ~ w | | (x ~ z + z_near)", data=df, engine=engine, collin_tol=1e-16)
+    m = ols("y ~ w | | (x ~ z + z_near)", data=df, engine=engine, collin_tol=1e-16)
     assert m.results.dropped_collinear == []
     assert "z_near" in m.first_stage["x"].coef_names
     with pytest.warns(UserWarning, match="z_near"):
-        m_drop = duckreg("y ~ w | | (x ~ z + z_near)", data=df, engine=engine, collin_tol=1e-10)
+        m_drop = ols("y ~ w | | (x ~ z + z_near)", data=df, engine=engine, collin_tol=1e-10)
     assert m_drop.results.dropped_collinear == ["z_near"]
 
 
@@ -342,16 +342,16 @@ def test_2sls_underidentified_or_absorbed_endog_raises(engine):
     df = pd.DataFrame({"y": x + rng.normal(size=n), "x": x, "z": z,
                        "w": rng.normal(size=n), "g": g})
     with pytest.raises(ValueError, match="underidentified|collinear|absorbed"):
-        duckreg("y ~ w | g | (x ~ z)", data=df, engine=engine)
+        ols("y ~ w | g | (x ~ z)", data=df, engine=engine)
     df["x_abs"] = z
     df["z_ok"] = rng.normal(size=n)
     with pytest.raises(ValueError, match="collinear|absorbed"):
-        duckreg("y ~ w | g | (x_abs ~ z_ok)", data=df, engine=engine)
+        ols("y ~ w | g | (x_abs ~ z_ok)", data=df, engine=engine)
 
 
 @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 def test_mediation_drops_collinear_control_and_rejects_collinear_exposure(engine):
-    from duckreg import DuckMediation
+    from omnireg import DuckMediation
 
     rng = np.random.default_rng(12)
     n = 1000
@@ -420,9 +420,9 @@ def test_collinearity_crv1_and_fe_parity(engine, se_method):
         ("y ~ x + a_i + b_t | fe1 + fe2", "y ~ x | fe1 + fe2"),
     ]
     for collin_f, clean_f in pairs:
-        ref = duckreg(clean_f, data=df, se_method=se_method, engine=engine)
+        ref = ols(clean_f, data=df, se_method=se_method, engine=engine)
         with pytest.warns(UserWarning):
-            fit = duckreg(collin_f, data=df, se_method=se_method, engine=engine)
+            fit = ols(collin_f, data=df, se_method=se_method, engine=engine)
         np.testing.assert_allclose(fit.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
         np.testing.assert_allclose(fit.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
         assert fit.results.df_t == ref.results.df_t
@@ -452,7 +452,7 @@ def test_collinearity_matches_pyfixest(engine, se_method):
     ):
         ref = pf.feols(formula, data=df, vcov=se_method)
         with pytest.warns(UserWarning):
-            fit = duckreg(formula, data=df, se_method=se_method, engine=engine)
+            fit = ols(formula, data=df, se_method=se_method, engine=engine)
         np.testing.assert_allclose(fit.coef().to_numpy(), np.asarray(ref.coef()), rtol=1e-7)
         np.testing.assert_allclose(fit.se().to_numpy(), np.asarray(ref.se()), rtol=1e-7)
         np.testing.assert_allclose(fit.confint().to_numpy(), np.asarray(ref.confint()), rtol=1e-7)
@@ -471,6 +471,6 @@ def test_large_mean_outcome_r_squared_matches_raw_ols(engine):
     X = np.column_stack([np.ones(n), x])
     e = yc - X @ np.linalg.lstsq(X, yc, rcond=None)[0]
     r2 = 1.0 - (e @ e) / np.sum((yc - yc.mean()) ** 2)
-    m = duckreg("y ~ x", data=pd.DataFrame({"y": y, "x": x}), se_method="iid", engine=engine)
+    m = ols("y ~ x", data=pd.DataFrame({"y": y, "x": x}), se_method="iid", engine=engine)
     actual_r2 = 1.0 - m.vcov_meta["sigma2"] * (n - 1) / np.sum((yc - yc.mean()) ** 2)
     np.testing.assert_allclose(actual_r2, r2, rtol=1e-6)

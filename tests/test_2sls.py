@@ -18,8 +18,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg.estimators.Duck2SLS import Duck2SLS
-from duckreg.utils.formula_parser import FormulaParser
+from omnireg.estimators.Duck2SLS import Duck2SLS
+from omnireg.utils.formula_parser import FormulaParser
 from tests.helpers import assert_coef_near_true, make_iv_panel_data
 
 
@@ -726,7 +726,7 @@ class TestEndToEndSEParity2SLS:
 
     @pytest.mark.parametrize("pf_vcov,dr_vcov,rtol", [
         ("HC1",              "HC1",               1e-2),
-        # iid-IV: duckreg/pyfixest differ in σ² normalisation for homoskedastic IV
+        # iid-IV: omnireg/pyfixest differ in σ² normalisation for homoskedastic IV
         ("iid",              "iid",               1e-2),
         ({"CRV1": "firm_id"}, {"CRV1": "firm_id"}, 1e-2),
     ])
@@ -734,7 +734,7 @@ class TestEndToEndSEParity2SLS:
         """SE for *endog* must agree with pyfixest within tolerance.
 
         HC1 and CRV1 use 1 % (matching IV demean tolerance in test_fe_demean.py).
-        iid-IV is allowed 10 % because duckreg and pyfixest differ in how σ²
+        iid-IV is allowed 10 % because omnireg and pyfixest differ in how σ²
         is normalised for the homoskedastic IV formula.
         """
         import pyfixest as pf
@@ -754,7 +754,7 @@ class TestEndToEndSEParity2SLS:
             dr_se, pf_se, rtol=rtol,
             err_msg=(
                 f"SE mismatch (2SLS demean) for vcov={pf_vcov}: "
-                f"duckreg={dr_se:.6f} pyfixest={pf_se:.6f}"
+                f"omnireg={dr_se:.6f} pyfixest={pf_se:.6f}"
             ),
         )
 
@@ -830,8 +830,8 @@ class TestSSCAutoSelection2SLS:
         This is a pure-math test using the vcov building-blocks directly,
         independent of the 2SLS estimator.
         """
-        from duckreg.core.vcov import SSCConfig, VcovContext, compute_iid_vcov
-        from duckreg.core.linalg import safe_inv, safe_solve
+        from omnireg.core.vcov import SSCConfig, VcovContext, compute_iid_vcov
+        from omnireg.core.linalg import safe_inv, safe_solve
 
         rng = np.random.default_rng(2)
         n, k, kfe, nfe = 640, 3, 80, 1

@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg import duckreg
+from omnireg import ols
 
 
 def _balanced_panel(n_u: int = 20, n_t: int = 8, seed: int = 17) -> pd.DataFrame:
@@ -30,8 +30,8 @@ def test_oneway_mundlak_matches_demean_and_pyfixest(engine, se_method):
     pf = pytest.importorskip("pyfixest")
     df = _balanced_panel()
     formula = "y ~ x1 + x2 | u"
-    m_mk = duckreg(formula, data=df, se_method=se_method, fe_method="mundlak", engine=engine)
-    m_dm = duckreg(formula, data=df, se_method=se_method, fe_method="demean", engine=engine)
+    m_mk = ols(formula, data=df, se_method=se_method, fe_method="mundlak", engine=engine)
+    m_dm = ols(formula, data=df, se_method=se_method, fe_method="demean", engine=engine)
     ref = pf.feols(formula, data=df, vcov=se_method)
 
     assert m_mk.n_compressed_rows < m_mk.n_obs or engine in ("numpy", "duckdb")
@@ -48,8 +48,8 @@ def test_twoway_mundlak_matches_demean_and_pyfixest(engine, se_method):
     pf = pytest.importorskip("pyfixest")
     df = _balanced_panel()
     formula = "y ~ x1 + x2 | u + t"
-    m_mk = duckreg(formula, data=df, se_method=se_method, fe_method="mundlak", engine=engine)
-    m_dm = duckreg(formula, data=df, se_method=se_method, fe_method="demean", engine=engine)
+    m_mk = ols(formula, data=df, se_method=se_method, fe_method="mundlak", engine=engine)
+    m_dm = ols(formula, data=df, se_method=se_method, fe_method="demean", engine=engine)
     ref = pf.feols(formula, data=df, vcov=se_method)
 
     np.testing.assert_allclose(m_mk.coef().to_numpy(), m_dm.coef().to_numpy(), rtol=1e-10)
@@ -71,7 +71,7 @@ def test_discrete_mundlak_compresses_and_matches_exact(engine):
     df = pd.DataFrame({"y": y, "x": x, "u": u, "t": t})
 
     for formula, vcov in [("y ~ x | u", "iid"), ("y ~ x | u + t", "HC1"), ("y ~ x | u + t", {"CRV1": "u"})]:
-        m_mk = duckreg(formula, data=df, se_method=vcov, fe_method="mundlak", engine=engine)
+        m_mk = ols(formula, data=df, se_method=vcov, fe_method="mundlak", engine=engine)
         ref = pf.feols(formula, data=df, vcov=vcov)
         if not isinstance(vcov, dict):
             assert m_mk.n_compressed_rows < m_mk.n_obs
@@ -85,7 +85,7 @@ def test_mundlak_collinearity_and_fe_absorbed_drop():
     formula = "y ~ x1 + a_only | u + t"
     ref = pf.feols(formula, data=df, vcov="HC1")
     with pytest.warns(UserWarning, match="a_only"):
-        m_mk = duckreg(formula, data=df, se_method="HC1", fe_method="mundlak", engine="duckdb")
+        m_mk = ols(formula, data=df, se_method="HC1", fe_method="mundlak", engine="duckdb")
     assert m_mk.dropped_collinear == ["a_only"]
     assert list(m_mk.coef().index) == ["x1"]
     np.testing.assert_allclose(m_mk.coef().to_numpy(), np.asarray(ref.coef()), rtol=1e-10)
@@ -97,31 +97,31 @@ def test_mundlak_rejects_unbalanced_and_excess_fe():
 
     # Missing cell in 2-way
     with pytest.raises(ValueError, match="fe_method='demean'"):
-        duckreg("y ~ x1 | u + t", data=df.iloc[1:], fe_method="mundlak", se_method="none")
+        ols("y ~ x1 | u + t", data=df.iloc[1:], fe_method="mundlak", se_method="none")
 
     # Duplicate cell keeping N == G1 * G2 in 2-way
     dup = pd.concat([df.iloc[:-1], df.iloc[:1]], ignore_index=True)
     with pytest.raises(ValueError, match="fe_method='demean'"):
-        duckreg("y ~ x1 | u + t", data=dup, fe_method="mundlak", se_method="none")
+        ols("y ~ x1 | u + t", data=dup, fe_method="mundlak", se_method="none")
 
     # Unbalanced 1-way
     with pytest.raises(ValueError, match="fe_method='demean'"):
-        duckreg("y ~ x1 | u", data=df.iloc[1:], fe_method="mundlak", se_method="none")
+        ols("y ~ x1 | u", data=df.iloc[1:], fe_method="mundlak", se_method="none")
 
     # Singletons in 1-way
     s_df = pd.DataFrame({"y": [1.0, 2.0], "x1": [0.0, 1.0], "u": [0, 1]})
     with pytest.raises(ValueError, match="fe_method='demean'"):
-        duckreg("y ~ x1 | u", data=s_df, fe_method="mundlak", se_method="none")
+        ols("y ~ x1 | u", data=s_df, fe_method="mundlak", se_method="none")
 
     # Subset / NULL makes panel unbalanced after filtering
     with pytest.raises(ValueError, match="fe_method='demean'"):
-        duckreg("y ~ x1 | u + t", data=df, subset="NOT (u = 0 AND t = 0)", fe_method="mundlak", se_method="none")
+        ols("y ~ x1 | u + t", data=df, subset="NOT (u = 0 AND t = 0)", fe_method="mundlak", se_method="none")
     df_null = df.copy()
     df_null.loc[0, "x1"] = np.nan
     with pytest.raises(ValueError, match="fe_method='demean'"):
-        duckreg("y ~ x1 | u + t", data=df_null, fe_method="mundlak", se_method="none")
+        ols("y ~ x1 | u + t", data=df_null, fe_method="mundlak", se_method="none")
 
     # >2 FEs
     df3 = df.assign(f3=df["u"] % 3)
     with pytest.raises(ValueError, match="fe_method='demean'"):
-        duckreg("y ~ x1 | u + t + f3", data=df3, fe_method="mundlak", se_method="none")
+        ols("y ~ x1 | u + t + f3", data=df3, fe_method="mundlak", se_method="none")

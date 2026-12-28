@@ -1,4 +1,4 @@
-name: Testing duckreg
+name: Testing omnireg
 
 on:
   push:

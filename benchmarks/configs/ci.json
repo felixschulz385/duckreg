@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "description": "Tiny two-package CI integration profile.",
-  "packages": ["duckreg", "pyfixest"],
+  "packages": ["omnireg", "pyfixest"],
   "seed": 20260714,
   "warmups": 0,
   "repetitions": 1,

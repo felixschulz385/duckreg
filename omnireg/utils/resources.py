@@ -95,7 +95,7 @@ def available_cpus(env: Optional[dict] = None) -> int:
 
 def scratch_candidates(env: Optional[dict] = None) -> list[Path]:
     env = os.environ if env is None else env
-    names = [env.get("DUCKREG_SCRATCH"), env.get("SLURM_TMPDIR"), env.get("TMPDIR"), tempfile.gettempdir()]
+    names = [env.get("OMNIREG_SCRATCH"), env.get("SLURM_TMPDIR"), env.get("TMPDIR"), tempfile.gettempdir()]
     return [Path(n) for n in dict.fromkeys(n for n in names if n)]
 
 
@@ -136,14 +136,14 @@ def plan_resources(
         if directory is None:
             raise InsufficientResourcesError(
                 f"The fit needs about {need_dir // GB} GB of scratch disk but no directory has it: {'; '.join(tried)}. "
-                "Set DUCKREG_SCRATCH, pass cache_dir or db_name, or reduce the data.")
+                "Set OMNIREG_SCRATCH, pass cache_dir or db_name, or reduce the data.")
     db_name = temp = max_temp = None
     if directory is not None:
         if need_file:
-            db_name = str(directory / f"duckreg_{socket.gethostname()}_{os.getpid()}_{uuid.uuid4().hex[:8]}.db")
+            db_name = str(directory / f"omnireg_{socket.gethostname()}_{os.getpid()}_{uuid.uuid4().hex[:8]}.db")
             temp = db_name + ".tmp"
         else:
-            temp = str(directory / f"duckreg_{socket.gethostname()}_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp")
+            temp = str(directory / f"omnireg_{socket.gethostname()}_{os.getpid()}_{uuid.uuid4().hex[:8]}.tmp")
         if user_max_temp is None:
             free_dir = _free(directory)
             safety_reserve = min(1 * GB, free_dir // 10)

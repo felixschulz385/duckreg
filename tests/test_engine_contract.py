@@ -9,15 +9,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg import duckreg
-from duckreg.core import loaders
-from duckreg.core.engines.array import ArrayEngine
-from duckreg.core.engines.contract import LevelTable, Scores
-from duckreg.core.engines.duckdb_engine import DuckDBEngine
-from duckreg.core.spec import SampleSpec, Term, from_formula
-from duckreg.core.vcov import (SSCConfig, VcovContext, compute_cluster_vcov, compute_hetero_vcov,
+from omnireg import ols
+from omnireg.core import loaders
+from omnireg.core.engines.array import ArrayEngine
+from omnireg.core.engines.contract import LevelTable, Scores
+from omnireg.core.engines.duckdb_engine import DuckDBEngine
+from omnireg.core.spec import SampleSpec, Term, from_formula
+from omnireg.core.vcov import (SSCConfig, VcovContext, compute_cluster_vcov, compute_hetero_vcov,
                                compute_iid_vcov, compute_twoway_cluster_vcov)
-from duckreg.utils.formula_parser import FormulaParser
+from omnireg.utils.formula_parser import FormulaParser
 
 from tests.sqlite_engine import SQLiteConnection, SQLiteEngine
 
@@ -700,7 +700,7 @@ def test_inputs_are_unchanged_and_drop_is_idempotent(engine):
     assert engine.engine.gram(child, ["y"]).n == len(data)  # a derived frame outlives its parent
 
 
-# -- sufficiency: the contract reproduces duckreg() ---------------------------------
+# -- sufficiency: the contract reproduces ols() ---------------------------------
 
 def absorb_via_contract(engine, frame, effects, cols):
     """Exact one- or two-way absorption through group_sum and subtract."""
@@ -800,7 +800,7 @@ def regression_data():
     df = pd.DataFrame(dict(y=y, x1=x1, x2=x2, x3=x3, d=d, z1=z1, z2=z2, f1=f1, f2=f2, g=g, h=h))
     df.loc[::41, "x2"] = np.nan
     df.loc[::53, "y"] = np.nan
-    df.loc[5, "x1"] = np.nan  # not -1: duckreg() itself raises on log of a negative with DuckDB 1.1
+    df.loc[5, "x1"] = np.nan  # not -1: ols() itself raises on log of a negative with DuckDB 1.1
     df.loc[[1, 2], "f1"] = [1000, 1001]  # singletons
     df.loc[3, "f2"] = 1000
     return df
@@ -819,11 +819,11 @@ CASES = [
 
 
 @pytest.mark.parametrize("formula, vcov, clusters", CASES)
-def test_reproduces_duckreg(engine, formula, vcov, clusters):
+def test_reproduces_omnireg(engine, formula, vcov, clusters):
     data = regression_data()
     spec = from_formula(FormulaParser().parse(formula), vcov=vcov, clusters=clusters)
     got = fit(engine, data, spec)
-    reference = duckreg(formula, data=data, se_method={"CRV1": " + ".join(clusters)} if clusters else vcov).results
+    reference = ols(formula, data=data, se_method={"CRV1": " + ".join(clusters)} if clusters else vcov).results
     assert sorted(got.index) == sorted(reference.coef_names)
     got = got.loc[reference.coef_names]
     np.testing.assert_allclose(got.b, np.ravel(reference.coefficients), rtol=1e-8)
@@ -857,7 +857,7 @@ def _mobility_graph(seed=13):
     return pd.DataFrame(rows, columns=["w", "f", "yr", "y", "x1", "x2", "g"])
 
 
-def test_reproduces_duckreg_with_absorb(engine):
+def test_reproduces_omnireg_with_absorb(engine):
     if "absorb" not in engine.engine.capabilities:
         pytest.skip("no absorption of its own")
     reg_df = regression_data()
@@ -878,7 +878,7 @@ def test_reproduces_duckreg_with_absorb(engine):
     for data, formula, vcov, clusters in cases:
         spec = from_formula(FormulaParser().parse(formula), vcov=vcov, clusters=clusters)
         got = fit(engine, data, spec, use_absorb=True)
-        reference = duckreg(formula, data=data, se_method={"CRV1": " + ".join(clusters)} if clusters else vcov).results
+        reference = ols(formula, data=data, se_method={"CRV1": " + ".join(clusters)} if clusters else vcov).results
         assert sorted(got.index) == sorted(reference.coef_names)
         got = got.loc[reference.coef_names]
         np.testing.assert_allclose(got.b, np.ravel(reference.coefficients), rtol=1e-8)
@@ -912,8 +912,8 @@ def test_absorb_metadata_methods_and_error_takeover(engine, monkeypatch):
     engine.engine.drop(res_nested.frame)
 
     # Mobility graph with 3 effects; without the exact solve it needs PCG, which max_iterations caps
-    monkeypatch.setattr("duckreg.core.transformers.numpy_demean.MAX_DENSE_LEVELS", 0)
-    monkeypatch.setattr("duckreg.core.transformers.iterative_demean.MAX_DENSE_LEVELS", 0)
+    monkeypatch.setattr("omnireg.core.transformers.numpy_demean.MAX_DENSE_LEVELS", 0)
+    monkeypatch.setattr("omnireg.core.transformers.iterative_demean.MAX_DENSE_LEVELS", 0)
     mobility = _mobility_graph()
     f3 = prepare(engine, mobility, terms("y", "x1", "w", "f", "yr"), effects=["w", "f", "yr"])
     res_pcg = engine.engine.absorb(f3, ["w", "f", "yr"], ["y", "x1"])
@@ -927,7 +927,7 @@ def test_absorb_metadata_methods_and_error_takeover(engine, monkeypatch):
         engine.engine.absorb(f_err, ["w", "f", "yr"], ["y", "x1"], max_iterations=1)
     if isinstance(engine.engine, DuckDBEngine):
         assert engine.conn.execute(
-            "SELECT table_name FROM duckdb_tables() WHERE table_name LIKE '_duckreg_%'"
+            "SELECT table_name FROM duckdb_tables() WHERE table_name LIKE '_omnireg_%'"
         ).fetchall() == []
     else:
         assert f_err.x == {}
@@ -956,7 +956,7 @@ def test_duckdb_leaves_nothing_behind_and_never_touches_user_tables():
     frame = E.prepare("user_view", terms("x1", "y", "g"), SampleSpec(), ["g"])
     created = conn.execute(catalog).fetchall()
     assert len(created) == len(before) + 1
-    assert all(name.startswith("_duckreg_") for (name,) in set(created) - set(before))
+    assert all(name.startswith("_omnireg_") for (name,) in set(created) - set(before))
     table = E.group_sum(frame, ["g"], ["y"])
     partial = LevelTable(table.keys, (table.levels[0][1:],), table.n[1:], table.values[1:])
     for wrong in (

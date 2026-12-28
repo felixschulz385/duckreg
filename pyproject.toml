@@ -3,9 +3,9 @@ requires = ["setuptools>=77", "setuptools-scm>=8"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "duckreg"
+name = "omnireg"
 dynamic = ["version"]
-description = "A package for Regression in compressed representation powered by DuckDB"
+description = "Fast least-squares regression for data of any size, in memory or out of core"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -35,11 +35,11 @@ docs = ["pdoc"]
 test = ["pytest", "pyarrow", "pyfixest>=0.70; python_version >= '3.11'"]  # older versions parse IV formulas differently
 
 [project.urls]
-Homepage = "https://github.com/felixschulz385/duckreg"
+Homepage = "https://github.com/felixschulz385/omnireg"
 Upstream = "https://github.com/py-econometrics/duckreg"
 
 [tool.setuptools.packages.find]
-include = ["duckreg*"]
+include = ["omnireg*"]
 
 [tool.setuptools_scm]
-version_file = "duckreg/_scm_version.py"
+version_file = "omnireg/_scm_version.py"

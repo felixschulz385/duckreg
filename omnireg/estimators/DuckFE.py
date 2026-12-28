@@ -42,7 +42,6 @@ class DuckFE(_LinearEstimator):
 
     def as_dict(self) -> Dict[str, Any]:
         result = super().as_dict()
-        result["model_spec"]["estimator_type"] = "DuckFE"
         result["model_spec"]["fe_method"] = self.method
         if self.demean_method is not None:
             result.setdefault("estimation_info", {}).update(

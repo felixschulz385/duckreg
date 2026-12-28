@@ -1,6 +1,6 @@
 # Plan: the faster solver for fixed effects
 
-Date: 2026-12-26, updated 2026-12-27. Status: **both pull requests built.** The [stop rule](../roadmap.md#v010-exchangeable-engines) is passed.
+Date: 2026-12-26, updated 2026-12-27. Status: **both pull requests built.** The [stop rule](../roadmap.md#v080-exchangeable-engines) is passed.
 
 ## Result to expect
 
@@ -26,9 +26,9 @@ With the solver shares in the [Rust note](rust-backend.md#where-the-time-goes), 
 
 | File | Change |
 |---|---|
-| `duckreg/core/transformers/two_way_solve.py` | One function `demean_reduced(codes, values, ...)` replaces `demean_two_way` and `demean_pcg`. `solve_reduced` takes the finished system and uses pivoted Cholesky (`scipy.linalg.lapack.dpstrf`). `pcg` stays as it is. |
-| `duckreg/core/transformers/iterative_demean.py` | `_run_direct_two_way` builds the system for the new `solve_reduced`. No other change. |
-| `duckreg/core/transformers/numpy_demean.py` | `absorb_arrays` calls the one function. The choice between exact and iterative depends on the total number of levels outside the largest effect. |
+| `omnireg/core/transformers/two_way_solve.py` | One function `demean_reduced(codes, values, ...)` replaces `demean_two_way` and `demean_pcg`. `solve_reduced` takes the finished system and uses pivoted Cholesky (`scipy.linalg.lapack.dpstrf`). `pcg` stays as it is. |
+| `omnireg/core/transformers/iterative_demean.py` | `_run_direct_two_way` builds the system for the new `solve_reduced`. No other change. |
+| `omnireg/core/transformers/numpy_demean.py` | `absorb_arrays` calls the one function. The choice between exact and iterative depends on the total number of levels outside the largest effect. |
 | `docs/algorithms/absorption.md` | The "next solver" becomes the current method; table of cases, numerics and checks follow. |
 
 `absorb_arrays` serves OLS, fixed effects, 2SLS and mediation through the array engine. All of them get the new solver at once. Names reported as `demean_method` stay, but a three-way fit in memory with at most 2,000 remaining levels reports `direct` instead of `pcg-memory`.
@@ -67,7 +67,7 @@ Way 3 stays as it is, because it is what makes very large effects possible with 
 
 ### Result
 
-At 10M rows, OLS fits that need the solver take 11 to 16% less time than v0.7.0 on DuckDB and 7 to 37% less on NumPy, and no case is more than 2% slower. At 100M rows, the staggered panel still finishes at 8 and 4 GB. The comparison covers all changes to the core since v0.7.0, not the solver alone. Tables: [benchmark results](../benchmark-results.md#v010-the-faster-solver-at-10m-rows).
+At 10M rows, OLS fits that need the solver take 11 to 16% less time than v0.7.0 on DuckDB and 7 to 37% less on NumPy, and no case is more than 2% slower. At 100M rows, the staggered panel still finishes at 8 and 4 GB. The comparison covers all changes to the core since v0.7.0, not the solver alone. Tables: [benchmark results](../benchmark-results.md#v080-the-faster-solver-at-10m-rows).
 
 ## Done when
 
@@ -85,4 +85,4 @@ The package `within` ([Rust note](rust-backend.md#when-to-look-again)) was not r
 
 ## Not part of this
 
-Weights (v0.1.1), a better preconditioner for the iterative solver, and moving 2SLS to the new core.
+Weights (v0.8.1), a better preconditioner for the iterative solver, and moving 2SLS to the new core.

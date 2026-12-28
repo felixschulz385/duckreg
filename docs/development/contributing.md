@@ -4,17 +4,17 @@
 
 The top-level structure is:
 
-- [`duckreg`](../../duckreg): package source.
+- [`omnireg`](../../omnireg): package source.
 - [`tests`](../../tests): unit and integration tests.
 - [`benchmarks`](../../benchmarks): benchmark suite.
 - [`docs`](../../docs): documentation, see its [overview](../README.md).
 
 Within the package:
 
-- `duckreg/duckreg.py` contains the main high-level API.
-- `duckreg/utils/formula_parser.py` implements formula parsing and SQL-safe expression handling.
-- `duckreg/estimators/` contains estimator implementations such as pooled OLS, FE, 2SLS, and mediation.
-- `duckreg/core/` contains the model description, the engines, fixed-effect solvers, variance estimation, linear algebra helpers, and result containers.
+- `omnireg/api.py` contains the main high-level API.
+- `omnireg/utils/formula_parser.py` implements formula parsing and SQL-safe expression handling.
+- `omnireg/estimators/` contains estimator implementations such as pooled OLS, FE, 2SLS, and mediation.
+- `omnireg/core/` contains the model description, the engines, fixed-effect solvers, variance estimation, linear algebra helpers, and result containers.
 
 ## Development
 
@@ -30,7 +30,7 @@ pytest
 Generate API documentation:
 
 ```bash
-pdoc duckreg -o site/ --math
+pdoc omnireg -o site/ --math
 ```
 
 The GitHub Actions configuration currently:

@@ -33,7 +33,7 @@ Three things should be exchangeable: the language a user writes in, the engine t
 - The variance formulas and the result classes contain no SQL.
 - OLS, fixed effects, 2SLS and mediation use the engine contract. The old fitting code is removed.
 - One option, `engine`, chooses the engine for the whole fit.
-- Sources reach the engines through loaders (`duckreg/core/loaders.py`). NumPy reads tables in memory and Parquet files without DuckDB.
+- Sources reach the engines through loaders (`omnireg/core/loaders.py`). NumPy reads tables in memory and Parquet files without DuckDB.
 
 ## Components
 
@@ -71,7 +71,7 @@ class Engine(Protocol):
     def drop(self, frame) -> None: ...                        # free a frame
 ```
 
-`Frame` is opaque except for its column names, observation count (`n_obs`, lazy) and dropped-row counts (`dropped`): a temporary view or table for SQL, arrays for NumPy. Only declared `effects` or `keys` can group rows; each column keeps the identity it had at `prepare` and a current value, which `subtract` and `absorb` change. The exact rules are in the docstrings of `duckreg/core/engines/contract.py`, and one set of tests checks them for every engine. `gram` has no `by` argument, because nothing needs it before v0.1.4.
+`Frame` is opaque except for its column names, observation count (`n_obs`, lazy) and dropped-row counts (`dropped`): a temporary view or table for SQL, arrays for NumPy. Only declared `effects` or `keys` can group rows; each column keeps the identity it had at `prepare` and a current value, which `subtract` and `absorb` change. The exact rules are in the docstrings of `omnireg/core/engines/contract.py`, and one set of tests checks them for every engine. `gram` has no `by` argument, because nothing needs it before v0.8.4.
 
 Two ideas keep the list this short:
 
@@ -110,7 +110,7 @@ Planner -> Plan(engine, solver, compression)
 Result
 ```
 
-Estimators do not inherit from each other. OLS, fixed effects, 2SLS and mediation now share one pipeline, `duckreg/estimators/linear.py`; its numerical parts (`fit_linear`, `fit_iv`, `fit_mediation`) use only engine operations. `DuckEstimator` still holds shared connection, options and result helpers.
+Estimators do not inherit from each other. OLS, fixed effects, 2SLS and mediation now share one pipeline, `omnireg/estimators/linear.py`; its numerical parts (`fit_linear`, `fit_iv`, `fit_mediation`) use only engine operations. `DuckEstimator` still holds shared connection, options and result helpers.
 
 `SQLEngine` holds all SQL that DuckDB and SQLite share. A new database needs a connection with three methods (`execute`, `register`, `unregister`) and says how it combines several columns into one key and how it reports column types. It must have the functions listed in the docstring of `SQLEngine`; the SQLite tests define the missing ones in Python. SQLite has no solver for fixed effects of its own, so the tests absorb them through `group_sum` and `subtract`.
 
@@ -152,7 +152,7 @@ It implements `load`, `gram`, `group_sum`, `subtract` and `meat` for three engin
 - **Small:** 26 lines for the NumPy engine, 23 for portable SQL, 7 more for DuckDB, 5 more for SQLite. The shared solver and estimator take 14 dense lines each.
 - **Not slower**, on 1M rows, in seconds:
 
-| Model | Engine | Prototype | `duckreg` today |
+| Model | Engine | Prototype | `omnireg` today |
 |---|---|:-:|:-:|
 | Two effects, clustered | NumPy | 0.82 | 2.53 |
 | Two effects, clustered | DuckDB | 2.07 | 1.95 |
@@ -179,4 +179,4 @@ The comparison favours the prototype: it skips checks for missing values, single
 
 ## How to get there
 
-The steps and the stop rule are in the [roadmap](../roadmap.md#v010-exchangeable-engines).
+The steps and the stop rule are in the [roadmap](../roadmap.md#v080-exchangeable-engines).

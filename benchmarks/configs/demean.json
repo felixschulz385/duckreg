@@ -1,8 +1,8 @@
 {
  "schema_version": 1,
- "description": "Full-MAP deletion benchmark: DuckReg auto vs duckreg-map (PROBE_SWEEPS=0) vs pyfixest vs fixest on hard FE graphs. Rule in docs/development/archive/demean-benchmark-plan.md section 4.",
+ "description": "Full-MAP deletion benchmark: omnireg auto vs omnireg-map (PROBE_SWEEPS=0) vs pyfixest vs fixest on hard FE graphs. Rule in docs/development/archive/demean-benchmark-plan.md section 4.",
  "packages": [
-  "duckreg",
+  "omnireg",
   "pyfixest",
   "fixest"
  ],
@@ -16,7 +16,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -52,7 +52,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -88,7 +88,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -124,7 +124,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -160,7 +160,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -196,7 +196,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -232,7 +232,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -268,7 +268,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -304,7 +304,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -340,7 +340,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -376,7 +376,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -412,7 +412,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -448,7 +448,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -485,7 +485,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -521,7 +521,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -557,7 +557,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -593,7 +593,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -629,7 +629,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -665,7 +665,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -701,7 +701,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -738,7 +738,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -774,7 +774,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -810,7 +810,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -844,7 +844,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -878,7 +878,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -912,7 +912,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -946,7 +946,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -980,7 +980,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -1014,7 +1014,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -1048,7 +1048,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -1082,7 +1082,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -1116,7 +1116,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -1150,7 +1150,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -1184,7 +1184,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -1218,7 +1218,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 1,
     "repetitions": 5,
@@ -1253,7 +1253,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 0,
     "repetitions": 1,
@@ -1287,7 +1287,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 0,
     "repetitions": 1,
@@ -1321,7 +1321,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 0,
     "repetitions": 1,
@@ -1355,7 +1355,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 0,
     "repetitions": 1,
@@ -1389,7 +1389,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 0,
     "repetitions": 1,
@@ -1423,7 +1423,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 0,
     "repetitions": 1,
@@ -1457,7 +1457,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 0,
     "repetitions": 1,
@@ -1492,7 +1492,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 0,
     "repetitions": 1,
@@ -1526,7 +1526,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg"
+     "omnireg"
     ],
     "warmups": 0,
     "repetitions": 1,
@@ -1560,7 +1560,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -1597,7 +1597,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -1634,7 +1634,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -1671,7 +1671,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -1708,7 +1708,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -1745,7 +1745,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -1782,7 +1782,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -1819,7 +1819,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -1856,7 +1856,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],
@@ -1893,7 +1893,7 @@
    "base": {
     "input_mode": "parquet",
     "packages": [
-     "duckreg",
+     "omnireg",
      "pyfixest",
      "fixest"
     ],

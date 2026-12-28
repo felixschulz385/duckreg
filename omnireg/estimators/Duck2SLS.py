@@ -32,6 +32,7 @@ class Duck2SLS(_LinearEstimator):
     """
 
     _is_iv = True
+    estimator_type = "2SLS"
 
     def __init__(
         self,

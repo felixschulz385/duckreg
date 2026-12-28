@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from duckreg.core.transformers.two_way_solve import demean_reduced
+from omnireg.core.transformers.two_way_solve import demean_reduced
 
 
 def _dummy_resid(codes, X):
@@ -55,7 +55,7 @@ def test_matches_dummy_regression(shape, exact):
 def test_duckdb_matches_dummy_regression(shape, method, monkeypatch):
     import duckdb
     import pandas as pd
-    import duckreg.core.transformers.iterative_demean as idm
+    import omnireg.core.transformers.iterative_demean as idm
 
     codes = _graph(shape)
     X = np.random.default_rng(2).standard_normal((len(codes[0]), 3)) + 0.3 * codes[0][:, None]
@@ -89,7 +89,7 @@ def test_duckdb_matches_dummy_regression(shape, method, monkeypatch):
 ])
 def test_solver_choice_by_memory(n_obs, levels, limit, method, monkeypatch):
     import duckdb
-    from duckreg.core.transformers import IterativeDemeanTransformer
+    from omnireg.core.transformers import IterativeDemeanTransformer
 
     with duckdb.connect() as conn:
         t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["a", "b"])
@@ -122,11 +122,11 @@ def _staggered_df(seed=0, n_units=400, T=30, W=5):
 @pytest.mark.parametrize("vcov", ["iid", "HC1", {"CRV1": "unit"}])
 def test_staggered_panel_matches_pyfixest(backend, vcov):
     pf = pytest.importorskip("pyfixest")
-    from duckreg import duckreg
+    from omnireg import ols
 
     df = _staggered_df()
     ref = pf.feols("y ~ x1 + x2 | unit + year", data=df, vcov=vcov)
-    fit = duckreg("y ~ x1 + x2 | unit + year", data=df, se_method=vcov, engine=backend)
+    fit = ols("y ~ x1 + x2 | unit + year", data=df, se_method=vcov, engine=backend)
     assert fit.demean_method == "direct"
     np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-8)
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-8)
@@ -134,13 +134,13 @@ def test_staggered_panel_matches_pyfixest(backend, vcov):
 
 @pytest.mark.parametrize("backend", ["duckdb", "numpy"])
 def test_regressor_absorbed_by_two_way_fe_drops_with_warning(backend):
-    from duckreg import duckreg
+    from omnireg import ols
 
     df = _staggered_df()
     df["z"] = 0.3 * df["unit"] + 2.0 * df["year"]  # a_i + b_t
     with pytest.warns(UserWarning, match="z"):
-        fit = duckreg("y ~ x1 + z | unit + year", data=df, engine=backend)
-    ref = duckreg("y ~ x1 | unit + year", data=df, engine=backend)
+        fit = ols("y ~ x1 + z | unit + year", data=df, engine=backend)
+    ref = ols("y ~ x1 | unit + year", data=df, engine=backend)
     assert list(fit.coef_names_) == ["x1"]
     assert fit.results.dropped_collinear == ["z"]
     np.testing.assert_allclose(fit.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
@@ -149,8 +149,8 @@ def test_regressor_absorbed_by_two_way_fe_drops_with_warning(backend):
 
 def _run_both_ways(monkeypatch, fit):
     """Run ``fit()`` on the direct path and on PCG (`MAX_DENSE_LEVELS=0`); return both."""
-    import duckreg.core.transformers.iterative_demean as idm
-    import duckreg.core.transformers.numpy_demean as nd
+    import omnireg.core.transformers.iterative_demean as idm
+    import omnireg.core.transformers.numpy_demean as nd
 
     out = {}
     for name, limit in (("direct", 10_000), ("pcg", 0)):
@@ -161,7 +161,7 @@ def _run_both_ways(monkeypatch, fit):
 
 
 def test_2sls_two_way_fe_direct_matches_pcg(monkeypatch):
-    from duckreg import duckreg
+    from omnireg import ols
 
     df = _staggered_df()
     rng = np.random.default_rng(5)
@@ -171,7 +171,7 @@ def test_2sls_two_way_fe_direct_matches_pcg(monkeypatch):
     methods = []
 
     def fit():
-        m = duckreg("y ~ x1 | unit + year | (x2 ~ z)", data=df, se_method="HC1")
+        m = ols("y ~ x1 | unit + year | (x2 ~ z)", data=df, se_method="HC1")
         methods.append(m.demean_method)
         return np.asarray(m.point_estimate), np.sqrt(np.diag(m.vcov))
 
@@ -182,7 +182,7 @@ def test_2sls_two_way_fe_direct_matches_pcg(monkeypatch):
 
 
 def test_mediation_two_way_fe_direct_matches_pcg(monkeypatch):
-    from duckreg import DuckMediation
+    from omnireg import DuckMediation
 
     df = _staggered_df()
     df["m1"] = 0.5 * df["x1"] + np.random.default_rng(6).standard_normal(len(df))
@@ -210,12 +210,12 @@ def test_mediation_two_way_fe_direct_matches_pcg(monkeypatch):
 
 def test_three_fe_numpy_matches_pyfixest():
     pf = pytest.importorskip("pyfixest")
-    from duckreg import duckreg
+    from omnireg import ols
 
     df = _staggered_df(n_units=300)
     df["crop"] = np.random.default_rng(4).integers(0, 8, len(df))
     ref = pf.feols("y ~ x1 + x2 | unit + year + crop", data=df, vcov="HC1")
-    fit = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, se_method="HC1", engine="numpy")
+    fit = ols("y ~ x1 + x2 | unit + year + crop", data=df, se_method="HC1", engine="numpy")
     assert fit.demean_method == "direct"
     np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-7)
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-7)
@@ -225,7 +225,7 @@ def test_three_fe_numpy_matches_pyfixest():
 def test_weakly_connected_graph_exact_at_any_scale(scale):
     """The F1 graph (3 cross-block movers) returned a wrong beta from MAP; the exact path must not."""
     import pandas as pd
-    from duckreg import duckreg
+    from omnireg import ols
 
     rng = np.random.default_rng(0)
     w = np.repeat(np.arange(600), 5)
@@ -238,14 +238,14 @@ def test_weakly_connected_graph_exact_at_any_scale(scale):
     Z = np.column_stack([x, y]) - D @ np.linalg.lstsq(D, np.column_stack([x, y]), rcond=None)[0]
     beta = (Z[:, 0] @ Z[:, 1]) / (Z[:, 0] @ Z[:, 0])
     for backend in ("numpy", "duckdb"):
-        fit = duckreg("y ~ x | w + f", data=df, engine=backend, remove_singletons=False)
+        fit = ols("y ~ x | w + f", data=df, engine=backend, remove_singletons=False)
         np.testing.assert_allclose(float(fit.point_estimate[0]), beta, rtol=1e-8)
 
 
 @pytest.mark.parametrize("shape", ["three_fe", "level_nested"])
 def test_duckdb_sql_pcg_matches_numpy_and_pyfixest(shape, monkeypatch):
-    from duckreg import duckreg
-    from duckreg.core.transformers import IterativeDemeanTransformer
+    from omnireg import ols
+    from omnireg.core.transformers import IterativeDemeanTransformer
 
     monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
 
@@ -255,8 +255,8 @@ def test_duckdb_sql_pcg_matches_numpy_and_pyfixest(shape, monkeypatch):
     if shape == "level_nested":  # a crop level sits inside one unit: zero Jacobi diagonal
         df.loc[df["unit"] == df["unit"].iloc[0], "crop"] = 99
     kw = dict(se_method="HC1", remove_singletons=False)
-    a = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, engine="duckdb", **kw)
-    b = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, engine="numpy", **kw)
+    a = ols("y ~ x1 + x2 | unit + year + crop", data=df, engine="duckdb", **kw)
+    b = ols("y ~ x1 + x2 | unit + year + crop", data=df, engine="numpy", **kw)
     assert a.demean_method == "pcg-sql"
     np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-7)
     np.testing.assert_allclose(np.sqrt(np.diag(a.vcov)), np.sqrt(np.diag(b.vcov)), rtol=1e-7)

@@ -1,2 +1,2 @@
-"""Reproducible benchmark suite for DuckReg."""
+"""Reproducible benchmark suite for omnireg."""
 

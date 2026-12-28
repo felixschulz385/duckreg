@@ -1,6 +1,6 @@
 # Two-stage least squares
 
-Status: built (on the engine core since v0.1.0).
+Status: built (on the engine core since v0.8.0).
 Last checked against the code: 2026-12-27.
 References: Wooldridge (2010), *Econometric Analysis of Cross Section and Panel Data*, chapter 5. The corrections follow `fixest` and `pyfixest`.
 
@@ -61,7 +61,7 @@ Cluster and sample cases are those of [variance](variance.md#6-special-cases).
 ## 7. Differences
 
 - `pyfixest` takes one endogenous variable only.
-- `fixest` also reports Wu-Hausman and Sargan tests. `duckreg` does not yet.
+- `fixest` also reports Wu-Hausman and Sargan tests. `omnireg` does not yet.
 
 ## 8. Checks
 
@@ -70,4 +70,4 @@ Cluster and sample cases are those of [variance](variance.md#6-special-cases).
 - Large offset, collinear and absorbed instruments: `test_2sls_pyfixest.py`
 - First stages, errors, dropped columns: `test_2sls.py`
 
-Code: `fit_iv` in `duckreg/estimators/linear.py`; `Duck2SLS` in `duckreg/estimators/Duck2SLS.py` adds the first-stage results.
+Code: `fit_iv` in `omnireg/estimators/linear.py`; `Duck2SLS` in `omnireg/estimators/Duck2SLS.py` adds the first-stage results.

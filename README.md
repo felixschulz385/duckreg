@@ -1,12 +1,12 @@
-# duckreg
+# omnireg
 
-`duckreg` is a Python package for linear regression on large datasets using DuckDB-backed preprocessing and sufficient-statistics compression.
+`omnireg` runs least-squares regressions on data of any size, in memory with NumPy or out of core with DuckDB. One function, `ols()`, covers OLS, fixed effects, 2SLS and mediation; the formula decides which.
 
-The project is based on [`py-econometrics/duckreg`](https://github.com/py-econometrics/duckreg) and extends it with a `fixest`-style formula API, out-of-core DuckDB fitting and resource planning, general multi-way fixed-effects solvers (exact Cholesky + NumPy/SQL Jacobi-PCG), a balanced-panel Mundlak estimator, 2SLS/IV and mediation models, collinearity drop-with-warning, and analytical `iid`/`HC1`–`HC3`/one-way & two-way `CRV1` standard errors.
+The project was called `duckreg` until v0.7.0. It started as a fork of [`py-econometrics/duckreg`](https://github.com/py-econometrics/duckreg) and extends it with a `fixest`-style formula API, out-of-core DuckDB fitting and resource planning, general multi-way fixed-effects solvers (exact Cholesky + NumPy/SQL Jacobi-PCG), a balanced-panel Mundlak estimator, 2SLS/IV and mediation models, collinearity drop-with-warning, and analytical `iid`/`HC1`–`HC3`/one-way & two-way `CRV1` standard errors.
 
 ![duckreg v0.7.0 benchmarks](docs/img/benchmark-speed.svg)
 
-On 100M-row Parquet files, `duckreg` finishes all 30 test cases down to a memory limit of 2 GB, while R `fixest` fails at limits of 16 GB and below and `pyfixest` at 32 GB and below. With enough memory and many fixed-effect levels, `fixest` and `pyfixest` are often faster. See the [full results](docs/development/benchmark-results.md).
+On 100M-row Parquet files, v0.7.0 (still called `duckreg` in the figure) finishes all 30 test cases down to a memory limit of 2 GB, while R `fixest` fails at limits of 16 GB and below and `pyfixest` at 32 GB and below. With enough memory and many fixed-effect levels, `fixest` and `pyfixest` are often faster. See the [full results](docs/development/benchmark-results.md).
 
 ## Installation
 
@@ -19,9 +19,9 @@ Python 3.10 to 3.13. Runtime dependencies: `duckdb`, `numpy`, `pandas`, `scipy`.
 ## Quick start
 
 ```python
-from duckreg import duckreg
+from omnireg import ols
 
-model = duckreg(
+model = ols(
     "y ~ x1 + x2 | firm_id + year",
     data="data/panel.parquet",
     se_method={"CRV1": "firm_id"},
@@ -46,7 +46,7 @@ model.tidy()
 ## Documentation
 
 - **Use it:** [getting started](docs/guide/getting-started.md), [formulas](docs/guide/formulas.md), [standard errors](docs/guide/standard-errors.md), [options and engines](docs/guide/options.md)
-- **Compare it:** [features of `fixest`, `pyfixest` and `duckreg`](docs/development/surveys/fixest-feature-survey.md)
+- **Compare it:** [features of `fixest`, `pyfixest` and `omnireg`](docs/development/surveys/fixest-feature-survey.md)
 - **Work on it:** [roadmap](docs/development/roadmap.md), [contributing](docs/development/contributing.md), [benchmark suite](benchmarks/README.md)
 - [All documentation](docs/README.md)
 

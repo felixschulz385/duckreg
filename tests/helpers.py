@@ -3,7 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 import numpy as np
 import pandas as pd
-from duckreg.core.transformers.numpy_demean import absorb_arrays
+from omnireg.core.transformers.numpy_demean import absorb_arrays
 
 
 def make_fe_regression_panel(
@@ -106,7 +106,7 @@ def pyfixest_vcov(vcov: str):
     return {"CRV1": "country"} if vcov == "CRV1" else vcov
 
 
-def duckreg_se_method(vcov: str):
+def omnireg_se_method(vcov: str):
     return {"CRV1": "country"} if vcov == "CRV1" else vcov
 
 
@@ -117,7 +117,7 @@ def pyfixest_coef_se(fit, var: str, has_iv: bool):
     return float(fit.coef().loc[var]), float(fit.se().loc[var])
 
 
-def duckreg_coef_se(model, var: str = "ntl_harm"):
+def omnireg_coef_se(model, var: str = "ntl_harm"):
     return float(model.coef().loc[var]), float(model.se().loc[var])
 
 
@@ -139,9 +139,9 @@ def assert_coef_near_true(
 
 
 def assert_coef_se_close(
-    duckreg_coef: float,
+    omnireg_coef: float,
     pyfixest_coef: float,
-    duckreg_se: float,
+    omnireg_se: float,
     pyfixest_se: float,
     *,
     coef_rtol: float,
@@ -149,14 +149,14 @@ def assert_coef_se_close(
     label: str,
 ) -> None:
     np.testing.assert_allclose(
-        duckreg_coef,
+        omnireg_coef,
         pyfixest_coef,
         rtol=coef_rtol,
         atol=1e-6,
         err_msg=f"coef mismatch: {label}",
     )
     np.testing.assert_allclose(
-        duckreg_se,
+        omnireg_se,
         pyfixest_se,
         rtol=se_rtol,
         atol=1e-6,

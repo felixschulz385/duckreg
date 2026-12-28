@@ -36,9 +36,9 @@ REPO_ROOT = BENCH_DIR.parent
 RUNS_DIR = BENCH_DIR / "runs"
 CONFIG_DIR = BENCH_DIR / "configs"
 SCHEMA_VERSION = 1
-# duckreg: automatic memory/disk plan (large fits may use a file-backed db, "disk-assisted");
-# duckreg-memory: forced :memory: with explicit limits, the like-for-like RAM arm.
-PACKAGES = ("duckreg", "duckreg-memory", "pyfixest", "fixest")
+# omnireg: automatic memory/disk plan (large fits may use a file-backed db, "disk-assisted");
+# omnireg-memory: forced :memory: with explicit limits, the like-for-like RAM arm.
+PACKAGES = ("omnireg", "omnireg-memory", "pyfixest", "fixest")
 BASELINES = ("pyfixest", "fixest")
 IDENTITY_FIELDS = (
     "track", "model", "N", "K", "nFE1", "nFE2", "fe_structure",
@@ -55,7 +55,7 @@ WORKFIRM_SPELLS = 5  # observations per worker
 # 2: parquet "balanced" fe2 is no longer a function of fe1 when nFE2 divides nFE1.
 DATA_SCHEMA = 2
 REFERENCE_MAX_ROWS = 2_000_000
-R_SETUP_ENV = "DUCKREG_BENCH_R_SETUP"
+R_SETUP_ENV = "OMNIREG_BENCH_R_SETUP"
 
 
 @dataclass(frozen=True)
@@ -130,7 +130,7 @@ def git_info() -> dict[str, Any]:
 
 
 def package_versions() -> dict[str, str | None]:
-    names = ("duckreg", "pyfixest", "numpy", "pandas", "duckdb", "numba")
+    names = ("omnireg", "pyfixest", "numpy", "pandas", "duckdb", "numba")
     versions: dict[str, str | None] = {}
     for name in names:
         try:
@@ -204,7 +204,7 @@ def _base_case(track: str, profile: dict[str, Any]) -> dict[str, Any]:
         "nFE2": 200,
         "fe_structure": "balanced",
         "window": None, "missing": None, "movers": None, "nFE3": None,
-        "demean_backend": None,  # numpy | duckdb; None leaves duckreg's automatic choice
+        "demean_backend": None,  # numpy | duckdb; None leaves omnireg's automatic choice
         "data_regime": "continuous",
         "input_mode": "memory",
         "vcov": "HC1",
@@ -278,7 +278,7 @@ def _expand_track(item: dict[str, Any], profile: dict[str, Any]) -> list[dict[st
     elif kind == "diagnostics":
         for benchmark in item["benchmarks"]:
             cases.append(dict(base, model="diagnostic", diagnostic=benchmark,
-                              packages=["duckreg"], vcov="none"))
+                              packages=["omnireg"], vcov="none"))
     else:
         raise ValueError(f"Unknown track kind: {kind}")
     return cases
@@ -458,14 +458,14 @@ def validate_result_record(value: dict[str, Any], *, scenario_id: str | None = N
 
 
 def only_packages(packages: list[str]) -> list[str]:
-    """Restrict to DUCKREG_BENCH_PACKAGES (comma-separated) when set; used to rerun one package."""
-    wanted = os.environ.get("DUCKREG_BENCH_PACKAGES")
+    """Restrict to OMNIREG_BENCH_PACKAGES (comma-separated) when set; used to rerun one package."""
+    wanted = os.environ.get("OMNIREG_BENCH_PACKAGES")
     return [p for p in packages if p in wanted.split(",")] if wanted else packages
 
 
 def pending_scenarios(run_id: str) -> list[dict[str, Any]]:
     pending = []
-    wanted = os.environ.get("DUCKREG_BENCH_INDEXES")  # manifest indices (= Slurm array task ids), comma-separated
+    wanted = os.environ.get("OMNIREG_BENCH_INDEXES")  # manifest indices (= Slurm array task ids), comma-separated
     for index, scenario in enumerate(read_manifest(run_id)):
         if wanted and str(index) not in wanted.split(","):
             continue
@@ -855,7 +855,7 @@ def start_heartbeat(scratch_root: Path, record: dict[str, Any], output: Path, ev
     import threading
     handler = logging.StreamHandler(sys.stderr)
     handler.setFormatter(logging.Formatter("%(asctime)s %(name)s %(message)s"))
-    lib = logging.getLogger("duckreg")
+    lib = logging.getLogger("omnireg")
     lib.addHandler(handler)
     lib.setLevel(logging.DEBUG)
     start = time.time()
@@ -890,7 +890,7 @@ def _normalise_series(values: pd.Series) -> dict[str, float]:
 
 
 def _extract_result(package: str, model: Any) -> tuple[dict[str, float], dict[str, float], int, dict[str, Any]]:
-    if package.startswith("duckreg"):
+    if package.startswith("omnireg"):
         coef = _normalise_series(model.coef())
         se = _normalise_series(model.se())
         nobs_value = getattr(model, "nobs", None)
@@ -929,8 +929,8 @@ def _extract_result(package: str, model: Any) -> tuple[dict[str, float], dict[st
 def prepare_fit(package: str, case: dict[str, Any]):
     """Import a package and build its formula outside the timed region."""
     duck_formula, fixest_formula = formulas(case)
-    if package.startswith("duckreg"):
-        from duckreg import duckreg
+    if package.startswith("omnireg"):
+        from omnireg import ols
 
         se_method: str | dict[str, str] = case["vcov"]
         if case["vcov"] == "CRV1":
@@ -942,11 +942,11 @@ def prepare_fit(package: str, case: dict[str, Any]):
         job_gb = int(case["resources"]["memory_gb"])
         # DuckDB gets 60% of the job cap; the rest covers Python, numpy and pyarrow.
         memory_mb = int(job_gb * 0.6 * 1024)
-        # the auto arm lets duckreg size memory and scratch from the Slurm cap; the others pin them (threads are always the case's)
-        limits = {} if package == "duckreg" else dict(
+        # the auto arm lets omnireg size memory and scratch from the Slurm cap; the others pin them (threads are always the case's)
+        limits = {} if package == "omnireg" else dict(
             resources="off", memory_limit=f"{memory_mb}MB", max_temp_directory_size=f"{max(job_gb, 100)}GB")
         def fit(data: Any):
-            return duckreg(
+            return ols(
                 duck_formula, data, se_method=se_method, fe_method="demean",
                 engine=engine, threads=int(case["threads"]), **limits,
             )
@@ -975,15 +975,15 @@ def _run_diagnostic(case: dict[str, Any], frame: pd.DataFrame) -> dict[str, Any]
     name = case["diagnostic"]
     started = time.perf_counter()
     if name in {"map_numpy", "map_duckdb"}:
-        from duckreg import duckreg
-        model = duckreg(
+        from omnireg import ols
+        model = ols(
             formulas(dict(case, model="fe"))[0], frame, se_method="none",
             engine=name.removeprefix("map_"), compression=-1, threads=case["threads"],
         )
         extra = {"map_iterations": getattr(model, "map_iterations", None)}
     elif name == "automatic_compression":
-        from duckreg import duckreg
-        model = duckreg("y ~ x1", frame, se_method="none", threads=case["threads"])
+        from omnireg import ols
+        model = ols("y ~ x1", frame, se_method="none", threads=case["threads"])
         extra = {"resolved_compression": getattr(model, "resolved_compression", None)}
     else:
         raise ValueError(f"Unknown diagnostic: {name}")
@@ -1009,10 +1009,10 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
         raise ValueError(f"Package {package!r} is not part of scenario {scenario_id}")
     configure_threads(int(case["threads"]))
     output = result_path(run_id, scenario_id, package)
-    scratch_root = scratch or Path(tempfile.mkdtemp(prefix=f"duckreg-bench-{scenario_id}-"))
+    scratch_root = scratch or Path(tempfile.mkdtemp(prefix=f"omnireg-bench-{scenario_id}-"))
     scratch_root.mkdir(parents=True, exist_ok=True)
     os.environ["TMPDIR"] = str(scratch_root)
-    os.environ["DUCKREG_SCRATCH"] = str(scratch_root)
+    os.environ["OMNIREG_SCRATCH"] = str(scratch_root)
     # DuckDB spills to ./.tmp: a private cwd keeps concurrent workers off one shared spill dir.
     os.chdir(scratch_root)
     if scratch is not None and len(scratch_root.parents) >= 2:
@@ -1042,7 +1042,7 @@ def execute_worker(run_id: str, scenario_id: str, package: str, scratch: Path | 
         "error": None,
     }
     exit_code = 0
-    debug_heartbeat = os.environ.get("DUCKREG_BENCH_HEARTBEAT") == "1"
+    debug_heartbeat = os.environ.get("OMNIREG_BENCH_HEARTBEAT") == "1"
     heartbeat_stop = start_heartbeat(scratch_root, record, output) if debug_heartbeat else None
     try:
         if case["input_mode"] == "parquet":
@@ -1135,8 +1135,8 @@ def execute_scenario(run_id: str, scenario: dict[str, Any], use_srun: bool = Fal
         path = result_path(run_id, scenario["scenario_id"], package)
         if result_succeeded(path):
             continue
-        # DUCKREG_BENCH_SCRATCH: a project-drive dir, since node-local scratch is too small for 100M spills.
-        scratch_base = Path(os.environ.get("DUCKREG_BENCH_SCRATCH") or os.environ.get("SLURM_TMPDIR", tempfile.gettempdir()))
+        # OMNIREG_BENCH_SCRATCH: a project-drive dir, since node-local scratch is too small for 100M spills.
+        scratch_base = Path(os.environ.get("OMNIREG_BENCH_SCRATCH") or os.environ.get("SLURM_TMPDIR", tempfile.gettempdir()))
         scratch = scratch_base / run_id / scenario["scenario_id"] / package
         command = worker_command(run_id, scenario["scenario_id"], package, scratch)
         if use_srun and shutil.which("srun"):
@@ -1277,7 +1277,7 @@ def collect_results(run_id: str) -> pd.DataFrame:
                 value = {"status": "parse_error", "error": str(exc)}
             loaded[case["scenario_id"], package] = value
 
-    # Budget scenarios: DuckReg at the largest budget is the reference for smaller ones.
+    # Budget scenarios: omnireg at the largest budget is the reference for smaller ones.
     unconstrained: dict[str, dict[str, Any]] = {}
     for case in manifest:
         if case.get("memory_gb") is not None:
@@ -1287,7 +1287,7 @@ def collect_results(run_id: str) -> pd.DataFrame:
 
     for case in manifest:
         scenario_id = case["scenario_id"]
-        duck = loaded.get((scenario_id, "duckreg"), {})
+        duck = loaded.get((scenario_id, "omnireg"), {})
         checks: dict[str, dict[str, Any]] = {}
         reference = None
         if case["input_mode"] == "parquet" and case["model"] in {"fe", "iv"}:
@@ -1306,18 +1306,18 @@ def collect_results(run_id: str) -> pd.DataFrame:
                     checks[package] = _comparison(duck, other)
             if case.get("memory_gb") is not None:
                 twin = unconstrained[stable_id({f: case.get(f) for f in IDENTITY_FIELDS})]
-                unconstrained_duck = loaded.get((twin["scenario_id"], "duckreg"), {})
+                unconstrained_duck = loaded.get((twin["scenario_id"], "omnireg"), {})
                 if twin["scenario_id"] != scenario_id and unconstrained_duck.get("status") == "success":
-                    checks["duckreg_unconstrained"] = _comparison(duck, unconstrained_duck)
+                    checks["omnireg_unconstrained"] = _comparison(duck, unconstrained_duck)
 
         for package in case["packages"]:
             value = loaded[scenario_id, package]
             status = value.get("status", "parse_error")
             submission = submissions.get(scenario_id, {})
-            # DuckReg also answers for its unconstrained twin; each other arm only for itself.
+            # omnireg also answers for its unconstrained twin; each other arm only for itself.
             mine = {name: check for name, check in checks.items()
                     if name in {package, f"{package}:reference"} or
-                    (package == "duckreg" and name in {*BASELINES, "duckreg_unconstrained"})}
+                    (package == "omnireg" and name in {*BASELINES, "omnireg_unconstrained"})}
             method = (value.get("extra") or {}).get("demean_method")
             path_note = None
             validation = None
@@ -1464,8 +1464,8 @@ def build_report(run_id: str) -> Path:
     identity = [*IDENTITY_FIELDS, "memory_gb", "diagnostic", "fitter"]
     metrics = ["median_seconds", "q25_seconds", "q75_seconds",
                "peak_rss_mb", "repetitions"]
-    compared = summary[summary["package"] == "duckreg"][identity + metrics].rename(
-        columns={metric: f"{metric}_duckreg" for metric in metrics})
+    compared = summary[summary["package"] == "omnireg"][identity + metrics].rename(
+        columns={metric: f"{metric}_omnireg" for metric in metrics})
     for package in BASELINES:
         other = summary[summary["package"] == package][identity + metrics]
         if other.empty:
@@ -1474,10 +1474,10 @@ def build_report(run_id: str) -> Path:
             other.rename(columns={metric: f"{metric}_{package}" for metric in metrics}),
             on=identity, how="outer", validate="one_to_one",
         )
-        compared[f"speedup_{package}_over_duckreg"] = (
-            compared[f"median_seconds_{package}"] / compared["median_seconds_duckreg"])
-        compared[f"memory_ratio_{package}_over_duckreg"] = (
-            compared[f"peak_rss_mb_{package}"] / compared["peak_rss_mb_duckreg"])
+        compared[f"speedup_{package}_over_omnireg"] = (
+            compared[f"median_seconds_{package}"] / compared["median_seconds_omnireg"])
+        compared[f"memory_ratio_{package}_over_omnireg"] = (
+            compared[f"peak_rss_mb_{package}"] / compared["peak_rss_mb_omnireg"])
     budgets = budget_table(frame)
 
     coverage = frame[["scenario_id", "package", "status", "validation_status"]].drop_duplicates()
@@ -1490,7 +1490,7 @@ def build_report(run_id: str) -> Path:
     ].drop_duplicates()
     track_parts = []
     for package in BASELINES:
-        column = f"speedup_{package}_over_duckreg"
+        column = f"speedup_{package}_over_omnireg"
         if column in compared:
             part = compared.groupby("track", as_index=False).agg(
                 scenarios=(column, "count"),
@@ -1513,18 +1513,18 @@ def build_report(run_id: str) -> Path:
         import matplotlib.pyplot as plt
 
         speedups = [package for package in BASELINES
-                    if f"speedup_{package}_over_duckreg" in compared]
-        if speedups and compared[[f"speedup_{p}_over_duckreg" for p in speedups]].notna().any().any():
+                    if f"speedup_{package}_over_omnireg" in compared]
+        if speedups and compared[[f"speedup_{p}_over_omnireg" for p in speedups]].notna().any().any():
             fig, ax = plt.subplots(figsize=(9, 5))
             for package in speedups:
-                column = f"speedup_{package}_over_duckreg"
+                column = f"speedup_{package}_over_omnireg"
                 for model, subset in compared.dropna(subset=[column]).groupby("model"):
                     ax.plot(subset["N"], subset[column], marker="o", linestyle="none",
                             label=f"{package} / {model}", alpha=0.75)
             ax.axhline(1.0, color="black", linewidth=1)
             ax.set_xscale("log")
             ax.set_xlabel("Rows")
-            ax.set_ylabel("Speedup (baseline time / DuckReg time)")
+            ax.set_ylabel("Speedup (baseline time / omnireg time)")
             ax.legend()
             fig.tight_layout()
             plot_path = assets / "speedup.png"
@@ -1584,11 +1584,11 @@ def build_report(run_id: str) -> Path:
 
     metadata = load_json(run_dir(run_id) / "run.json")
     report = f"""<!doctype html>
-<html><head><meta charset="utf-8"><title>DuckReg benchmark {html.escape(run_id)}</title>
+<html><head><meta charset="utf-8"><title>omnireg benchmark {html.escape(run_id)}</title>
 <style>body{{font:14px system-ui;margin:2rem;max-width:1400px}}table{{border-collapse:collapse}}
 th,td{{border:1px solid #ddd;padding:.35rem;text-align:right}}th{{background:#f4f4f4}}
 img{{max-width:900px}}code{{background:#eee;padding:.1rem .25rem}}</style></head><body>
-<h1>DuckReg benchmark: {html.escape(run_id)}</h1>
+<h1>omnireg benchmark: {html.escape(run_id)}</h1>
 <p>Profile: <code>{html.escape(str(metadata['profile']))}</code>; commit:
 <code>{html.escape(str(metadata['git']['commit']))}</code>; dirty: {metadata['git']['dirty']}.</p>
 <h2>Coverage and failures</h2>{coverage.to_html(index=False, escape=True)}
@@ -1629,7 +1629,7 @@ def slurm_array_command(run_id: str, scenarios: list[dict[str, Any]], max_concur
         "sbatch", "--parsable", f"--job-name=dr-{run_id[:20]}",
         f"--partition={partition}", f"--array={indices}%{max_concurrent}",
         f"--cpus-per-task={resource['cpus']}", f"--mem={resource['memory_gb']}G",
-        f"--time={os.environ.get('DUCKREG_BENCH_TIME_MINUTES') or resource['time_minutes']}",  # shorter limit to fit a gap
+        f"--time={os.environ.get('OMNIREG_BENCH_TIME_MINUTES') or resource['time_minutes']}",  # shorter limit to fit a gap
         f"--output={run_dir(run_id) / 'logs'}/%A_%a.log",
         f"--error={run_dir(run_id) / 'logs'}/%A_%a.err",
         f"--wrap={wrap}",

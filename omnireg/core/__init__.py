@@ -1,5 +1,5 @@
 """
-Core computational utilities for duckreg.
+Core computational utilities for omnireg.
 
 This package contains low-level helpers for:
 - Linear algebra operations with numerical stability

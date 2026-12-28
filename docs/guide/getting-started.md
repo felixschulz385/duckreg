@@ -2,7 +2,7 @@
 
 ## How it works
 
-`duckreg`:
+`omnireg`:
 
 - reads data from files or in-memory tables,
 - builds the design matrix inside DuckDB,
@@ -18,12 +18,12 @@ See the [README](../../README.md#installation). To work on the package itself, s
 
 ## Quick start
 
-The main entry point is the high-level `duckreg()` function:
+The main entry point is the high-level `ols()` function:
 
 ```python
-from duckreg import duckreg
+from omnireg import ols
 
-model = duckreg(
+model = ols(
     "y ~ x1 + x2",
     data="data/example.parquet",
     se_method="HC1",
@@ -49,13 +49,13 @@ File-backed inputs are resolved into a DuckDB database path and scan expression 
 Pooled OLS:
 
 ```python
-model = duckreg("y ~ x1 + x2", data=df, se_method="iid")
+model = ols("y ~ x1 + x2", data=df, se_method="iid")
 ```
 
 Two-way fixed effects with iterative demeaning:
 
 ```python
-model = duckreg(
+model = ols(
     "y ~ treatment + control | unit + year",
     data="panel.parquet",
     fe_method="demean",
@@ -67,7 +67,7 @@ model = duckreg(
 2SLS with one endogenous regressor:
 
 ```python
-model = duckreg(
+model = ols(
     "y ~ x1 | firm_id + year | (price ~ cost_shifter)",
     data=df,
     se_method="HC1",
@@ -77,7 +77,7 @@ model = duckreg(
 Cluster-robust specification (one-way or two-way):
 
 ```python
-model = duckreg(
+model = ols(
     "y ~ x1 + x2 | firm_id + year",
     data=df,
     se_method={"CRV1": "firm_id + year"},
@@ -87,7 +87,7 @@ model = duckreg(
 Balanced-panel Mundlak estimator with analytic `CRV1`:
 
 ```python
-model = duckreg(
+model = ols(
     "y ~ x1 + x2 | unit + year",
     data="balanced_panel.parquet",
     fe_method="mundlak",
@@ -98,7 +98,7 @@ model = duckreg(
 Subset a larger file-backed dataset:
 
 ```python
-model = duckreg(
+model = ols(
     "y ~ x1 + x2 | region",
     data="data/full_sample.parquet",
     subset="year >= 2015 AND treated IS NOT NULL",
@@ -107,7 +107,7 @@ model = duckreg(
 
 ## Returned objects
 
-`duckreg()` returns an estimator object rather than a plain coefficient table.
+`ols()` returns an estimator object rather than a plain coefficient table.
 
 Depending on the model type, useful methods and attributes include:
 

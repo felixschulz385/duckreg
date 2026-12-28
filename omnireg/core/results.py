@@ -4,7 +4,7 @@ Result containers for regression output.
 This module follows Single Responsibility Principle - contains only
 data containers for storing regression results.
 
-All result containers include duckreg version information for reproducibility.
+All result containers include omnireg version information for reproducibility.
 When bugs are discovered, results from affected versions can be identified.
 """
 
@@ -37,7 +37,7 @@ class RegressionResults:
     df_t: Optional[int] = None
     dropped_collinear: List[str] = field(default_factory=list)
     # Version and timestamp for reproducibility
-    duckreg_version: str = field(default_factory=lambda: __version__)
+    omnireg_version: str = field(default_factory=lambda: __version__)
     computed_at: str = field(default_factory=_get_timestamp)
     
     @property
@@ -217,7 +217,7 @@ class RegressionResults:
         """
         result = {
             # Versioning for reproducibility
-            'duckreg_version': self.duckreg_version,
+            'omnireg_version': self.omnireg_version,
             'computed_at': self.computed_at,
             # Core results
             'coefficients': self.coefficients.flatten().tolist(),
@@ -258,9 +258,9 @@ class FirstStageResults:
     _f_pvalue: Optional[float] = field(default=None, repr=False)
     
     @property
-    def duckreg_version(self) -> str:
-        """Get duckreg version from underlying results."""
-        return self.results.duckreg_version
+    def omnireg_version(self) -> str:
+        """Get omnireg version from underlying results."""
+        return self.results.omnireg_version
     
     @property
     def computed_at(self) -> str:
@@ -442,7 +442,7 @@ class FirstStageResults:
 class ModelSummary:
     """Standardized container for complete model output.
     
-    This provides a consistent structure for all duckreg estimators,
+    This provides a consistent structure for all omnireg estimators,
     making it easy to:
     - Store and retrieve results
     - Compare results across specifications
@@ -456,7 +456,7 @@ class ModelSummary:
     - first_stage: IV diagnostics (if applicable)
     """
     # Version tracking
-    duckreg_version: str
+    omnireg_version: str
     computed_at: str
     
     # Model specification
@@ -514,7 +514,7 @@ class ModelSummary:
         """
         result = {
             "version_info": {
-                "duckreg_version": self.duckreg_version,
+                "omnireg_version": self.omnireg_version,
                 "computed_at": self.computed_at,
             },
             "model_spec": {
@@ -566,9 +566,9 @@ class ModelSummary:
         else:
             cluster_summary = getattr(estimator, 'cluster_col', None)
         kwargs = {
-            "duckreg_version": __version__,
+            "omnireg_version": __version__,
             "computed_at": _get_timestamp(),
-            "estimator_type": estimator.__class__.__name__,
+            "estimator_type": estimator.estimator_type,
             "outcome_vars": getattr(estimator, 'outcome_vars', []),
             "covariate_vars": getattr(estimator, 'covariates', []),
             "fe_cols": getattr(estimator, 'fe_cols', []),
@@ -718,7 +718,7 @@ class MediationEffects:
 
 @dataclass
 class MediationResults:
-    """Top-level result container for a fitted :class:`~duckreg.estimators.DuckMediation` model.
+    """Top-level result container for a fitted :class:`~omnireg.estimators.DuckMediation` model.
 
     Parameters
     ----------

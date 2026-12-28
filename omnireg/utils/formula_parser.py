@@ -1303,7 +1303,7 @@ class FormulaParser:
         if match:
             raise NotImplementedError(
                 f"Lag/lead syntax ({term!r}) is not supported. "
-                "Pre-compute lagged or lead columns in your dataset before calling duckreg."
+                "Pre-compute lagged or lead columns in your dataset before calling omnireg."
             )
         return term
     

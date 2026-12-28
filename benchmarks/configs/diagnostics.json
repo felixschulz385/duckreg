@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
-  "description": "DuckReg-only component diagnostics.",
-  "packages": ["duckreg"],
+  "description": "omnireg-only component diagnostics.",
+  "packages": ["omnireg"],
   "seed": 20260714,
   "warmups": 0,
   "repetitions": 1,

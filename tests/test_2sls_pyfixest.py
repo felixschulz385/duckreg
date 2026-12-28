@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from duckreg import duckreg
+from omnireg import ols
 
 pf = pytest.importorskip("pyfixest")
 
@@ -27,7 +27,7 @@ def _frame(n=1200, seed=11):
 def _check(df, fe, iv, se, engine, endog):
     """``iv`` is ``endog ~ instruments``; pyfixest takes one endogenous variable only,
     so with two the reference is the closed form on absorbed data."""
-    model = duckreg(f"y ~ x | {fe or '0'} | ({iv})", data=df, se_method=se, engine=engine)
+    model = ols(f"y ~ x | {fe or '0'} | ({iv})", data=df, se_method=se, engine=engine)
     if len(endog) == 1:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -80,8 +80,8 @@ def test_two_endogenous_matches_closed_form(engine, fe):
 def test_large_mean_regressor(engine, fe):
     df = _frame()
     shifted = df.assign(x=df.x + 1e8)
-    a = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=df, se_method={"CRV1": "c1"}, engine=engine)
-    b = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=shifted, se_method={"CRV1": "c1"}, engine=engine)
+    a = ols(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=df, se_method={"CRV1": "c1"}, engine=engine)
+    b = ols(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=shifted, se_method={"CRV1": "c1"}, engine=engine)
     np.testing.assert_allclose(b.coef()[["x", "d1"]], a.coef()[["x", "d1"]], rtol=1e-6)
     np.testing.assert_allclose(b.se()[["x", "d1"]], a.se()[["x", "d1"]], rtol=1e-5)
 
@@ -92,9 +92,9 @@ def test_collinear_and_absorbed_instruments_are_dropped(engine):
     df["copy"] = 2 * df.z1
     df["absorbed"] = df.f1 * 1.0
     for fe, extra in (("", "copy"), ("f1", "absorbed")):
-        base = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=df, engine=engine)
+        base = ols(f"y ~ x | {fe or '0'} | (d1 ~ z1)", data=df, engine=engine)
         with pytest.warns(UserWarning, match=f"dropped: \\['{extra}'\\]"):
-            model = duckreg(f"y ~ x | {fe or '0'} | (d1 ~ z1 + {extra})", data=df, engine=engine)
+            model = ols(f"y ~ x | {fe or '0'} | (d1 ~ z1 + {extra})", data=df, engine=engine)
         assert model.dropped_collinear == [extra]
         assert model.first_stage["d1"].instrument_names == ["z1"]
         np.testing.assert_allclose(model.point_estimate, base.point_estimate, rtol=1e-10)

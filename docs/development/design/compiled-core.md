@@ -10,7 +10,7 @@ Until then, R and Julia use thin packages around the Python core. They keep thei
 
 ## Size
 
-Lines of Python in `duckreg/` today, without blank lines and full-line comments:
+Lines of Python in `omnireg/` today, without blank lines and full-line comments:
 
 | Part | Lines | Moves to the core |
 |---|---:|---|
@@ -20,7 +20,7 @@ Lines of Python in `duckreg/` today, without blank lines and full-line comments:
 | Formula parser and model description | 1,350 | yes |
 | Standard errors and linear algebra | 750 | yes |
 | Loaders, connections, memory limits | 450 | yes |
-| Results, printing, `duckreg()` | 1,500 | no, each language has its own |
+| Results, printing, `ols()` | 1,500 | no, each language has its own |
 
 The part that moves has 8,500 lines. A rough guess for the new code is 9,000 to 13,000 lines, plus 1,000 to 2,000 to connect the three languages.
 

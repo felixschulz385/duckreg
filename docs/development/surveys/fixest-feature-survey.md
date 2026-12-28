@@ -1,10 +1,10 @@
-# Feature survey: fixest, pyfixest and duckreg
+# Feature survey: fixest, pyfixest and omnireg
 
 Date: 2026-12-25. Status: basis for the [roadmap](../roadmap.md).
 
 ## Summary
 
-- **`duckreg` covers the core:** OLS, multi-way fixed effects and 2SLS with the usual standard errors. It is the only one of the three that estimates from data larger than memory. It also handles several endogenous regressors, which `pyfixest` does not.
+- **`omnireg` covers the core:** OLS, multi-way fixed effects and 2SLS with the usual standard errors. It is the only one of the three that estimates from data larger than memory. It also handles several endogenous regressors, which `pyfixest` does not.
 - **The largest gaps are in everyday use,** not in exotic estimators: factor variables, weights, R², Wald tests, residuals, several models at once.
 - **Most gaps fit our design.** They need only cross-products, sums by group or window functions, which DuckDB computes in one or a few scans.
 - **One area could become a strength.** Many models on the same sample can share one scan of the data. The other two packages work through the rows in memory.
@@ -16,19 +16,19 @@ Date: 2026-12-25. Status: basis for the [roadmap](../roadmap.md).
 |---|---|---|
 | `fixest` (R) | 0.14.2, commit `963d1e7` | exported functions, manual, source code, news |
 | `pyfixest` (Python) | 0.70.1 and the repository on 2026-12-25 | source code, its bundled reference pages, test calls |
-| `duckreg` | open pull request #18, commit `0ceb51f` | test calls for each formula, standard-error and result feature |
+| `omnireg`, then called `duckreg` | open pull request #18, commit `0ceb51f` | test calls for each formula, standard-error and result feature |
 
 The `fixest` column was read, not run: the R version on this machine is older (0.12.1). Features from add-on packages count only if the package calls them itself.
 
 **Signs:** ● yes · ◐ partly · – no
 
-**Size** is the work for `duckreg`: S (days of small changes in one layer), M (several layers, both backends), L (a new estimation loop or solver). **Plan** says whether we want it; the [roadmap](../roadmap.md) says in which release.
+**Size** is the work for `omnireg`: S (days of small changes in one layer), M (several layers, both backends), L (a new estimation loop or solver). **Plan** says whether we want it; the [roadmap](../roadmap.md) says in which release.
 
 ## Feature table
 
 ### 1. Estimators
 
-| Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
+| Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | OLS | ● | ● | ● | | | done |
 | 2SLS | ● | ● | ● | | | done |
@@ -45,7 +45,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 ### 2. Formula language
 
-| Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
+| Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | `y ~ x \| fe \| endog ~ z` | ● | ● | ◐ needs parentheses | Parser only | S | planned |
 | Fixed-effects interactions `a^b` | ● | ● | ● | | | done |
@@ -62,7 +62,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 ### 3. Fixed effects
 
-| Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
+| Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | Any number of fixed effects | ● | ● | ● | | | done |
 | Singleton removal | ● | ● | ● iterative | | | done |
@@ -75,7 +75,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 ### 4. Standard errors
 
-| Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
+| Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | iid, HC1 | ● | ● | ● | | | done |
 | HC2, HC3 without fixed effects | ● | ● | ● | | | done |
@@ -96,7 +96,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 ### 5. Instrumental variables
 
-| Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
+| Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | First-stage results and F | ● | ● | ● | | | done |
 | Effective F (Olea-Pflueger) | – | ● | – | Very good: existing cross-products and variance | S | planned |
@@ -106,7 +106,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 ### 6. Difference-in-differences
 
-| Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
+| Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | Event study with `i(time, ref)` | ● | ● | – | Follows from factor variables | S | planned |
 | Sun-Abraham | ● | ● | – | Good: interactions, then weighted averages | M | planned |
@@ -117,7 +117,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 ### 7. After estimation
 
-| Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
+| Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | Coefficient table, confidence intervals | ● | ● | ● 95% only | Add the level | S | planned |
 | R², adjusted, within, RMSE | ● | ● | – | Very good: sums of squares are mostly there | S | planned |
@@ -133,7 +133,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 ### 8. Several models at once
 
-| Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
+| Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | Several outcomes | ● | ● | – | Very good: one scan, one more column each | M | planned |
 | Stepwise regressors `sw`, `csw`, `mvsw` | ● | ● | – | Very good: every model is a block of one matrix, if the sample is the same | M | planned |
@@ -142,14 +142,14 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 ### 9. Tables and plots
 
-| Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
+| Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | Regression tables | ● | ● | – | Connect to `maketables`, which accepts plug-ins | S | planned |
 | Coefficient and event-study plots | ● | ● | – | Small functions on top of `tidy()` | S | planned |
 
 ### 10. Data size and speed
 
-| Feature | fixest | pyfixest | duckreg | Fit for duckreg | Size | Plan |
+| Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | Data larger than memory | – | – | ● | | | done |
 | Reads Parquet, CSV, JSON directly | – | – | ● | | | done |
@@ -159,9 +159,9 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Compiled core | C++ | Rust | DuckDB (C++), NumPy, SciPy | See [Rust note](../design/rust-backend.md) | | |
 | GPU | – | ◐ experimental | – | Poor: the limit is reading the data | L | no |
 
-## What follows for duckreg
+## What follows for omnireg
 
-**First:** factor variables, weights, R² and tests. Without them a user has to leave `duckreg` for ordinary work.
+**First:** factor variables, weights, R² and tests. Without them a user has to leave `omnireg` for ordinary work.
 
 **Then:** lags, event studies and panel standard errors. SQL suits all of these.
 

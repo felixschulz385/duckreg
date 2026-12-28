@@ -1,6 +1,6 @@
 # Compression and sufficient statistics
 
-Status: built (on the engine core since v0.1.0).
+Status: built (on the engine core since v0.8.0).
 Last checked against the code: 2026-12-26.
 Reference: Wong, Forsell, Lewis, Mao and Wardrop (2021), "You Only Compress Once: Optimal Data Compression for Estimating Linear Models".
 
@@ -78,4 +78,4 @@ The estimation sample. With fixed effects, compression comes after [absorption](
 - Rounding: `test_engine_contract.py::test_compress_digits_and_by_identity`, `test_linear_engines.py::test_numpy_rounds_ties_like_duckdb`
 - Automatic choice: `test_audit_v07.py::test_discrete_transforms_are_compressed`, `::test_continuous_transforms_are_not_compressed`
 
-Code: `compress`, `gram` and `meat` in `duckreg/core/engines/`; the automatic choice is in `_resolve_compression_setting` in `duckreg/estimators/linear.py` and `sample_distinct_ratio` in `duckreg/core/session.py`.
+Code: `compress`, `gram` and `meat` in `omnireg/core/engines/`; the automatic choice is in `_resolve_compression_setting` in `omnireg/estimators/linear.py` and `sample_distinct_ratio` in `omnireg/core/session.py`.

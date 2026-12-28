@@ -2,7 +2,6 @@
 Formula parsing with clean abstractions following software engineering principles.
 """
 
-from collections import Counter
 from dataclasses import dataclass, replace
 from typing import Dict, List, Optional, Tuple, Set
 from enum import Enum
@@ -1107,7 +1106,7 @@ class FormulaParser:
                     continue
                 seen_interactions.add(pair)
 
-                interaction_name = f"{var1.name}_x_{var2.name}"
+                interaction_name = f"{var1.display_name}:{var2.display_name}"
                 interaction_sql_name = f"{var1.sql_name}_x_{var2.sql_name}"
                 interactions.append(Interaction(
                     var1, var2, interaction_name, interaction_sql_name
@@ -1119,17 +1118,13 @@ class FormulaParser:
 
     @staticmethod
     def _unique_interaction_names(interactions: List[Interaction]) -> List[Interaction]:
-        """Spell out transforms where ``<column>_x_<column>`` would name two terms."""
-        shared = Counter(i.name for i in interactions)
+        """Number the terms where one name would stand for two."""
         used: Set[str] = set()
         result = []
         for inter in interactions:
-            base = inter.name
-            if shared[base] > 1:
-                base = f"{inter.var1.display_name}_x_{inter.var2.display_name}"
-            name, suffix = base, 2
+            name, suffix = inter.name, 2
             while name in used:
-                name, suffix = f"{base}_{suffix}", suffix + 1
+                name, suffix = f"{inter.name}_{suffix}", suffix + 1
             used.add(name)
             result.append(replace(inter, name=name))
         return result

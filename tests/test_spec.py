@@ -21,7 +21,7 @@ def num(value):
 def test_formula_parts_and_names():
     s = spec("y ~ x + log(x + 1) + x:z + 0 | f + a^b | (d ~ z1 + z2)", vcov="CRV1", clusters=["g", "a_b"])
     assert [t.name for t in s.outcomes] == ["y"]
-    assert [t.name for t in s.exogenous] == ["x", "log(x+1.0)", "x_x_z"]
+    assert [t.name for t in s.exogenous] == ["x", "log(x+1.0)", "x:z"]
     assert s.exogenous[1].expr == ("log", ("+", col("x"), num(1.0)))
     assert s.exogenous[2].expr == ("*", col("x"), col("z"))
     assert [t.name for t in s.endogenous] == ["d"]

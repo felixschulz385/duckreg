@@ -22,6 +22,7 @@ uv pip install -e . pyfixest matplotlib pyarrow
 | --- | --- | --- |
 | `smoke` | Fast local pooled, FE, and IV coverage for HC1 and CRV1 | One cold fit |
 | `standard` | 28 controlled scaling, width, compression, FE-cardinality, and threading scenarios | One cold fit and five steady fits |
+| `fixest` | 19 scenarios from 100K to 10M rows: omnireg with its automatic engine vs R fixest, four threads | One cold fit and five steady fits |
 | `ooc` | Headline out-of-core sweep: 100M rows, omnireg vs pyfixest vs R fixest under six memory caps | One cold fit |
 | `ooc-smoke` | 1M-row plumbing check for `ooc` | One cold fit |
 | `diagnostics` | omnireg MAP, cluster-score, and compression components | One cold measurement |

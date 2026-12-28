@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "description": "omnireg with its automatic engine against R fixest, on parquet files that fit in memory, 4 threads.",
+  "packages": ["omnireg", "fixest"],
+  "seed": 20260714,
+  "warmups": 1,
+  "repetitions": 5,
+  "tracks": [
+    {
+      "kind": "matrix",
+      "name": "pooled",
+      "base": {"input_mode": "parquet", "fitter": "auto"},
+      "N": [100000, 1000000, 10000000],
+      "models": ["pooled"],
+      "vcovs": ["HC1"],
+      "threads": [4]
+    },
+    {
+      "kind": "explicit",
+      "name": "small_fe",
+      "base": {"input_mode": "parquet", "fitter": "auto", "vcov": "CRV1", "threads": 4, "nFE1": 1000, "nFE2": 100},
+      "scenarios": [
+        {"N": 100000, "model": "fe"}, {"N": 1000000, "model": "fe"}, {"N": 10000000, "model": "fe"},
+        {"N": 100000, "model": "iv"}, {"N": 1000000, "model": "iv"}, {"N": 10000000, "model": "iv"}
+      ]
+    },
+    {
+      "kind": "matrix",
+      "name": "large_fe",
+      "base": {"input_mode": "parquet", "fitter": "auto"},
+      "N": [100000, 1000000, 10000000],
+      "models": ["fe", "iv"],
+      "vcovs": ["CRV1"],
+      "threads": [4],
+      "fe_divisors": [100, 500]
+    },
+    {
+      "kind": "panel",
+      "name": "staggered",
+      "base": {"input_mode": "parquet", "fitter": "auto"},
+      "fe_structure": ["staggered"],
+      "units": [200000, 2000000],
+      "periods": [40],
+      "window": [5],
+      "models": ["fe"],
+      "vcovs": ["CRV1"],
+      "threads": 4
+    },
+    {
+      "kind": "panel",
+      "name": "worker_firm",
+      "base": {"input_mode": "parquet", "fitter": "auto"},
+      "fe_structure": ["workfirm"],
+      "units": [200000, 2000000],
+      "periods": [2000],
+      "movers": [300],
+      "models": ["fe"],
+      "vcovs": ["CRV1"],
+      "threads": 4
+    }
+  ]
+}

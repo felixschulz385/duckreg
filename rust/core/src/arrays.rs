@@ -1547,11 +1547,6 @@ pub fn absorb<'a, 'h>(
         }
         v
     };
-    if uniq_effects.len() > 2 {
-        return Err(Error::Message(
-            "more than two effects are not supported in omnireg-core".into(),
-        ));
-    }
     let uniq_cols: Vec<String> = {
         let mut seen = HashSet::new();
         let mut v = Vec::new();
@@ -1623,9 +1618,7 @@ pub fn absorb<'a, 'h>(
         sd_all.push(sd);
     }
 
-    let active_indices: Vec<usize> = (0..uniq_cols.len()).collect();
-
-    // 3. Levels and counts for each FE.
+    // 2. Levels and counts for each FE.
     let mut levels = HashMap::new();
     let mut counts_list: Vec<Vec<f64>> = Vec::with_capacity(uniq_effects.len());
     for e in &uniq_effects {
@@ -1641,23 +1634,20 @@ pub fn absorb<'a, 'h>(
         counts_list.push(cnt);
     }
 
-    // 4. Nested FE detection when 2 effects.
+    // 3. An effect whose levels are unions of another one's levels is spanned by the finer one.
     let mut redundant = HashSet::new();
-    if uniq_effects.len() == 2 {
-        for (ci, pi) in [(0usize, 1usize), (1usize, 0usize)] {
-            if redundant.contains(&uniq_effects[ci]) || redundant.contains(&uniq_effects[pi]) {
+    for (child, child_counts) in uniq_effects.iter().zip(&counts_list) {
+        for (parent, parent_counts) in uniq_effects.iter().zip(&counts_list) {
+            if child == parent
+                || redundant.contains(child)
+                || redundant.contains(parent)
+                || parent_counts.len() > child_counts.len()
+            {
                 continue;
             }
-            let lc = counts_list[ci].len();
-            let lp = counts_list[pi].len();
-            if lp > lc {
-                continue;
-            }
-            let child_c = frame.codes[&uniq_effects[ci]].0.as_slice();
-            let parent_c = frame.codes[&uniq_effects[pi]].0.as_slice();
-            let mut first = vec![u32::MAX; lc];
+            let mut first = vec![u32::MAX; child_counts.len()];
             let mut nested = true;
-            for (i, (&cc, &cp)) in child_c.iter().zip(parent_c).enumerate() {
+            for (i, (&cc, &cp)) in frame.codes[child].0.iter().zip(&frame.codes[parent].0).enumerate() {
                 if i & 65535 == 0 {
                     timer.poll(frame.host)?;
                 }
@@ -1670,245 +1660,54 @@ pub fn absorb<'a, 'h>(
                 }
             }
             if nested {
-                redundant.insert(uniq_effects[pi].clone());
+                redundant.insert(parent.clone());
             }
         }
     }
 
-    let active_fe_idx: Vec<usize> = (0..uniq_effects.len())
+    // The effect with most levels first: it is eliminated.
+    let mut active: Vec<usize> = (0..uniq_effects.len())
         .filter(|&i| !redundant.contains(&uniq_effects[i]))
         .collect();
-    if active_fe_idx.is_empty() {
+    active.sort_by_key(|&i| std::cmp::Reverse(counts_list[i].len()));
+    if active.is_empty() {
         return Err(Error::Message(
             "no active fixed effects remain after nesting check".into(),
         ));
     }
-
-    let k = active_indices.len();
-    let mut out_cols: Vec<Vec<f64>> = active_indices
-        .iter()
-        .map(|_| vec![0.0f64; n_obs])
-        .collect();
-    let method: String;
-
-    if k == 0 {
-        method = "probe".to_string();
-    } else if active_fe_idx.len() == 1 {
-        method = "one-way".to_string();
-        let fi = active_fe_idx[0];
-        let code = frame.codes[&uniq_effects[fi]].0.as_slice();
-        let n_l = counts_list[fi].as_slice();
-        let l = n_l.len();
-
-        let src_slices: Vec<&[f64]> = active_indices
-            .iter()
-            .map(|&j| frame.x[&uniq_cols[j]].as_ref())
-            .collect();
-
-        // Accumulate group sums centred around column mean, then subtract.
-        let mut g_means = vec![0.0f64; l * k];
-        for (r, &c) in code.iter().enumerate() {
-            if r & 16383 == 0 {
-                timer.poll(frame.host)?;
-            }
-            let row = &mut g_means[c as usize * k..(c as usize + 1) * k];
-            for col_i in 0..k {
-                let m = means_all[active_indices[col_i]];
-                row[col_i] += src_slices[col_i][r] - m;
-            }
+    let number = |effects: &[usize]| {
+        let (mut codes, mut counts) = (Vec::new(), Vec::new());
+        for &i in effects {
+            codes.push((frame.codes[&uniq_effects[i]].0.as_slice(), counts.len()));
+            counts.extend_from_slice(&counts_list[i]);
         }
-        for (lv, row) in g_means.chunks_exact_mut(k).enumerate() {
-            let nl = n_l[lv];
-            for v in row {
-                *v /= nl;
-            }
-        }
-        for (r, &c) in code.iter().enumerate() {
-            if r & 16383 == 0 {
-                timer.poll(frame.host)?;
-            }
-            let gm = &g_means[c as usize * k..(c as usize + 1) * k];
-            for col_i in 0..k {
-                let m = means_all[active_indices[col_i]];
-                out_cols[col_i][r] = (src_slices[col_i][r] - m) - gm[col_i];
-            }
-        }
-    } else {
-        // Two active fixed effects: eliminate the larger one (fe_a).
-        let (ia, ib) = if counts_list[active_fe_idx[0]].len() >= counts_list[active_fe_idx[1]].len() {
-            (active_fe_idx[0], active_fe_idx[1])
-        } else {
-            (active_fe_idx[1], active_fe_idx[0])
-        };
-        let code_a = frame.codes[&uniq_effects[ia]].0.as_slice();
-        let code_b = frame.codes[&uniq_effects[ib]].0.as_slice();
-        let n_a = counts_list[ia].as_slice();
-        let n_rest = counts_list[ib].as_slice();
-        let l_a = n_a.len();
-        let r = n_rest.len();
+        Levels { codes, counts }
+    };
 
-        let src_slices: Vec<&[f64]> = active_indices
-            .iter()
-            .map(|&j| frame.x[&uniq_cols[j]].as_ref())
-            .collect();
-        let act_means: Vec<f64> = active_indices.iter().map(|&j| means_all[j]).collect();
-        let act_sd: Vec<f64> = active_indices.iter().map(|&j| sd_all[j]).collect();
-
-        let (n_mat, is_balanced) = build_csr_from_pair(frame.host, code_a, n_a, code_b, r, n_obs)?;
-
-        if is_balanced {
-            method = "balanced-panel".to_string();
-            let mut mean_a = vec![0.0f64; l_a * k];
-            let mut mean_b = vec![0.0f64; r * k];
-            for row_idx in 0..n_obs {
-                if row_idx & 16383 == 0 {
-                    timer.poll(frame.host)?;
-                }
-                let ca = code_a[row_idx] as usize;
-                let cb = code_b[row_idx] as usize;
-                let ra = &mut mean_a[ca * k..(ca + 1) * k];
-                let rb = &mut mean_b[cb * k..(cb + 1) * k];
-                for j in 0..k {
-                    let z = src_slices[j][row_idx] - act_means[j];
-                    ra[j] += z;
-                    rb[j] += z;
-                }
-            }
-            for (lv, row) in mean_a.chunks_exact_mut(k).enumerate() {
-                let nl = n_a[lv];
-                for v in row {
-                    *v /= nl;
-                }
-            }
-            for (lv, row) in mean_b.chunks_exact_mut(k).enumerate() {
-                let nl = n_rest[lv];
-                for v in row {
-                    *v /= nl;
-                }
-            }
-            for row_idx in 0..n_obs {
-                if row_idx & 16383 == 0 {
-                    timer.poll(frame.host)?;
-                }
-                let ca = code_a[row_idx] as usize;
-                let cb = code_b[row_idx] as usize;
-                let ra = &mean_a[ca * k..(ca + 1) * k];
-                let rb = &mean_b[cb * k..(cb + 1) * k];
-                for j in 0..k {
-                    out_cols[j][row_idx] = (src_slices[j][row_idx] - act_means[j]) - ra[j] - rb[j];
-                }
-            }
-        } else {
-            // Compute mean_a of centred values, then b_mat = sum_b(sweep_a(z)) (r x k).
-            let mut mean_a = vec![0.0f64; l_a * k];
-            for row_idx in 0..n_obs {
-                if row_idx & 16383 == 0 {
-                    timer.poll(frame.host)?;
-                }
-                let ca = code_a[row_idx] as usize;
-                let ra = &mut mean_a[ca * k..(ca + 1) * k];
-                for j in 0..k {
-                    ra[j] += src_slices[j][row_idx] - act_means[j];
-                }
-            }
-            for (lv, row) in mean_a.chunks_exact_mut(k).enumerate() {
-                let nl = n_a[lv];
-                for v in row {
-                    *v /= nl;
-                }
-            }
-
-            let mut b_mat = vec![0.0f64; r * k];
-            for row_idx in 0..n_obs {
-                if row_idx & 16383 == 0 {
-                    timer.poll(frame.host)?;
-                }
-                let ca = code_a[row_idx] as usize;
-                let cb = code_b[row_idx] as usize;
-                let ra = &mean_a[ca * k..(ca + 1) * k];
-                let rb = &mut b_mat[cb * k..(cb + 1) * k];
-                for j in 0..k {
-                    rb[j] += (src_slices[j][row_idx] - act_means[j]) - ra[j];
-                }
-            }
-
-            let exact = r <= MAX_DENSE_LEVELS;
-            let gamma = if exact {
-                method = "direct".to_string();
-                let a_mat = build_reduced_matrix(frame.host, &n_mat, None, n_a, n_rest)?;
-                solve_reduced(frame.host, &a_mat, n_rest, &b_mat, r, k)?
-            } else {
-                method = "pcg-memory".to_string();
-                let stop: Vec<f64> = act_sd.iter().map(|&s| 0.1 * options.tolerance * s).collect();
-                let max_iter = options.max_iterations.unwrap_or((2 * r).max(200));
-                solve_pcg(frame.host, &n_mat, None, n_a, n_rest, &b_mat, &stop, max_iter)?
-            };
-
-            // Subtract gamma and sweep FE_a.
-            mean_a.fill(0.0);
-            for row_idx in 0..n_obs {
-                if row_idx & 16383 == 0 {
-                    timer.poll(frame.host)?;
-                }
-                let ca = code_a[row_idx] as usize;
-                let cb = code_b[row_idx] as usize;
-                let g_row = &gamma[cb * k..(cb + 1) * k];
-                let ra = &mut mean_a[ca * k..(ca + 1) * k];
-                for j in 0..k {
-                    let v = (src_slices[j][row_idx] - act_means[j]) - g_row[j];
-                    out_cols[j][row_idx] = v;
-                    ra[j] += v;
-                }
-            }
-            for (lv, row) in mean_a.chunks_exact_mut(k).enumerate() {
-                let nl = n_a[lv];
-                for v in row {
-                    *v /= nl;
-                }
-            }
-
-            let mut sum_b = vec![0.0f64; r * k];
-            for row_idx in 0..n_obs {
-                if row_idx & 16383 == 0 {
-                    timer.poll(frame.host)?;
-                }
-                let ca = code_a[row_idx] as usize;
-                let cb = code_b[row_idx] as usize;
-                let ra = &mean_a[ca * k..(ca + 1) * k];
-                let sb = &mut sum_b[cb * k..(cb + 1) * k];
-                for j in 0..k {
-                    let v = out_cols[j][row_idx] - ra[j];
-                    out_cols[j][row_idx] = v;
-                    sb[j] += v;
-                }
-            }
-
-            let mut max_rel = 0.0f64;
-            for (lv, row) in sum_b.chunks_exact(k).enumerate() {
-                let nl = n_rest[lv];
-                for j in 0..k {
-                    let rel = (row[j].abs() / nl) / act_sd[j];
-                    if !rel.is_finite() {
-                        max_rel = f64::NAN;
-                    } else if rel > max_rel {
-                        max_rel = rel;
-                    }
-                }
-            }
-            if !max_rel.is_finite() || max_rel > options.tolerance {
-                return Err(Error::Message(format!(
-                    "{method} solve left relative group means {max_rel:.2e} > {:.1e}",
-                    options.tolerance
-                )));
-            }
-        }
+    // Centre first: totals of values far from zero would cancel.
+    let mut out: Vec<Vec<f64>> = Vec::with_capacity(uniq_cols.len());
+    for (c, mean) in uniq_cols.iter().zip(&means_all) {
+        timer.poll(frame.host)?;
+        out.push(frame.x[c].iter().map(|v| v - mean).collect());
     }
 
+    let host = &mut *frame.host;
+    let all = number(&active);
+    let method = if out.is_empty() {
+        "probe"
+    } else if active.len() == 1 || is_complete_grid(host, &all, n_obs)? {
+        // Group means are exact here.
+        let means = all.means(all.pass(host, &mut out, None)?);
+        subtract(host, &mut out, &all, &means)?;
+        if active.len() == 1 { "one-way" } else { "balanced-panel" }
+    } else {
+        solve_levels(host, &mut out, &number(&active[..1]), &number(&active[1..]), &sd_all, options)?
+    }
+    .to_string();
+
     // Update frame.x (keeping frame.raw and frame.codes untouched).
-    for (pos, &orig_j) in active_indices.iter().enumerate() {
-        frame
-            .x
-            .insert(uniq_cols[orig_j].clone(), Cow::Owned(std::mem::take(&mut out_cols[pos])));
+    for (c, values) in uniq_cols.into_iter().zip(out) {
+        frame.x.insert(c, Cow::Owned(values));
     }
 
     Ok(Absorbed {
@@ -1921,6 +1720,150 @@ pub fn absorb<'a, 'h>(
 }
 
 // --- Expression evaluation ---
+
+/// The levels of one or more effects, numbered through.
+struct Levels<'a> {
+    /// Codes per row and the number of the first level, per effect.
+    codes: Vec<(&'a [u32], usize)>,
+    /// Rows per level.
+    counts: Vec<f64>,
+}
+
+impl Levels<'_> {
+    /// Subtract the level effects in `minus` from every row, then sum the rows per level of `self`
+    /// (levels x columns).
+    fn pass(
+        &self,
+        host: &mut dyn Interrupt,
+        out: &mut [Vec<f64>],
+        minus: Option<(&Levels<'_>, &[f64])>,
+    ) -> Result<Vec<f64>> {
+        let k = out.len();
+        let mut timer = InterruptTimer::new();
+        let mut sums = vec![0.0f64; self.counts.len() * k];
+        for row in 0..out[0].len() {
+            if row & 16383 == 0 {
+                timer.poll(host)?;
+            }
+            if let Some((levels, effects)) = minus {
+                for &(code, first) in &levels.codes {
+                    let l = first + code[row] as usize;
+                    for (x, e) in out.iter_mut().zip(&effects[l * k..(l + 1) * k]) {
+                        x[row] -= e;
+                    }
+                }
+            }
+            for &(code, first) in &self.codes {
+                let l = first + code[row] as usize;
+                for (x, s) in out.iter().zip(&mut sums[l * k..(l + 1) * k]) {
+                    *s += x[row];
+                }
+            }
+        }
+        Ok(sums)
+    }
+
+    fn means(&self, mut sums: Vec<f64>) -> Vec<f64> {
+        let k = sums.len() / self.counts.len();
+        for (row, n) in sums.chunks_exact_mut(k).zip(&self.counts) {
+            row.iter_mut().for_each(|s| *s /= n);
+        }
+        sums
+    }
+
+    /// Number of levels of effect `i`.
+    fn size(&self, i: usize) -> usize {
+        self.codes.get(i + 1).map_or(self.counts.len(), |c| c.1) - self.codes[i].1
+    }
+}
+
+fn subtract(host: &mut dyn Interrupt, out: &mut [Vec<f64>], levels: &Levels<'_>, effects: &[f64]) -> Result<()> {
+    let none = Levels { codes: Vec::new(), counts: Vec::new() };
+    none.pass(host, out, Some((levels, effects))).map(drop)
+}
+
+/// Whether every combination of levels occurs exactly once.
+fn is_complete_grid(host: &mut dyn Interrupt, levels: &Levels<'_>, n_obs: usize) -> Result<bool> {
+    let cells: f64 = (0..levels.codes.len()).map(|i| levels.size(i) as f64).product();
+    if cells != n_obs as f64 {
+        return Ok(false);
+    }
+    let mut timer = InterruptTimer::new();
+    let mut seen = vec![false; n_obs];
+    for row in 0..n_obs {
+        if row & 65535 == 0 {
+            timer.poll(host)?;
+        }
+        let cell = levels
+            .codes
+            .iter()
+            .enumerate()
+            .fold(0, |cell, (i, (code, _))| cell * levels.size(i) + code[row] as usize);
+        if std::mem::replace(&mut seen[cell], true) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Absorb two or more effects from the centred columns `out`: eliminate `a` and solve for the
+/// levels of `rest`.
+fn solve_levels(
+    host: &mut dyn Interrupt,
+    out: &mut [Vec<f64>],
+    a: &Levels<'_>,
+    rest: &Levels<'_>,
+    sd: &[f64],
+    options: &Options,
+) -> Result<&'static str> {
+    let (r, k) = (rest.counts.len(), out.len());
+    let code_a = a.codes[0].0;
+    let mut n_parts = Vec::with_capacity(rest.codes.len());
+    let mut g_parts = Vec::new();
+    for (i, &(code, first)) in rest.codes.iter().enumerate() {
+        n_parts.push((0, first, build_csr_from_pair(host, code_a, &a.counts, code, rest.size(i))?));
+        let counts = &rest.counts[first..first + rest.size(i)];
+        for (h, &(other, other_first)) in rest.codes.iter().enumerate().skip(i + 1) {
+            let g = build_csr_from_pair(host, code, counts, other, rest.size(h))?;
+            g_parts.push((other_first, first, g.transpose()));
+            g_parts.push((first, other_first, g));
+        }
+    }
+    let g_mat = (!g_parts.is_empty()).then(|| CsrMatrix::from_blocks(r, r, g_parts));
+    let n_mat = CsrMatrix::from_blocks(a.counts.len(), r, n_parts);
+
+    let means = a.means(a.pass(host, out, None)?);
+    let b = rest.pass(host, out, Some((a, &means)))?;
+    let (method, gamma) = if r <= MAX_DENSE_LEVELS {
+        let reduced = build_reduced_matrix(host, &n_mat, g_mat.as_ref(), &a.counts, &rest.counts)?;
+        ("direct", solve_reduced(host, &reduced, &rest.counts, &b, r, k)?)
+    } else {
+        let stop: Vec<f64> = sd.iter().map(|s| 0.1 * options.tolerance * s).collect();
+        let max_iter = options.max_iterations.unwrap_or((2 * r).max(200));
+        let gamma = solve_pcg(host, &n_mat, g_mat.as_ref(), &a.counts, &rest.counts, &b, &stop, max_iter)?;
+        ("pcg-memory", gamma)
+    };
+    let means = a.means(a.pass(host, out, Some((rest, &gamma)))?);
+
+    // The group means that are left must be small relative to the spread of the input.
+    let left = rest.means(rest.pass(host, out, Some((a, &means)))?);
+    let mut worst = 0.0f64;
+    for row in left.chunks_exact(k) {
+        for (mean, sd) in row.iter().zip(sd) {
+            let rel = mean.abs() / sd;
+            if !rel.is_finite() || rel > worst {
+                worst = rel;
+            }
+        }
+    }
+    if !worst.is_finite() || worst > options.tolerance {
+        return Err(Error::Message(format!(
+            "{method} solve left relative group means {worst:.2e} > {:.1e}",
+            options.tolerance
+        )));
+    }
+    Ok(method)
+}
 
 enum EvalCol<'a> {
     Float(Cow<'a, [f64]>),
@@ -3006,9 +2949,8 @@ fn build_csr_from_pair(
     n_a: &[f64],
     code_b: &[u32],
     r: usize,
-    n_obs: usize,
-) -> Result<(CsrMatrix, bool)> {
-    let l_a = n_a.len();
+) -> Result<CsrMatrix> {
+    let (l_a, n_obs) = (n_a.len(), code_a.len());
     let mut timer = InterruptTimer::new();
 
     let mut row_ptr = Vec::with_capacity(l_a + 1);
@@ -3080,16 +3022,13 @@ fn build_csr_from_pair(
         csr_ptr.push(col_idx.len());
     }
 
-    let nnz = col_idx.len();
-    let is_balanced = (l_a as u128).saturating_mul(r as u128) == (n_obs as u128) && nnz == n_obs;
-    let csr = CsrMatrix {
+    Ok(CsrMatrix {
         nrows: l_a,
         ncols: r,
         row_ptr: csr_ptr,
         col_idx,
         values,
-    };
-    Ok((csr, is_balanced))
+    })
 }
 
 fn visit_sample_rows(

@@ -350,6 +350,40 @@ def test_fixed_effects_topologies():
     assert res6["method"] == "pcg-memory"
 
 
+def test_three_and_more_effects():
+    rng = np.random.default_rng(109)
+    for levels, method in (((300, 60, 20), "direct"), ((2500, 1900, 300), "pcg-memory"), ((90, 40, 12, 7), "direct")):
+        n = 8 * levels[0] + 3000
+        keys = {f"f{i}": rng.integers(0, size, n) for i, size in enumerate(levels)}
+        x = rng.normal(size=n) + 0.02 * keys["f0"] - 0.1 * (keys["f1"] % 5)
+        y = 1.3 * x + 0.1 * (keys["f0"] % 11) + 0.2 * keys["f2"] + rng.normal(size=n)
+        df = pd.DataFrame({"y": y, "x": x, "x2": rng.normal(size=n), **keys})
+        fes = " + ".join(keys)
+        res = compare_arrays(df, f"y ~ x + x2 | {fes}", se_method={"CRV1": "f0"}, rtol=1e-6, atol=1e-9)
+        assert res["method"] == method
+
+    # effects that others already span: f3 in f0, f4 in f1, and the interaction above both f0 and f2
+    df["f3"], df["f4"] = df.f0 // 9, df.f1 // 8
+    for fes, method in (
+        ("f0 + f1 + f3", "direct"),
+        ("f4 + f3 + f0 + f1", "direct"),
+        ("f0 + f3 + f0^f2", "one-way"),
+    ):
+        for se in ("iid", {"CRV1": "f1"}):
+            res = compare_arrays(df, f"y ~ x + x2 | {fes}", se_method=se, rtol=1e-6, atol=1e-9)
+        assert res["method"] == method
+
+    # complete grids, and one with as many rows as cells but a cell missing
+    grid = pd.DataFrame(np.argwhere(np.ones((12, 9, 8, 3))), columns=["a", "b", "c", "d"])
+    grid["x"] = 1e6 + rng.normal(size=len(grid)) + 0.1 * grid.a
+    grid["y"] = 0.8 * grid.x + 0.3 * grid.b - 0.2 * grid.c + rng.normal(size=len(grid))
+    res = compare_arrays(grid, "y ~ x | a + b + c + d", se_method="HC1", rtol=1e-6, atol=1e-9)
+    assert res["method"] == "balanced-panel"
+    grid.loc[0, "a"] = 1
+    res = compare_arrays(grid, "y ~ x | a + b + c + d", se_method="HC1", rtol=1e-6, atol=1e-9)
+    assert res["method"] == "direct"
+
+
 def test_large_mean_collinear_constant_and_empty():
     rng = np.random.default_rng(107)
     n = 800

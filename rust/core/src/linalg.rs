@@ -49,6 +49,28 @@ impl CsrMatrix {
         }
     }
 
+    /// One matrix from blocks at (first row, first column) that do not overlap.
+    pub fn from_blocks(nrows: usize, ncols: usize, mut blocks: Vec<(usize, usize, Self)>) -> Self {
+        if blocks.len() == 1 && (blocks[0].2.nrows, blocks[0].2.ncols) == (nrows, ncols) {
+            return blocks.remove(0).2;
+        }
+        blocks.sort_by_key(|&(_, col, _)| col);
+        let nnz = blocks.iter().map(|b| b.2.nnz()).sum();
+        let mut row_ptr = vec![0usize; 1];
+        let (mut col_idx, mut values) = (Vec::with_capacity(nnz), Vec::with_capacity(nnz));
+        for row in 0..nrows {
+            for (first_row, first_col, m) in &blocks {
+                if (*first_row..first_row + m.nrows).contains(&row) {
+                    let cells = m.row_ptr[row - first_row]..m.row_ptr[row - first_row + 1];
+                    col_idx.extend(m.col_idx[cells.clone()].iter().map(|c| c + *first_col as u32));
+                    values.extend_from_slice(&m.values[cells]);
+                }
+            }
+            row_ptr.push(values.len());
+        }
+        Self { nrows, ncols, row_ptr, col_idx, values }
+    }
+
     pub fn nnz(&self) -> usize {
         self.values.len()
     }

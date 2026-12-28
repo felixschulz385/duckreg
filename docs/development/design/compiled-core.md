@@ -148,7 +148,7 @@ On branch `feature/rust-port-ols`, 28 December 2026. The Python package does not
 - [ ] Data in memory, without DuckDB.
 - [ ] Mundlak estimator, and access to the compressed data (`retain_compressed`).
 - [ ] The Python package calls the Rust core for OLS and fixed effects.
-- [ ] Python wheels for each platform.
+- [x] Packaging, decided on 28 December 2026: `omnireg` stays one package and contains the core as `omnireg._core`. Each release has a wheel for Linux and Windows (x86-64) and for Intel and Apple Macs. One wheel serves every Python from 3.10 on. Other systems build from source and need Rust.
 
 The Python functions `fit_linear` and both engines stay until step 3, because 2SLS and mediation use them. Step 1 can delete only the code that prepares and runs OLS and fixed effects.
 

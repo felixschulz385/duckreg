@@ -50,7 +50,7 @@ if {core!r} == "python":
     dt = time.perf_counter() - t0
     _ = res.n_obs
 else:
-    import omnireg_core
+    import omnireg._core as omnireg_core
     from omnireg.core.spec import from_formula, to_json
     from omnireg.core.vcov import VcovSpec
     from omnireg.utils.formula_parser import FormulaParser

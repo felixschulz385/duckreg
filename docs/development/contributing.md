@@ -15,11 +15,12 @@ Within the package:
 - `omnireg/api.py` contains the main high-level API.
 - `omnireg/utils/formula_parser.py` implements formula parsing and SQL-safe expression handling.
 - `omnireg/estimators/` contains estimator implementations such as pooled OLS, FE, 2SLS, and mediation.
+- `rust/` contains the compiled core, installed as `omnireg._core`.
 - `omnireg/core/` contains the model description, the engines, fixed-effect solvers, variance estimation, linear algebra helpers, and result containers.
 
 ## Development
 
-All work goes through pull requests, see [`AGENTS.md`](../../AGENTS.md). Set up an environment and run the test suite from the repository root:
+All work goes through pull requests, see [`AGENTS.md`](../../AGENTS.md). Install [Rust](https://rustup.rs), set up an environment and run the test suite from the repository root:
 
 ```bash
 python -m venv .venv
@@ -27,6 +28,8 @@ source .venv/bin/activate
 pip install -e ".[test]"
 pytest
 ```
+
+After a change to the Rust code, run `pip install -e .` again.
 
 Test the R package against the core in this checkout, from the repository root:
 
@@ -46,7 +49,7 @@ The GitHub Actions configuration currently:
 
 - runs tests on Python 3.10, 3.11, 3.12, and 3.13 on `master`/`main` and `v*` tags,
 - checks the R package on Linux, macOS and Windows,
-- builds the wheel on `v*` tags and attaches it to the GitHub release, where the R package finds it,
+- builds one wheel per system on `v*` tags and attaches them to the GitHub release, where the R package finds them by name,
 - builds and deploys `pdoc` documentation on `master`/`main` and `v*` tags.
 
 ### Versioning and releases

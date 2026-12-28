@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-import omnireg_core
+import omnireg._core as omnireg_core
 from omnireg import ols
 from omnireg.core.spec import from_formula, to_json
 from omnireg.core.vcov import VcovSpec
@@ -639,7 +639,7 @@ def test_failing_query_leaves_connection_usable_and_clean():
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot send SIGINT to one process")
 def test_sigint_during_long_query():
     script = """
-import duckdb, json, sys, omnireg_core
+import duckdb, json, sys, omnireg._core as omnireg_core
 from omnireg.core.spec import from_formula, to_json
 from omnireg.utils.formula_parser import FormulaParser
 

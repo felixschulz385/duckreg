@@ -50,5 +50,6 @@ foreign/*
 .github/*
 benchmarks/logs/*
 omnireg/_scm_version.py
+omnireg/_core*
 # Generated API docs (rebuilt by the website workflow)
 site/

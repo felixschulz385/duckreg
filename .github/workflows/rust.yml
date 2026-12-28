@@ -31,22 +31,9 @@ jobs:
       working-directory: rust
     - run: cargo test --release
       working-directory: rust
-    - name: Install both cores
-      run: pip install . pyarrow pytest ./rust/python
+    - name: Install the package
+      run: pip install -e . pyarrow pytest
     - run: python -m pytest -q rust/tests
-
-  wheel:
-    runs-on: ubuntu-latest
-    steps:
-    - uses: actions/checkout@v4
-    - uses: PyO3/maturin-action@v1
-      with:
-        args: --release --out dist -m rust/python/Cargo.toml
-        manylinux: '2_28'
-    - uses: actions/upload-artifact@v4
-      with:
-        name: wheel
-        path: dist
 
   r:
     runs-on: ${{ matrix.os }}

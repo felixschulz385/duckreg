@@ -7,7 +7,6 @@ platforms = ["osx-64", "linux-64"]
 [feature.py.dependencies]
 rust = "1.101.*"
 c-compiler = "*"
-maturin = "*"
 python = "3.12.*"
 numpy = "*"
 pandas = "*"

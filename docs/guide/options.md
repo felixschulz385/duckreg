@@ -44,4 +44,13 @@ Rounding can materially reduce the number of unique strata in continuous-data se
 
 The automatic choice is NumPy if its estimated memory fits the budget, which is at most 2 GB. Without fixed effects, NumPy also needs a source with fewer than 50,000 rows. If NumPy runs out of memory, the fit is repeated with DuckDB.
 
-DuckDB always reads the data and applies `subset`, also when the fit is done with NumPy. All estimators (OLS, fixed effects, 2SLS, and mediation) follow this rule.
+All estimators (OLS, fixed effects, 2SLS, and mediation) follow this rule.
+
+**Reading the data.** NumPy reads pandas, Polars and Arrow tables and Parquet files itself, without opening DuckDB. For Parquet and Polars this needs `pyarrow`. DuckDB still reads the data for a NumPy fit, with the same results, if
+
+- the source is a CSV or JSON file, or a Parquet folder with partitions (`year=2020/`) or files with different columns,
+- `subset` or a formula term is SQL that NumPy cannot evaluate, such as `i = 3`, `IN` or an upper-case `AND`. `i == 3` and a lower-case `and` work without DuckDB,
+- a needed column holds dates, times, decimals or other less common types, or its name differs from the formula in case,
+- `db_name` or `cache_dir` is given, or `fe_method="mundlak"`.
+
+This matters for many small fits: with 1,000 rows, a fit without DuckDB takes 4 to 10 ms instead of 50 to 60 ms.

@@ -81,12 +81,14 @@ def close_estimator_resources(
         shutil.rmtree(cleanup_temp_dir, ignore_errors=True)
 
 
-def duckdb_memory_budget(conn: Optional[duckdb.DuckDBPyConnection]) -> int:
-    """Return forty percent of DuckDB's effective memory limit in bytes."""
+def duckdb_memory_budget(limit) -> int:
+    """Forty percent of DuckDB's memory limit in bytes; *limit* is a connection or a text like ``"8GB"``."""
     import re
 
     try:
-        raw = conn.execute("SELECT current_setting('memory_limit')").fetchone()[0]
+        raw = limit if isinstance(limit, str) else limit.execute(
+            "SELECT current_setting('memory_limit')"
+        ).fetchone()[0]
         units = {
             "B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "TB": 1000**4,
             "KIB": 1024, "MIB": 1024**2, "GIB": 1024**3, "TIB": 1024**4,

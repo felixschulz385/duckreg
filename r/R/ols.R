@@ -21,8 +21,9 @@
 #'
 #' @return A list of class `omnireg` with `coefficients`, `vcov`, `nobs`,
 #'   `df.residual`, `estimator`, `formula`, `se_type`, `fixef_vars`, `dropped`
-#'   (collinear terms), `first_stage` (instruments), `equations` and `effects`
-#'   (mediation), and `core_version`. For mediation, `coefficients` are those
+#'   (collinear terms), `fit_stats` (RMSE, R2, adjusted and within R2),
+#'   `first_stage` (instruments), `equations` and `effects` (mediation), and
+#'   `core_version`. For mediation, `coefficients` are those
 #'   of the outcome equation, and `effects` has the direct, indirect and total
 #'   effects.
 #' @examples
@@ -101,7 +102,8 @@ equation <- function(res) {
     },
     nobs = res$n_obs,
     df.residual = res$df_t,
-    se_type = res$se_type
+    se_type = res$se_type,
+    fit_stats = res$fit_stats
   )
 }
 

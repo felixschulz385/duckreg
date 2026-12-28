@@ -134,6 +134,7 @@ class Duck2SLS(_LinearEstimator):
                     se_type=fit.se_type,
                     df_t=int(meta["dft"]) if meta.get("dft") is not None else None,
                     dropped_collinear=list(second.dropped_collinear),
+                    fit_stats=fit.fit_stats,
                 ),
                 instrument_names=instruments,
             )

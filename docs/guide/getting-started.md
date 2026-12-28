@@ -118,6 +118,14 @@ Depending on the model type, useful methods and attributes include:
 - `results`: underlying result container,
 - `first_stage`: first-stage IV results for 2SLS models.
 
+`model.results.fit_stats` is a dictionary with `rmse`, `r2` and `adj_r2`, and with fixed effects also `within_r2` and `adj_within_r2`:
+
+- They are defined as in `fixest`. `rmse` divides by the number of observations, not by the degrees of freedom.
+- The adjusted R² counts every fixed effect as a parameter.
+- For 2SLS, the residuals use the actual endogenous variables, so R² can be negative.
+- Each first stage and each mediation equation has its own.
+- `fe_method="mundlak"` leaves the dictionary empty, because its residuals differ from those of the fixed-effects regression.
+
 Result containers track metadata such as:
 
 - coefficient names and estimates,

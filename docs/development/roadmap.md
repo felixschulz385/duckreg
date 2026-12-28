@@ -63,7 +63,8 @@ Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.m
 
 - [ ] Factor variables: `i(f)`, `i(f, x)`, `C(f)`, text columns, reference level. Gives simple event studies. (M)
 - [ ] Interactions of three or more variables; IV part without parentheses. (S)
-- [ ] R², adjusted and within R², RMSE, information criteria, Wald tests, level of confidence intervals. (S)
+- [x] R², adjusted and within R², RMSE.
+- [ ] Information criteria, Wald tests, level of confidence intervals. (S)
 - [ ] Small-sample correction as a public option. (S)
 - [ ] Weights: analytic and frequency. Last in this release, because it touches the solvers and every variance. (M–L)
 

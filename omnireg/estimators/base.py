@@ -185,6 +185,7 @@ class DuckEstimator(ABC):
             se_type=getattr(self, "_se_type", None),
             df_t=int(df_t) if df_t is not None else None,
             dropped_collinear=list(getattr(self, "dropped_collinear", []) or []),
+            fit_stats=getattr(self, "fit_stats", {}),
         )
         return self._results
 

@@ -239,6 +239,7 @@ class DuckMediation(_LinearEstimator):
                 se_type=fit.se_type,
                 df_t=int(meta["dft"]) if meta.get("dft") is not None else None,
                 dropped_collinear=list(fit.dropped_collinear),
+                fit_stats=fit.fit_stats,
             )
 
         med_results = {

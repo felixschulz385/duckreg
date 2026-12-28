@@ -54,6 +54,11 @@ print.omnireg <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
   if (length(x$dropped)) cat("Dropped (collinear): ", toString(x$dropped), "\n", sep = "")
   cat("\n")
   stats::printCoefmat(coef_table(x), digits = digits, has.Pvalue = TRUE)
+  if (length(x$fit_stats)) {
+    labels <- c(rmse = "RMSE", r2 = "R2", adj_r2 = "Adj. R2", within_r2 = "Within R2", adj_within_r2 = "Adj. within R2")
+    values <- unlist(x$fit_stats[intersect(names(labels), names(x$fit_stats))])
+    cat("\n", paste0(labels[names(values)], ": ", format(values, digits = digits, trim = TRUE), collapse = "  "), "\n", sep = "")
+  }
   for (d in names(x$first_stage)) {
     s <- x$first_stage[[d]]
     if (!is.null(s$f_statistic)) {
@@ -97,9 +102,13 @@ tidy.omnireg <- function(x, conf.int = FALSE, conf.level = 0.95, ...) {
 #' @rdname omnireg-methods
 #' @export
 glance.omnireg <- function(x, ...) {
+  stat <- function(name) if (is.null(x$fit_stats[[name]])) NA_real_ else x$fit_stats[[name]]
   data.frame(
     estimator = x$estimator, nobs = x$nobs,
     df.residual = if (is.null(x$df.residual)) NA_integer_ else x$df.residual,
-    se.type = if (is.null(x$se_type)) NA_character_ else x$se_type
+    se.type = if (is.null(x$se_type)) NA_character_ else x$se_type,
+    r.squared = stat("r2"), adj.r.squared = stat("adj_r2"),
+    within.r.squared = stat("within_r2"), adj.within.r.squared = stat("adj_within_r2"),
+    rmse = stat("rmse")
   )
 }

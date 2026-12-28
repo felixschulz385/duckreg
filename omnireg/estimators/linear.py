@@ -60,6 +60,55 @@ class LinearFitResult:
     n_obs: int
     kept_indices: List[int]
     _score_state: Optional[tuple] = field(default=None, repr=False)
+    fit_stats: Dict[str, float] = field(default_factory=dict)
+
+
+def _fit_stats(
+    g: Gram,
+    resid: Sequence[float],
+    *,
+    intercept: bool,
+    k: int,
+    tss: Optional[float] = None,
+    k_fe: int = 0,
+    n_fe: int = 0,
+) -> Dict[str, float]:
+    """R², adjusted and within R², and RMSE, defined as in ``fixest``.
+
+    One exception: without an intercept, ``fixest`` multiplies 1 - R² by n / (n - 1).
+
+    ``resid`` are the coefficients of the residual on the columns of ``g``, outcome
+    first. ``tss`` is the outcome's sum of squares around its mean before absorption.
+    """
+    # shortcut: the difference of cross-products is only exact to about 1e-10 of the
+    # outcome's variation; sum squared residuals in the engine if near-perfect fits matter
+    resid = np.asarray(resid, dtype=np.float64)
+    n = int(g.n)
+    means = np.asarray(g.means, dtype=np.float64)
+    ssr = float(resid @ g.cross @ resid)
+    if not intercept:
+        ssr += n * float(resid @ means) ** 2
+    ssr = max(ssr, 0.0)
+    if n_fe:
+        k_all, df_null = k + k_fe - (n_fe - 1), n - 1
+    else:
+        tss, k_all, df_null = float(g.cross[0, 0]), k, n - int(intercept)
+
+    def r2(null: Optional[float], adjust: float = 1.0) -> float:
+        return 1.0 - ssr / null * adjust if null else float("nan")
+
+    def ratio(a: int, b: int) -> float:
+        return a / b if b > 0 else float("nan")
+
+    stats = {"rmse": float(np.sqrt(ssr / n)), "r2": r2(tss), "adj_r2": r2(tss, ratio(df_null, n - k_all))}
+    if n_fe:
+        within = float(g.cross[0, 0]) + n * float(means[0]) ** 2
+        if tss and within <= 1e-12 * tss:  # the fixed effects explain the outcome
+            within = 0.0
+        df_fe = n - (k_all - k)
+        stats["within_r2"] = r2(within)
+        stats["adj_within_r2"] = r2(within, ratio(df_fe, df_fe - k))
+    return stats
 
 
 def fit_linear(
@@ -146,11 +195,16 @@ def fit_linear(
         [kept_names[p] for p in slice_idx] if slice_idx is not None else list(kept_names)
     )
     k_eff = len(reported_names)
+    # Mundlak's extra regressors stand in for the fixed effects, so its residuals are not comparable
+    fit_stats = {} if nuisance_prefix_len else _fit_stats(
+        g, [resid.get(c, 0.0) for c in cols], intercept=intercept, k=k_eff,
+        tss=None if pre_demean_ss is None else pre_demean_ss.get(outcome), k_fe=k_fe, n_fe=n_fe,
+    )
 
     if no_vcov or vcov_spec is None:
         return LinearFitResult(
             reported_theta, reported_names, dropped, None, None, SEMethod.NONE, n_obs, kept_indices,
-            _score_state=(bread, score_cols, resid, centers),
+            _score_state=(bread, score_cols, resid, centers), fit_stats=fit_stats,
         )
 
     context = VcovContext(
@@ -167,7 +221,7 @@ def fit_linear(
     )
     return LinearFitResult(
         reported_theta, reported_names, dropped, vcov, vcov_meta, se_type, n_obs, kept_indices,
-        _score_state=(bread, score_cols, resid, centers),
+        _score_state=(bread, score_cols, resid, centers), fit_stats=fit_stats,
     )
 
 
@@ -362,17 +416,23 @@ def fit_iv(
         bread, T = safe_inv(XtX), None
         score_cols, centers = tuple(z), {}
 
+    resid = {outcome: 1.0}
+    for name, b in zip(regressors, beta):  # residuals use the actual endogenous values
+        resid[name] = resid.get(name, 0.0) - float(b)
+    fit_stats = _fit_stats(
+        sub([outcome, *regressors]), [1.0, *(-np.asarray(beta))], intercept=intercept, k=len(coef_names),
+        tss=None if pre_demean_ss is None else pre_demean_ss.get(outcome),
+        k_fe=fe_counts.get("k_fe", 0), n_fe=fe_counts.get("n_fe", 0),
+    )
     vcov, vcov_meta, se_type = None, None, SEMethod.NONE
     if not (no_vcov or vcov_spec is None):
-        resid = {outcome: 1.0}
-        for name, b in zip(regressors, beta):  # residuals use the actual endogenous values
-            resid[name] = resid.get(name, 0.0) - float(b)
         context = VcovContext(N=n_obs, k=len(coef_names), **fe_counts)
         vcov, vcov_meta, se_type = _variance(
             engine, frame, vcov_spec, context, bread, score_cols, resid, centers, T=T, L=L
         )
     second = LinearFitResult(
-        theta, coef_names, dropped, vcov, vcov_meta, se_type, n_obs, list(range(len(coef_names)))
+        theta, coef_names, dropped, vcov, vcov_meta, se_type, n_obs, list(range(len(coef_names))),
+        fit_stats=fit_stats,
     )
     return second, first, kept_inst
 
@@ -1290,6 +1350,7 @@ class _LinearEstimator(DuckEstimator):
             self.dropped_collinear = fit_res.dropped_collinear
             self.vcov = fit_res.vcov
             self.vcov_meta = fit_res.vcov_meta
+            self.fit_stats = fit_res.fit_stats
             self._se_type = fit_res.se_type
             self.resolved_engine = engine_name
             if self.n_obs:

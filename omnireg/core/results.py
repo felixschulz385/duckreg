@@ -36,6 +36,8 @@ class RegressionResults:
     se_type: Optional[str] = None
     df_t: Optional[int] = None
     dropped_collinear: List[str] = field(default_factory=list)
+    # rmse, r2, adj_r2; with fixed effects also within_r2 and adj_within_r2. Empty for Mundlak
+    fit_stats: Dict[str, float] = field(default_factory=dict)
     # Version and timestamp for reproducibility
     omnireg_version: str = field(default_factory=lambda: __version__)
     computed_at: str = field(default_factory=_get_timestamp)
@@ -191,6 +193,10 @@ class RegressionResults:
             lines.append("Significance codes: *** p<0.001, ** p<0.01, * p<0.05, . p<0.10")
         if self.dropped_collinear:
             lines.append(f"Dropped (collinear): {', '.join(self.dropped_collinear)}")
+        if self.fit_stats:
+            from ..utils.summary import format_fit_stats
+
+            lines.append(format_fit_stats(self.fit_stats, precision))
         
         lines.append("=" * 80)
         return "\n".join(lines)
@@ -224,6 +230,7 @@ class RegressionResults:
             'coef_names': self.coef_names,
             'n_obs': self.n_obs,
             'n_compressed': self.n_compressed,
+            'fit_stats': dict(self.fit_stats),
         }
         if self.vcov is not None:
             crit = self._crit_95

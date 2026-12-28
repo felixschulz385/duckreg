@@ -137,10 +137,10 @@ Not built: an error when a source larger than the memory budget is copied into N
 | Way | What it means | Cost | Which engines can R and Julia use? |
 |---|---|---|---|
 | **A. Thin packages around the Python core (chosen)** | R and Julia build the model description, pass a path or an Arrow table, and turn the result into native objects | Small. Users need Python in the background; `reticulate` can set it up through `py_require()` | All |
-| B. Shared core in Rust with a C interface | Each language, Python included, calls the same library | Large: rewrite of parser, planner, statistics and SQL generation; builds for each platform | DuckDB, databases, a Rust array engine. Not NumPy or torch |
+| B. Shared compiled core with a C interface ([initial plan](compiled-core.md)) | Each language, Python included, calls the same library | Large: rewrite of parser, planner, statistics and SQL generation; builds for each platform | DuckDB, databases, a compiled array engine. Not NumPy or torch |
 | C. Separate implementation per language | Common definitions and test cases, separate code | Grows with each language | Those written for it |
 
-For speed alone, Rust is not worth it, see the [Rust note](rust-backend.md). **Reach across languages is the better argument for Rust**, but only once there are R or Julia users for whom way A is not good enough.
+For speed alone, Rust is not worth it, see the [Rust note](rust-backend.md). **Reach across languages is the better argument for a compiled core**, but only once there are R or Julia users for whom way A is not good enough.
 
 The rule that keeps B open costs nothing: only plain data and Arrow cross the border to a frontend, never a Python object.
 

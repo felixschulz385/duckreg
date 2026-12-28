@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated 2026-12-25. This is the only active plan. Finished work is in the [release history](release-history.md).
+Updated 2026-12-28. This is the only active plan. Finished work is in the [release history](release-history.md).
 
 **Goal:** the regressions economists run every day, on data larger than memory, with results that match `fixest`.
 
@@ -18,7 +18,7 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 | Question | Decision | Reasons |
 |---|---|---|
 | When to rebuild the core? | Right after v0.7.0, before new features. Otherwise each feature is written once per backend and then moved | [architecture](design/architecture.md) |
-| How do R and Julia connect? | Thin packages around the Python core. A shared Rust core stays possible | [architecture](design/architecture.md#languages) |
+| How do R and Julia connect? | Thin packages around the Python core. A [compiled core](design/compiled-core.md) may replace it later; we decide after v0.8.1 | [architecture](design/architecture.md#languages) |
 | Which further backend? | None yet. SQLite runs in the tests only, to keep the SQL portable | [architecture](design/architecture.md) |
 | Own Rust code for speed? | No. Faster SciPy solver first | [Rust note](design/rust-backend.md) |
 | Library of algorithm definitions? | Yes, about eight short pages, each written when its algorithm next changes | [algorithm definitions](design/algorithm-specs.md) |
@@ -65,6 +65,15 @@ Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.m
 - [ ] Weights: analytic and frequency. Last in this release, because it touches the solvers and every variance. (M–L)
 
 **Done when** a standard results table (controls, factors, weights, clustered errors, fit statistics) needs no other package for estimation.
+
+## v0.9.0: compiled core, if needed
+
+Decided after v0.8.1, when the R package has users and weights have settled the engine contract. The [plan](design/compiled-core.md) lists the conditions. If they hold, this comes before v0.8.2, whose features and all later ones are then written in the new core and renumbered. If not, v0.8.2 is next.
+
+- [ ] Check whether Python is a real obstacle for R users. If not, stop here.
+- [ ] Trial: OLS and two-way fixed effects on DuckDB, called from Python and R. (L)
+- [ ] Port the estimators, then the formula parser. (several L)
+- [ ] R package without Python, then Julia. (M each)
 
 ## v0.8.2: panels, event studies and spatial errors
 

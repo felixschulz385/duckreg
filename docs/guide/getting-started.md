@@ -60,7 +60,7 @@ model = duckreg(
     data="panel.parquet",
     fe_method="demean",
     se_method="HC1",
-    fitter="duckdb",
+    engine="duckdb",
 )
 ```
 

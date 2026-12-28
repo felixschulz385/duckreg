@@ -53,9 +53,8 @@ def duckreg(
     subset: Optional[str] = None,
     cache_dir: Optional[str] = None,
     db_name: Optional[str] = None,
-    fitter: str = "auto",
+    engine: str = "auto",
     compression: Union[str, int, None] = "auto",
-    demean_backend: str = "auto",
     retain_compressed: bool = False,
     resources: str = "auto",
     collin_tol: float = 1e-12,
@@ -107,20 +106,14 @@ def duckreg(
         db_name: Path to a DuckDB database file.  A missing file is created and
             kept.  An existing file is never opened or changed: the fit uses a
             temporary database next to it, deleted afterwards.
-        fitter: Estimation backend – ``'auto'`` (default; selects ``'numpy'`` when
-            it fits the memory budget and falls back to ``'duckdb'``),
-            ``'numpy'`` (in-memory), or ``'duckdb'`` (out-of-core).  OLS and
-            fixed-effects fits run on one engine: DuckDB if ``fitter`` or
-            ``demean_backend`` is ``'duckdb'``, else NumPy if either is ``'numpy'``.
+        engine: Engine for the whole fit – ``'auto'`` (default; selects ``'numpy'``
+            when it fits the memory budget and falls back to ``'duckdb'``),
+            ``'numpy'`` (in-memory), or ``'duckdb'`` (out-of-core).
         compression: Compression setting for grouping duplicate strata:
             ``'auto'`` (default; samples up to 100k rows and chooses exact
             grouping vs no grouping without rounding), ``None`` (exact
             compression), non-negative integers (round continuous strata columns
             before grouping), or ``-1`` (disable compression entirely).
-        demean_backend: Fixed-effects demeaning backend – ``'auto'`` (default;
-            selects ``'numpy'`` when projected working memory fits within the
-            budget and ``'duckdb'`` otherwise), ``'numpy'`` (in-memory), or
-            ``'duckdb'`` (out-of-core).
         retain_compressed: Retain compressed intermediate frame on the returned
             estimator (``df_compressed``).
         resources: Automatic DuckDB memory and temporary spill directory planning
@@ -161,10 +154,13 @@ def duckreg(
     """
     logger.debug("=== duckreg START ===")
 
-    if fitter not in {"auto", "numpy", "duckdb"}:
-        raise ValueError("fitter must be 'auto', 'numpy', or 'duckdb'")
-    if demean_backend not in {"auto", "numpy", "duckdb"}:
-        raise ValueError("demean_backend must be 'auto', 'numpy', or 'duckdb'")
+    if "fitter" in kwargs or "demean_backend" in kwargs:
+        raise TypeError(
+            "duckreg() no longer accepts 'fitter' and 'demean_backend'. "
+            "Use engine='auto', 'numpy' or 'duckdb' for the whole fit."
+        )
+    if engine not in {"auto", "numpy", "duckdb"}:
+        raise ValueError("engine must be 'auto', 'numpy', or 'duckdb'")
 
     if isinstance(se_method, str) and se_method == "BS":
         raise ValueError(
@@ -266,7 +262,7 @@ def duckreg(
         f"Parsed: outcomes={parsed_formula.get_outcome_names()}, "
         f"covariates={parsed_formula.get_covariate_names()}, "
         f"fe={fe_cols}, cluster={parsed_formula.cluster}, "
-        f"has_iv={has_iv}, fitter={fitter}"
+        f"has_iv={has_iv}, engine={engine}"
     )
 
     # ------------------------------------------------------------------
@@ -352,11 +348,10 @@ def duckreg(
         compression=compression,
         seed=seed,
         duckdb_kwargs=duckdb_kwargs or None,
-        fitter=fitter,
+        engine=engine,
         remove_singletons=remove_singletons,
         vcov_spec=vcov_spec,
         retain_compressed=retain_compressed,
-        demean_backend=demean_backend,
         collin_tol=collin_tol,
         cleanup_db=_cleanup_db,
     )
@@ -400,14 +395,13 @@ def duckreg(
                 fe_method=_med_fe_method,
                 cluster_col=_cluster_col,
                 vcov_spec=vcov_spec,
-                fitter=fitter,
+                engine=engine,
                 subset=subset,
                 seed=seed,
                 remove_singletons=remove_singletons,
                 duckdb_kwargs=duckdb_kwargs or None,
                 formula=parsed_formula,
                 retain_compressed=retain_compressed,
-                demean_backend=demean_backend,
                 collin_tol=collin_tol,
                 cleanup_db=_cleanup_db,
                 **_demean_extra,

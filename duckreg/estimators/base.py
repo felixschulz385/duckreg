@@ -62,14 +62,13 @@ class DuckEstimator(ABC):
         db_name: str,
         table_name: str,
         seed: int,
-        fitter: str = "auto",
+        engine: str = "auto",
         keep_connection_open: bool = False,
         compression: Any = "auto",
         round_strata: int = None,
         duckdb_kwargs: dict = None,
         remove_singletons: bool = True,
         retain_compressed: bool = False,
-        demean_backend: str = "auto",
         max_iterations: int = 1000,
         tolerance: float = 1e-8,
         singleton_pruning: str = "iterative",
@@ -83,7 +82,9 @@ class DuckEstimator(ABC):
         self.db_name = db_name
         self.table_name = table_name
         self.seed = seed
-        self.fitter = fitter
+        if engine not in ("auto", "numpy", "duckdb"):
+            raise ValueError("engine must be 'auto', 'numpy', or 'duckdb'")
+        self.engine = engine
         self.keep_connection_open = keep_connection_open
         if compression is not None and round_strata is not None and compression != round_strata:
             raise ValueError(
@@ -103,10 +104,8 @@ class DuckEstimator(ABC):
         self.duckdb_kwargs = duckdb_kwargs
         self.remove_singletons = remove_singletons
         self.retain_compressed = bool(retain_compressed)
-        self.demean_backend = demean_backend
-        self.resolved_fitter = None if fitter == "auto" else fitter
+        self.resolved_engine = None if engine == "auto" else engine
         self.resolved_compression = None if resolved_compression == "auto" else resolved_compression
-        self.resolved_demean_backend = None if demean_backend == "auto" else demean_backend
         self.estimated_memory = None
         self.compression_ratio = None
         self.map_iterations = None

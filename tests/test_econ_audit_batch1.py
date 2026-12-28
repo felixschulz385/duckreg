@@ -22,9 +22,8 @@ from duckreg.utils.formula_parser import FormulaParser
 
 
 # --------------------------------------------------------------------------- E1
-@pytest.mark.parametrize("demean_backend", ["numpy", "duckdb"])
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_near_balanced_2fe_probe_drops_absorbed_sum(demean_backend, fitter, monkeypatch):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_near_balanced_2fe_probe_drops_absorbed_sum(engine, monkeypatch):
     # Without memory for the solver, DuckDB absorbs by alternating means; NumPy solves directly.
     monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
     rng = np.random.default_rng(101)
@@ -42,28 +41,24 @@ def test_near_balanced_2fe_probe_drops_absorbed_sum(demean_backend, fitter, monk
             "y ~ x + ab | u + t",
             data=df,
             se_method="HC1",
-            fitter=fitter,
-            demean_backend=demean_backend,
+            engine=engine,
         )
     ref = duckreg(
         "y ~ x | u + t",
         data=df,
         se_method="HC1",
-        fitter=fitter,
-        demean_backend=demean_backend,
+        engine=engine,
     )
-    expected_engine = "duckdb" if (fitter == "duckdb" or demean_backend == "duckdb") else "numpy"
-    assert m.metadata["resolved_demean_backend"] == expected_engine
-    assert m.as_dict()["estimation_info"]["demean_method"] == ("probe" if expected_engine == "duckdb" else "direct")
+    assert m.metadata["resolved_engine"] == engine
+    assert m.as_dict()["estimation_info"]["demean_method"] == ("probe" if engine == "duckdb" else "direct")
     assert m.results.dropped_collinear == ["ab"]
     assert list(m.coef_names_) == ["x"]
     np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-8)
     np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-8)
 
 
-@pytest.mark.parametrize("demean_backend", ["numpy", "duckdb"])
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_3fe_pcg_drops_absorbed_sum(demean_backend, fitter):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_3fe_pcg_drops_absorbed_sum(engine):
     rng = np.random.default_rng(102)
     n_u, n_t, n_s = 120, 30, 25
     # Banded 3-way network so probe does not converge in 8 sweeps -> PCG path.
@@ -86,18 +81,15 @@ def test_3fe_pcg_drops_absorbed_sum(demean_backend, fitter):
             "y ~ x + abc | u + t + s",
             data=df,
             se_method="HC1",
-            fitter=fitter,
-            demean_backend=demean_backend,
+            engine=engine,
         )
     ref = duckreg(
         "y ~ x | u + t + s",
         data=df,
         se_method="HC1",
-        fitter=fitter,
-        demean_backend=demean_backend,
+        engine=engine,
     )
-    expected_engine = "duckdb" if (fitter == "duckdb" or demean_backend == "duckdb") else "numpy"
-    assert m.metadata["resolved_demean_backend"] == expected_engine
+    assert m.metadata["resolved_engine"] == engine
     assert m.as_dict()["estimation_info"]["demean_method"] == "direct"
     assert m.results.dropped_collinear == ["abc"]
     assert list(m.coef_names_) == ["x"]
@@ -105,9 +97,9 @@ def test_3fe_pcg_drops_absorbed_sum(demean_backend, fitter):
     np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-7)
 
 
-@pytest.mark.parametrize("demean_backend", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("fe_formula", ["u + t", "t + u"])
-def test_staggered_2fe_a_only_pre_probe_sd_does_not_trip_guard(demean_backend, fe_formula):
+def test_staggered_2fe_a_only_pre_probe_sd_does_not_trip_guard(engine, fe_formula):
     rng = np.random.default_rng(103)
     # Staggered panel: units adopt over different windows -> slow MAP -> direct two-way solve.
     rows = []
@@ -127,24 +119,24 @@ def test_staggered_2fe_a_only_pre_probe_sd_does_not_trip_guard(demean_backend, f
             f"y ~ x + a_only | {fe_formula}",
             data=df,
             se_method="HC1",
-            demean_backend=demean_backend,
+            engine=engine,
         )
     ref = duckreg(
         f"y ~ x | {fe_formula}",
         data=df,
         se_method="HC1",
-        demean_backend=demean_backend,
+        engine=engine,
     )
-    assert m.metadata["resolved_demean_backend"] == demean_backend
+    assert m.metadata["resolved_engine"] == engine
     assert m.as_dict()["estimation_info"]["demean_method"] == "direct"
     assert m.results.dropped_collinear == ["a_only"]
     np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-8)
     np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-8)
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("with_fe", [False, True])
-def test_mixed_scale_and_tiny_sole_regressor_kept(fitter, with_fe):
+def test_mixed_scale_and_tiny_sole_regressor_kept(engine, with_fe):
     rng = np.random.default_rng(104)
     n = 1000
     fe = np.repeat(np.arange(20), n // 20)
@@ -153,7 +145,7 @@ def test_mixed_scale_and_tiny_sole_regressor_kept(fitter, with_fe):
     y_mix = 1.0 + 1e-13 * x_big + 2.0 * x_one + 0.3 * (fe % 5) + rng.normal(0, 0.1, size=n)
     df_mix = pd.DataFrame({"y": y_mix, "x_big": x_big, "x_one": x_one, "fe": fe})
     f_mix = "y ~ x_big + x_one | fe" if with_fe else "y ~ x_big + x_one"
-    m_mix = duckreg(f_mix, data=df_mix, se_method="HC1", fitter=fitter)
+    m_mix = duckreg(f_mix, data=df_mix, se_method="HC1", engine=engine)
     assert m_mix.results.dropped_collinear == []
     np.testing.assert_allclose(m_mix.coef()["x_big"], 1e-13, rtol=1e-1, atol=0.0)
     np.testing.assert_allclose(m_mix.coef()["x_one"], 2.0, rtol=1e-2)
@@ -162,7 +154,7 @@ def test_mixed_scale_and_tiny_sole_regressor_kept(fitter, with_fe):
     y_tiny = 1.0 + 3e13 * x_tiny + (0.3 * (fe % 5) if with_fe else 0.0) + rng.normal(0, 0.1, size=n)
     df_tiny = pd.DataFrame({"y": y_tiny, "x_tiny": x_tiny, "fe": fe})
     f_tiny = "y ~ x_tiny | fe" if with_fe else "y ~ x_tiny"
-    m_tiny = duckreg(f_tiny, data=df_tiny, se_method="HC1", fitter=fitter)
+    m_tiny = duckreg(f_tiny, data=df_tiny, se_method="HC1", engine=engine)
     assert m_tiny.results.dropped_collinear == []
     np.testing.assert_allclose(m_tiny.coef()["x_tiny"], 3e13, rtol=1e-3)
 
@@ -176,9 +168,8 @@ def test_collinear_columns_extreme_scales_no_overflow():
     assert collinear_columns(np.array([[1e200, 0.5], [0.5, 1e-200]])) == []
 
 
-@pytest.mark.parametrize("demean_backend", ["numpy", "duckdb"])
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_2sls_and_mediation_2fe_absorbed_variables(demean_backend, fitter):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_2sls_and_mediation_2fe_absorbed_variables(engine):
     rng = np.random.default_rng(105)
     rows = [(u, t) for u in range(40) for t in range(15) if not (u < 4 and t == 0)]
     df = pd.DataFrame(rows, columns=["u", "t"])
@@ -193,16 +184,16 @@ def test_2sls_and_mediation_2fe_absorbed_variables(demean_backend, fitter):
 
     # Absorbed endogenous variable raises
     with pytest.raises(ValueError, match="collinear|absorbed|underidentified"):
-        duckreg("y ~ w | u + t | (ab ~ z)", data=df, fitter=fitter, demean_backend=demean_backend)
+        duckreg("y ~ w | u + t | (ab ~ z)", data=df, engine=engine)
 
     # Absorbed exogenous regressor in 2SLS is dropped with warning
     with pytest.warns(UserWarning, match="ab"):
-        iv_exog = duckreg("y ~ w + ab | u + t | (d ~ z)", data=df, fitter=fitter, demean_backend=demean_backend)
+        iv_exog = duckreg("y ~ w + ab | u + t | (d ~ z)", data=df, engine=engine)
     assert iv_exog.results.dropped_collinear == ["ab"]
 
     # Absorbed instrument in 2SLS raises underidentified
     with pytest.raises(ValueError, match="underidentified|collinear|absorbed"):
-        duckreg("y ~ w | u + t | (d ~ ab)", data=df, fitter=fitter, demean_backend=demean_backend)
+        duckreg("y ~ w | u + t | (d ~ ab)", data=df, engine=engine)
 
     # Absorbed control in 2FE mediation is dropped with warning
     med = DuckMediation(
@@ -213,8 +204,7 @@ def test_2sls_and_mediation_2fe_absorbed_variables(demean_backend, fitter):
         mediators=["m"],
         controls=["ab"],
         fe_cols=["u", "t"],
-        fitter=fitter,
-        demean_backend=demean_backend,
+        engine=engine,
         seed=1,
     )
     med.conn.register("data", df)
@@ -288,8 +278,8 @@ def test_allowed_zero_and_minus_one_inside_parens_or_fe():
 
 
 # --------------------------------------------------------------------------- E5
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_single_cluster_raises_value_error(fitter):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_single_cluster_raises_value_error(engine):
     bread = np.eye(2)
     ctx = VcovContext(N=20, k=2)
     with pytest.raises(ValueError, match="at least 2 clusters"):
@@ -310,14 +300,14 @@ def test_single_cluster_raises_value_error(fitter):
         "g2": [1, 2, 1, 2],
     })
     with pytest.raises(ValueError, match="at least 2 clusters"):
-        duckreg("y ~ x", data=df, se_method={"CRV1": "g1"}, fitter=fitter)
+        duckreg("y ~ x", data=df, se_method={"CRV1": "g1"}, engine=engine)
     with pytest.raises(ValueError, match="at least 2 clusters"):
-        duckreg("y ~ x", data=df, se_method={"CRV1": "g1 + g2"}, fitter=fitter)
+        duckreg("y ~ x", data=df, se_method={"CRV1": "g1 + g2"}, engine=engine)
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "g1 + g2"}])
-def test_saturated_n_le_dfk_warns_and_returns_nan_inference(fitter, se_method):
+def test_saturated_n_le_dfk_warns_and_returns_nan_inference(engine, se_method):
     df = pd.DataFrame({
         "y": [1.0, 2.0, 3.0, 4.0],
         "x1": [1.0, 0.0, 0.0, 0.0],
@@ -327,7 +317,7 @@ def test_saturated_n_le_dfk_warns_and_returns_nan_inference(fitter, se_method):
         "g2": [0, 1, 0, 1],
     })
     with pytest.warns(UserWarning, match="degrees of freedom"):
-        m = duckreg("y ~ x1 + x2 + x3", data=df, se_method=se_method, fitter=fitter)
+        m = duckreg("y ~ x1 + x2 + x3", data=df, se_method=se_method, engine=engine)
     assert np.all(np.isnan(m.se().to_numpy()))
     assert np.all(np.isnan(m.pvalue().to_numpy()))
     assert np.all(np.isnan(m.confint().to_numpy()))
@@ -402,9 +392,9 @@ def test_compute_ssc_and_results_degenerate_df_guards():
     assert np.isnan(f_pval)
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 @pytest.mark.parametrize("with_fe", [False, True])
-def test_2sls_rss_uses_actual_x(fitter, with_fe):
+def test_2sls_rss_uses_actual_x(engine, with_fe):
     rng = np.random.default_rng(107)
     n = 400
     fe = np.repeat(np.arange(20), 20)
@@ -416,7 +406,7 @@ def test_2sls_rss_uses_actual_x(fitter, with_fe):
     df = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "fe": fe})
 
     formula = "y ~ w | fe | (d ~ z)" if with_fe else "y ~ w | 0 | (d ~ z)"
-    m = duckreg(formula, data=df, se_method="HC1", fitter=fitter)
+    m = duckreg(formula, data=df, se_method="HC1", engine=engine)
     beta = m.coef().to_numpy()
 
     if with_fe:
@@ -431,6 +421,6 @@ def test_2sls_rss_uses_actual_x(fitter, with_fe):
         y_vec = df["y"].to_numpy()
 
     expected_rss = float(np.sum((y_vec - X_actual @ beta) ** 2))
-    m_iid = duckreg(formula, data=df, se_method="iid", fitter=fitter)
+    m_iid = duckreg(formula, data=df, se_method="iid", engine=engine)
     rss = m_iid.vcov_meta["sigma2"] * (m_iid.n_obs - 1)
     np.testing.assert_allclose(rss, expected_rss, rtol=1e-10)

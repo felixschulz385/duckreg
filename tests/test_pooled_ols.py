@@ -38,7 +38,7 @@ from tests.helpers import (
     pyfixest_vcov,
 )
 
-FITTERS = ["numpy", "duckdb"]
+ENGINES = ["numpy", "duckdb"]
 
 
 # ============================================================================
@@ -143,12 +143,12 @@ def balanced_path(balanced_df, tmp_path_factory):
 # D. TestPooledCoef — coefficient / SE parity vs pyfixest
 # ============================================================================
 
-def _duckreg(formula, path, vcov, fitter):
+def _duckreg(formula, path, vcov, engine):
     return duckreg(formula=formula, data=path, seed=42,
-                   compression=5, se_method=vcov, fitter=fitter)
+                   compression=5, se_method=vcov, engine=engine)
 
 
-def check_pooled(df, path, *, fitter, has_iv, vcov):
+def check_pooled(df, path, *, engine, has_iv, vcov):
     pf = pytest.importorskip("pyfixest")
     f_pf = ("modis_median ~ exog_control + [ntl_harm ~ rainfall]"
             if has_iv else "modis_median ~ ntl_harm + exog_control")
@@ -159,7 +159,7 @@ def check_pooled(df, path, *, fitter, has_iv, vcov):
     else:
         f_dr = "modis_median ~ ntl_harm + exog_control"
 
-    m = _duckreg(f_dr, path, duckreg_se_method(vcov), fitter)
+    m = _duckreg(f_dr, path, duckreg_se_method(vcov), engine)
     pf_coef, pf_se = pyfixest_coef_se(fit_pf, "ntl_harm", has_iv)
     dr_coef, dr_se = duckreg_coef_se(m)
 
@@ -170,22 +170,22 @@ def check_pooled(df, path, *, fitter, has_iv, vcov):
         pf_se,
         coef_rtol=1e-3 if has_iv else 1e-4,
         se_rtol=1e-2 if has_iv else 5e-3,
-        label=f"pooled iv={has_iv} fitter={fitter} vcov={vcov}",
+        label=f"pooled iv={has_iv} engine={engine} vcov={vcov}",
     )
 
 
 # 8 pooled tests: 2 fitters × 2 IV × 2 vcov classes
-@pytest.mark.parametrize("fitter", FITTERS)
+@pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("has_iv", [False, True])
 @pytest.mark.parametrize("vcov", ["HC1", "CRV1"])
-def test_pooled(balanced_df, balanced_path, fitter, has_iv, vcov):
-    """Pooled OLS/IV: fitter and SE method are the only axes that matter here."""
-    check_pooled(balanced_df, balanced_path, fitter=fitter, has_iv=has_iv, vcov=vcov)
+def test_pooled(balanced_df, balanced_path, engine, has_iv, vcov):
+    """Pooled OLS/IV: engine and SE method are the only axes that matter here."""
+    check_pooled(balanced_df, balanced_path, engine=engine, has_iv=has_iv, vcov=vcov)
 
 
 # 1 pooled iid sanity test
 def test_pooled_iid_sanity(balanced_df, balanced_path):
-    check_pooled(balanced_df, balanced_path, fitter="numpy", has_iv=False, vcov="iid")
+    check_pooled(balanced_df, balanced_path, engine="numpy", has_iv=False, vcov="iid")
 
 
 def test_pooled_simple_dgp_matches_pyfixest_and_truth(parquet_path_factory):
@@ -202,7 +202,7 @@ def test_pooled_simple_dgp_matches_pyfixest_and_truth(parquet_path_factory):
     path = parquet_path_factory(df, "pooled_simple_truth.parquet")
 
     pf_fit = pf.feols("y ~ x1 + x2", data=df, vcov="HC1")
-    model = duckreg("y ~ x1 + x2", data=path, se_method="HC1", fitter="duckdb")
+    model = duckreg("y ~ x1 + x2", data=path, se_method="HC1", engine="duckdb")
     summary = model.tidy().set_index("variable")
 
     np.testing.assert_allclose(

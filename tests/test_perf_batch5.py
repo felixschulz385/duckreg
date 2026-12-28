@@ -93,9 +93,9 @@ def _make_iv_df(n: int = 400, seed: int = 501) -> pd.DataFrame:
 # 1. No scratch table or view is left behind
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("fitter", ["duckdb", "numpy"])
+@pytest.mark.parametrize("engine", ["duckdb", "numpy"])
 @pytest.mark.parametrize("fe", ["0", "fe1"])
-def test_no_scratch_objects_after_fit(tmp_path, fe, fitter):
+def test_no_scratch_objects_after_fit(tmp_path, fe, engine):
     df = _make_iv_df(n=240, seed=502)
     pq_path = tmp_path / "iv.parquet"
     df.to_parquet(pq_path, index=False)
@@ -103,7 +103,7 @@ def test_no_scratch_objects_after_fit(tmp_path, fe, fitter):
     m = Duck2SLS(
         db_name=":memory:", table_name=f"read_parquet('{pq_path}')",
         formula=FormulaParser().parse(f"y ~ x | {fe} | (d1 ~ z1)"),
-        fitter=fitter, keep_connection_open=True, retain_compressed=True,
+        engine=engine, keep_connection_open=True, retain_compressed=True,
     )
     m.fit(se_method="HC1")
     try:
@@ -131,8 +131,8 @@ def test_no_scratch_objects_after_fit(tmp_path, fe, fitter):
 @pytest.mark.parametrize("se_method", ["none", "iid", "HC1", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}])
 def test_nofe_parity_all_specs_and_vcov(formula, has_intercept, exog_cols, endog_cols, inst_cols, se_method):
     df = _make_iv_df(n=300, seed=503)
-    m_duck = duckreg(formula, data=df, se_method=se_method, fitter="duckdb")
-    m_np = duckreg(formula, data=df, se_method=se_method, fitter="numpy")
+    m_duck = duckreg(formula, data=df, se_method=se_method, engine="duckdb")
+    m_np = duckreg(formula, data=df, se_method=se_method, engine="numpy")
 
     n = len(df)
     ones = [np.ones(n)] if has_intercept else []
@@ -164,14 +164,13 @@ def test_nofe_parity_all_specs_and_vcov(formula, has_intercept, exog_cols, endog
 
 
 # ---------------------------------------------------------------------------
-# 3. 1-FE and 2-FE parity (with and without singletons, both demean backends)
+# 3. 1-FE and 2-FE parity (with and without singletons)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("fe_formula", ["fe1", "fe1 + fe2"])
-@pytest.mark.parametrize("demean_backend", ["numpy", "duckdb"])
 @pytest.mark.parametrize("remove_singletons", [True, False])
 @pytest.mark.parametrize("se_method", ["none", "iid", "HC1", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}])
-def test_fe_parity_duckdb_vs_numpy(fe_formula, demean_backend, remove_singletons, se_method):
+def test_fe_parity_duckdb_vs_numpy(fe_formula, remove_singletons, se_method):
     df = _make_iv_df(n=300, seed=504)
     if remove_singletons:
         # Inject one singleton observation in fe1 (and fe2)
@@ -182,12 +181,12 @@ def test_fe_parity_duckdb_vs_numpy(fe_formula, demean_backend, remove_singletons
 
     formula = f"y ~ x | {fe_formula} | (d1 ~ z1 + z2)"
     m_duck = duckreg(
-        formula, data=df, se_method=se_method, fitter="duckdb",
-        demean_backend=demean_backend, remove_singletons=remove_singletons,
+        formula, data=df, se_method=se_method, engine="duckdb",
+        remove_singletons=remove_singletons,
     )
     m_np = duckreg(
-        formula, data=df, se_method=se_method, fitter="numpy",
-        demean_backend=demean_backend, remove_singletons=remove_singletons,
+        formula, data=df, se_method=se_method, engine="numpy",
+        remove_singletons=remove_singletons,
     )
 
     assert m_duck.n_obs == m_np.n_obs
@@ -207,16 +206,16 @@ def test_fe_parity_duckdb_vs_numpy(fe_formula, demean_backend, remove_singletons
 # 4. Large-offset shifted x, z, d, y and near-noiseless rss cancellation fallback
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("fitter", ["duckdb", "numpy"])
+@pytest.mark.parametrize("engine", ["duckdb", "numpy"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "c1"}])
-def test_large_offset_all_variables_shifted(fitter, se_method):
+def test_large_offset_all_variables_shifted(engine, se_method):
     df_ref = _make_iv_df(n=300, seed=505)
     df_sh = df_ref.copy()
     for col in ("y", "x", "d1", "z1", "z2"):
         df_sh[col] = 1e8 + df_ref[col]
 
-    m_ref = duckreg("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_ref, se_method=se_method, fitter="numpy")
-    m_sh = duckreg("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_sh, se_method=se_method, fitter=fitter)
+    m_ref = duckreg("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_ref, se_method=se_method, engine="numpy")
+    m_sh = duckreg("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_sh, se_method=se_method, engine=engine)
 
     np.testing.assert_allclose(m_sh.coef()[["x", "d1"]], m_ref.coef()[["x", "d1"]], rtol=1e-6)
     np.testing.assert_allclose(m_sh.se()[["x", "d1"]], m_ref.se()[["x", "d1"]], rtol=1e-5)
@@ -237,8 +236,8 @@ def test_noiseless_and_shifted_no_intercept_rss_cancellation_fallback():
     y_exact = 2.5 + 1.7 * d - 0.9 * x
     df_exact = pd.DataFrame({"y": y_exact, "x": x, "d": d, "z": z})
 
-    m_exact_duck = duckreg("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", fitter="duckdb")
-    m_exact_np = duckreg("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", fitter="numpy")
+    m_exact_duck = duckreg("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", engine="duckdb")
+    m_exact_np = duckreg("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", engine="numpy")
     assert _rss(m_exact_duck) == pytest.approx(0.0, abs=1e-12)
     assert _rss(m_exact_np) == pytest.approx(0.0, abs=1e-12)
 
@@ -250,8 +249,8 @@ def test_noiseless_and_shifted_no_intercept_rss_cancellation_fallback():
         "d": d,
         "z": z,
     })
-    m_sh_duck = duckreg("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", fitter="duckdb")
-    m_sh_np = duckreg("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", fitter="numpy")
+    m_sh_duck = duckreg("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", engine="duckdb")
+    m_sh_np = duckreg("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", engine="numpy")
     np.testing.assert_allclose(_rss(m_sh_duck), _rss(m_sh_np), rtol=1e-7)
     np.testing.assert_allclose(m_sh_duck.point_estimate.flatten(), m_sh_np.point_estimate.flatten(), rtol=1e-6)
 
@@ -260,37 +259,37 @@ def test_noiseless_and_shifted_no_intercept_rss_cancellation_fallback():
 # 5. Collinearity, overlapping exog/inst, underidentified, absorbed, singular SS
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("fitter", ["duckdb", "numpy"])
-def test_overlapping_and_collinear_exog_inst_and_error_cases(fitter):
+@pytest.mark.parametrize("engine", ["duckdb", "numpy"])
+def test_overlapping_and_collinear_exog_inst_and_error_cases(engine):
     df = _make_iv_df(n=200, seed=507)
     df["x_dup"] = 2.0 * df["x"]
     df["z_dup"] = 3.0 * df["z1"]
 
     # Overlapping column across exog and inst (both dropped properly)
     with pytest.warns(UserWarning):
-        m_ov = duckreg("y ~ x | 0 | (d1 ~ x + z1)", data=df, se_method="HC1", fitter=fitter)
-    m_ref = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", fitter=fitter)
+        m_ov = duckreg("y ~ x | 0 | (d1 ~ x + z1)", data=df, se_method="HC1", engine=engine)
+    m_ref = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine=engine)
     np.testing.assert_allclose(m_ov.point_estimate.flatten(), m_ref.point_estimate.flatten(), rtol=1e-10)
     np.testing.assert_allclose(m_ov.se().to_numpy(), m_ref.se().to_numpy(), rtol=1e-10)
 
     # Collinear exog and collinear inst
     with pytest.warns(UserWarning):
-        m_col = duckreg("y ~ x + x_dup | 0 | (d1 ~ z1 + z_dup)", data=df, se_method="HC1", fitter=fitter)
+        m_col = duckreg("y ~ x + x_dup | 0 | (d1 ~ z1 + z_dup)", data=df, se_method="HC1", engine=engine)
     np.testing.assert_allclose(m_col.point_estimate.flatten(), m_ref.point_estimate.flatten(), rtol=1e-10)
 
     # Underidentified after dropping collinear instrument
     with pytest.raises(ValueError, match="underidentified"):
-        duckreg("y ~ x | 0 | (d1 + d2 ~ z1 + z_dup)", data=df, se_method="HC1", fitter=fitter)
+        duckreg("y ~ x | 0 | (d1 + d2 ~ z1 + z_dup)", data=df, se_method="HC1", engine=engine)
 
     # FE-absorbed instrument
     df["fe_abs"] = df["fe1"].astype(float)
     with pytest.raises(ValueError, match="underidentified"):
-        duckreg("y ~ x | fe1 | (d1 ~ fe_abs)", data=df, se_method="HC1", fitter=fitter)
+        duckreg("y ~ x | fe1 | (d1 ~ fe_abs)", data=df, se_method="HC1", engine=engine)
 
     # Singular second stage (d2 = d1 identically)
     df["d_copy"] = df["d1"]
     with pytest.raises(ValueError, match="collinear"):
-        duckreg("y ~ x | 0 | (d1 + d_copy ~ z1 + z2)", data=df, se_method="HC1", fitter=fitter)
+        duckreg("y ~ x | 0 | (d1 + d_copy ~ z1 + z2)", data=df, se_method="HC1", engine=engine)
 
 
 # ---------------------------------------------------------------------------
@@ -300,11 +299,11 @@ def test_overlapping_and_collinear_exog_inst_and_error_cases(fitter):
 def test_iid_first_stage_matches_across_engines():
     df = _make_iv_df(n=240, seed=508)
 
-    m_iid = duckreg("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, se_method="iid", fitter="duckdb")
+    m_iid = duckreg("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, se_method="iid", engine="duckdb")
     assert np.all(np.isfinite(m_iid.se().to_numpy()))
 
-    # Compare against numpy fitter
-    m_np = duckreg("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, se_method="iid", fitter="numpy")
+    # Compare against numpy engine
+    m_np = duckreg("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, se_method="iid", engine="numpy")
     np.testing.assert_allclose(m_iid.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-10)
     for e in ("d1", "d2"):
         np.testing.assert_allclose(
@@ -325,8 +324,7 @@ def test_lazy_df_compressed_after_gc_and_retain_compressed(tmp_path):
         db_name=":memory:",
         table_name=f"read_parquet('{pq_path}')",
         formula=FormulaParser().parse("y ~ x | fe1 | (d1 ~ z1)"),
-        fitter="duckdb",
-        demean_backend="numpy",
+        engine="duckdb",
         keep_connection_open=True,
     )
     m_lazy.fit(se_method="HC1")
@@ -345,8 +343,7 @@ def test_lazy_df_compressed_after_gc_and_retain_compressed(tmp_path):
         "y ~ x | fe1 | (d1 ~ z1)",
         data=df,
         se_method="HC1",
-        fitter="duckdb",
-        demean_backend="numpy",
+        engine="duckdb",
         retain_compressed=True,
     )
     assert m_ret.df_compressed is not None
@@ -354,14 +351,14 @@ def test_lazy_df_compressed_after_gc_and_retain_compressed(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 8. MemoryError fallback (numpy -> duckdb) and fitter="auto" routing
+# 8. MemoryError fallback (numpy -> duckdb) and engine="auto" routing
 # ---------------------------------------------------------------------------
 
 def test_memory_error_fallback_numpy_to_duckdb(monkeypatch):
     df = _make_iv_df(n=200, seed=510)
-    ref = duckreg("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="HC1", fitter="duckdb")
+    ref = duckreg("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="HC1", engine="duckdb")
 
-    ref_nofe = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", fitter="duckdb")
+    ref_nofe = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine="duckdb")
 
     for formula, expected, method, flag in [
         ("y ~ x | fe1 | (d1 ~ z1)", ref, "absorb", "numpy_demean_memory_fallback"),
@@ -370,8 +367,8 @@ def test_memory_error_fallback_numpy_to_duckdb(monkeypatch):
         ("y ~ x | fe1 | (d1 ~ z1)", ref, "meat", "numpy_memory_fallback"),
     ]:
         with patch.object(ArrayEngine, method, side_effect=MemoryError("oom")):
-            m = duckreg(formula, data=df, se_method="HC1", fitter="auto")
-        assert m.resolved_fitter == "duckdb"
+            m = duckreg(formula, data=df, se_method="HC1", engine="auto")
+        assert m.resolved_engine == "duckdb"
         assert m.metadata.get(flag) is True
         np.testing.assert_allclose(m.point_estimate, expected.point_estimate, rtol=1e-10)
         np.testing.assert_allclose(m.vcov, expected.vcov, rtol=1e-10)
@@ -386,14 +383,14 @@ def test_auto_fitter_routes_large_2sls_to_duckdb(tmp_path):
     y = 1.0 + 1.5 * d + 0.5 * x + rng.normal(0, 0.3, size=n)
     df = pd.DataFrame({"y": y, "x": x, "d": d, "z": z})
 
-    m_large = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", fitter="auto")
-    assert m_large.resolved_fitter == "duckdb"
+    m_large = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", engine="auto")
+    assert m_large.resolved_engine == "duckdb"
 
     # Also works when compression=None or Duck2SLS is instantiated directly
     m_comp_none = duckreg(
-        "y ~ x | 0 | (d ~ z)", data=df, se_method="none", fitter="auto", compression=None
+        "y ~ x | 0 | (d ~ z)", data=df, se_method="none", engine="auto", compression=None
     )
-    assert m_comp_none.resolved_fitter == "duckdb"
+    assert m_comp_none.resolved_engine == "duckdb"
 
     pq_path = tmp_path / "large.parquet"
     df.to_parquet(pq_path, index=False)
@@ -401,13 +398,13 @@ def test_auto_fitter_routes_large_2sls_to_duckdb(tmp_path):
         db_name=":memory:",
         table_name=f"read_parquet('{pq_path}')",
         formula=FormulaParser().parse("y ~ x | 0 | (d ~ z)"),
-        fitter="auto",
+        engine="auto",
     )
     m_direct.fit(se_method="none")
-    assert m_direct.resolved_fitter == "duckdb"
+    assert m_direct.resolved_engine == "duckdb"
 
-    m_small = duckreg("y ~ x | 0 | (d ~ z)", data=df.iloc[:1_000], se_method="HC1", fitter="auto")
-    assert m_small.resolved_fitter == "numpy"
+    m_small = duckreg("y ~ x | 0 | (d ~ z)", data=df.iloc[:1_000], se_method="HC1", engine="auto")
+    assert m_small.resolved_engine == "numpy"
 
 
 def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
@@ -417,8 +414,8 @@ def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
     db_file = str(tmp_path / "iv_scratch.duckdb")
 
     # File-backed DuckDB with registered DataFrame (no-FE)
-    m_df = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", fitter="duckdb", db_name=db_file)
-    m_df_ref = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", fitter="numpy")
+    m_df = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine="duckdb", db_name=db_file)
+    m_df_ref = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine="numpy")
     np.testing.assert_allclose(m_df.point_estimate, m_df_ref.point_estimate, rtol=1e-10)
     np.testing.assert_allclose(m_df.vcov, m_df_ref.vcov, rtol=1e-10)
 
@@ -427,7 +424,7 @@ def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
         db_name=db_file,
         table_name=f"read_parquet('{pq_path}')",
         formula=FormulaParser().parse("y ~ x | fe1 | (d1 ~ z1)"),
-        fitter="duckdb",
+        engine="duckdb",
         keep_connection_open=True,
     )
     try:
@@ -435,7 +432,7 @@ def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
         v_hc1 = m_fe.vcov.copy()
         with pytest.raises(NotImplementedError, match="Use fit"):
             m_fe.fit_vcov("iid")
-        m_fe_np = duckreg("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="iid", fitter="numpy")
+        m_fe_np = duckreg("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="iid", engine="numpy")
         assert not np.allclose(v_hc1, m_fe_np.vcov)
     finally:
         m_fe.close()
@@ -443,6 +440,6 @@ def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
     # Exact-fit (noiseless) first stage triggers fs_rss=None -> SQL fallback
     df_exact = df.copy()
     df_exact["d1"] = 2.0 * df_exact["z1"] + 0.5 * df_exact["x"] + 1.0
-    m_ex = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df_exact, se_method="iid", fitter="duckdb")
+    m_ex = duckreg("y ~ x | 0 | (d1 ~ z1)", data=df_exact, se_method="iid", engine="duckdb")
     assert m_ex.first_stage["d1"].results.vcov is not None
     assert np.allclose(m_ex.first_stage["d1"].results.vcov, 0.0, atol=1e-24)

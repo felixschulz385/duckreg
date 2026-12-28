@@ -126,7 +126,7 @@ def test_staggered_panel_matches_pyfixest(backend, vcov):
 
     df = _staggered_df()
     ref = pf.feols("y ~ x1 + x2 | unit + year", data=df, vcov=vcov)
-    fit = duckreg("y ~ x1 + x2 | unit + year", data=df, se_method=vcov, demean_backend=backend)
+    fit = duckreg("y ~ x1 + x2 | unit + year", data=df, se_method=vcov, engine=backend)
     assert fit.demean_method == "direct"
     np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-8)
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-8)
@@ -139,8 +139,8 @@ def test_regressor_absorbed_by_two_way_fe_drops_with_warning(backend):
     df = _staggered_df()
     df["z"] = 0.3 * df["unit"] + 2.0 * df["year"]  # a_i + b_t
     with pytest.warns(UserWarning, match="z"):
-        fit = duckreg("y ~ x1 + z | unit + year", data=df, demean_backend=backend)
-    ref = duckreg("y ~ x1 | unit + year", data=df, demean_backend=backend)
+        fit = duckreg("y ~ x1 + z | unit + year", data=df, engine=backend)
+    ref = duckreg("y ~ x1 | unit + year", data=df, engine=backend)
     assert list(fit.coef_names_) == ["x1"]
     assert fit.results.dropped_collinear == ["z"]
     np.testing.assert_allclose(fit.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
@@ -194,7 +194,7 @@ def test_mediation_two_way_fe_direct_matches_pcg(monkeypatch):
         med = DuckMediation(
             db_name=":memory:", table_name="data", outcome="y", exposures=["x1"],
             mediators=["m1"], controls=[], fe_cols=["unit", "year"], fe_method="demean",
-            cluster_col=None, fitter="numpy", seed=1,
+            cluster_col=None, engine="numpy", seed=1,
         )
         med.conn.register("data", df)
         med.fit(se_method="HC1")
@@ -215,7 +215,7 @@ def test_three_fe_numpy_matches_pyfixest():
     df = _staggered_df(n_units=300)
     df["crop"] = np.random.default_rng(4).integers(0, 8, len(df))
     ref = pf.feols("y ~ x1 + x2 | unit + year + crop", data=df, vcov="HC1")
-    fit = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, se_method="HC1", demean_backend="numpy")
+    fit = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, se_method="HC1", engine="numpy")
     assert fit.demean_method == "direct"
     np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-7)
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-7)
@@ -238,7 +238,7 @@ def test_weakly_connected_graph_exact_at_any_scale(scale):
     Z = np.column_stack([x, y]) - D @ np.linalg.lstsq(D, np.column_stack([x, y]), rcond=None)[0]
     beta = (Z[:, 0] @ Z[:, 1]) / (Z[:, 0] @ Z[:, 0])
     for backend in ("numpy", "duckdb"):
-        fit = duckreg("y ~ x | w + f", data=df, demean_backend=backend, remove_singletons=False)
+        fit = duckreg("y ~ x | w + f", data=df, engine=backend, remove_singletons=False)
         np.testing.assert_allclose(float(fit.point_estimate[0]), beta, rtol=1e-8)
 
 
@@ -255,8 +255,8 @@ def test_duckdb_sql_pcg_matches_numpy_and_pyfixest(shape, monkeypatch):
     if shape == "level_nested":  # a crop level sits inside one unit: zero Jacobi diagonal
         df.loc[df["unit"] == df["unit"].iloc[0], "crop"] = 99
     kw = dict(se_method="HC1", remove_singletons=False)
-    a = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, demean_backend="duckdb", **kw)
-    b = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, demean_backend="numpy", **kw)
+    a = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, engine="duckdb", **kw)
+    b = duckreg("y ~ x1 + x2 | unit + year + crop", data=df, engine="numpy", **kw)
     assert a.demean_method == "pcg-sql"
     np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-7)
     np.testing.assert_allclose(np.sqrt(np.diag(a.vcov)), np.sqrt(np.diag(b.vcov)), rtol=1e-7)

@@ -902,11 +902,10 @@ def _extract_result(package: str, model: Any) -> tuple[dict[str, float], dict[st
             nobs_value = getattr(model, "n_obs", 0)
         nobs = int(nobs_value)
         extra = {
-            "resolved_fitter": getattr(model, "resolved_fitter", None),
+            "resolved_engine": getattr(model, "resolved_engine", None),
             "resolved_compression": getattr(model, "resolved_compression", None),
             "map_iterations": getattr(model, "map_iterations", None),
             "n_compressed_rows": getattr(model, "n_compressed_rows", None),
-            "resolved_demean_backend": getattr(model, "resolved_demean_backend", None),
             "demean_method": getattr(
                 model,
                 "demean_method",
@@ -932,14 +931,14 @@ def prepare_fit(package: str, case: dict[str, Any]):
     duck_formula, fixest_formula = formulas(case)
     if package.startswith("duckreg"):
         from duckreg import duckreg
-        backend = {"demean_backend": case["demean_backend"]} if case.get("demean_backend") else {}
 
         se_method: str | dict[str, str] = case["vcov"]
         if case["vcov"] == "CRV1":
             se_method = {"CRV1": "fe1"}
         elif case["vcov"] == "CRV1_2way":
             se_method = {"CRV1": "fe1 + fe2"}
-        fitter = case.get("fitter") or "duckdb"
+        # two scenario fields, one option: renaming them would change every scenario id
+        engine = case.get("fitter") or case.get("demean_backend") or "duckdb"
         job_gb = int(case["resources"]["memory_gb"])
         # DuckDB gets 60% of the job cap; the rest covers Python, numpy and pyarrow.
         memory_mb = int(job_gb * 0.6 * 1024)
@@ -949,7 +948,7 @@ def prepare_fit(package: str, case: dict[str, Any]):
         def fit(data: Any):
             return duckreg(
                 duck_formula, data, se_method=se_method, fe_method="demean",
-                fitter=fitter, threads=int(case["threads"]), **backend, **limits,
+                engine=engine, threads=int(case["threads"]), **limits,
             )
         return fit
 
@@ -979,8 +978,7 @@ def _run_diagnostic(case: dict[str, Any], frame: pd.DataFrame) -> dict[str, Any]
         from duckreg import duckreg
         model = duckreg(
             formulas(dict(case, model="fe"))[0], frame, se_method="none",
-            fitter="numpy", compression=-1,
-            demean_backend=name.removeprefix("map_"), threads=case["threads"],
+            engine=name.removeprefix("map_"), compression=-1, threads=case["threads"],
         )
         extra = {"map_iterations": getattr(model, "map_iterations", None)}
     elif name == "automatic_compression":

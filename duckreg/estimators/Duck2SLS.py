@@ -27,8 +27,8 @@ class Duck2SLS(_LinearEstimator):
         FE absorption strategy.  Only ``'demean'`` is supported.
     max_iterations, tolerance
         Forwarded to the fixed-effect solver.
-    fitter : {'numpy', 'duckdb', 'auto'}
-        Estimation backend.
+    engine : {'numpy', 'duckdb', 'auto'}
+        Engine for the whole fit.
     """
 
     _is_iv = True
@@ -42,7 +42,7 @@ class Duck2SLS(_LinearEstimator):
         compression: int = None,
         duckdb_kwargs: dict = None,
         subset: str = None,
-        fitter: str = "numpy",
+        engine: str = "numpy",
         method: str = "demean",
         vcov_spec: Optional[VcovSpec] = None,
         remove_singletons: bool = True,
@@ -62,7 +62,7 @@ class Duck2SLS(_LinearEstimator):
             compression=compression,
             duckdb_kwargs=duckdb_kwargs,
             subset=subset,
-            fitter=fitter,
+            engine=engine,
             remove_singletons=remove_singletons,
             vcov_spec=vcov_spec,
             max_iterations=max_iterations,

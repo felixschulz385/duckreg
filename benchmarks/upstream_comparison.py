@@ -232,12 +232,12 @@ def _worker_fork(spec: dict[str, Any], arm: str) -> dict[str, Any]:
     se_method: Any = {"CRV1": spec["cluster"]} if spec["vcov"] == "CRV1" else spec["vcov"]
     kw: dict[str, Any] = {"se_method": se_method, "threads": 1}
     if arm == "fork_numpy":
-        kw["fitter"] = "numpy"
+        kw["engine"] = "numpy"
     elif arm == "fork_duckdb":
-        kw["fitter"] = "duckdb"
+        kw["engine"] = "duckdb"
     elif arm == "fork_mundlak":
         kw["fe_method"] = "mundlak"
-        kw["fitter"] = "duckdb"
+        kw["engine"] = "duckdb"
     elif arm == "fork_mundlak_reject":
         kw["fe_method"] = "mundlak"
         try:

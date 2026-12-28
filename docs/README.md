@@ -5,7 +5,7 @@
 | fit my first model | [guide/getting-started.md](guide/getting-started.md) |
 | write a formula | [guide/formulas.md](guide/formulas.md) |
 | choose standard errors | [guide/standard-errors.md](guide/standard-errors.md) |
-| tune memory, compression or backends | [guide/options.md](guide/options.md) |
+| tune memory, compression or engines | [guide/options.md](guide/options.md) |
 | update old code | [guide/migration.md](guide/migration.md) |
 | know exactly what is computed | [algorithms/](algorithms/): [absorption](algorithms/absorption.md), [variance](algorithms/variance.md), [2SLS](algorithms/2sls.md), [mediation](algorithms/mediation.md), [compression](algorithms/compression.md) |
 | know what comes next | [development/roadmap.md](development/roadmap.md) |

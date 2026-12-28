@@ -52,11 +52,11 @@ def test_parser_sql_and_spec_agree_with_pandas(expr, fn):
     np.testing.assert_allclose(frame.x[spec.exogenous[0].name], expected, rtol=1e-12)
 
 
-@pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-def test_power_sign_ols(fitter):
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_power_sign_ols(engine):
     df = _panel_data()
     formula = "y ~ I(-x^2) + I(x * 2^-1) + I(a^b^c)"
-    res = duckreg(formula, data=df, se_method="HC1", fitter=fitter).results
+    res = duckreg(formula, data=df, se_method="HC1", engine=engine).results
 
     X = np.column_stack([
         np.ones(len(df)),
@@ -68,7 +68,7 @@ def test_power_sign_ols(fitter):
     np.testing.assert_allclose(res.coefficients, beta, rtol=1e-10)
 
     # Bare 2^-1 without intercept
-    res_const = duckreg("y ~ 0 + I(2^-1)", data=df, se_method="none", fitter=fitter).results
+    res_const = duckreg("y ~ 0 + I(2^-1)", data=df, se_method="none", engine=engine).results
     expected_const = np.linalg.lstsq(np.full((len(df), 1), 2.0 ** -1), df["y"].to_numpy(), rcond=None)[0]
     np.testing.assert_allclose(res_const.coefficients, expected_const, rtol=1e-10)
 

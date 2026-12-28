@@ -29,7 +29,7 @@ d = 0.7 * z + 0.3 * x + rng.normal(size=n)
 y = 1.0 + 1.5 * d + 0.5 * x + rng.normal(size=n)
 df = pd.DataFrame({"y": y, "x": x, "d": d, "z": z})
 
-m = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", fitter="duckdb")
+m = duckreg("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", engine="duckdb")
 assert "scipy.stats" not in sys.modules, f"scipy.stats imported: {sys.modules.get('scipy.stats')}"
 fstat = m.first_stage["d"].f_statistic
 assert fstat is not None and fstat > 10.0
@@ -62,11 +62,11 @@ def test_max_dense_levels_and_pcg_routing():
 
     m_duck = duckreg(
         "y ~ x | u + t", data=df, se_method="HC1",
-        demean_backend="duckdb",
+        engine="duckdb",
     )
     m_np = duckreg(
         "y ~ x | u + t", data=df, se_method="HC1",
-        demean_backend="numpy",
+        engine="numpy",
     )
     assert m_duck.demean_method == "pcg-memory"
     assert m_np.demean_method == "pcg-memory"
@@ -92,7 +92,7 @@ def test_iterative_demean_memory_guard_accounts_for_dense_matrix():
         "y ~ x | u + t",
         data=df,
         se_method="HC1",
-        demean_backend="duckdb",
+        engine="duckdb",
         memory_limit="64MB",
         resources="off",
     )
@@ -126,8 +126,8 @@ def test_non_iid_duckdb_skips_ss_scan_and_matches_numpy(monkeypatch):
         ("y ~ x | fe", {"CRV1": "fe"}),
     ):
         meat_calls.clear()
-        m_duck = duckreg(formula, data=df, se_method=se, fitter="duckdb", compression=-1)
-        m_np = duckreg(formula, data=df, se_method=se, fitter="numpy", compression=-1)
+        m_duck = duckreg(formula, data=df, se_method=se, engine="duckdb", compression=-1)
+        m_np = duckreg(formula, data=df, se_method=se, engine="numpy", compression=-1)
         assert len(meat_calls) == 1
         assert meat_calls[0][2] is False
         np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-10)
@@ -135,9 +135,9 @@ def test_non_iid_duckdb_skips_ss_scan_and_matches_numpy(monkeypatch):
 
     # se_method="none" skips meat entirely; iid computes meat once on intercept score
     meat_calls.clear()
-    duckreg("y ~ x", data=df, se_method="none", fitter="duckdb", compression=-1)
+    duckreg("y ~ x", data=df, se_method="none", engine="duckdb", compression=-1)
     assert meat_calls == []
-    m_iid = duckreg("y ~ x", data=df, se_method="iid", fitter="duckdb", compression=-1)
+    m_iid = duckreg("y ~ x", data=df, se_method="iid", engine="duckdb", compression=-1)
     assert len(meat_calls) == 1
     assert m_iid.vcov_meta["sigma2"] > 0
 
@@ -171,9 +171,9 @@ def test_uncompressed_creates_view_and_retain_compressed(monkeypatch):
     y = 1.0 + 2.0 * x + 0.5 * g + 0.2 * fe + rng.normal(0, 0.2, size=n)
     df = pd.DataFrame({"y": y, "x": x, "g": g, "fe": fe})
 
-    m_ols = duckreg("y ~ x", data=df, se_method="HC1", fitter="duckdb", compression=-1, retain_compressed=True)
-    m_fe = duckreg("y ~ x | fe", data=df, se_method="HC1", fitter="duckdb", compression=-1, retain_compressed=True)
-    m_cmp = duckreg("y ~ g", data=df, se_method="HC1", fitter="duckdb", compression=None)
+    m_ols = duckreg("y ~ x", data=df, se_method="HC1", engine="duckdb", compression=-1, retain_compressed=True)
+    m_fe = duckreg("y ~ x | fe", data=df, se_method="HC1", engine="duckdb", compression=-1, retain_compressed=True)
+    m_cmp = duckreg("y ~ g", data=df, se_method="HC1", engine="duckdb", compression=None)
 
     assert observed_frames == [
         ("prepare", True, False),   # pooled OLS uncompressed -> TEMP VIEW, no compress
@@ -196,15 +196,15 @@ def test_auto_fitter_routes_large_uncompressed_to_duckdb():
     y = 1.0 + 2.0 * x + 0.5 * g + rng.normal(0, 0.5, size=n)
     df = pd.DataFrame({"y": y, "x": x, "g": g})
 
-    m_uncomp = duckreg("y ~ x", data=df, se_method="HC1", fitter="auto", compression=-1)
-    assert m_uncomp.resolved_fitter == "duckdb"
+    m_uncomp = duckreg("y ~ x", data=df, se_method="HC1", engine="auto", compression=-1)
+    assert m_uncomp.resolved_engine == "duckdb"
     assert m_uncomp.metadata["estimated_memory"] is not None
 
-    m_comp = duckreg("y ~ g", data=df, se_method="HC1", fitter="auto", compression=None)
-    assert m_comp.resolved_fitter == "duckdb"
+    m_comp = duckreg("y ~ g", data=df, se_method="HC1", engine="auto", compression=None)
+    assert m_comp.resolved_engine == "duckdb"
 
-    m_small = duckreg("y ~ x", data=df.iloc[:1_000], se_method="HC1", fitter="auto", compression=-1)
-    assert m_small.resolved_fitter == "numpy"
+    m_small = duckreg("y ~ x", data=df.iloc[:1_000], se_method="HC1", engine="auto", compression=-1)
+    assert m_small.resolved_engine == "numpy"
 
 
 # --------------------------------------------------------------------------- S5

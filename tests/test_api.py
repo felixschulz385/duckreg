@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 import duckdb
 
-from duckreg import duckreg
+from duckreg import DuckRegression, duckreg
 from duckreg.utils.formula_parser import (
     FormulaParser,
     Formula,
@@ -347,7 +347,7 @@ class TestDuckregFE:
             data=df,
             se_method="none",
             fe_method="demean",
-            fitter="duckdb",
+            engine="duckdb",
         )
         assert model.n_obs == len(df)
         assert model.point_estimate is not None
@@ -399,6 +399,17 @@ class TestDuckregBadInputs:
     def test_removed_legacy_kwargs_raise(self, small_df, kwarg, value):
         with pytest.raises(TypeError, match="unsupported legacy keyword argument"):
             duckreg("y ~ x1", data=small_df, se_method="none", **{kwarg: value})
+
+    @pytest.mark.parametrize("kwarg", ["fitter", "demean_backend"])
+    def test_old_engine_options_name_the_new_one(self, small_df, kwarg):
+        with pytest.raises(TypeError, match="Use engine="):
+            duckreg("y ~ x1", data=small_df, **{kwarg: "numpy"})
+
+    def test_unknown_engine_raises(self, small_df):
+        with pytest.raises(ValueError, match="engine must be"):
+            duckreg("y ~ x1", data=small_df, engine="polars")
+        with pytest.raises(ValueError, match="engine must be"):
+            DuckRegression(db_name=":memory:", table_name="d", seed=1, formula=FormulaParser().parse("y ~ x1"), engine="polars")
 
     def test_bootstrap_se_method_raises(self, small_df):
         with pytest.raises(ValueError, match="Bootstrap standard errors are no longer supported"):

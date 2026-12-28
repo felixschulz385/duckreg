@@ -27,7 +27,7 @@ def test_none_is_strict_and_iv_diagnostics_are_unset(upgrade_data, monkeypatch):
     monkeypatch.setattr(ArrayEngine, "meat", forbidden)
     model = duckreg(
         "y ~ x | | (endog ~ z)", upgrade_data,
-        se_method="none", fitter="numpy", compression=-1,
+        se_method="none", engine="numpy", compression=-1,
     )
     assert model.vcov is None
     assert model.results.vcov is None
@@ -36,7 +36,7 @@ def test_none_is_strict_and_iv_diagnostics_are_unset(upgrade_data, monkeypatch):
 
 
 def test_resources_close_retention_and_thread_one(upgrade_data):
-    model = duckreg("y ~ x", upgrade_data, se_method="none", threads=1, fitter="duckdb")
+    model = duckreg("y ~ x", upgrade_data, se_method="none", threads=1, engine="duckdb")
     assert model._closed and model.conn is None
     assert int(model.metadata["threads"]) == 1
     model.close()
@@ -59,7 +59,7 @@ def test_automatic_compression_decisions(upgrade_data):
 
 def test_automatic_numpy_memory_fallback(upgrade_data, monkeypatch):
     expected = duckreg(
-        "y ~ x", upgrade_data, se_method="none", fitter="duckdb", compression=-1
+        "y ~ x", upgrade_data, se_method="none", engine="duckdb", compression=-1
     ).point_estimate
 
     def out_of_memory(self, *args, **kwargs):
@@ -67,22 +67,22 @@ def test_automatic_numpy_memory_fallback(upgrade_data, monkeypatch):
 
     monkeypatch.setattr(ArrayEngine, "gram", out_of_memory)
     actual = duckreg(
-        "y ~ x", upgrade_data, se_method="none", fitter="auto", compression=-1
+        "y ~ x", upgrade_data, se_method="none", engine="auto", compression=-1
     )
     np.testing.assert_allclose(actual.point_estimate, expected)
-    assert actual.resolved_fitter == "duckdb"
+    assert actual.resolved_engine == "duckdb"
     assert actual.metadata["numpy_memory_fallback"] is True
 
 
 def test_numpy_map_matches_duckdb(upgrade_data):
-    kwargs = dict(se_method="HC1", fitter="numpy", compression=-1)
+    kwargs = dict(se_method="HC1", compression=-1)
     numpy_model = duckreg(
         "y ~ x | group + period", upgrade_data,
-        demean_backend="numpy", **kwargs,
+        engine="numpy", **kwargs,
     )
     duckdb_model = duckreg(
         "y ~ x | group + period", upgrade_data,
-        demean_backend="duckdb", **kwargs,
+        engine="duckdb", **kwargs,
     )
     np.testing.assert_allclose(numpy_model.point_estimate, duckdb_model.point_estimate, rtol=1e-8)
     np.testing.assert_allclose(numpy_model.vcov, duckdb_model.vcov, rtol=1e-7)

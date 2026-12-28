@@ -770,8 +770,8 @@ class TestTwoWayCluster:
         # the negative variance is missing, not zero
         np.testing.assert_allclose(vcov, [[1.0, np.nan], [np.nan, np.nan]], atol=1e-12)
 
-    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-    def test_negative_variance_gives_nan_not_zero(self, fitter):
+    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    def test_negative_variance_gives_nan_not_zero(self, engine):
         from duckreg import duckreg
 
         def data(seed, n=240):
@@ -782,7 +782,7 @@ class TestTwoWayCluster:
             d["y"] = d.x + 0.6 * d.m + r.normal(size=n)
             return d
 
-        kw = dict(se_method={"CRV1": "a + b"}, fitter=fitter, demean_backend=fitter)
+        kw = dict(se_method={"CRV1": "a + b"}, engine=engine)
         seen = {"fe": 0, "effect": 0}
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
@@ -799,9 +799,9 @@ class TestTwoWayCluster:
         messages = " ".join(str(w.message) for w in caught)
         assert "not positive semi-definite" in messages and "mediation effect is negative" in messages
 
-    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
+    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
     @pytest.mark.parametrize("compression", [None, -1])
-    def test_e2e_pooled_ols_twoway_matches_oracle(self, fitter, compression):
+    def test_e2e_pooled_ols_twoway_matches_oracle(self, engine, compression):
         from duckreg import duckreg
 
         rng = np.random.default_rng(101)
@@ -815,7 +815,7 @@ class TestTwoWayCluster:
 
         fit = duckreg(
             "y ~ x1 + x2", data=df, se_method={"CRV1": "c1 + c2"},
-            fitter=fitter, compression=compression,
+            engine=engine, compression=compression,
         )
         X = np.column_stack([np.ones(n), x1, x2])
         theta, _, resid, _ = ols(X, y)
@@ -824,9 +824,8 @@ class TestTwoWayCluster:
         np.testing.assert_allclose(fit.vcov, oracle_v, rtol=1e-9)
         assert fit.results.df_t == oracle_dft
 
-    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-    @pytest.mark.parametrize("demean_backend", ["numpy", "duckdb"])
-    def test_e2e_twoway_fe_matches_oracle(self, fitter, demean_backend):
+    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    def test_e2e_twoway_fe_matches_oracle(self, engine):
         from duckreg import duckreg
 
         rng = np.random.default_rng(202)
@@ -844,7 +843,7 @@ class TestTwoWayCluster:
         fit = duckreg(
             "y ~ x1 + x2 | fe1 + fe2", data=df,
             se_method={"CRV1": "fe1 + fe2"},
-            fitter=fitter, demean_backend=demean_backend,
+            engine=engine,
         )
         D1 = pd.get_dummies(fe1, drop_first=False, dtype=float).to_numpy()
         D2 = pd.get_dummies(fe2, drop_first=True, dtype=float).to_numpy()
@@ -858,8 +857,8 @@ class TestTwoWayCluster:
         np.testing.assert_allclose(fit.vcov, oracle_v, rtol=1e-8)
         assert fit.results.df_t == oracle_dft
 
-    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-    def test_e2e_2sls_twoway_cluster(self, fitter):
+    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    def test_e2e_2sls_twoway_cluster(self, engine):
         from duckreg import duckreg
 
         rng = np.random.default_rng(303)
@@ -873,7 +872,7 @@ class TestTwoWayCluster:
         y = 1.5 * d - 0.6 * w + u
         df = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "c1": c1, "c2": c2})
 
-        fit = duckreg("y ~ w | c1 | (d ~ z)", data=df, se_method={"CRV1": "c1 + c2"}, fitter=fitter)
+        fit = duckreg("y ~ w | c1 | (d ~ z)", data=df, se_method={"CRV1": "c1 + c2"}, engine=engine)
         # Closed-form 2SLS CGM oracle after demeaning by c1
         D = pd.get_dummies(c1, drop_first=False, dtype=float).to_numpy()
         dm = lambda arr: arr - D @ np.linalg.lstsq(D, arr, rcond=None)[0]
@@ -910,8 +909,8 @@ class TestTwoWayCluster:
         np.testing.assert_allclose(fit.vcov, V_oracle, rtol=1e-8)
         assert fit.results.df_t == g_eff - 1
 
-    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-    def test_e2e_2sls_no_fe_twoway_cluster(self, fitter):
+    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    def test_e2e_2sls_no_fe_twoway_cluster(self, engine):
         from duckreg import duckreg
 
         rng = np.random.default_rng(304)
@@ -925,7 +924,7 @@ class TestTwoWayCluster:
         y = 1.0 + 1.5 * d - 0.6 * w + u
         df = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "c1": c1, "c2": c2})
 
-        fit = duckreg("y ~ w | | (d ~ z)", data=df, se_method={"CRV1": "c1 + c2"}, fitter=fitter)
+        fit = duckreg("y ~ w | | (d ~ z)", data=df, se_method={"CRV1": "c1 + c2"}, engine=engine)
         Z = np.column_stack([np.ones(n), w, z])
         X = np.column_stack([np.ones(n), w, d])
         P_Z_X = Z @ np.linalg.lstsq(Z, X, rcond=None)[0]
@@ -955,8 +954,8 @@ class TestTwoWayCluster:
         np.testing.assert_allclose(fit.vcov, V_oracle, rtol=1e-8)
         assert fit.results.df_t == g_eff - 1
 
-    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-    def test_e2e_twoway_matches_pyfixest(self, fitter):
+    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    def test_e2e_twoway_matches_pyfixest(self, engine):
         pf = pytest.importorskip("pyfixest")
         from duckreg import duckreg
 
@@ -977,7 +976,7 @@ class TestTwoWayCluster:
             ("y ~ w | fe1 | (d ~ z)", "y ~ w | fe1 | d ~ z"),
         ):
             ref = pf.feols(pf_formula, data=df, vcov={"CRV1": "fe1 + fe2"})
-            fit = duckreg(formula, data=df, se_method={"CRV1": "fe1 + fe2"}, fitter=fitter)
+            fit = duckreg(formula, data=df, se_method={"CRV1": "fe1 + fe2"}, engine=engine)
             np.testing.assert_allclose(fit.coef().to_numpy(), np.asarray(ref.coef()), rtol=1e-7)
             np.testing.assert_allclose(fit.se().to_numpy(), np.asarray(ref.se()), rtol=1e-7)
 
@@ -1011,8 +1010,8 @@ class TestTwoWayCluster:
         y = 0.5 * x + 0.9 * m1 + 0.7 * m2 + rng.normal(0, 0.5, size=n)
         df = pd.DataFrame({"y": y, "x": x, "m1": m1, "m2": m2, "c1": c1, "c2": c2})
 
-        med_np = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, fitter="numpy")
-        med_db = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, fitter="duckdb")
+        med_np = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
+        med_db = duckreg("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb")
         assert med_np.as_dict()["model_spec"]["cluster_col"] == "c1 + c2"
         assert "Cluster  : c1 + c2" in med_np.summary()
         for attr in ("direct", "direct_se", "indirect", "indirect_se", "total_indirect", "total_indirect_se", "total", "total_se"):
@@ -1023,7 +1022,7 @@ class TestTwoWayCluster:
             )
 
         # Outcome equation matches OLS on the same regressors
-        ols = duckreg("y ~ x + m1 + m2", data=df, se_method={"CRV1": "c1 + c2"}, fitter="numpy")
+        ols = duckreg("y ~ x + m1 + m2", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
         np.testing.assert_allclose(med_np.results.vcov, ols.vcov, rtol=1e-12)
 
         # Stacked CGM oracle for TIE SE (centered coordinates match fit_linear's PSD repair)
@@ -1078,8 +1077,8 @@ class TestTwoWayCluster:
         oracle_tie_se = float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A + 2 * B @ covAb @ A))
         np.testing.assert_allclose(float(np.ravel(med_np.mediation_results.effects.total_indirect_se)[0]), oracle_tie_se, rtol=1e-8)
 
-        med_fe_np = duckreg("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, fitter="numpy")
-        med_fe_db = duckreg("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, fitter="duckdb")
+        med_fe_np = duckreg("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
+        med_fe_db = duckreg("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb")
         np.testing.assert_allclose(
             med_fe_np.mediation_results.effects.total_indirect_se,
             med_fe_db.mediation_results.effects.total_indirect_se,
@@ -1087,8 +1086,8 @@ class TestTwoWayCluster:
         )
         assert med_fe_np.results.df_t == 11
 
-    @pytest.mark.parametrize("fitter", ["numpy", "duckdb"])
-    def test_twoway_cluster_with_merged_fe(self, fitter):
+    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    def test_twoway_cluster_with_merged_fe(self, engine):
         from duckreg import duckreg
 
         rng = np.random.default_rng(707)
@@ -1099,7 +1098,7 @@ class TestTwoWayCluster:
         x = rng.normal(size=n)
         y = 1.0 + 2.0 * x + 0.4 * a - 0.3 * b + rng.normal(size=n)
         df = pd.DataFrame({"y": y, "x": x, "a": a, "b": b, "c": c})
-        fit = duckreg("y ~ x | a^b", data=df, se_method={"CRV1": "a^b + c"}, fitter=fitter)
+        fit = duckreg("y ~ x | a^b", data=df, se_method={"CRV1": "a^b + c"}, engine=engine)
         assert fit.vcov.shape == (1, 1)
         assert fit.results.df_t == 11
 

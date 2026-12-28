@@ -76,11 +76,11 @@ def test_interactions_kept_in_fe_and_duckdb_fitter():
     for formula in ("y ~ x1 * x2", "y ~ x1 * x2 | unit"):
         m_np = ols(formula, data=df, se_method="HC1", engine="numpy")
         m_db = ols(formula, data=df, se_method="HC1", engine="duckdb")
-        assert "x1_x_x2" in m_np.coef_names_
+        assert "x1:x2" in m_np.coef_names_
         assert m_db.coef_names_ == m_np.coef_names_
         np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-5)
-        assert abs(m_np.coef()["x1_x_x2"] - 2.0) < 0.15
+        assert abs(m_np.coef()["x1:x2"] - 2.0) < 0.15
 
 
 def test_mediation_se_none_transforms_booleans_and_nested_fe():
@@ -326,11 +326,11 @@ def test_2sls_preserves_exogenous_interactions():
     for formula in ("y ~ x1 * x2 | | (endog ~ z)", "y ~ x1 * x2 | unit | (endog ~ z)"):
         m_np = ols(formula, data=df, se_method="HC1", engine="numpy")
         m_db = ols(formula, data=df, se_method="HC1", engine="duckdb")
-        assert "x1_x_x2" in m_np.coef_names_
+        assert "x1:x2" in m_np.coef_names_
         assert m_db.coef_names_ == m_np.coef_names_
         np.testing.assert_allclose(m_np.coef().to_numpy(), m_db.coef().to_numpy(), rtol=1e-5)
         np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-4)
-        assert abs(m_np.coef()["x1_x_x2"] - 2.5) < 0.2
+        assert abs(m_np.coef()["x1:x2"] - 2.5) < 0.2
         assert abs(m_np.coef()["endog"] - 1.8) < 0.2
 
 

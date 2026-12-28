@@ -66,10 +66,11 @@ def test_terms_differing_by_transform_are_kept(formula, fe, engine):
     assert len(set(model.results.coef_names)) == len(expected)
 
 
-def test_existing_coefficient_names_unchanged():
+@pytest.mark.parametrize("engine", ENGINES)
+def test_interactions_are_named_as_in_the_formula(engine):
     df = _frame()
-    assert list(_coefs(ols("y ~ x:z + log(x)", df))) == ["Intercept", "log(x)", "x_x_z"]
-    assert list(_coefs(ols("y ~ log(x):z", df))) == ["Intercept", "x_x_z"]
+    assert list(_coefs(ols("y ~ x:z + log(x)", df, engine=engine))) == ["Intercept", "log(x)", "x:z"]
+    assert list(_coefs(ols("y ~ x*z + log(x):z", df, engine=engine))) == ["Intercept", "x", "z", "x:z", "log(x):z"]
 
 
 @pytest.mark.parametrize("engine", ENGINES)

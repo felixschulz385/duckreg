@@ -33,7 +33,7 @@ Supported formula features in the parser include:
 - IV specifications in the third pipe segment with `(endog ~ instruments)`,
 - simple transforms such as `log(...)`, `log1p(...)`, `exp(...)`, and `sqrt(...)`,
 - powers such as `x^2`,
-- interaction handling,
+- interactions of two variables, `x:z`, or `x*z` with both main effects,
 - boolean expressions inside parentheses where supported by the parser.
 
 Not supported yet: factor regressors (`i()`, `C()`, text columns), interactions of more than two variables, varying slopes (`fe[x]`), lags and leads, stepwise formulas and several outcomes. Create the columns in your data first. The [roadmap](../development/roadmap.md) says when each is planned.

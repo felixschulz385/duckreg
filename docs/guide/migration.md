@@ -8,6 +8,7 @@ What to check when you update. The full list of changes is in the [release histo
 - The environment variable `DUCKREG_SCRATCH` is now `OMNIREG_SCRATCH`. The old one is ignored.
 - `duckreg_version` in results and in `as_dict()` is now `omnireg_version`.
 - Results name the estimator `OLS`, `2SLS` or `mediation`. Before, they gave the class name, such as `DuckFE`.
+- Interactions are named as in the formula: `x:z` and `log(x):z`. Before, both were `x_x_z`.
 - `engine="auto"`, `"numpy"` or `"duckdb"` replaces `fitter` and `demean_backend`. The old names raise an error. If either of them was `"duckdb"`, write `engine="duckdb"`. `model.resolved_engine` replaces `resolved_fitter` and `resolved_demean_backend`, also in `model.metadata`.
 - Each fit uses one engine from start to end. `engine="numpy"` loads all rows into memory; before, DuckDB could compress them first. See [engines](options.md#engines).
 - With DuckDB 1.x, OLS and fixed effects now drop rows where `log()` is not defined, with a warning, as with DuckDB 2. Before, `log(0)` stopped the fit with an error.

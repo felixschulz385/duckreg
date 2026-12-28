@@ -6,6 +6,8 @@ from typing import Optional, Dict, Any, List
 import duckdb
 import numpy as np
 
+from ..core.engines.duckdb_engine import DuckDBEngine
+from ..core.loaders import load
 from ..core.session import (
     close_estimator_resources,
     get_column_names_by_type,
@@ -122,7 +124,9 @@ class DuckEstimator(ABC):
         self._closed = False
         
         # State
-        self.conn: Optional[duckdb.DuckDBPyConnection] = None
+        self._conn: Optional[duckdb.DuckDBPyConnection] = None
+        self._source = None  # set by duckreg(); DuckDB gets it when the connection opens
+        self._read_directly = False  # set by duckreg(): NumPy may read the source itself
         self.point_estimate: Optional[np.ndarray] = None
         self.vcov: Optional[np.ndarray] = None
         self._se_type: Optional[str] = None
@@ -133,8 +137,19 @@ class DuckEstimator(ABC):
         self.n_rows_dropped_singletons: int = 0
         self._cleanup_temp_dir: Optional[str] = None
         self._nonfinite_counted = False
-        
-        self._init_connection()
+
+    @property
+    def conn(self) -> Optional[duckdb.DuckDBPyConnection]:
+        """DuckDB connection, opened on first use; ``None`` after ``close()``."""
+        if self._conn is None and not self._closed:
+            self._conn = open_connection(self.db_name, self.duckdb_kwargs)
+            if self._source is not None:
+                load(self._source, DuckDBEngine(self._conn))
+        return self._conn
+
+    @conn.setter
+    def conn(self, value) -> None:
+        self._conn = value
 
     @property
     def _effective_cluster_cols(self) -> List[str]:
@@ -202,20 +217,15 @@ class DuckEstimator(ABC):
             return
         try:
             close_estimator_resources(
-                conn=self.conn,
+                conn=self._conn,
                 db_name=self.db_name,
                 cleanup_db=self._cleanup_db,
                 keep_connection_open=self.keep_connection_open,
                 cleanup_temp_dir=getattr(self, "_cleanup_temp_dir", None),
             )
         finally:
-            if self.conn is not None:
-                self.conn = None
-                self._closed = True
-
-    def _init_connection(self):
-        """Initialize DuckDB connection."""
-        self.conn = open_connection(self.db_name, self.duckdb_kwargs)
+            self._conn = self._source = None
+            self._closed = True
 
     # -------------------------------------------------------------------------
     # Abstract methods - must be implemented by subclasses

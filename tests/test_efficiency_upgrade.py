@@ -36,7 +36,7 @@ def test_none_is_strict_and_iv_diagnostics_are_unset(upgrade_data, monkeypatch):
 
 
 def test_resources_close_retention_and_thread_one(upgrade_data):
-    model = duckreg("y ~ x", upgrade_data, se_method="none", threads=1)
+    model = duckreg("y ~ x", upgrade_data, se_method="none", threads=1, fitter="duckdb")
     assert model._closed and model.conn is None
     assert int(model.metadata["threads"]) == 1
     model.close()

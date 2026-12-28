@@ -5,6 +5,8 @@ import hashlib
 import os
 import uuid
 
+from ..core.loaders import VIEW_NAME as _DUCKDB_VIEW_NAME
+
 
 class FEMethod:
     """Fixed effects handling methods."""
@@ -33,8 +35,6 @@ _FILE_READERS = {
 # Read with pyarrow: DuckDB has no reader for these
 _ARROW_SUFFIXES = (".arrow", ".feather")
 
-# Name used when an in-memory object is registered as a DuckDB view
-_DUCKDB_VIEW_NAME = "_duckreg_data"
 
 
 # ============================================================================
@@ -138,8 +138,7 @@ def _resolve_data_source(
     table_name : str
         SQL expression or view name used to reference the data inside DuckDB.
     obj_to_register : object or None
-        When not ``None`` the caller must register this object in the DuckDB
-        connection under *_DUCKDB_VIEW_NAME* before querying.
+        The in-memory table, if there is one.
     """
     # ---- pandas DataFrame ---------------------------------------------------
     try:

@@ -10,6 +10,7 @@ import warnings
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
+from .core.loaders import make_source, row_count
 from .core.session import remove_db_files
 from .core.vcov import VcovSpec
 from .estimators.base import SEMethod
@@ -17,7 +18,6 @@ from .utils.api import (
     FEMethod,
     _resolve_data_source,
     _scratch_db_path,
-    _DUCKDB_VIEW_NAME,
 )
 
 logger = logging.getLogger(__name__)
@@ -279,6 +279,9 @@ def duckreg(
     resolved_db, table_name, obj_to_register = _resolve_data_source(
         data, cache_dir, db_name
     )
+    source = make_source(table_name, obj_to_register, data)
+    # a database the user asked for is always used
+    read_directly = db_name is None and cache_dir is None
     _cleanup_db = scratch_db or bool(
         db_name is None and cache_dir is not None and resolved_db != ":memory:"
     )
@@ -290,7 +293,9 @@ def duckreg(
         raise ValueError("resources must be 'auto' or 'off'")
     if resources == "auto":
         from .utils.resources import plan_resources
-        n_rows = _count_rows(data if obj_to_register is None else obj_to_register, table_name)
+        n_rows = row_count(source)
+        if n_rows is None:
+            n_rows = _count_rows(table_name)
         if n_rows:
             n_model_cols = (
                 len(parsed_formula.get_outcome_names())
@@ -412,9 +417,7 @@ def duckreg(
                 estimator._source_n_rows = n_rows
 
             try:
-                if obj_to_register is not None:
-                    estimator.conn.register(_DUCKDB_VIEW_NAME, obj_to_register)
-
+                estimator._source, estimator._read_directly = source, read_directly
                 if resource_plan is not None:
                     estimator.metadata["resource_plan"] = resource_plan.reason
                     estimator._cleanup_temp_dir = resource_plan.temp_directory
@@ -440,11 +443,8 @@ def duckreg(
         if n_rows is not None:
             estimator._source_n_rows = n_rows
 
-        # For in-memory data sources, register the object as a DuckDB view, then fit.
         try:
-            if obj_to_register is not None:
-                estimator.conn.register(_DUCKDB_VIEW_NAME, obj_to_register)
-
+            estimator._source, estimator._read_directly = source, read_directly
             if resource_plan is not None:
                 estimator.metadata["resource_plan"] = resource_plan.reason
                 estimator._cleanup_temp_dir = resource_plan.temp_directory
@@ -461,18 +461,9 @@ def duckreg(
         raise
 
 
-def _count_rows(data: Any, table_name: str) -> Optional[int]:
-    """Row count for sizing: len() for frames, parquet metadata or short-lived DuckDB for files."""
+def _count_rows(table_name: str) -> Optional[int]:
+    """Row count for sizing, from a short-lived DuckDB connection."""
     try:
-        if not isinstance(data, (str, os.PathLike)):
-            return len(data) if hasattr(data, "__len__") else None
-        path_str = os.fspath(data)
-        if path_str.lower().endswith(".parquet") and os.path.isfile(path_str):
-            try:
-                import pyarrow.parquet as pq
-                return int(pq.ParquetFile(path_str).metadata.num_rows)
-            except Exception:
-                pass
         import duckdb
         from .utils.resources import available_cpus
         threads = min(4, available_cpus())

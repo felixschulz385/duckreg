@@ -1,6 +1,6 @@
 # Architecture: exchangeable languages, backends and data sources
 
-Date: 2026-12-25. Status: **engine contract built (NumPy and DuckDB), not yet used by `duckreg()`.** The rest is decided, not built.
+Date: 2026-12-25. Status: **engine contract and loaders built, for NumPy and DuckDB.** The rest is decided, not built.
 
 ## The idea in short
 
@@ -33,7 +33,7 @@ Three things should be exchangeable: the language a user writes in, the engine t
 - The variance formulas and the result classes contain no SQL.
 - OLS, fixed effects, 2SLS and mediation use the engine contract. The old fitting code is removed.
 - `fitter` and `demean_backend` are two switches for one question.
-- Inputs always go through DuckDB, also when NumPy does the computing.
+- Sources reach the engines through loaders (`duckreg/core/loaders.py`). NumPy reads tables in memory and Parquet files without DuckDB.
 
 ## Components
 
@@ -85,8 +85,9 @@ Two ideas keep the list this short:
 Term, ModelSpec, SampleSpec, VcovSpec
 
 # data
-Source                      # ParquetSource, TableSource, FrameSource, ArrowSource
-register_loader(source_type, engine_type)(function)
+FrameSource, ArrowSource, ParquetSource, ScanSource    # ScanSource: only DuckDB reads it (CSV, JSON)
+register_loader(source_type, engine_type)(function)    # or ArrowSource as target: the export
+load(source, engine, columns)                          # direct loader, else through Arrow
 
 # engines
 Engine (Protocol)
@@ -122,7 +123,11 @@ A full grid of sources times engines would need a loader for every pair. With Ar
 | pandas, Polars, Arrow, R or Julia table | **use the columns** | **register** | through Arrow | through Arrow |
 | Table in that database | through Arrow | attach, if DuckDB can | **use the table** | through Arrow |
 
-The planner looks for a direct loader first, then takes the Arrow route. Copying a source larger than the memory budget into an in-memory engine is an error with a clear message.
+`load` looks for a direct loader first, then takes the Arrow route. Built so far: the columns for NumPy and DuckDB, without database tables. CSV and JSON files have no loader for NumPy.
+
+A loader refuses data that it cannot reproduce exactly as DuckDB reads them, for example dates, decimals, or a column name in the wrong case. DuckDB then reads the source and NumPy fetches the result, as before the loaders. So the choice of route never changes a result.
+
+Not built: an error when a source larger than the memory budget is copied into NumPy. `fitter="numpy"` tries it, as before, and `"auto"` takes DuckDB.
 
 ## Languages
 

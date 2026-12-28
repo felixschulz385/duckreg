@@ -119,7 +119,11 @@ def test_memory_error_fallback_at_every_stage(monkeypatch, stage_target, is_fe, 
         raise MemoryError("simulated OOM")
 
     monkeypatch.setattr(cls, method, oom)
-    got = duckreg(formula, data=df, se_method="HC1", fitter="auto", demean_backend="auto", compression=None)
+    # NumPy fetches from DuckDB only when DuckDB has to read the source, as for this subset
+    subset = "x2 BETWEEN 0 AND 3" if method == "fetch" else None
+    got = duckreg(
+        formula, data=df, se_method="HC1", fitter="auto", demean_backend="auto", compression=None, subset=subset
+    )
     assert got.resolved_fitter == "duckdb"
     if is_fe:
         assert got.resolved_demean_backend == "duckdb"

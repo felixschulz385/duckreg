@@ -8,6 +8,8 @@ What to check when you update. The full list of changes is in the [release histo
 - With DuckDB 1.x, OLS and fixed effects now drop rows where `log()` is not defined, with a warning, as with DuckDB 2. Before, `log(0)` stopped the fit with an error.
 - `I(-x^2)` had the wrong sign. It was computed as `(-x)^2`.
 - `compression=<digits>` without fixed effects: a cluster variable that is also a regressor is no longer rounded before clustering. The number of clusters and the standard errors were wrong.
+- NumPy fits read tables in memory and Parquet files without DuckDB, see [backends](options.md#backends). `model.metadata` then has no `threads`, `memory_limit` or `max_temp_directory_size`.
+- With `compression="auto"`, NumPy fits draw the sample of rows in NumPy. Near the threshold the choice can differ from before. Estimates stay the same, because automatic compression never rounds.
 - `model.agg_query` is gone, and so is the class `DuckLinearModel`.
 - 2SLS and mediation now choose the engine as OLS does.
 - For 2SLS and mediation, `singleton_pruning="one_pass"` checks all effects once, so it may keep a few more rows.

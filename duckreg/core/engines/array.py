@@ -74,6 +74,15 @@ def _round(values, digits):
     return np.where(np.isfinite(out), out, values)
 
 
+def _keep_rows(raw, x, keep):
+    """Filter both dicts in place; a float column is one array in both and stays one."""
+    for name in raw:
+        shared = x.get(name) is raw[name]
+        raw[name] = raw[name][keep]
+        if name in x:
+            x[name] = raw[name] if shared else x[name][keep]
+
+
 def _has_expr(expr) -> bool:
     if expr[0] in ("col", "num", "str"):
         return False
@@ -224,10 +233,7 @@ class ArrayEngine:
         ) else 0
 
         if not keep.all():
-            for k in list(raw):
-                raw[k] = raw[k][keep]
-            for k in list(x):
-                x[k] = x[k][keep]
+            _keep_rows(raw, x, keep)
         n_before = int(keep.sum())
         singletons = 0
         codes_dict = {}
@@ -251,10 +257,7 @@ class ArrayEngine:
                     break
             singletons = n_before - int(s_keep.sum())
             if singletons:
-                for k in list(raw):
-                    raw[k] = raw[k][s_keep]
-                for k in list(x):
-                    x[k] = x[k][s_keep]
+                _keep_rows(raw, x, s_keep)
                 codes_dict = {e: pd.factorize(c[s_keep], sort=False)[0].astype(np.int32, copy=False) for e, c in zip(effects, codes)}
                 n_before = int(s_keep.sum())
             else:

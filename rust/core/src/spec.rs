@@ -1,0 +1,518 @@
+use serde::Deserialize;
+use serde_json::Value;
+
+use crate::host::{Error, Result};
+
+pub const INTERCEPT_MARKER: &str = "_intercept";
+pub const NAN_SQL: &str = "CAST('nan' AS DOUBLE)";
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+    Log,
+    Log1p,
+    Exp,
+    Sqrt,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Pow,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Expr {
+    Col(String),
+    Str(String),
+    Num(f64),
+    Sql(String, Vec<String>),
+    Cell(Vec<Expr>),
+    Unary { op: UnaryOp, arg: Box<Expr> },
+    Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Term {
+    pub name: String,
+    pub expr: Expr,
+}
+
+#[derive(Debug, Clone)]
+pub struct SampleSpec {
+    pub where_expr: Option<Expr>,
+    pub singletons: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelSpec {
+    pub outcomes: Vec<Term>,
+    pub exogenous: Vec<Term>,
+    pub effects: Vec<Term>,
+    pub clusters: Vec<Term>,
+    pub intercept: bool,
+    pub vcov: String,
+    pub sample: SampleSpec,
+}
+
+#[derive(Deserialize)]
+struct RawTerm {
+    name: String,
+    expr: Value,
+}
+
+#[derive(Deserialize)]
+struct RawSampleSpec {
+    #[serde(rename = "where")]
+    where_expr: Option<Value>,
+    #[serde(default = "default_singletons")]
+    singletons: String,
+}
+
+fn default_singletons() -> String {
+    "iterative".to_string()
+}
+
+#[derive(Deserialize)]
+struct RawModelSpec {
+    outcomes: Vec<RawTerm>,
+    #[serde(default)]
+    exogenous: Vec<RawTerm>,
+    #[serde(default)]
+    endogenous: Vec<Value>,
+    #[serde(default)]
+    instruments: Vec<Value>,
+    #[serde(default)]
+    mediators: Vec<Value>,
+    #[serde(default)]
+    effects: Vec<RawTerm>,
+    #[serde(default)]
+    clusters: Vec<RawTerm>,
+    #[serde(default)]
+    nested: Vec<Value>,
+    #[serde(default = "default_true")]
+    intercept: bool,
+    #[serde(default = "default_vcov")]
+    vcov: String,
+    #[serde(default = "default_sample")]
+    sample: RawSampleSpec,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_vcov() -> String {
+    "HC1".to_string()
+}
+
+fn default_sample() -> RawSampleSpec {
+    RawSampleSpec {
+        where_expr: None,
+        singletons: default_singletons(),
+    }
+}
+
+fn parse_expr(val: &Value) -> Result<Expr> {
+    let arr = val
+        .as_array()
+        .ok_or_else(|| Error::Message(format!("expression node must be a JSON array: {val}")))?;
+    if arr.is_empty() {
+        return Err(Error::Message("expression node array cannot be empty".into()));
+    }
+    let op = arr[0]
+        .as_str()
+        .ok_or_else(|| Error::Message(format!("expression op must be a string: {}", arr[0])))?;
+    let args = &arr[1..];
+
+    match op {
+        "col" => {
+            if args.len() != 1 {
+                return Err(Error::Message("bad 'col' node".into()));
+            }
+            let s = args[0]
+                .as_str()
+                .ok_or_else(|| Error::Message("bad 'col' node: expected string".into()))?;
+            Ok(Expr::Col(s.to_string()))
+        }
+        "str" => {
+            if args.len() != 1 {
+                return Err(Error::Message("bad 'str' node".into()));
+            }
+            let s = args[0]
+                .as_str()
+                .ok_or_else(|| Error::Message("bad 'str' node: expected string".into()))?;
+            Ok(Expr::Str(s.to_string()))
+        }
+        "num" => {
+            if args.len() != 1 || args[0].is_boolean() {
+                return Err(Error::Message("bad 'num' node".into()));
+            }
+            let v = args[0]
+                .as_f64()
+                .ok_or_else(|| Error::Message("bad 'num' node: expected finite number".into()))?;
+            if !v.is_finite() {
+                return Err(Error::Message("bad 'num' node: non-finite number".into()));
+            }
+            Ok(Expr::Num(v))
+        }
+        "sql" => {
+            if args.is_empty() {
+                return Err(Error::Message("bad 'sql' node: missing SQL text".into()));
+            }
+            let mut texts = Vec::with_capacity(args.len());
+            for a in args {
+                let s = a
+                    .as_str()
+                    .ok_or_else(|| Error::Message("bad 'sql' node: arguments must be strings".into()))?;
+                texts.push(s.to_string());
+            }
+            let sql_text = texts.remove(0);
+            Ok(Expr::Sql(sql_text, texts))
+        }
+        "cell" => {
+            if args.is_empty() {
+                return Err(Error::Message("bad 'cell' node: needs at least one argument".into()));
+            }
+            let mut parsed = Vec::with_capacity(args.len());
+            for a in args {
+                parsed.push(parse_expr(a)?);
+            }
+            Ok(Expr::Cell(parsed))
+        }
+        "neg" | "not" | "log" | "log1p" | "exp" | "sqrt" => {
+            if args.len() != 1 {
+                return Err(Error::Message(format!("wrong arity for unary op '{op}'")));
+            }
+            let uop = match op {
+                "neg" => UnaryOp::Neg,
+                "not" => UnaryOp::Not,
+                "log" => UnaryOp::Log,
+                "log1p" => UnaryOp::Log1p,
+                "exp" => UnaryOp::Exp,
+                "sqrt" => UnaryOp::Sqrt,
+                _ => unreachable!(),
+            };
+            Ok(Expr::Unary {
+                op: uop,
+                arg: Box::new(parse_expr(&args[0])?),
+            })
+        }
+        "+" | "-" | "*" | "/" | "^" | "==" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" => {
+            if args.len() != 2 {
+                return Err(Error::Message(format!("wrong arity for binary op '{op}'")));
+            }
+            let bop = match op {
+                "+" => BinaryOp::Add,
+                "-" => BinaryOp::Sub,
+                "*" => BinaryOp::Mul,
+                "/" => BinaryOp::Div,
+                "^" => BinaryOp::Pow,
+                "==" => BinaryOp::Eq,
+                "!=" => BinaryOp::Ne,
+                "<" => BinaryOp::Lt,
+                "<=" => BinaryOp::Le,
+                ">" => BinaryOp::Gt,
+                ">=" => BinaryOp::Ge,
+                "and" => BinaryOp::And,
+                "or" => BinaryOp::Or,
+                _ => unreachable!(),
+            };
+            Ok(Expr::Binary {
+                op: bop,
+                left: Box::new(parse_expr(&args[0])?),
+                right: Box::new(parse_expr(&args[1])?),
+            })
+        }
+        other => Err(Error::Message(format!("unknown expression node '{other}'"))),
+    }
+}
+
+fn parse_terms(raw: Vec<RawTerm>) -> Result<Vec<Term>> {
+    raw.into_iter()
+        .map(|t| {
+            Ok(Term {
+                name: t.name,
+                expr: parse_expr(&t.expr)?,
+            })
+        })
+        .collect()
+}
+
+pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
+    let raw: RawModelSpec = serde_json::from_str(spec_json)
+        .map_err(|e| Error::Message(format!("invalid ModelSpec JSON: {e}")))?;
+
+    if !raw.endogenous.is_empty() {
+        return Err(Error::Message(
+            "endogenous variables (2SLS/IV) are not supported in omnireg-core".into(),
+        ));
+    }
+    if !raw.instruments.is_empty() {
+        return Err(Error::Message(
+            "instruments (2SLS/IV) are not supported in omnireg-core".into(),
+        ));
+    }
+    if !raw.mediators.is_empty() {
+        return Err(Error::Message(
+            "mediators are not supported in omnireg-core".into(),
+        ));
+    }
+    if !raw.nested.is_empty() {
+        return Err(Error::Message(
+            "declared nesting is not supported in omnireg-core".into(),
+        ));
+    }
+    if raw.effects.len() > 2 {
+        return Err(Error::Message(
+            "more than two effects are not supported in omnireg-core".into(),
+        ));
+    }
+    if raw.clusters.len() > 1 {
+        return Err(Error::Message(
+            "two-way clustering is not supported in omnireg-core".into(),
+        ));
+    }
+    if raw.outcomes.len() != 1 {
+        return Err(Error::Message(format!(
+            "expected exactly one outcome, got {}",
+            raw.outcomes.len()
+        )));
+    }
+
+    let vcov = raw.vcov.trim().to_string();
+    match vcov.as_str() {
+        "iid" | "HC1" | "hetero" => {
+            if !raw.clusters.is_empty() {
+                return Err(Error::Message(format!(
+                    "cluster variable(s) provided with non-clustering vcov '{vcov}'"
+                )));
+            }
+        }
+        "CRV1" => {
+            if raw.clusters.is_empty() {
+                return Err(Error::Message(
+                    "CRV1 requires a cluster variable".into(),
+                ));
+            }
+        }
+        "none" => {}
+        "HC2" | "HC3" => {
+            return Err(Error::Message(format!(
+                "{vcov} standard errors are not supported in omnireg-core"
+            )));
+        }
+        other => {
+            return Err(Error::Message(format!(
+                "unsupported vcov type '{other}' in omnireg-core"
+            )));
+        }
+    }
+
+    let singletons = raw.sample.singletons;
+    if !matches!(singletons.as_str(), "iterative" | "one_pass" | "keep") {
+        return Err(Error::Message(format!(
+            "singletons must be iterative, one_pass or keep, got '{singletons}'"
+        )));
+    }
+
+    let outcomes = parse_terms(raw.outcomes)?;
+    let exogenous = parse_terms(raw.exogenous)?;
+    let effects = parse_terms(raw.effects)?;
+    // Deduplicate identical effects by name (matching linear.py's dict.fromkeys)
+    let mut dedup_effects: Vec<Term> = Vec::with_capacity(effects.len());
+    for eff in effects {
+        if let Some(prev) = dedup_effects.iter().find(|e| e.name == eff.name) {
+            if prev.expr != eff.expr {
+                return Err(Error::Message(format!(
+                    "effect name '{}' is used for two different expressions",
+                    eff.name
+                )));
+            }
+            continue;
+        }
+        dedup_effects.push(eff);
+    }
+    let effects = dedup_effects;
+    let clusters = parse_terms(raw.clusters)?;
+    let where_expr = raw.sample.where_expr.as_ref().map(parse_expr).transpose()?;
+
+    if exogenous.is_empty() && !effects.is_empty() {
+        return Err(Error::Message(
+            "fixed effects without a regressor are not supported".into(),
+        ));
+    }
+    if exogenous.is_empty() && !raw.intercept {
+        return Err(Error::Message(
+            "model has neither an intercept nor any regressors".into(),
+        ));
+    }
+
+    Ok(ModelSpec {
+        outcomes,
+        exogenous,
+        effects,
+        clusters,
+        intercept: raw.intercept,
+        vcov,
+        sample: SampleSpec {
+            where_expr,
+            singletons,
+        },
+    })
+}
+
+pub fn quote_ident(name: &str) -> String {
+    format!("\"{}\"", name.replace('"', "\"\""))
+}
+
+pub fn source_relation_sql(relation: &str) -> String {
+    let stripped = relation.trim();
+    if stripped.contains('(') || stripped.starts_with('"') {
+        relation.to_string()
+    } else if stripped.chars().any(|c| c.is_whitespace()) {
+        quote_ident(stripped)
+    } else {
+        relation.to_string()
+    }
+}
+
+pub fn literal_str(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+pub fn literal_f64(v: f64) -> String {
+    if v.is_nan() {
+        return NAN_SQL.to_string();
+    }
+    if v.is_infinite() {
+        return if v.is_sign_positive() {
+            "CAST('inf' AS DOUBLE)".to_string()
+        } else {
+            "CAST('-inf' AS DOUBLE)".to_string()
+        };
+    }
+    let s = serde_json::to_string(&v).unwrap_or_else(|_| format!("{v:?}"));
+    format!("CAST('{s}' AS DOUBLE)")
+}
+
+impl Expr {
+    pub fn collect_columns<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            Expr::Col(c) => out.push(c.as_str()),
+            Expr::Sql(_, cols) => {
+                for c in cols {
+                    out.push(c.as_str());
+                }
+            }
+            Expr::Num(_) | Expr::Str(_) => {}
+            Expr::Cell(args) => {
+                for a in args {
+                    a.collect_columns(out);
+                }
+            }
+            Expr::Unary { arg, .. } => arg.collect_columns(out),
+            Expr::Binary { left, right, .. } => {
+                left.collect_columns(out);
+                right.collect_columns(out);
+            }
+        }
+    }
+
+    pub fn has_sql(&self) -> bool {
+        match self {
+            Expr::Sql(_, _) => true,
+            Expr::Col(_) | Expr::Num(_) | Expr::Str(_) => false,
+            Expr::Cell(args) => args.iter().any(Expr::has_sql),
+            Expr::Unary { arg, .. } => arg.has_sql(),
+            Expr::Binary { left, right, .. } => left.has_sql() || right.has_sql(),
+        }
+    }
+
+    pub fn has_expr(&self) -> bool {
+        match self {
+            Expr::Col(_) | Expr::Num(_) | Expr::Str(_) => false,
+            Expr::Cell(args) => args.iter().any(Expr::has_expr),
+            _ => true,
+        }
+    }
+
+    pub fn to_sql(&self) -> String {
+        match self {
+            Expr::Col(name) => quote_ident(name),
+            Expr::Str(s) => literal_str(s),
+            Expr::Num(v) => literal_f64(*v),
+            Expr::Sql(text, _) => format!("({text})"),
+            Expr::Cell(args) => {
+                let parts: Vec<String> = args.iter().map(Expr::to_sql).collect();
+                let any_null = parts
+                    .iter()
+                    .map(|p| format!("{p} IS NULL"))
+                    .collect::<Vec<_>>()
+                    .join(" OR ");
+                let fields = parts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| format!("f{i} := {p}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("CASE WHEN {any_null} THEN NULL ELSE struct_pack({fields}) END")
+            }
+            Expr::Unary { op, arg } => {
+                let p = arg.to_sql();
+                if *op == UnaryOp::Not {
+                    return format!("(NOT {p})");
+                }
+                let a = format!("CAST({p} AS DOUBLE)");
+                let out = match op {
+                    UnaryOp::Neg => format!("(-{a})"),
+                    UnaryOp::Log => format!("CASE WHEN {a} > 0 THEN ln({a}) END"),
+                    UnaryOp::Log1p => format!("CASE WHEN {a} > -1 THEN ln(1 + {a}) END"),
+                    UnaryOp::Exp => format!("exp({a})"),
+                    UnaryOp::Sqrt => format!("CASE WHEN {a} >= 0 THEN sqrt({a}) END"),
+                    UnaryOp::Not => unreachable!(),
+                };
+                format!("NULLIF({out}, {NAN_SQL})")
+            }
+            Expr::Binary { op, left, right } => {
+                let l = left.to_sql();
+                let r = right.to_sql();
+                match op {
+                    BinaryOp::Eq => format!("({l} = {r})"),
+                    BinaryOp::Ne => format!("({l} <> {r})"),
+                    BinaryOp::Lt => format!("({l} < {r})"),
+                    BinaryOp::Le => format!("({l} <= {r})"),
+                    BinaryOp::Gt => format!("({l} > {r})"),
+                    BinaryOp::Ge => format!("({l} >= {r})"),
+                    BinaryOp::And => format!("({l} and {r})"),
+                    BinaryOp::Or => format!("({l} or {r})"),
+                    _ => {
+                        let a = format!("CAST({l} AS DOUBLE)");
+                        let b = format!("CAST({r} AS DOUBLE)");
+                        let out = match op {
+                            BinaryOp::Add => format!("({a} + {b})"),
+                            BinaryOp::Sub => format!("({a} - {b})"),
+                            BinaryOp::Mul => format!("({a} * {b})"),
+                            BinaryOp::Div => format!("CASE WHEN {b} <> 0 THEN {a} / {b} END"),
+                            BinaryOp::Pow => format!("pow({a}, {b})"),
+                            _ => unreachable!(),
+                        };
+                        format!("NULLIF({out}, {NAN_SQL})")
+                    }
+                }
+            }
+        }
+    }
+}

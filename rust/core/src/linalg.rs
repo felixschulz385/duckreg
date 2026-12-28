@@ -1,0 +1,906 @@
+use std::time::{Duration, Instant};
+
+use crate::host::{Connection, Error, Result};
+
+const FALLBACK_RIDGE: f64 = 1e-7;
+const INTERRUPT_INTERVAL: Duration = Duration::from_millis(150);
+
+/// Sparse CSR matrix (rows x cols) with f64 values.
+#[derive(Debug, Clone)]
+pub struct CsrMatrix {
+    pub nrows: usize,
+    pub ncols: usize,
+    pub row_ptr: Vec<usize>,
+    pub col_idx: Vec<usize>,
+    pub values: Vec<f64>,
+}
+
+impl CsrMatrix {
+    pub fn from_triplets(nrows: usize, ncols: usize, triplets: &[(usize, usize, f64)]) -> Self {
+        let mut counts = vec![0usize; nrows];
+        for &(r, _, _) in triplets {
+            counts[r] += 1;
+        }
+        let mut row_ptr = Vec::with_capacity(nrows + 1);
+        row_ptr.push(0);
+        for c in &counts {
+            row_ptr.push(row_ptr[row_ptr.len() - 1] + c);
+        }
+        let nnz = row_ptr[nrows];
+        let mut col_idx = vec![0usize; nnz];
+        let mut values = vec![0.0f64; nnz];
+        let mut next = row_ptr[..nrows].to_vec();
+        for &(r, c, v) in triplets {
+            let pos = next[r];
+            col_idx[pos] = c;
+            values[pos] = v;
+            next[r] += 1;
+        }
+        Self {
+            nrows,
+            ncols,
+            row_ptr,
+            col_idx,
+            values,
+        }
+    }
+
+    pub fn nnz(&self) -> usize {
+        self.values.len()
+    }
+
+    pub fn transpose(&self) -> Self {
+        let mut counts = vec![0usize; self.ncols];
+        for &c in &self.col_idx {
+            counts[c] += 1;
+        }
+        let mut row_ptr = Vec::with_capacity(self.ncols + 1);
+        row_ptr.push(0);
+        for c in &counts {
+            row_ptr.push(row_ptr[row_ptr.len() - 1] + c);
+        }
+        let nnz = self.values.len();
+        let mut col_idx = vec![0usize; nnz];
+        let mut values = vec![0.0f64; nnz];
+        let mut next = row_ptr[..self.ncols].to_vec();
+        for r in 0..self.nrows {
+            for pos in self.row_ptr[r]..self.row_ptr[r + 1] {
+                let c = self.col_idx[pos];
+                let dst = next[c];
+                col_idx[dst] = r;
+                values[dst] = self.values[pos];
+                next[c] += 1;
+            }
+        }
+        Self {
+            nrows: self.ncols,
+            ncols: self.nrows,
+            row_ptr,
+            col_idx,
+            values,
+        }
+    }
+}
+
+pub struct InterruptTimer {
+    last: Instant,
+}
+
+impl InterruptTimer {
+    pub fn new() -> Self {
+        Self {
+            last: Instant::now(),
+        }
+    }
+
+    #[inline]
+    pub fn poll(&mut self, conn: &mut dyn Connection) -> Result<()> {
+        if self.last.elapsed() >= INTERRUPT_INTERVAL {
+            conn.check_interrupt()?;
+            self.last = Instant::now();
+        }
+        Ok(())
+    }
+}
+
+/// Indices of columns of `xtx` (n x n row-major) that are collinear with earlier columns
+/// or have zero/absorbed variance. Matches `omnireg.core.linalg.collinear_columns`.
+pub fn collinear_columns(
+    xtx: &[f64],
+    n: usize,
+    tol: f64,
+    pre_demean_ss: Option<&[Option<f64>]>,
+) -> Result<Vec<usize>> {
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    if let Some(pre) = pre_demean_ss {
+        if pre.len() != n {
+            return Err(Error::Message(format!(
+                "pre_demean_ss length ({}) must match XtX columns ({n})",
+                pre.len()
+            )));
+        }
+    }
+
+    let mut d = Vec::with_capacity(n);
+    let mut s = Vec::with_capacity(n);
+    for j in 0..n {
+        let dj = xtx[j * n + j];
+        d.push(dj);
+        if dj.is_finite() && dj > 0.0 {
+            s.push(dj.sqrt());
+        } else {
+            s.push(0.0);
+        }
+    }
+
+    // Incremental lower-triangular Cholesky factor L of the kept correlation matrix C_kept.
+    let mut kept: Vec<usize> = Vec::new();
+    let mut flagged: Vec<usize> = Vec::new();
+    let mut chol_l: Vec<f64> = Vec::new(); // row-major m x m, stored row by row
+
+    for j in 0..n {
+        let dj = d[j];
+        if !dj.is_finite() || dj <= 0.0 {
+            flagged.push(j);
+            continue;
+        }
+        if let Some(pre) = pre_demean_ss {
+            if let Some(pre_ss) = pre[j] {
+                if !pre_ss.is_finite() || pre_ss <= 0.0 || dj <= tol * pre_ss {
+                    flagged.push(j);
+                    continue;
+                }
+            }
+        }
+        let m = kept.len();
+        if m > 0 {
+            // Compute correlation vector c_k = xtx[kept[k], j] / (s[kept[k]] * s[j])
+            // and solve L w = c by forward substitution.
+            let mut w = Vec::with_capacity(m);
+            let mut valid = true;
+            let mut r2 = 0.0f64;
+            for (row_idx, &ki) in kept.iter().enumerate() {
+                let c_val = (xtx[ki * n + j] / s[ki]) / s[j];
+                if !c_val.is_finite() {
+                    valid = false;
+                    break;
+                }
+                let row_start = row_idx * (row_idx + 1) / 2;
+                let mut sum = c_val;
+                for col_idx in 0..row_idx {
+                    sum -= chol_l[row_start + col_idx] * w[col_idx];
+                }
+                let diag_l = chol_l[row_start + row_idx];
+                let wi = sum / diag_l;
+                if !wi.is_finite() {
+                    valid = false;
+                    break;
+                }
+                r2 += wi * wi;
+                w.push(wi);
+            }
+            let new_diag = 1.0 - r2;
+            if !valid || !new_diag.is_finite() || new_diag <= tol {
+                flagged.push(j);
+                continue;
+            }
+            chol_l.extend_from_slice(&w);
+            chol_l.push(new_diag.sqrt());
+        } else {
+            chol_l.push(1.0);
+        }
+        kept.push(j);
+    }
+
+    Ok(flagged)
+}
+
+/// Dense Gaussian elimination with partial pivoting solving A * X = B,
+/// where A is n x n (row-major) and B is n x k (row-major).
+fn lu_solve_multi(a_in: &[f64], b_in: &[f64], n: usize, k: usize) -> Option<Vec<f64>> {
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    let mut a = a_in.to_vec();
+    let mut rhs = b_in.to_vec();
+
+    for col in 0..n {
+        let mut pvt = col;
+        let mut max_val = a[col * n + col].abs();
+        for row in (col + 1)..n {
+            let v = a[row * n + col].abs();
+            if v > max_val {
+                max_val = v;
+                pvt = row;
+            }
+        }
+        if !max_val.is_finite() || max_val == 0.0 {
+            return None;
+        }
+        if pvt != col {
+            for j in col..n {
+                a.swap(col * n + j, pvt * n + j);
+            }
+            for j in 0..k {
+                rhs.swap(col * k + j, pvt * k + j);
+            }
+        }
+        let piv_val = a[col * n + col];
+        for row in (col + 1)..n {
+            let factor = a[row * n + col] / piv_val;
+            if factor == 0.0 {
+                continue;
+            }
+            let (top, bot) = a.split_at_mut(row * n);
+            let piv_row = &top[col * n..(col + 1) * n];
+            let cur_row = &mut bot[..n];
+            for j in (col + 1)..n {
+                cur_row[j] -= factor * piv_row[j];
+            }
+            cur_row[col] = 0.0;
+
+            let (rtop, rbot) = rhs.split_at_mut(row * k);
+            let rpiv = &rtop[col * k..(col + 1) * k];
+            let rcur = &mut rbot[..k];
+            for j in 0..k {
+                rcur[j] -= factor * rpiv[j];
+            }
+        }
+    }
+
+    for row in (0..n).rev() {
+        let diag = a[row * n + row];
+        if !diag.is_finite() || diag == 0.0 {
+            return None;
+        }
+        for col in (row + 1)..n {
+            let factor = a[row * n + col];
+            if factor == 0.0 {
+                continue;
+            }
+            let (rtop, rbot) = rhs.split_at_mut(col * k);
+            let lower_row = &rbot[..k];
+            let cur_row = &mut rtop[row * k..(row + 1) * k];
+            for j in 0..k {
+                cur_row[j] -= factor * lower_row[j];
+            }
+        }
+        let cur_row = &mut rhs[row * k..(row + 1) * k];
+        for val in cur_row.iter_mut() {
+            *val /= diag;
+            if !val.is_finite() {
+                return None;
+            }
+        }
+    }
+    Some(rhs)
+}
+
+pub fn safe_solve(a: &[f64], b: &[f64], n: usize, warnings: &mut Vec<String>) -> Result<Vec<f64>> {
+    if let Some(x) = lu_solve_multi(a, b, n, 1) {
+        return Ok(x);
+    }
+    warnings.push(format!(
+        "Singular matrix in solve; falling back to ridge regularization ({FALLBACK_RIDGE:.2e})."
+    ));
+    let mut reg = a.to_vec();
+    for i in 0..n {
+        reg[i * n + i] += FALLBACK_RIDGE;
+    }
+    lu_solve_multi(&reg, b, n, 1)
+        .ok_or_else(|| Error::Message("Linear solve failed even with ridge regularization".into()))
+}
+
+pub fn safe_inv(a: &[f64], n: usize) -> Result<Vec<f64>> {
+    let mut eye = vec![0.0f64; n * n];
+    for i in 0..n {
+        eye[i * n + i] = 1.0;
+    }
+    if let Some(inv) = lu_solve_multi(a, &eye, n, n) {
+        return Ok(inv);
+    }
+    let mut reg = a.to_vec();
+    for i in 0..n {
+        reg[i * n + i] += FALLBACK_RIDGE;
+    }
+    lu_solve_multi(&reg, &eye, n, n)
+        .ok_or_else(|| Error::Message("Matrix inversion failed even with ridge regularization".into()))
+}
+
+pub fn matmul(a: &[f64], b: &[f64], m: usize, n: usize, k: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; m * k];
+    for i in 0..m {
+        let a_row = &a[i * n..(i + 1) * n];
+        let o_row = &mut out[i * k..(i + 1) * k];
+        for p in 0..n {
+            let av = a_row[p];
+            if av == 0.0 {
+                continue;
+            }
+            let b_row = &b[p * k..(p + 1) * k];
+            for j in 0..k {
+                o_row[j] += av * b_row[j];
+            }
+        }
+    }
+    out
+}
+
+pub fn symmetrize(a: &mut [f64], n: usize) {
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let avg = 0.5 * (a[i * n + j] + a[j * n + i]);
+            a[i * n + j] = avg;
+            a[j * n + i] = avg;
+        }
+    }
+}
+
+/// Exact solve of `A * gamma = B` by complete pivoted Cholesky on scaled A,
+/// matching `two_way_solve.solve_reduced` (`dpstrf` with `tol = 1e-10`).
+/// `A` is `r x r` row-major symmetric PSD, `n_l` has length `r`, `b` is `r x k` row-major.
+pub fn solve_reduced(
+    conn: &mut dyn Connection,
+    a_mat: &[f64],
+    n_l: &[f64],
+    b_mat: &[f64],
+    r: usize,
+    k: usize,
+) -> Result<Vec<f64>> {
+    if r == 0 || k == 0 {
+        return Ok(vec![0.0; r * k]);
+    }
+    let mut timer = InterruptTimer::new();
+
+    let s: Vec<f64> = n_l
+        .iter()
+        .map(|&v| if v > 0.0 { 1.0 / v.sqrt() } else { 0.0 })
+        .collect();
+
+    // Build scaled symmetric matrix `w[i, j] = a[i, j] * s[i] * s[j]`.
+    let mut w = vec![0.0f64; r * r];
+    for i in 0..r {
+        if i & 63 == 0 {
+            timer.poll(conn)?;
+        }
+        let si = s[i];
+        let a_row = &a_mat[i * r..(i + 1) * r];
+        let w_row = &mut w[i * r..(i + 1) * r];
+        for j in i..r {
+            let val = a_row[j] * si * s[j];
+            w_row[j] = val;
+        }
+    }
+    for i in 0..r {
+        for j in 0..i {
+            w[i * r + j] = w[j * r + i];
+        }
+    }
+
+    let mut piv: Vec<usize> = (0..r).collect();
+    let mut diag: Vec<f64> = (0..r).map(|i| w[i * r + i]).collect();
+    let tol = 1e-10_f64;
+    let mut rank = 0usize;
+
+    // Right-looking upper-triangular pivoted Cholesky in-place on `w`.
+    for step in 0..r {
+        if step & 15 == 0 {
+            timer.poll(conn)?;
+        }
+        let mut pvt = step;
+        let mut max_diag = diag[step];
+        for (idx, &d_val) in diag.iter().enumerate().take(r).skip(step + 1) {
+            if d_val > max_diag {
+                max_diag = d_val;
+                pvt = idx;
+            }
+        }
+        if !max_diag.is_finite() || max_diag <= tol {
+            break;
+        }
+        if pvt != step {
+            // Symmetric swap in upper triangle (0..r, step < pvt) so stale lower-triangle entries are never read.
+            for row in 0..step {
+                w.swap(row * r + step, row * r + pvt);
+            }
+            w.swap(step * r + step, pvt * r + pvt);
+            for k_idx in (step + 1)..pvt {
+                w.swap(step * r + k_idx, k_idx * r + pvt);
+            }
+            for j in (pvt + 1)..r {
+                w.swap(step * r + j, pvt * r + j);
+            }
+            piv.swap(step, pvt);
+            diag.swap(step, pvt);
+        }
+
+        let u_kk = w[step * r + step].sqrt();
+        w[step * r + step] = u_kk;
+        let inv_u = 1.0 / u_kk;
+        for j in (step + 1)..r {
+            w[step * r + j] *= inv_u;
+        }
+
+        let (head, tail) = w.split_at_mut((step + 1) * r);
+        let row_k = &head[step * r..(step + 1) * r];
+        for i in (step + 1)..r {
+            let factor = row_k[i];
+            diag[i] -= factor * factor;
+            if factor == 0.0 {
+                continue;
+            }
+            let row_i = &mut tail[(i - (step + 1)) * r..(i - step) * r];
+            for j in i..r {
+                row_i[j] -= factor * row_k[j];
+            }
+        }
+        rank += 1;
+    }
+
+    let mut gamma = vec![0.0f64; r * k];
+    if rank == 0 {
+        return Ok(gamma);
+    }
+
+    // Solve U^T * U * y = s[keep] * B[keep]
+    let mut y = vec![0.0f64; rank * k];
+    for i in 0..rank {
+        let orig = piv[i];
+        let si = s[orig];
+        for col in 0..k {
+            y[i * k + col] = si * b_mat[orig * k + col];
+        }
+    }
+
+    // Forward substitution: U^T * z = y
+    for i in 0..rank {
+        let u_row = &w[i * r..i * r + rank];
+        let inv_diag = 1.0 / u_row[i];
+        for col in 0..k {
+            y[i * k + col] *= inv_diag;
+        }
+        let (top, bot) = y.split_at_mut((i + 1) * k);
+        let y_i = &top[i * k..(i + 1) * k];
+        for j in (i + 1)..rank {
+            let u_ij = u_row[j];
+            if u_ij == 0.0 {
+                continue;
+            }
+            let y_j = &mut bot[(j - i - 1) * k..(j - i) * k];
+            for col in 0..k {
+                y_j[col] -= u_ij * y_i[col];
+            }
+        }
+    }
+
+    // Back substitution: U * x = z
+    for i in (0..rank).rev() {
+        let u_row = &w[i * r..i * r + rank];
+        let (top, bot) = y.split_at_mut((i + 1) * k);
+        let y_i = &mut top[i * k..(i + 1) * k];
+        for j in (i + 1)..rank {
+            let u_ij = u_row[j];
+            if u_ij == 0.0 {
+                continue;
+            }
+            let y_j = &bot[(j - i - 1) * k..(j - i) * k];
+            for col in 0..k {
+                y_i[col] -= u_ij * y_j[col];
+            }
+        }
+        let inv_diag = 1.0 / u_row[i];
+        for val in y_i.iter_mut() {
+            *val *= inv_diag;
+        }
+    }
+
+    for i in 0..rank {
+        let orig = piv[i];
+        let si = s[orig];
+        for col in 0..k {
+            gamma[orig * k + col] = si * y[i * k + col];
+        }
+    }
+    Ok(gamma)
+}
+
+/// Build `A = diag(n_rest) - S^T S` from CSR `N` (L_a x R) and `n_a` (len L_a).
+pub fn build_reduced_matrix(
+    conn: &mut dyn Connection,
+    n_mat: &CsrMatrix,
+    n_a: &[f64],
+    n_rest: &[f64],
+) -> Result<Vec<f64>> {
+    let l_a = n_mat.nrows;
+    let r = n_mat.ncols;
+    let mut timer = InterruptTimer::new();
+    let mut a = vec![0.0f64; r * r];
+    for i in 0..r {
+        a[i * r + i] = n_rest[i];
+    }
+
+    let dense_threshold = l_a.saturating_mul(r) / 4;
+    if n_mat.nnz() > dense_threshold {
+        let mut s_dense = vec![0.0f64; l_a * r];
+        for row in 0..l_a {
+            let inv_sqrt = if n_a[row] > 0.0 { 1.0 / n_a[row].sqrt() } else { 0.0 };
+            let s_row = &mut s_dense[row * r..(row + 1) * r];
+            for pos in n_mat.row_ptr[row]..n_mat.row_ptr[row + 1] {
+                s_row[n_mat.col_idx[pos]] = n_mat.values[pos] * inv_sqrt;
+            }
+        }
+        for row in 0..l_a {
+            if row & 1023 == 0 {
+                timer.poll(conn)?;
+            }
+            let s_row = &s_dense[row * r..(row + 1) * r];
+            for j in 0..r {
+                let sv = s_row[j];
+                if sv == 0.0 {
+                    continue;
+                }
+                let a_row = &mut a[j * r..(j + 1) * r];
+                for k in j..r {
+                    a_row[k] -= sv * s_row[k];
+                }
+            }
+        }
+    } else {
+        for row in 0..l_a {
+            if row & 4095 == 0 {
+                timer.poll(conn)?;
+            }
+            let inv_n = if n_a[row] > 0.0 { 1.0 / n_a[row] } else { 0.0 };
+            let start = n_mat.row_ptr[row];
+            let end = n_mat.row_ptr[row + 1];
+            for p1 in start..end {
+                let j = n_mat.col_idx[p1];
+                let vj = n_mat.values[p1] * inv_n;
+                for p2 in start..end {
+                    let k = n_mat.col_idx[p2];
+                    if k >= j {
+                        a[j * r + k] -= vj * n_mat.values[p2];
+                    }
+                }
+            }
+        }
+    }
+
+    for i in 0..r {
+        for j in 0..i {
+            a[i * r + j] = a[j * r + i];
+        }
+    }
+    Ok(a)
+}
+
+/// Jacobi-preconditioned CG for `A g = b` on all columns of `b` (r x k row-major) at once,
+/// matching `two_way_solve.pcg`.
+pub fn solve_pcg(
+    conn: &mut dyn Connection,
+    n_mat: &CsrMatrix,
+    n_a: &[f64],
+    n_rest: &[f64],
+    b_mat: &[f64],
+    stop: &[f64],
+    max_iter: usize,
+) -> Result<Vec<f64>> {
+    let r = n_mat.ncols;
+    let l_a = n_mat.nrows;
+    let k = stop.len();
+    if r == 0 || k == 0 {
+        return Ok(vec![0.0; r * k]);
+    }
+    let mut timer = InterruptTimer::new();
+
+    // Jacobi diagonal: diag[l] = n_rest[l] - sum_a (N_{a, l}^2 / n_a)
+    let mut diag = n_rest.to_vec();
+    for row in 0..l_a {
+        let na = n_a[row];
+        if na <= 0.0 {
+            continue;
+        }
+        let inv_na = 1.0 / na;
+        for pos in n_mat.row_ptr[row]..n_mat.row_ptr[row + 1] {
+            let col = n_mat.col_idx[pos];
+            let v = n_mat.values[pos];
+            diag[col] -= v * v * inv_na;
+        }
+    }
+
+    let mut free = vec![false; r];
+    let mut inv_m = vec![0.0f64; r];
+    for l in 0..r {
+        if diag[l] > 1e-10 * n_rest[l] {
+            free[l] = true;
+            inv_m[l] = 1.0 / diag[l];
+        }
+    }
+
+    let nt_mat = n_mat.transpose();
+    let inv_na: Vec<f64> = n_a
+        .iter()
+        .map(|&v| if v > 0.0 { 1.0 / v } else { 0.0 })
+        .collect();
+
+    let mut g = vec![0.0f64; r * k];
+    let mut res = vec![0.0f64; r * k];
+    let mut z = vec![0.0f64; r * k];
+    let mut p = vec![0.0f64; r * k];
+    let mut rz = vec![0.0f64; k];
+
+    for l in 0..r {
+        if !free[l] {
+            continue;
+        }
+        let im = inv_m[l];
+        for c in 0..k {
+            let rv = b_mat[l * k + c];
+            let zv = im * rv;
+            res[l * k + c] = rv;
+            z[l * k + c] = zv;
+            p[l * k + c] = zv;
+            rz[c] += rv * zv;
+        }
+    }
+
+    let mut tmp = vec![0.0f64; l_a * k];
+    let mut ap = vec![0.0f64; r * k];
+    let mut max_rel = vec![0.0f64; k];
+    let mut pap = vec![0.0f64; k];
+    let mut rz_new = vec![0.0f64; k];
+
+    for _iter in 0..max_iter {
+        timer.poll(conn)?;
+        max_rel.fill(0.0);
+        for l in 0..r {
+            let nl = n_rest[l];
+            for c in 0..k {
+                let rel = res[l * k + c].abs() / nl;
+                if !rel.is_finite() {
+                    max_rel[c] = f64::INFINITY;
+                } else if rel > max_rel[c] {
+                    max_rel[c] = rel;
+                }
+            }
+        }
+        if (0..k).all(|c| max_rel[c] <= stop[c]) {
+            return Ok(g);
+        }
+
+        // tmp = diag(1 / n_a) * (N * p)
+        tmp.fill(0.0);
+        for row in 0..l_a {
+            let inv = inv_na[row];
+            if inv == 0.0 {
+                continue;
+            }
+            let t_row = &mut tmp[row * k..(row + 1) * k];
+            for pos in n_mat.row_ptr[row]..n_mat.row_ptr[row + 1] {
+                let col = n_mat.col_idx[pos];
+                let val = n_mat.values[pos] * inv;
+                let p_row = &p[col * k..(col + 1) * k];
+                for c in 0..k {
+                    t_row[c] += val * p_row[c];
+                }
+            }
+        }
+
+        // ap = (diag(n_rest) * p - N^T * tmp) * free
+        pap.fill(0.0);
+        for l in 0..r {
+            if !free[l] {
+                ap[l * k..(l + 1) * k].fill(0.0);
+                continue;
+            }
+            let nl = n_rest[l];
+            let p_row = &p[l * k..(l + 1) * k];
+            let ap_row = &mut ap[l * k..(l + 1) * k];
+            for c in 0..k {
+                ap_row[c] = nl * p_row[c];
+            }
+            for pos in nt_mat.row_ptr[l]..nt_mat.row_ptr[l + 1] {
+                let a_row = nt_mat.col_idx[pos];
+                let val = nt_mat.values[pos];
+                let t_row = &tmp[a_row * k..(a_row + 1) * k];
+                for c in 0..k {
+                    ap_row[c] -= val * t_row[c];
+                }
+            }
+            for c in 0..k {
+                pap[c] += p_row[c] * ap_row[c];
+            }
+        }
+
+        let mut alpha = vec![0.0f64; k];
+        for c in 0..k {
+            alpha[c] = if pap[c] > 0.0 { rz[c] / pap[c] } else { 0.0 };
+        }
+
+        rz_new.fill(0.0);
+        for (l, &im) in inv_m.iter().enumerate().take(r) {
+            for c in 0..k {
+                let idx = l * k + c;
+                g[idx] += alpha[c] * p[idx];
+                res[idx] -= alpha[c] * ap[idx];
+                let zv = im * res[idx];
+                z[idx] = zv;
+                rz_new[c] += res[idx] * zv;
+            }
+        }
+
+        let mut beta = vec![0.0f64; k];
+        for c in 0..k {
+            beta[c] = if rz[c] > 0.0 { rz_new[c] / rz[c] } else { 0.0 };
+        }
+
+        for l in 0..r {
+            for (c, &b_val) in beta.iter().enumerate().take(k) {
+                let idx = l * k + c;
+                p[idx] = z[idx] + b_val * p[idx];
+            }
+        }
+        rz.copy_from_slice(&rz_new);
+    }
+
+    Err(Error::Message(format!(
+        "PCG did not converge after {max_iter} iterations"
+    )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::host::Column;
+
+    struct DummyConn;
+    impl Connection for DummyConn {
+        fn execute(&mut self, _sql: &str) -> Result<()> {
+            Ok(())
+        }
+        fn query(&mut self, _sql: &str) -> Result<Vec<Column>> {
+            Ok(Vec::new())
+        }
+        fn register(&mut self, _name: &str, _columns: &[(String, Vec<f64>)]) -> Result<()> {
+            Ok(())
+        }
+        fn unregister(&mut self, _name: &str) -> Result<()> {
+            Ok(())
+        }
+        fn check_interrupt(&mut self) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_collinear_columns() {
+        // 3x3: col 2 = col 0 + 2 * col 1
+        // X = [[1,0,1],[0,1,2],[1,1,3],[2,0,2]]
+        // XtX = [[6,1,8],[1,2,5],[8,5,18]]
+        let xtx = [6.0, 1.0, 8.0, 1.0, 2.0, 5.0, 8.0, 5.0, 18.0];
+        let bad = collinear_columns(&xtx, 3, 1e-12, None).unwrap();
+        assert_eq!(bad, vec![2]);
+
+        // Absorbed via pre_demean_ss
+        let xtx2 = [1e-14, 0.0, 0.0, 10.0];
+        let pre = [Some(10.0), Some(10.0)];
+        let bad2 = collinear_columns(&xtx2, 2, 1e-12, Some(&pre)).unwrap();
+        assert_eq!(bad2, vec![0]);
+    }
+
+    #[test]
+    fn test_safe_solve_and_inv_small_scale() {
+        let mut w = Vec::new();
+        // Scale 1e-6: diagonal 1e-12 should NOT trigger ridge fallback
+        let a = [1e-12, 0.0, 0.0, 2e-12];
+        let b = [3e-12, 8e-12];
+        let x = safe_solve(&a, &b, 2, &mut w).unwrap();
+        assert!(w.is_empty());
+        assert!((x[0] - 3.0).abs() < 1e-10);
+        assert!((x[1] - 4.0).abs() < 1e-10);
+
+        let inv = safe_inv(&a, 2).unwrap();
+        assert!((inv[0] - 1e12).abs() / 1e12 < 1e-10);
+        assert!((inv[3] - 0.5e12).abs() / 0.5e12 < 1e-10);
+    }
+
+    #[test]
+    fn test_solve_reduced_singular_and_disconnected() {
+        let mut conn = DummyConn;
+        // 3 levels of FE_b, 4 levels of FE_a in two disconnected components:
+        // comp 1: (a=0,b=0):2, (a=1,b=0):1, (a=1,b=1):3, (a=0,b=1):2
+        // comp 2: (a=2,b=2):4, (a=3,b=2):5
+        let triplets = vec![
+            (0, 0, 2.0),
+            (0, 1, 2.0),
+            (1, 0, 1.0),
+            (1, 1, 3.0),
+            (2, 2, 4.0),
+            (3, 2, 5.0),
+        ];
+        let n_mat = CsrMatrix::from_triplets(4, 3, &triplets);
+        let n_a = vec![4.0, 4.0, 4.0, 5.0];
+        let n_rest = vec![3.0, 5.0, 9.0];
+        let a_mat = build_reduced_matrix(&mut conn, &n_mat, &n_a, &n_rest).unwrap();
+
+        // Consistent RHS: b = A * [1.5, -0.5, 2.0]^T (two columns)
+        let g_true = [1.5, 0.3, -0.5, -0.7, 2.0, 1.1];
+        let mut b = vec![0.0; 3 * 2];
+        for i in 0..3 {
+            for j in 0..3 {
+                b[i * 2] += a_mat[i * 3 + j] * g_true[j * 2];
+                b[i * 2 + 1] += a_mat[i * 3 + j] * g_true[j * 2 + 1];
+            }
+        }
+
+        let g_chol = solve_reduced(&mut conn, &a_mat, &n_rest, &b, 3, 2).unwrap();
+        let mut res_chol = [0.0; 6];
+        for i in 0..3 {
+            for j in 0..3 {
+                res_chol[i * 2] += a_mat[i * 3 + j] * g_chol[j * 2];
+                res_chol[i * 2 + 1] += a_mat[i * 3 + j] * g_chol[j * 2 + 1];
+            }
+        }
+        for idx in 0..6 {
+            assert!((res_chol[idx] - b[idx]).abs() < 1e-11);
+        }
+
+        // Also test PCG on the same system (including a zero-RHS column)
+        let b_pcg = [b[0], 0.0, b[2], 0.0, b[4], 0.0];
+        let stop = [1e-11, 1e-11];
+        let g_pcg = solve_pcg(&mut conn, &n_mat, &n_a, &n_rest, &b_pcg, &stop, 200).unwrap();
+        assert_eq!(g_pcg[1], 0.0);
+        assert_eq!(g_pcg[3], 0.0);
+        assert_eq!(g_pcg[5], 0.0);
+        for i in 0..3 {
+            let mut ax = 0.0;
+            for j in 0..3 {
+                ax += a_mat[i * 3 + j] * g_pcg[j * 2];
+            }
+            assert!((ax - b[i * 2]).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn test_solve_reduced_larger_pivoting() {
+        let mut conn = DummyConn;
+        // 30 workers x 12 firms with non-trivial connectivity so rank = 11 and pivoting occurs
+        let mut triplets = Vec::new();
+        let mut n_a = vec![0.0; 30];
+        let mut n_rest = vec![0.0; 12];
+        for (w, na_w) in n_a.iter_mut().enumerate() {
+            let f1 = (w * 3) % 12;
+            let f2 = (w * 3 + 5) % 12;
+            let c1 = ((w % 4) + 1) as f64;
+            let c2 = (((w + 1) % 3) + 1) as f64;
+            triplets.push((w, f1, c1));
+            *na_w += c1;
+            n_rest[f1] += c1;
+            if f2 != f1 {
+                triplets.push((w, f2, c2));
+                *na_w += c2;
+                n_rest[f2] += c2;
+            }
+        }
+        let n_mat = CsrMatrix::from_triplets(30, 12, &triplets);
+        let a_mat = build_reduced_matrix(&mut conn, &n_mat, &n_a, &n_rest).unwrap();
+        let g_true: Vec<f64> = (0..12).map(|i| (i as f64) * 0.7 - 2.0).collect();
+        let mut b = vec![0.0; 12];
+        for i in 0..12 {
+            for j in 0..12 {
+                b[i] += a_mat[i * 12 + j] * g_true[j];
+            }
+        }
+        let g_chol = solve_reduced(&mut conn, &a_mat, &n_rest, &b, 12, 1).unwrap();
+        for i in 0..12 {
+            let mut ax = 0.0;
+            for j in 0..12 {
+                ax += a_mat[i * 12 + j] * g_chol[j];
+            }
+            assert!((ax - b[i]).abs() < 1e-10, "row {i}: {ax} != {}", b[i]);
+        }
+    }
+}
+

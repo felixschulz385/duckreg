@@ -419,11 +419,16 @@ def fit_iv(
     resid = {outcome: 1.0}
     for name, b in zip(regressors, beta):  # residuals use the actual endogenous values
         resid[name] = resid.get(name, 0.0) - float(b)
+    # as in fixest since 0.13: R² uses the second-stage residuals y - X_hat b, RMSE those with the actual values
+    k = len(coef_names)
+    slopes_z = L[int(intercept):, int(intercept):] @ beta
     fit_stats = _fit_stats(
-        sub([outcome, *regressors]), [1.0, *(-np.asarray(beta))], intercept=intercept, k=len(coef_names),
+        sub([outcome, *z]), [1.0, *(-slopes_z)], intercept=intercept, k=k,
         tss=None if pre_demean_ss is None else pre_demean_ss.get(outcome),
         k_fe=fe_counts.get("k_fe", 0), n_fe=fe_counts.get("n_fe", 0),
     )
+    actual = _fit_stats(sub([outcome, *regressors]), [1.0, *(-np.asarray(beta))], intercept=intercept, k=k)
+    fit_stats["rmse"] = actual["rmse"]
     vcov, vcov_meta, se_type = None, None, SEMethod.NONE
     if not (no_vcov or vcov_spec is None):
         context = VcovContext(N=n_obs, k=len(coef_names), **fe_counts)

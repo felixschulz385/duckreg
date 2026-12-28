@@ -122,7 +122,7 @@ Depending on the model type, useful methods and attributes include:
 
 - They are defined as in `fixest`. `rmse` divides by the number of observations, not by the degrees of freedom.
 - The adjusted R² counts every fixed effect as a parameter.
-- For 2SLS, the residuals use the actual endogenous variables, so R² can be negative.
+- For 2SLS, R² uses the residuals of the second stage, with the fitted endogenous variables, as `fixest` does since version 0.13. `rmse` uses the actual endogenous variables.
 - Each first stage and each mediation equation has its own.
 - `fe_method="mundlak"` leaves the dictionary empty, because its residuals differ from those of the fixed-effects regression.
 

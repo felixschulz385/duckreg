@@ -30,11 +30,12 @@ def expected(df, exog, endog=(), instruments=(), effects=(), intercept=True, y="
     def project(W, v):
         return W @ np.linalg.lstsq(W, v, rcond=None)[0]
 
-    b = np.linalg.lstsq(project(Z, X) if endog.shape[1] else X, out, rcond=None)[0]
-    ssr = np.sum((out - X @ b) ** 2)
+    fitted = project(Z, X) if endog.shape[1] else X  # R² of 2SLS is that of the second stage
+    b = np.linalg.lstsq(fitted, out, rcond=None)[0]
+    ssr = np.sum((out - fitted @ b) ** 2)
     tss = np.sum((out - out.mean()) ** 2)
     df_null = n - int(intercept or bool(effects))
-    stats = dict(rmse=np.sqrt(ssr / n), r2=1 - ssr / tss,
+    stats = dict(rmse=np.sqrt(np.mean((out - X @ b) ** 2)), r2=1 - ssr / tss,
                  adj_r2=1 - ssr / tss * df_null / (n - X.shape[1]))
     if effects:
         within, df_fe = np.sum((out - project(base, out)) ** 2), n - base.shape[1]
@@ -56,6 +57,7 @@ def check(got, want):
     ("y ~ x + d | f", dict(exog=["x", "d"], effects=["f"])),
     ("y ~ x + d | f + t", dict(exog=["x", "d"], effects=["f", "t"])),
     ("y ~ x | 0 | (d ~ z)", dict(exog=["x"], endog=["d"], instruments=["z"])),
+    ("y ~ 0 + x | 0 | (d ~ z)", dict(exog=["x"], endog=["d"], instruments=["z"], intercept=False)),
     ("y ~ x | f + t | (d ~ z)", dict(exog=["x"], endog=["d"], instruments=["z"], effects=["f", "t"])),
 ])
 def test_matches_dense_regression(data, formula, args, engine):

@@ -53,6 +53,7 @@ test_that("instruments match fixest, with and without fixed effects", {
 })
 
 test_that("fit statistics match fixest", {
+  skip_if_not_installed("fixest", "0.13.0") # older versions define R2 with instruments differently
   expect_stats <- function(m, ref) {
     g <- glance(m)
     # without an intercept, fixest multiplies 1 - R2 by n / (n - 1); we do not

@@ -1,7 +1,9 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use core_rs::{ArrayColumn, Column, Connection, Error as CoreError, Interrupt, Result as CoreResult};
+use core_rs::{
+    ArrayColumn, Column, Connection, Error as CoreError, Interrupt, OwnedColumn, Result as CoreResult,
+};
 use numpy::datetime::{units, Datetime};
 use numpy::{
     dtype, PyArray1, PyArrayDescrMethods, PyArrayMethods, PyReadonlyArray1, PyUntypedArray,
@@ -275,6 +277,7 @@ fn core_result_to_py(result: CoreResult<String>) -> PyResult<String> {
     match result {
         Ok(json) => Ok(json),
         Err(CoreError::Message(msg)) => Err(PyValueError::new_err(msg)),
+        Err(CoreError::NotConverged(msg)) => Err(PyRuntimeError::new_err(msg)),
         Err(CoreError::Unsupported(msg)) => Err(PyNotImplementedError::new_err(msg)),
         Err(CoreError::Host(boxed)) => match boxed.downcast::<PyErr>() {
             Ok(py_err) => Err(*py_err),
@@ -299,12 +302,13 @@ fn fit(
 }
 
 #[pyfunction]
-#[pyo3(signature = (columns, spec_json, options_json = "{}"))]
+#[pyo3(signature = (columns, spec_json, options_json = "{}", retained = None))]
 fn fit_arrays(
     py: Python<'_>,
     columns: Bound<'_, PyDict>,
     spec_json: &str,
     options_json: &str,
+    retained: Option<Bound<'_, PyList>>,
 ) -> PyResult<String> {
     let options = match core_rs::Options::from_json(options_json) {
         Ok(opt) => opt,
@@ -389,7 +393,18 @@ fn fit_arrays(
     }
 
     let mut host = PyInterrupt(py);
-    core_result_to_py(core_rs::fit_arrays(&mut host, &col_map, spec_json, &options))
+    let mut rows = Vec::new();
+    let keep = retained.as_ref().map(|_| &mut rows);
+    let json = core_result_to_py(core_rs::fit_arrays(&mut host, &col_map, spec_json, &options, keep))?;
+    if let Some(list) = retained {
+        for column in rows {
+            match column {
+                OwnedColumn::Float(v) => list.append(PyArray1::from_vec(py, v))?,
+                OwnedColumn::Integer(v) => list.append(PyArray1::from_vec(py, v))?,
+            }
+        }
+    }
+    Ok(json)
 }
 
 #[pymodule]

@@ -48,6 +48,11 @@ impl TempCleanup {
         let _ = drop_one(conn, kind, name);
     }
 
+    /// Leave an object to the caller.
+    pub fn release(&mut self, name: &str) {
+        self.objects.retain(|(_, n)| n != name);
+    }
+
     pub fn cleanup_all(&mut self, conn: &mut dyn Connection) {
         let items = std::mem::take(&mut self.objects);
         for (kind, name) in items.into_iter().rev() {
@@ -955,6 +960,40 @@ pub fn compress_frame(
         dropped_nonfinite: frame.dropped_nonfinite,
         dropped_singletons: frame.dropped_singletons,
     })
+}
+
+/// Copy the rows of the regression to `table`: columns `x0`, `x1`, ... (regressors), `g0`, ...
+/// (clusters), `n` (rows of the data in each row), `mean` and `wss` (mean and sum of squares around
+/// it of the outcome).
+pub fn retain_rows(
+    conn: &mut dyn Connection,
+    cleanup: &mut TempCleanup,
+    frame: &SqlFrame,
+    table: &str,
+    regressors: &[String],
+    outcome: &str,
+    clusters: &[String],
+) -> Result<()> {
+    let mut select = Vec::new();
+    for (i, x) in regressors.iter().enumerate() {
+        select.push(format!("{} AS x{i}", frame.centred(x, 0.0)?));
+    }
+    for (i, g) in clusters.iter().enumerate() {
+        select.push(format!("{} AS g{i}", frame.k(g)?));
+    }
+    select.push(format!("CAST({} AS BIGINT) AS n", frame.weight()));
+    select.push(format!("CAST({} AS DOUBLE) AS mean", frame.centred(outcome, 0.0)?));
+    select.push(format!(
+        "CAST({} AS DOUBLE) AS wss",
+        frame.within(outcome, outcome).unwrap_or_else(|| "0".into())
+    ));
+    cleanup.track(TempKind::Table, table.to_string());
+    conn.execute(&format!(
+        "CREATE TEMP TABLE {} AS SELECT {} FROM {}",
+        quote_ident(table),
+        select.join(", "),
+        quote_ident(&frame.table)
+    ))
 }
 
 fn gram(conn: &mut dyn Connection, frame: &mut SqlFrame, cols: &[String]) -> Result<Gram> {

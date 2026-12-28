@@ -44,9 +44,12 @@ else:
     raise ValueError(case)
 
 if {core!r} == "python":
+    sys.path.insert(0, "rust/tests")
     from omnireg import ols
+    from test_trial import python_core
     t0 = time.perf_counter()
-    res = ols(formula, data=pq, se_method=se, engine="duckdb")
+    with python_core():
+        res = ols(formula, data=pq, se_method=se, engine="duckdb")
     dt = time.perf_counter() - t0
     _ = res.n_obs
 else:

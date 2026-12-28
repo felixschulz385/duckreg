@@ -243,7 +243,7 @@ def test_weakly_connected_graph_exact_at_any_scale(scale):
 
 
 @pytest.mark.parametrize("shape", ["three_fe", "level_nested"])
-def test_duckdb_sql_pcg_matches_numpy_and_pyfixest(shape, monkeypatch):
+def test_duckdb_sql_pcg_matches_numpy(shape, monkeypatch):
     from omnireg import ols
     from omnireg.core.transformers import IterativeDemeanTransformer
 
@@ -254,9 +254,11 @@ def test_duckdb_sql_pcg_matches_numpy_and_pyfixest(shape, monkeypatch):
     df["crop"] = rng.integers(0, 8, len(df))
     if shape == "level_nested":  # a crop level sits inside one unit: zero Jacobi diagonal
         df.loc[df["unit"] == df["unit"].iloc[0], "crop"] = 99
+    df["z"] = df["x2"] + rng.normal(size=len(df))
     kw = dict(se_method="HC1", remove_singletons=False)
-    a = ols("y ~ x1 + x2 | unit + year + crop", data=df, engine="duckdb", **kw)
-    b = ols("y ~ x1 + x2 | unit + year + crop", data=df, engine="numpy", **kw)
+    formula = "y ~ x1 | unit + year + crop | (x2 ~ z)"  # OLS has its own solver in the compiled core
+    a = ols(formula, data=df, engine="duckdb", **kw)
+    b = ols(formula, data=df, engine="numpy", **kw)
     assert a.demean_method == "pcg-sql"
     np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-7)
     np.testing.assert_allclose(np.sqrt(np.diag(a.vcov)), np.sqrt(np.diag(b.vcov)), rtol=1e-7)

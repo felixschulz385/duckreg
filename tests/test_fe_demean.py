@@ -21,9 +21,8 @@ import pandas as pd
 import pytest
 from unittest.mock import patch
 
-from omnireg import ols
+from omnireg import _core, ols
 import duckdb
-from omnireg.core.engines.array import ArrayEngine
 from omnireg.core.engines.duckdb_engine import DuckDBEngine
 from omnireg.core.transformers import IterativeDemeanTransformer
 from omnireg.utils.formula_parser import NestedFixedEffect
@@ -567,8 +566,8 @@ class TestDuckDBMemoryBehavior:
             DuckDBEngine, "patterns",
             side_effect=AssertionError("DuckDB FE path should stay out-of-core"),
         ), patch.object(
-            ArrayEngine, "prepare",
-            side_effect=AssertionError("DuckDB FE path should not prepare ArrayEngine"),
+            _core, "fit_arrays",
+            side_effect=AssertionError("DuckDB FE path should not fit in memory"),
         ):
             m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
                         se_method="HC1", fe_method="demean", engine="duckdb")

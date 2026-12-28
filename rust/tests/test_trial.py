@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 import warnings
+from contextlib import contextmanager
 from pathlib import Path
 
 import duckdb
@@ -16,6 +17,8 @@ import omnireg._core as omnireg_core
 from omnireg import ols
 from omnireg.core.spec import from_formula, to_json
 from omnireg.core.vcov import VcovSpec
+from omnireg.estimators.compiled import CoreEstimator
+from omnireg.estimators.linear import _LinearEstimator
 from omnireg.utils.formula_parser import FormulaParser
 
 
@@ -51,6 +54,16 @@ def build_spec_json(
     return to_json(spec)
 
 
+@contextmanager
+def python_core():
+    """`ols()` with the engines in Python, which 2SLS and mediation still use."""
+    names = ("_run_numpy_ols_or_demean", "_run_duckdb_ols_or_demean")
+    with pytest.MonkeyPatch.context() as patch:
+        for name in names:
+            patch.setattr(CoreEstimator, name, getattr(_LinearEstimator, name))
+        yield
+
+
 def temp_objects(con: duckdb.DuckDBPyConnection) -> list[str]:
     rows = con.execute(
         "SELECT table_name FROM duckdb_tables() WHERE temporary AND table_name LIKE '_omnireg_%' "
@@ -74,16 +87,17 @@ def compare_cores(
 ):
     remove_singletons = singletons != "keep"
     py_data = str(parquet_path) if parquet_path is not None else df
-    py_res = ols(
-        formula,
-        data=py_data,
-        se_method=se_method,
-        subset=subset,
-        remove_singletons=remove_singletons,
-        engine="duckdb",
-        fe_method="mundlak" if mundlak else "auto",
-        demean_kwargs={"singleton_pruning": singletons},
-    )
+    # on a balanced panel Mundlak gives the numbers of demeaning
+    with python_core():
+        py_res = ols(
+            formula,
+            data=py_data,
+            se_method=se_method,
+            subset=subset,
+            remove_singletons=remove_singletons,
+            engine="duckdb",
+            demean_kwargs={"singleton_pruning": singletons},
+        )
 
     con = duckdb.connect(":memory:")
     try:
@@ -166,7 +180,8 @@ def test_discrete_compressed_and_continuous_and_large_mean():
 
 def check_meta(df, formula, se, raw):
     """`vcov_meta` of the Rust core equals the one of the Python core."""
-    expected = ols(formula, df, se_method=se, engine="duckdb").vcov_meta
+    with python_core():
+        expected = ols(formula, df, se_method=se, engine="duckdb").vcov_meta
     for key, value in raw["vcov_meta"].items():
         if value is None:
             assert expected.get(key) is None or np.isnan(expected[key]), key
@@ -363,7 +378,7 @@ def test_iteration_cap_raises():
     df = three_way(n=20_000, levels=(4000, 2500, 30), seed=42)
     con = duckdb.connect()
     con.register("t", df)
-    with pytest.raises(ValueError, match="did not converge after 2"):
+    with pytest.raises(RuntimeError, match="did not converge after 2"):
         omnireg_core.fit(con, "t", build_spec_json("y ~ x1 | f1 + f2"), '{"max_iterations": 2}')
     assert temp_objects(con) == []
 
@@ -574,7 +589,8 @@ def test_names_with_quotes_spaces_and_cell_and_sql():
     df_simple = df_cols.rename(columns={
         'my "y"': "y", "x one": "x", 'fe "a"': "fe_a", "fe b": "fe_b", "cl space": "cl"
     })
-    py_res = ols("y ~ x | fe_a^fe_b", data=df_simple, se_method={"CRV1": "cl"}, engine="duckdb")
+    with python_core():
+        py_res = ols("y ~ x | fe_a^fe_b", data=df_simple, se_method={"CRV1": "cl"}, engine="duckdb")
 
     con = duckdb.connect(":memory:")
     try:
@@ -755,7 +771,8 @@ def test_compression_options(compression, formula):
     n = 3000
     df = pd.DataFrame({"x": rng.normal(size=n), "d": rng.integers(0, 4, n), "f": rng.integers(0, 6, n)})
     df["y"] = df.x + df.d + rng.normal(size=n)
-    py = ols(formula, df, se_method="HC1", engine="duckdb", compression=py_option)
+    with python_core():
+        py = ols(formula, df, se_method="HC1", engine="duckdb", compression=py_option)
     con = duckdb.connect()
     con.register("tbl", df)
     raw = json.loads(omnireg_core.fit(

@@ -28,7 +28,6 @@ from ..core.results import MediationEffects
 from ..core.loaders import load, row_count
 from ..core.session import duckdb_memory_budget, sample_distinct_ratio
 from ..core.spec import ModelSpec, SampleSpec, Term, columns, from_formula
-from ..core.transformers.mundlak import MundlakTransformer
 from ..core.vcov import (
     VcovContext,
     VcovSpec,
@@ -58,7 +57,6 @@ class LinearFitResult:
     vcov_meta: Optional[Dict[str, Any]]
     se_type: str
     n_obs: int
-    kept_indices: List[int]
     _score_state: Optional[tuple] = field(default=None, repr=False)
 
 
@@ -69,7 +67,6 @@ def fit_linear(
     regressors: Sequence[str],
     *,
     intercept: bool = True,
-    nuisance_prefix_len: int = 0,
     vcov_spec: Optional[VcovSpec] = None,
     no_vcov: bool = False,
     collin_tol: float = 1e-12,
@@ -86,7 +83,7 @@ def fit_linear(
     g = engine.gram(frame, cols) if gram is None else gram
     n_obs = int(g.n)
     if n_obs == 0:
-        return LinearFitResult(np.empty(0, dtype=np.float64), [], [], None, None, "none", 0, [])
+        return LinearFitResult(np.empty(0, dtype=np.float64), [], [], None, None, "none", 0)
 
     y_mean = float(g.means[0])
     x_means = np.asarray(g.means[1:], dtype=np.float64)
@@ -101,7 +98,6 @@ def fit_linear(
             full_names,
             collin_tol,
             allow_collinear_drop=True,
-            nuisance_prefix_len=nuisance_prefix_len,
             pre_demean_ss=pre_ss,
         )
 
@@ -136,37 +132,25 @@ def fit_linear(
         for name, b in zip(kept_x, theta_full):
             resid[name] = resid.get(name, 0.0) - float(b)
 
-    slice_idx = (
-        [pos for pos, orig in enumerate(kept_indices) if orig >= nuisance_prefix_len]
-        if nuisance_prefix_len > 0
-        else None
-    )
-    reported_theta = theta_full[slice_idx] if slice_idx is not None else theta_full
-    reported_names = (
-        [kept_names[p] for p in slice_idx] if slice_idx is not None else list(kept_names)
-    )
-    k_eff = len(reported_names)
-
     if no_vcov or vcov_spec is None:
         return LinearFitResult(
-            reported_theta, reported_names, dropped, None, None, SEMethod.NONE, n_obs, kept_indices,
+            theta_full, kept_names, dropped, None, None, SEMethod.NONE, n_obs,
             _score_state=(bread, score_cols, resid, centers),
         )
 
     context = VcovContext(
         N=n_obs,
-        k=k_eff,
+        k=len(kept_names),
         k_fe=k_fe,
         n_fe=n_fe,
         k_fe_nested=k_fe_nested,
         n_fe_fully_nested=n_fe_fully_nested,
     )
     vcov, vcov_meta, se_type = _variance(
-        engine, frame, vcov_spec, context, bread, score_cols, resid, centers,
-        T=T, kept_indices=kept_indices, slice_idx=slice_idx,
+        engine, frame, vcov_spec, context, bread, score_cols, resid, centers, T=T,
     )
     return LinearFitResult(
-        reported_theta, reported_names, dropped, vcov, vcov_meta, se_type, n_obs, kept_indices,
+        theta_full, kept_names, dropped, vcov, vcov_meta, se_type, n_obs,
         _score_state=(bread, score_cols, resid, centers),
     )
 
@@ -183,8 +167,6 @@ def _variance(
     *,
     T: Optional[np.ndarray] = None,
     L: Optional[np.ndarray] = None,
-    kept_indices: Sequence[int] = (),
-    slice_idx: Optional[List[int]] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any], str]:
     """Sandwich variance from engine meats.
 
@@ -198,8 +180,6 @@ def _variance(
             frame, Scores(tuple(score_cols), dict(resid), centers=dict(centers), **leverage), by=by
         )
         return [(m.matrix if L is None else L.T @ m.matrix @ L, m.n_groups) for m in parts]
-
-    slice_all_slopes = slice_idx is not None and all(kept_indices[p] > 0 for p in slice_idx)
 
     if vcov_spec.vcov_type == "iid":
         rss = float(engine.meat(frame, Scores((INTERCEPT,), dict(resid), centers=dict(centers)))[0].matrix[0, 0])
@@ -232,17 +212,13 @@ def _variance(
                 context,
                 *(value for part in parts for value in part),
                 ssc_config=ssc,
-                slice_indices=slice_idx if (T is None or slice_all_slopes) else None,
             )
     else:
         raise VcovTypeNotSupportedError(f"Unsupported vcov_type {vcov_spec.vcov_type!r}.")
 
-    if T is not None and not slice_all_slopes:
+    if T is not None:
         vcov = T @ vcov @ T.T
         vcov = 0.5 * (vcov + vcov.T)
-    if slice_idx is not None and vcov.shape[0] != len(slice_idx):
-        idx = np.asarray(slice_idx, dtype=int)
-        vcov = vcov[np.ix_(idx, idx)]
 
     vcov_meta["ssc_kfixef"] = ssc.kfixef
     return vcov, vcov_meta, vcov_meta.get("vcov_type_detail", vcov_spec.vcov_detail)
@@ -272,7 +248,7 @@ def fit_iv(
     cols = list(dict.fromkeys([outcome, *endogenous, *z_full]))
     g = engine.gram(frame, cols)
     n_obs = int(g.n)
-    empty = LinearFitResult(np.empty(0), [], [], None, None, SEMethod.NONE, 0, [])
+    empty = LinearFitResult(np.empty(0), [], [], None, None, SEMethod.NONE, 0)
     if n_obs == 0:
         return empty, {}, []
     means = np.asarray(g.means, dtype=np.float64)
@@ -371,9 +347,7 @@ def fit_iv(
         vcov, vcov_meta, se_type = _variance(
             engine, frame, vcov_spec, context, bread, score_cols, resid, centers, T=T, L=L
         )
-    second = LinearFitResult(
-        theta, coef_names, dropped, vcov, vcov_meta, se_type, n_obs, list(range(len(coef_names)))
-    )
+    second = LinearFitResult(theta, coef_names, dropped, vcov, vcov_meta, se_type, n_obs)
     return second, first, kept_inst
 
 
@@ -459,7 +433,7 @@ def _fit_mediation_on_frame(
 ) -> MediationFitResult:
     g = engine.gram(frame, cols)
     n_obs = int(g.n)
-    empty = LinearFitResult(np.empty(0, dtype=np.float64), [], [], None, None, SEMethod.NONE, 0, [])
+    empty = LinearFitResult(np.empty(0, dtype=np.float64), [], [], None, None, SEMethod.NONE, 0)
     if n_obs == 0:
         return MediationFitResult(empty, {}, None, [])
     means = np.asarray(g.means, dtype=np.float64)
@@ -842,18 +816,15 @@ class _LinearEstimator(DuckEstimator):
         raise NotImplementedError("Use fit()")
 
     def _cleanup_tracked(self, keep_retained: bool = False) -> None:
-        retained_frame = self._retained_state[1] if (keep_retained and self._retained_state) else None
-        retained_mundlak = (
-            MundlakTransformer._RESULT_TABLE
-            if (keep_retained and self._retained_state and getattr(self, "method", None) == "mundlak")
-            else None
-        )
+        retained_state = self._retained_state if keep_retained else None
+        retained_frame = retained_state[1] if retained_state else None
+        retained_table = getattr(retained_state[0], "table", None) if retained_state else None
         remaining = []
         for kind, obj, eng in reversed(self._live_cleanup):
             if kind == "frame" and obj is retained_frame:
                 remaining.append((kind, obj, eng))
                 continue
-            if kind == "table" and obj == retained_mundlak:
+            if kind == "table" and obj == retained_table:
                 remaining.append((kind, obj, eng))
                 continue
             try:
@@ -1226,8 +1197,7 @@ class _LinearEstimator(DuckEstimator):
         clusters = tuple(t.name for t in spec.clusters)
         if vcov_spec is not None and vcov_spec.is_clustered and list(clusters) != list(vcov_spec.cluster_vars or ()):
             vcov_spec = self.vcov_spec = replace(vcov_spec, cluster_vars=list(clusters))
-        nested_parents = tuple(p.name for _, p in spec.nested)
-        all_keys = tuple(dict.fromkeys([*fe_names, *clusters, *nested_parents]))
+        all_keys = tuple(dict.fromkeys([*fe_names, *clusters, *(p.name for _, p in spec.nested)]))
         all_terms = _dedupe_terms([
             *spec.outcomes,
             *spec.exogenous,
@@ -1244,8 +1214,6 @@ class _LinearEstimator(DuckEstimator):
             t.name for t in (*spec.exogenous, *spec.endogenous, *spec.instruments, *spec.mediators)
         ))
 
-        is_fe = bool(spec.effects)
-        is_mundlak = is_fe and getattr(self, "method", "iterative_demean") == "mundlak"
         explicit = self._explicit_engine()
         was_auto = explicit is None
         arr_engine = ArrayEngine()
@@ -1253,37 +1221,20 @@ class _LinearEstimator(DuckEstimator):
 
         succeeded = False
         try:
-            if is_mundlak:
-                fit_res, engine_name = self._fit_mundlak(
-                    DuckDBEngine(self.conn),
-                    arr_engine,
-                    spec,
-                    all_terms,
-                    all_keys,
-                    outcome_name,
-                    cov_names,
-                    fe_names,
-                    clusters,
-                    nested_parents,
-                    explicit,
-                    was_auto,
-                    vcov_spec,
-                )
-            else:
-                fit_res, engine_name = self._fit_ols_or_demean(
-                    arr_engine,
-                    spec,
-                    all_terms,
-                    all_keys,
-                    outcome_name,
-                    cov_names,
-                    fe_names,
-                    clusters,
-                    explicit,
-                    was_auto,
-                    vcov_spec,
-                    initial_compression,
-                )
+            fit_res, engine_name = self._fit_ols_or_demean(
+                arr_engine,
+                spec,
+                all_terms,
+                all_keys,
+                outcome_name,
+                cov_names,
+                fe_names,
+                clusters,
+                explicit,
+                was_auto,
+                vcov_spec,
+                initial_compression,
+            )
 
             self.point_estimate = fit_res.coefficients
             self.coef_names_ = fit_res.coef_names
@@ -1644,283 +1595,6 @@ class _LinearEstimator(DuckEstimator):
         if is_fe and initial_compression is None:
             self._maybe_warn_low_compression(cov_names)
         self._finalize_frame_retention(db_engine, frame, outcome_name, cov_names, clusters)
-        return res
-
-    def _fit_mundlak(
-        self,
-        db_engine: DuckDBEngine,
-        arr_engine: ArrayEngine,
-        spec: ModelSpec,
-        all_terms: List[Term],
-        all_keys: Tuple[str, ...],
-        outcome_name: str,
-        cov_names: Tuple[str, ...],
-        fe_names: Tuple[str, ...],
-        clusters: Tuple[str, ...],
-        nested_parents: Tuple[str, ...],
-        explicit: Optional[str],
-        was_auto: bool,
-        vcov_spec: Optional[VcovSpec],
-    ) -> Tuple[LinearFitResult, str]:
-        cov_set = set(cov_names)
-        primary_cluster = clusters[0] if (clusters and clusters[0] not in cov_set) else None
-        carry_cols = [
-            c for c in (*clusters[1:], *nested_parents) if c not in cov_set and c not in fe_names
-        ]
-        # Construct MundlakTransformer early so >2 FE error matches legacy validation order.
-        prep_view = f"_omnireg_mk_{uuid.uuid4().hex}"
-        transformer = MundlakTransformer(
-            conn=self.conn,
-            table_name=prep_view,
-            fe_cols=list(fe_names),
-            cluster_col=primary_cluster,
-            remove_singletons=self.remove_singletons,
-            covariate_cols=list(cov_names),
-            carry_cols=carry_cols,
-        )
-        self._live_cleanup.append(("table", MundlakTransformer._RESULT_TABLE, db_engine))
-        self._live_cleanup.append(("table", MundlakTransformer._FILTERED_TABLE, db_engine))
-
-        prep_frame = db_engine.prepare(
-            self.table_name,
-            all_terms,
-            SampleSpec(spec.sample.where, "keep"),
-            effects=fe_names,
-            keys=all_keys,
-        )
-        self._live_cleanup.append(("frame", prep_frame, db_engine))
-        self._warn_nonfinite(prep_frame.dropped["nonfinite"])
-
-        proj = ", ".join(
-            f"{prep_frame.k(t.name) if t.name in prep_frame.k_col else prep_frame.v(t.name)} AS {quote_identifier(t.name)}"
-            for t in all_terms
-        )
-        self.conn.execute(f"CREATE TEMP VIEW {prep_view} AS SELECT {proj} FROM {prep_frame.table}")
-        self._live_cleanup.append(("view", prep_view, db_engine))
-        transformer.fit_transform([outcome_name, *cov_names], where_clause="")
-        self.conn.execute(f"DROP VIEW IF EXISTS {prep_view}")
-        db_engine.drop(prep_frame)
-
-        extra = list(transformer.extra_regressors)
-        regressors = (*extra, *cov_names)
-        nuisance_prefix_len = 1 + len(extra)
-        self.map_iterations = 0
-        self.demean_method = "mundlak"
-        self._converged = bool(transformer.converged)
-        self.n_rows_dropped_singletons = 0
-
-        mundlak_terms = _dedupe_terms([
-            Term(outcome_name, ("col", outcome_name)),
-            *(Term(r, ("col", r)) for r in regressors),
-            *(Term(fe, ("col", fe)) for fe in fe_names),
-            *(Term(c, ("col", c)) for c in clusters),
-            *(Term(p, ("col", p)) for p in nested_parents),
-        ])
-
-        initial_compression = self.compression
-        n_rows = int(transformer.n_obs)
-        engine_name = (
-            explicit
-            if explicit is not None
-            else self._choose_pooled_engine(n_rows, 1 + len(regressors), len(clusters))
-        )
-
-        if engine_name == "numpy":
-            try:
-                return (
-                    self._run_mundlak_on_numpy(
-                        db_engine,
-                        arr_engine,
-                        spec,
-                        mundlak_terms,
-                        all_keys,
-                        outcome_name,
-                        regressors,
-                        fe_names,
-                        clusters,
-                        nuisance_prefix_len,
-                        transformer.df_correction,
-                        vcov_spec,
-                    ),
-                    "numpy",
-                )
-            except MemoryError:
-                if not was_auto:
-                    raise
-                self.metadata["numpy_memory_fallback"] = True
-                self.compression = initial_compression
-                self._cleanup_mundlak_frames_only(db_engine, arr_engine)
-                engine_name = "duckdb"
-
-        return (
-            self._run_mundlak_on_duckdb(
-                db_engine,
-                spec,
-                mundlak_terms,
-                all_keys,
-                outcome_name,
-                regressors,
-                fe_names,
-                clusters,
-                nuisance_prefix_len,
-                transformer.df_correction,
-                vcov_spec,
-            ),
-            "duckdb",
-        )
-
-    def _cleanup_mundlak_frames_only(self, db_engine: DuckDBEngine, arr_engine: ArrayEngine) -> None:
-        kept = []
-        for kind, obj, eng in self._live_cleanup:
-            if kind == "frame":
-                try:
-                    eng.drop(obj)
-                except Exception:
-                    pass
-            else:
-                kept.append((kind, obj, eng))
-        self._live_cleanup = kept
-
-    def _mundlak_levels_and_nesting(self, engine, frame, fe_names, total_levels, clusters, spec):
-        self._validate_nested(engine, frame, spec)
-        if len(fe_names) == 1:
-            levels_map = {fe_names[0]: int(total_levels)}
-        else:
-            levels_map = {fe: engine.count_groups(frame, [fe]) for fe in fe_names}
-        k_fe_nested, n_fe_fully_nested = self._fe_nesting_stats(
-            engine, frame, fe_names, levels_map, frozenset(), clusters
-        )
-        self._fe_nesting_cache = (k_fe_nested, n_fe_fully_nested)
-        self._k_fe = int(total_levels)
-        return int(total_levels), k_fe_nested, n_fe_fully_nested
-
-    def _run_mundlak_on_numpy(
-        self,
-        db_engine: DuckDBEngine,
-        arr_engine: ArrayEngine,
-        spec: ModelSpec,
-        mundlak_terms: List[Term],
-        all_keys: Tuple[str, ...],
-        outcome_name: str,
-        regressors: Tuple[str, ...],
-        fe_names: Tuple[str, ...],
-        clusters: Tuple[str, ...],
-        nuisance_prefix_len: int,
-        total_levels: int,
-        vcov_spec: Optional[VcovSpec],
-    ) -> LinearFitResult:
-        db_frame = db_engine.prepare(
-            MundlakTransformer._RESULT_TABLE,
-            mundlak_terms,
-            SampleSpec(where=None, singletons="keep"),
-            effects=fe_names,
-            keys=all_keys,
-        )
-        self._live_cleanup.append(("frame", db_frame, db_engine))
-        fetched, plain_terms = db_engine.fetch(db_frame)
-        db_engine.drop(db_frame)
-
-        frame = arr_engine.prepare(
-            fetched,
-            plain_terms,
-            SampleSpec(where=None, singletons="keep"),
-            effects=fe_names,
-            keys=all_keys,
-        )
-        del fetched
-        self._live_cleanup.append(("frame", frame, arr_engine))
-        self.n_obs = int(frame.n_obs)
-
-        k_fe, k_fe_nested, n_fe_fully_nested = self._mundlak_levels_and_nesting(
-            arr_engine, frame, fe_names, total_levels, clusters, spec
-        )
-        comp = self._resolve_compression_setting(spec, arr_engine, frame, regressors, clusters)
-        if comp != -1:
-            digits = None if comp is None else int(comp)
-            compressed = arr_engine.compress(
-                frame, keys=regressors, cols=[outcome_name], by=clusters, digits=digits
-            )
-            arr_engine.drop(frame)
-            frame = compressed
-            self._live_cleanup.append(("frame", frame, arr_engine))
-
-        self.n_compressed_rows = int(frame.n_patterns)
-        self.n_compression_base_rows = self.n_obs
-        res = self._fit_frame(
-            arr_engine,
-            frame,
-            outcome_name,
-            regressors,
-            intercept=True,
-            nuisance_prefix_len=nuisance_prefix_len,
-            vcov_spec=vcov_spec,
-            no_vcov=self._no_vcov,
-            collin_tol=self.collin_tol,
-            k_fe=k_fe,
-            n_fe=len(fe_names),
-            k_fe_nested=k_fe_nested,
-            n_fe_fully_nested=n_fe_fully_nested,
-        )
-        self.conn.execute(f"DROP TABLE IF EXISTS {MundlakTransformer._RESULT_TABLE}")
-        self._finalize_frame_retention(arr_engine, frame, outcome_name, regressors, clusters)
-        return res
-
-    def _run_mundlak_on_duckdb(
-        self,
-        db_engine: DuckDBEngine,
-        spec: ModelSpec,
-        mundlak_terms: List[Term],
-        all_keys: Tuple[str, ...],
-        outcome_name: str,
-        regressors: Tuple[str, ...],
-        fe_names: Tuple[str, ...],
-        clusters: Tuple[str, ...],
-        nuisance_prefix_len: int,
-        total_levels: int,
-        vcov_spec: Optional[VcovSpec],
-    ) -> LinearFitResult:
-        frame = db_engine.prepare(
-            MundlakTransformer._RESULT_TABLE,
-            mundlak_terms,
-            SampleSpec(where=None, singletons="keep"),
-            effects=fe_names,
-            keys=all_keys,
-        )
-        self._live_cleanup.append(("frame", frame, db_engine))
-        self.n_obs = int(frame.n_obs)
-
-        k_fe, k_fe_nested, n_fe_fully_nested = self._mundlak_levels_and_nesting(
-            db_engine, frame, fe_names, total_levels, clusters, spec
-        )
-        comp = self._resolve_compression_setting(spec, db_engine, frame, regressors, clusters)
-        if comp != -1:
-            digits = None if comp is None else int(comp)
-            compressed = db_engine.compress(
-                frame, keys=regressors, cols=[outcome_name], by=clusters, digits=digits
-            )
-            db_engine.drop(frame)
-            self.conn.execute(f"DROP TABLE IF EXISTS {MundlakTransformer._RESULT_TABLE}")
-            frame = compressed
-            self._live_cleanup.append(("frame", frame, db_engine))
-
-        self.n_compressed_rows = int(frame.n_patterns)
-        self.n_compression_base_rows = self.n_obs
-        res = self._fit_frame(
-            db_engine,
-            frame,
-            outcome_name,
-            regressors,
-            intercept=True,
-            nuisance_prefix_len=nuisance_prefix_len,
-            vcov_spec=vcov_spec,
-            no_vcov=self._no_vcov,
-            collin_tol=self.collin_tol,
-            k_fe=k_fe,
-            n_fe=len(fe_names),
-            k_fe_nested=k_fe_nested,
-            n_fe_fully_nested=n_fe_fully_nested,
-        )
-        self._finalize_frame_retention(db_engine, frame, outcome_name, regressors, clusters)
         return res
 
     def _fit_frame(self, engine, frame, outcome: str, regressors: Sequence[str], **kwargs) -> LinearFitResult:

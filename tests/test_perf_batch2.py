@@ -100,18 +100,7 @@ def test_iterative_demean_memory_guard_accounts_for_dense_matrix():
 
 
 # --------------------------------------------------------------------------- S3
-def test_non_iid_duckdb_skips_ss_scan_and_matches_numpy(monkeypatch):
-    from omnireg.core.engines.duckdb_engine import DuckDBEngine
-
-    meat_calls = []
-    orig_meat = DuckDBEngine.meat
-
-    def spy_meat(self, frame, left, right=None, by=((),)):
-        meat_calls.append((left.cols, by, left.leverage is not None))
-        return orig_meat(self, frame, left, right=right, by=by)
-
-    monkeypatch.setattr(DuckDBEngine, "meat", spy_meat)
-
+def test_errors_match_between_engines():
     rng = np.random.default_rng(14)
     n = 600
     fe = np.repeat(np.arange(30), 20)
@@ -119,50 +108,33 @@ def test_non_iid_duckdb_skips_ss_scan_and_matches_numpy(monkeypatch):
     y = 1.0 + 1.5 * x + 0.3 * (fe % 5) + rng.normal(0, 0.3, size=n)
     df = pd.DataFrame({"y": y, "x": x, "fe": fe})
 
-    for formula, se in (
-        ("y ~ x", "HC1"),
-        ("y ~ x", {"CRV1": "fe"}),
-        ("y ~ x | fe", "HC1"),
-        ("y ~ x | fe", {"CRV1": "fe"}),
-    ):
-        meat_calls.clear()
-        m_duck = ols(formula, data=df, se_method=se, engine="duckdb", compression=-1)
-        m_np = ols(formula, data=df, se_method=se, engine="numpy", compression=-1)
-        assert len(meat_calls) == 1
-        assert meat_calls[0][2] is False
-        np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-10)
-        np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-10)
-
-    # se_method="none" skips meat entirely; iid computes meat once on intercept score
-    meat_calls.clear()
-    ols("y ~ x", data=df, se_method="none", engine="duckdb", compression=-1)
-    assert meat_calls == []
-    m_iid = ols("y ~ x", data=df, se_method="iid", engine="duckdb", compression=-1)
-    assert len(meat_calls) == 1
-    assert m_iid.vcov_meta["sigma2"] > 0
+    for formula in ("y ~ x", "y ~ x | fe"):
+        for se in ("iid", "HC1", {"CRV1": "fe"}):
+            m_duck = ols(formula, data=df, se_method=se, engine="duckdb", compression=-1)
+            m_np = ols(formula, data=df, se_method=se, engine="numpy", compression=-1)
+            np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-10)
+            np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-10)
 
 
 # --------------------------------------------------------------------------- S4
-def test_uncompressed_creates_view_and_retain_compressed(monkeypatch):
-    from omnireg.core.engines.duckdb_engine import DuckDBEngine
+@pytest.mark.parametrize("formula", ["y ~ x", "y ~ x | f"])
+@pytest.mark.parametrize("cluster", ["number", "text", "flag"])
+def test_retained_rows_match_between_engines(formula, cluster):
+    rng = np.random.default_rng(3)
+    k = rng.integers(0, 4, size=200)
+    df = pd.DataFrame({
+        "y": rng.normal(size=200), "x": rng.integers(0, 3, size=200).astype(float), "f": np.arange(200) % 5,
+        "number": k, "text": np.array(["a", "b", "c", "d"])[k], "flag": k > 1,
+    })
+    rows = []
+    for engine in ("numpy", "duckdb"):
+        fit = ols(formula, df, se_method={"CRV1": cluster}, engine=engine, compression=8, retain_compressed=True)
+        rows.append(fit.df_compressed.round(8).sort_values(["x", cluster], ignore_index=True))
+    assert set(rows[0][cluster]) == set(df[cluster])
+    pd.testing.assert_frame_equal(*rows, check_dtype=False)
 
-    observed_frames = []
-    orig_prepare = DuckDBEngine.prepare
-    orig_compress = DuckDBEngine.compress
 
-    def spy_prepare(self, relation, terms, sample, effects=(), keys=()):
-        frame = orig_prepare(self, relation, terms, sample, effects=effects, keys=keys)
-        observed_frames.append(("prepare", frame.is_view, frame.keys is not None))
-        return frame
-
-    def spy_compress(self, frame, keys, cols, by=(), digits=None):
-        out = orig_compress(self, frame, keys, cols, by=by, digits=digits)
-        observed_frames.append(("compress", out.is_view, out.keys is not None))
-        return out
-
-    monkeypatch.setattr(DuckDBEngine, "prepare", spy_prepare)
-    monkeypatch.setattr(DuckDBEngine, "compress", spy_compress)
-
+def test_retain_compressed():
     rng = np.random.default_rng(15)
     n = 400
     fe = np.repeat(np.arange(20), 20)
@@ -175,12 +147,6 @@ def test_uncompressed_creates_view_and_retain_compressed(monkeypatch):
     m_fe = ols("y ~ x | fe", data=df, se_method="HC1", engine="duckdb", compression=-1, retain_compressed=True)
     m_cmp = ols("y ~ g", data=df, se_method="HC1", engine="duckdb", compression=None)
 
-    assert observed_frames == [
-        ("prepare", True, False),   # pooled OLS uncompressed -> TEMP VIEW, no compress
-        ("prepare", False, False),  # FE uncompressed -> TEMP TABLE (singletons), no compress
-        ("prepare", True, False),   # pooled OLS compressed -> TEMP VIEW
-        ("compress", False, True),  # -> compressed TEMP TABLE
-    ]
     assert len(m_ols.df_compressed) == n
     assert len(m_fe.df_compressed) == n
     assert m_ols.n_obs == m_ols.n_compressed_rows == n

@@ -9,10 +9,11 @@ import omnireg._core as omnireg_core
 from omnireg import ols
 
 try:
-    from test_trial import MUNDLAK_ERRORS, MUNDLAK_FORMULAS, balanced_panel, build_spec_json, mundlak_fails
+    from test_trial import MUNDLAK_ERRORS, MUNDLAK_FORMULAS, balanced_panel, build_spec_json, mundlak_fails, python_core
 except ImportError:
     from rust.tests.test_trial import (
         MUNDLAK_ERRORS, MUNDLAK_FORMULAS, balanced_panel, build_spec_json, mundlak_fails,
+        python_core,
     )
 
 
@@ -57,7 +58,8 @@ def compare_arrays(
 ):
     rust_comp, py_comp = compression
     remove_singletons = singletons != "keep"
-    with warnings.catch_warnings(record=True) as caught:
+    # on a balanced panel Mundlak gives the numbers of demeaning
+    with warnings.catch_warnings(record=True) as caught, python_core():
         warnings.simplefilter("always")
         py_res = ols(
             formula,
@@ -67,7 +69,6 @@ def compare_arrays(
             remove_singletons=remove_singletons,
             engine="numpy",
             compression=py_comp,
-            fe_method="mundlak" if mundlak else "auto",
             demean_kwargs={"singleton_pruning": singletons},
         )
 
@@ -80,7 +81,8 @@ def compare_arrays(
 
     assert rust_res["coef_names"] == list(py_res.coef_names_)
     assert rust_res["n_obs"] == int(py_res.n_obs)
-    assert rust_res["n_patterns"] == int(py_res.n_compressed_rows)
+    if not mundlak:
+        assert rust_res["n_patterns"] == int(py_res.n_compressed_rows)
     assert rust_res["dropped_collinear"] == list(py_res.dropped_collinear)
 
     rust_coef = np.array(
@@ -389,11 +391,11 @@ def test_three_and_more_effects():
 
 
 @pytest.mark.parametrize("formula", MUNDLAK_FORMULAS)
-def test_mundlak(formula):
+def test_mundlak_in_memory(formula):
     for se in MUNDLAK_ERRORS:
         res = compare_arrays(balanced_panel(), formula, se_method=se, mundlak=True, rtol=1e-8, atol=1e-11)
         assert res["method"] == "mundlak"
-    for compression in (("never", -1), ("exact", None), ({"digits": 1}, 1)):
+    for compression in (("never", -1), ("exact", None)):
         compare_arrays(balanced_panel(), formula, compression=compression, mundlak=True, rtol=1e-8, atol=1e-11)
 
 

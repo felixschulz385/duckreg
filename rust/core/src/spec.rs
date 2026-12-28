@@ -82,6 +82,11 @@ pub struct Options {
     /// Fixed effects through the group means of the regressors, on balanced panels, instead of
     /// demeaning.
     pub mundlak: bool,
+    /// On DuckDB: a temporary table with this name keeps the rows of the regression, see
+    /// `engine::retain_rows`.
+    pub retain: Option<String>,
+    /// Rows of the source, if the caller has counted them.
+    pub n_rows: Option<usize>,
 }
 
 impl Default for Options {
@@ -93,6 +98,8 @@ impl Default for Options {
             tolerance: 1e-8,
             max_iterations: None,
             mundlak: false,
+            retain: None,
+            n_rows: None,
         }
     }
 }

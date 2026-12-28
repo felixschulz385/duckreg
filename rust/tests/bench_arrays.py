@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 import omnireg._core as omnireg_core
+from test_trial import python_core
 from omnireg import ols
 from omnireg.core.spec import from_formula, to_json
 from omnireg.core.vcov import VcovSpec
@@ -93,7 +94,8 @@ def main():
         for _ in range(3):
             gc.collect()
             t0 = time.perf_counter()
-            res = ols(formula, data=df, se_method=se, engine="numpy")
+            with python_core():
+                res = ols(formula, data=df, se_method=se, engine="numpy")
             times["numpy"].append(time.perf_counter() - t0)
             _ = res.n_obs
 

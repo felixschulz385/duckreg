@@ -20,20 +20,24 @@ pub struct FitResultJson {
     pub method: String,
     #[serde(flatten)]
     pub sizes: Sizes,
+    /// Regressors of the regression, with the group means of Mundlak.
+    pub regressors: Vec<String>,
     pub warnings: Vec<String>,
 }
 
 /// Counts that come out of the preparation of the data.
 #[derive(Serialize, Clone, Copy)]
 pub struct Sizes {
-    /// Rows left after compression.
-    pub n_patterns: usize,
+    /// Rows left after compression; `None` until the observations are counted if there was none.
+    pub n_patterns: Option<usize>,
     pub n_dropped_singletons: usize,
     pub n_dropped_nonfinite: usize,
     /// Levels of all fixed effects together.
     pub k_fe: usize,
     pub k_fe_nested: usize,
     pub n_fe_fully_nested: usize,
+    /// Share of distinct rows in the sample that decided on compression.
+    pub distinct_ratio: Option<f64>,
 }
 
 /// How the variance was computed; the fields of `vcov_meta` in the Python package.
@@ -150,6 +154,8 @@ pub fn fit_linear(
         ));
     }
 
+    let sizes = Sizes { n_patterns: sizes.n_patterns.or(Some(n_obs)), ..sizes };
+
     let p = regressors.len();
     let y_mean = g.means[0];
     let x_means = &g.means[1..];
@@ -197,7 +203,8 @@ pub fn fit_linear(
         let dropped: Vec<String> = bad_sorted.iter().map(|&i| full_names[i].clone()).collect();
         if !dropped.is_empty() {
             warnings.push(format!(
-                "The following collinear variable(s) have been dropped: {dropped:?}"
+                "The following collinear variable(s) have been dropped: ['{}']",
+                dropped.join("', '")
             ));
         }
         let kept_names: Vec<String> = kept.iter().map(|&i| full_names[i].clone()).collect();
@@ -326,7 +333,8 @@ pub fn fit_linear(
         let dropped: Vec<String> = bad_sorted.iter().map(|&i| regressors[i].clone()).collect();
         if !dropped.is_empty() {
             warnings.push(format!(
-                "The following collinear variable(s) have been dropped: {dropped:?}"
+                "The following collinear variable(s) have been dropped: ['{}']",
+                dropped.join("', '")
             ));
         }
 
@@ -379,6 +387,7 @@ pub fn fit_linear(
             dropped_collinear: dropped,
             method: method.to_string(),
             sizes,
+            regressors: regressors.to_vec(),
             warnings: warnings.clone(),
         });
     }
@@ -506,6 +515,7 @@ pub fn fit_linear(
         dropped_collinear: dropped,
         method: method.to_string(),
         sizes,
+        regressors: regressors.to_vec(),
         warnings: warnings.clone(),
     })
 }

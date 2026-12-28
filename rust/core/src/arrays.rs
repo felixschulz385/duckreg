@@ -29,6 +29,13 @@ pub enum ArrayColumn<'a> {
     Time(&'a [i64]),
 }
 
+/// Column handed back to the host language.
+pub enum OwnedColumn {
+    Float(Vec<f64>),
+    /// Also the codes of a factor (into its levels), numbered groups, times and 0/1.
+    Integer(Vec<i64>),
+}
+
 impl ArrayColumn<'_> {
     fn len(&self) -> usize {
         match self {
@@ -119,7 +126,7 @@ impl KeyData<'_> {
             Self::Integer(s) => Ok(s.iter().map(|&v| v as f64).collect()),
             Self::Bool(s) => Ok(s.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect()),
             Self::Factor { .. } | Self::Time(_) | Self::Dense { .. } => {
-                Err(Error::Message("arithmetic needs numeric columns".into()))
+                Err(Error::Unsupported("arithmetic needs numeric columns".into()))
             }
         }
     }
@@ -203,6 +210,38 @@ impl<'a, 'h> ArrayFrame<'a, 'h> {
             self.codes.insert(name.to_string(), coded);
         }
         Ok(())
+    }
+}
+
+impl ArrayFrame<'_, '_> {
+    /// The columns of `engine::retain_rows`, in the same order.
+    pub fn retain_rows(&self, regressors: &[String], outcome: &str, clusters: &[String]) -> Vec<OwnedColumn> {
+        let value = |name: &String| {
+            let off = self.off.get(name).copied().unwrap_or(0.0);
+            OwnedColumn::Float(self.x[name].iter().map(|v| v + off).collect())
+        };
+        let mut out: Vec<OwnedColumn> = regressors.iter().map(value).collect();
+        out.extend(clusters.iter().map(|g| match &self.raw[g] {
+            KeyData::Float(s) => OwnedColumn::Float(s.to_vec()),
+            KeyData::Integer(s) | KeyData::Time(s) => OwnedColumn::Integer(s.to_vec()),
+            KeyData::Bool(s) => OwnedColumn::Integer(s.iter().map(|&b| i64::from(b)).collect()),
+            KeyData::Factor { codes, .. } => OwnedColumn::Integer(codes.iter().map(|&c| i64::from(c)).collect()),
+            KeyData::Dense { codes, .. } => OwnedColumn::Integer(codes.iter().map(|&c| i64::from(c)).collect()),
+        }));
+        let rows = self.rows();
+        out.push(OwnedColumn::Integer(match &self.weight {
+            Some(n) => n.iter().map(|&n| n as i64).collect(),
+            None => vec![1; rows],
+        }));
+        out.push(value(&outcome.to_string()));
+        // an outcome that is also a regressor does not vary within a row
+        let q = self.within_cols.len();
+        let at = self.within_cols.iter().position(|c| c == outcome);
+        out.push(OwnedColumn::Float(match (&self.within, at) {
+            (Some(w), Some(i)) => (0..rows).map(|row| w[row * q * q + i * q + i]).collect(),
+            _ => vec![0.0; rows],
+        }));
+        out
     }
 }
 
@@ -1637,7 +1676,7 @@ pub fn absorb<'a, 'h>(
     let n_obs = frame.n_obs;
     if n_obs == 0 {
         return Err(Error::Message(
-            "No observations remain for estimation after filtering/singleton removal.".into(),
+            "No observations remain for estimation after filtering/compression.".into(),
         ));
     }
 
@@ -1925,7 +1964,7 @@ fn solve_levels(
         }
     }
     if !worst.is_finite() || worst > options.tolerance {
-        return Err(Error::Message(format!(
+        return Err(Error::NotConverged(format!(
             "{method} solve left relative group means {worst:.2e} > {:.1e}",
             options.tolerance
         )));
@@ -1967,7 +2006,7 @@ impl EvalCol<'_> {
             Self::Factor { .. }
             | Self::Time(_)
             | Self::ScalarStr(_)
-            | Self::Dense { .. } => Err(Error::Message("arithmetic needs numeric columns".into())),
+            | Self::Dense { .. } => Err(Error::Unsupported("arithmetic needs numeric columns".into())),
         }
     }
 
@@ -2236,7 +2275,7 @@ fn eval_expr<'a>(
 
                 if lval.is_text() || rval.is_text() {
                     if !lval.is_text() || !rval.is_text() {
-                        return Err(Error::Message(format!(
+                        return Err(Error::Unsupported(format!(
                             "cannot compare a number with text ({})",
                             op_symbol(op)
                         )));

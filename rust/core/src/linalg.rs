@@ -898,7 +898,7 @@ pub fn pcg(
         rz.copy_from_slice(&rz_new);
     }
 
-    Err(Error::Message(format!(
+    Err(Error::NotConverged(format!(
         "PCG did not converge after {max_iter} iterations"
     )))
 }

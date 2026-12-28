@@ -168,7 +168,7 @@ pub fn absorb(
     let n_obs = frame.query_n_obs(conn)?;
     if n_obs == 0 {
         return Err(Error::Message(
-            "No observations remain for estimation after filtering/singleton removal.".into(),
+            "No observations remain for estimation after filtering/compression.".into(),
         ));
     }
 
@@ -592,7 +592,7 @@ impl Reduced {
                 }
             }
             if as_numbers(&row[k])?[0] != 0.0 || !worst.is_finite() || worst > tolerance {
-                return Err(Error::Message(format!(
+                return Err(Error::NotConverged(format!(
                     "{method} solve left relative group means {worst:.2e} > {tolerance:.1e}"
                 )));
             }

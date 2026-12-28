@@ -13,11 +13,11 @@ mod vcov;
 
 use std::collections::{HashMap, HashSet};
 
-pub use arrays::ArrayColumn;
+pub use arrays::{ArrayColumn, OwnedColumn};
 pub use host::{Column, Connection, Error, Interrupt, Result};
 
 use engine::{
-    compress_frame, describe_query, prepare_frame, query_scalar_usize, sample_distinct_ratio,
+    compress_frame, describe_query, prepare_frame, query_scalar_usize, retain_rows, sample_distinct_ratio,
     sample_filter_for_source, Engine, SqlEngine, TempCleanup,
 };
 use spec::{parse_and_validate_spec, source_relation_sql, ModelSpec, Term};
@@ -127,16 +127,21 @@ pub fn fit(
     let spec = read_spec(spec_json, options)?;
     let mut cleanup = TempCleanup::new();
     let res = fit_inner(conn, &mut cleanup, relation, &spec, options);
+    if let (Ok(_), Some(table)) = (&res, &options.retain) {
+        cleanup.release(table);
+    }
     cleanup.cleanup_all(conn);
     res
 }
 
-/// Fit the model in `spec_json` on columns already held in memory.
+/// Fit the model in `spec_json` on columns already held in memory. `retained` receives the rows of
+/// the regression, see `ArrayFrame::retain_rows`.
 pub fn fit_arrays(
     host: &mut dyn Interrupt,
     columns: &HashMap<String, ArrayColumn<'_>>,
     spec_json: &str,
     options: &Options,
+    retained: Option<&mut Vec<OwnedColumn>>,
 ) -> Result<String> {
     let spec = read_spec(spec_json, options)?;
     let mut warnings: Vec<String> = Vec::new();
@@ -154,7 +159,7 @@ pub fn fit_arrays(
 
     if layout.is_fe && spec.sample.singletons != "keep" && frame.n_obs == 0 {
         return Err(Error::Message(
-            "No observations remain for estimation after singleton pruning.".into(),
+            "No observations remain for estimation after filtering/compression: singleton pruning dropped them all.".into(),
         ));
     }
 
@@ -192,19 +197,12 @@ pub fn fit_arrays(
 
     let nesting = compute_fe_nesting_stats(&mut frame, &spec, &levels_map, &redundant)?;
 
+    let mut sampled_ratio = None;
     let should_compress = match options.compression {
         Compression::Auto => {
-            if regressors.is_empty() && layout.clusters.is_empty() {
-                true
-            } else {
-                let ratio = arrays::distinct_ratio(
-                    &mut frame,
-                    &regressors,
-                    &layout.clusters,
-                    options.seed,
-                )?;
-                ratio <= COMPRESSION_RATIO_THRESHOLD
-            }
+            let ratio = arrays::distinct_ratio(&mut frame, &regressors, &layout.clusters, options.seed)?;
+            sampled_ratio = Some(ratio);
+            ratio <= COMPRESSION_RATIO_THRESHOLD
         }
         choice => choice != Compression::Never,
     };
@@ -212,13 +210,13 @@ pub fn fit_arrays(
     if should_compress {
         if frame.n_obs == 0 {
             return Err(Error::Message(
-                "No observations remain for estimation after filtering.".into(),
+                "No observations remain for estimation after filtering/compression.".into(),
             ));
         }
         frame = arrays::compress(
             frame,
             &regressors,
-            &[layout.outcome_name],
+            std::slice::from_ref(&layout.outcome_name),
             &layout.clusters,
             match options.compression {
                 Compression::Digits(digits) => Some(digits),
@@ -228,15 +226,16 @@ pub fn fit_arrays(
     }
 
     let sizes = Sizes {
-        n_patterns: frame.rows(),
+        n_patterns: Some(frame.rows()),
         n_dropped_singletons: frame.dropped_singletons,
         n_dropped_nonfinite: frame.dropped_nonfinite,
         k_fe: levels_map.values().sum(),
         k_fe_nested: nesting.0,
         n_fe_fully_nested: nesting.1,
+        distinct_ratio: sampled_ratio,
     };
 
-    finish_fit(
+    let out = finish_fit(
         &mut frame,
         &spec,
         &regressors,
@@ -246,7 +245,11 @@ pub fn fit_arrays(
         pre_demean_ss.as_ref(),
         &method,
         &mut warnings,
-    )
+    )?;
+    if let Some(columns) = retained {
+        *columns = frame.retain_rows(&regressors, &layout.outcome_name, &layout.clusters);
+    }
+    Ok(out)
 }
 
 fn fit_inner(
@@ -264,6 +267,7 @@ fn fit_inner(
         Compression::Auto => None,
         choice => Some(choice != Compression::Never),
     };
+    let mut sampled_ratio = None;
     if !layout.is_fe && compress.is_none() {
         let keys_sql: Vec<String> = spec
             .exogenous
@@ -272,18 +276,15 @@ fn fit_inner(
             .map(|t| t.expr.to_sql())
             .collect();
         if keys_sql.is_empty() {
+            sampled_ratio = Some(0.0);
             compress = Some(true);
         } else {
             let src = source_relation_sql(relation);
             let source_types_vec = describe_query(conn, &format!("SELECT * FROM {src}"))?;
             let source_types: HashMap<String, String> = source_types_vec.into_iter().collect();
-            let n_rows = match query_scalar_usize(
-                conn,
-                &format!("SELECT CAST(COUNT(*) AS DOUBLE) FROM {src}"),
-            ) {
-                Ok(n) => Some(n),
-                Err(Error::Message(_)) => None,
-                Err(e) => return Err(e),
+            let n_rows = match options.n_rows {
+                Some(n) => n,
+                None => query_scalar_usize(conn, &format!("SELECT CAST(COUNT(*) AS DOUBLE) FROM {src}"))?,
             };
             let where_sql = sample_filter_for_source(spec, &source_types);
             // If any term is a plain col/expr, keys_sql is valid against src.
@@ -293,8 +294,9 @@ fn fit_inner(
                 &keys_sql,
                 &where_sql,
                 options.seed,
-                n_rows,
+                Some(n_rows),
             )?;
+            sampled_ratio = Some(ratio);
             compress = Some(ratio <= COMPRESSION_RATIO_THRESHOLD);
         }
     }
@@ -312,7 +314,7 @@ fn fit_inner(
 
     if layout.is_fe && spec.sample.singletons != "keep" && frame.query_n_obs(conn)? == 0 {
         return Err(Error::Message(
-            "No observations remain for estimation after singleton pruning.".into(),
+            "No observations remain for estimation after filtering/compression: singleton pruning dropped them all.".into(),
         ));
     }
 
@@ -367,6 +369,7 @@ fn fit_inner(
             sample_keys.push(frame.k(c)?.to_string());
         }
         if sample_keys.is_empty() {
+            sampled_ratio = Some(0.0);
             true
         } else {
             let n_obs = frame.query_n_obs(conn)?;
@@ -378,37 +381,41 @@ fn fit_inner(
                 options.seed,
                 Some(n_obs),
             )?;
+            sampled_ratio = Some(ratio);
             ratio <= COMPRESSION_RATIO_THRESHOLD
         }
     };
 
     if should_compress {
-        let n_before_comp = frame.query_n_obs(conn)?;
-        if n_before_comp == 0 {
-            return Err(Error::Message(
-                "No observations remain for estimation after filtering.".into(),
-            ));
-        }
         frame = compress_frame(
             conn,
             cleanup,
             frame,
             &regressors,
-            &[layout.outcome_name],
+            std::slice::from_ref(&layout.outcome_name),
             &layout.clusters,
             match options.compression {
                 Compression::Digits(digits) => Some(digits),
                 _ => None,
             },
         )?;
+        if frame.query_n_obs(conn)? == 0 {
+            return Err(Error::Message(
+                "No observations remain for estimation after filtering/compression.".into(),
+            ));
+        }
+    }
+    if let Some(table) = &options.retain {
+        retain_rows(conn, cleanup, &frame, table, &regressors, &layout.outcome_name, &layout.clusters)?;
     }
     let sizes = Sizes {
-        n_patterns: frame.query_n_patterns(conn)?,
+        n_patterns: if should_compress { Some(frame.query_n_patterns(conn)?) } else { None },
         n_dropped_singletons: frame.dropped_singletons,
         n_dropped_nonfinite: frame.dropped_nonfinite,
         k_fe: levels_map.values().sum(),
         k_fe_nested: nesting.0,
         n_fe_fully_nested: nesting.1,
+        distinct_ratio: sampled_ratio,
     };
 
     finish_fit(

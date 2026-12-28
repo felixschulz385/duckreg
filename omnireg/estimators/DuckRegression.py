@@ -1,9 +1,9 @@
 """Pooled OLS regression estimator."""
 
-from .linear import _LinearEstimator
+from .compiled import CoreEstimator
 
 
-class DuckRegression(_LinearEstimator):
+class DuckRegression(CoreEstimator):
     """Pooled OLS regression without fixed effects."""
 
     def __init__(self, **kwargs):

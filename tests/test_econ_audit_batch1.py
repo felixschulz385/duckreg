@@ -34,23 +34,24 @@ def test_near_balanced_2fe_probe_drops_absorbed_sum(engine, monkeypatch):
     b = rng.normal(size=n_t)[df["t"]]
     df["ab"] = a + b
     df["x"] = rng.normal(size=len(df))
+    df["z"] = df["x"] + rng.normal(size=len(df))
     df["y"] = 1.5 * df["x"] + a + b + rng.normal(0, 0.2, size=len(df))
 
     with pytest.warns(UserWarning, match="ab"):
         m = ols(
-            "y ~ x + ab | u + t",
+            "y ~ ab | u + t | (x ~ z)",
             data=df,
             se_method="HC1",
             engine=engine,
         )
     ref = ols(
-        "y ~ x | u + t",
+        "y ~ 1 | u + t | (x ~ z)",
         data=df,
         se_method="HC1",
         engine=engine,
     )
     assert m.metadata["resolved_engine"] == engine
-    assert m.as_dict()["estimation_info"]["demean_method"] == ("probe" if engine == "duckdb" else "direct")
+    assert m.demean_method == ("probe" if engine == "duckdb" else "direct")
     assert m.results.dropped_collinear == ["ab"]
     assert list(m.coef_names_) == ["x"]
     np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-8)

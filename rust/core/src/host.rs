@@ -14,6 +14,8 @@ pub enum Column {
 pub enum Error {
     /// An error of the core itself.
     Message(String),
+    /// A solver that did not reach the tolerance.
+    NotConverged(String),
     /// An operation this engine cannot evaluate; the host may fall back to DuckDB.
     Unsupported(String),
     /// An exception or interrupt of the calling language, handed back to it unchanged.
@@ -25,7 +27,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl fmt::Debug for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Message(text) | Error::Unsupported(text) => write!(f, "{text}"),
+            Error::Message(text) | Error::NotConverged(text) | Error::Unsupported(text) => write!(f, "{text}"),
             Error::Host(_) => write!(f, "error of the calling language"),
         }
     }

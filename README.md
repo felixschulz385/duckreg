@@ -16,6 +16,8 @@ pip install .
 
 Python 3.10 to 3.13. Runtime dependencies: `duckdb`, `numpy`, `pandas`, `scipy`.
 
+For R, see the [R package](r/README.md).
+
 ## Quick start
 
 ```python

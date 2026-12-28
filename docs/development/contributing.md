@@ -5,6 +5,7 @@
 The top-level structure is:
 
 - [`omnireg`](../../omnireg): package source.
+- [`r`](../../r): R package, a thin layer that calls `omnireg/bridge.py`.
 - [`tests`](../../tests): unit and integration tests.
 - [`benchmarks`](../../benchmarks): benchmark suite.
 - [`docs`](../../docs): documentation, see its [overview](../README.md).
@@ -27,6 +28,14 @@ pip install -e ".[test]"
 pytest
 ```
 
+Test the R package against the core in this checkout, from the repository root:
+
+```bash
+export RETICULATE_PYTHON="$PWD/.venv/bin/python"
+Rscript -e 'roxygen2::roxygenise("r")'
+R CMD INSTALL r && (cd r/tests && Rscript testthat.R)
+```
+
 Generate API documentation:
 
 ```bash
@@ -36,6 +45,8 @@ pdoc omnireg -o site/ --math
 The GitHub Actions configuration currently:
 
 - runs tests on Python 3.10, 3.11, 3.12, and 3.13 on `master`/`main` and `v*` tags,
+- checks the R package on Linux, macOS and Windows,
+- builds the wheel on `v*` tags and attaches it to the GitHub release, where the R package finds it,
 - builds and deploys `pdoc` documentation on `master`/`main` and `v*` tags.
 
 ### Versioning and releases
@@ -46,6 +57,8 @@ Package versions are derived automatically from Git tags (`vX.Y.Z`) via `setupto
 git tag -a vX.Y.Z -m "vX.Y.Z"
 git push origin master --tags
 ```
+
+Before the tag, set `Version` in `r/DESCRIPTION` to `X.Y.Z`; the R package installs the core of the same version. Afterwards set it to `X.Y.Z.9000`, which installs the core from `master`.
 
 ## Writing documentation
 

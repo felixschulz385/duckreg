@@ -1,0 +1,32 @@
+Package: omnireg
+Title: Fast Least-Squares Regression for Data of Any Size
+Version: 0.7.0.9000
+Authors@R: c(
+    person("Felix", "Schulz", email = "felix@zoelch-schulz.de", role = c("aut", "cre")),
+    person("Apoorva", "Lal", email = "lal.apoorva@gmail.com", role = "aut",
+           comment = "original Python package duckreg"))
+Description: Linear regression with fixed effects, clustered standard errors,
+    instrumental variables and mediation. The data can be larger than memory:
+    Parquet files are read by 'DuckDB' or 'NumPy', without loading them into R.
+    The estimation runs in the Python package 'omnireg', which 'reticulate'
+    installs on first use.
+License: MIT + file LICENSE
+URL: https://github.com/felixschulz385/omnireg
+BugReports: https://github.com/felixschulz385/omnireg/issues
+Encoding: UTF-8
+Roxygen: list(markdown = TRUE)
+RoxygenNote: 7.3.2
+Depends:
+    R (>= 4.1)
+Imports:
+    arrow,
+    generics,
+    reticulate (>= 1.41),
+    stats,
+    utils
+Suggests:
+    fixest,
+    modelsummary,
+    testthat (>= 3.0.0)
+Config/testthat/edition: 3
+SystemRequirements: Python (>= 3.10)

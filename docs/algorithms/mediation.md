@@ -1,6 +1,6 @@
 # Parallel linear mediation
 
-Status: built (on the engine core since v0.8.0).
+Status: built (on the engine core since v0.1.0).
 Last checked against the code: 2026-12-27.
 References: MacKinnon (2008), *Introduction to Statistical Mediation Analysis*; Sobel (1982) for delta-method standard errors; Cameron, Gelbach and Miller (2011) for two-way clustering.
 

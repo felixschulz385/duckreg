@@ -1,6 +1,6 @@
 # Compression and sufficient statistics
 
-Status: built (on the engine core since v0.8.0).
+Status: built (on the engine core since v0.1.0).
 Last checked against the code: 2026-12-26.
 Reference: Wong, Forsell, Lewis, Mao and Wardrop (2021), "You Only Compress Once: Optimal Data Compression for Estimating Linear Models".
 

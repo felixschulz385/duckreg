@@ -71,7 +71,7 @@ class Engine(Protocol):
     def drop(self, frame) -> None: ...                        # free a frame
 ```
 
-`Frame` is opaque except for its column names, observation count (`n_obs`, lazy) and dropped-row counts (`dropped`): a temporary view or table for SQL, arrays for NumPy. Only declared `effects` or `keys` can group rows; each column keeps the identity it had at `prepare` and a current value, which `subtract` and `absorb` change. The exact rules are in the docstrings of `duckreg/core/engines/contract.py`, and one set of tests checks them for every engine. `gram` has no `by` argument, because nothing needs it before v0.8.4.
+`Frame` is opaque except for its column names, observation count (`n_obs`, lazy) and dropped-row counts (`dropped`): a temporary view or table for SQL, arrays for NumPy. Only declared `effects` or `keys` can group rows; each column keeps the identity it had at `prepare` and a current value, which `subtract` and `absorb` change. The exact rules are in the docstrings of `duckreg/core/engines/contract.py`, and one set of tests checks them for every engine. `gram` has no `by` argument, because nothing needs it before v0.1.4.
 
 Two ideas keep the list this short:
 
@@ -179,4 +179,4 @@ The comparison favours the prototype: it skips checks for missing values, single
 
 ## How to get there
 
-The steps and the stop rule are in the [roadmap](../roadmap.md#v080-exchangeable-engines).
+The steps and the stop rule are in the [roadmap](../roadmap.md#v010-exchangeable-engines).

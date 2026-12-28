@@ -1,6 +1,6 @@
 # Absorbing fixed effects
 
-Status: built (v0.6.0, tuned in v0.7.0, on the engine core since v0.8.0). Three or more effects are solved exactly since v0.8.0.
+Status: built (v0.6.0, tuned in v0.7.0, on the engine core since v0.1.0). Three or more effects are solved exactly since v0.1.0.
 Last checked against the code: 2026-12-27.
 
 ## 1. Purpose

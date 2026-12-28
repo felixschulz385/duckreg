@@ -1,6 +1,6 @@
 # Two-stage least squares
 
-Status: built (on the engine core since v0.8.0).
+Status: built (on the engine core since v0.1.0).
 Last checked against the code: 2026-12-27.
 References: Wooldridge (2010), *Econometric Analysis of Cross Section and Panel Data*, chapter 5. The corrections follow `fixest` and `pyfixest`.
 

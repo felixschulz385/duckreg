@@ -524,6 +524,7 @@ def test_failing_query_leaves_connection_usable_and_clean():
         con.close()
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows cannot send SIGINT to one process")
 def test_sigint_during_long_query():
     script = """
 import duckdb, json, sys, omnireg_core

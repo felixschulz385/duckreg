@@ -71,3 +71,6 @@ jobs:
         working-directory: rust/r
         args: 'c("--no-manual", "--as-cran")'
         error-on: '"warning"'
+    - if: failure()
+      shell: bash
+      run: cat rust/r/check/*.Rcheck/00install.out

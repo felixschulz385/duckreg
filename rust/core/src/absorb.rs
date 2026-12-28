@@ -44,13 +44,10 @@ fn parse_memory_limit_bytes(raw: &str) -> Option<u128> {
     Some((num * mult) as u128)
 }
 
-fn query_memory_limit_bytes(conn: &mut dyn Connection) -> Option<u128> {
-    let cols = conn
-        .query("SELECT CAST(current_setting('memory_limit') AS VARCHAR)")
-        .ok()?;
-    let texts = as_texts(cols.first()?).ok()?;
-    let raw = texts.first()?.as_deref()?;
-    parse_memory_limit_bytes(raw)
+fn query_memory_limit_bytes(conn: &mut dyn Connection) -> Result<Option<u128>> {
+    let cols = conn.query("SELECT CAST(current_setting('memory_limit') AS VARCHAR)")?;
+    let raw = as_texts(&cols[0])?.first().cloned().flatten();
+    Ok(raw.and_then(|text| parse_memory_limit_bytes(&text)))
 }
 
 pub fn absorb(
@@ -270,7 +267,7 @@ pub fn absorb(
                 (l_a as u128).saturating_mul(k as u128).saturating_mul(16)
             });
 
-        if let Some(limit_bytes) = query_memory_limit_bytes(conn) {
+        if let Some(limit_bytes) = query_memory_limit_bytes(conn)? {
             if (need_bytes as f64) > 0.45 * (limit_bytes as f64) {
                 return Err(Error::Message(
                     "fixed-effects solve does not fit in memory (out-of-core SQL PCG is not supported in omnireg-core)".into(),
@@ -472,14 +469,6 @@ pub fn absorb(
     let old_kind = frame.temp_kind();
     let old_table = frame.table;
     cleanup.drop_now(conn, old_kind, &old_table);
-
-    let mut moved = HashSet::new();
-    for c in cols {
-        if frame.group_keys.contains(c) {
-            moved.insert(c.clone());
-        }
-    }
-    let _ = moved; // v_col already overrides k_col when calling frame.v(c), while k_col remains intact
 
     let out_frame = SqlFrame {
         table: out_table,

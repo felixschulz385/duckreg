@@ -47,9 +47,11 @@ impl<'py> Connection for PyDuckConn<'py> {
         let desc = cursor.getattr("description").map_err(host_err)?;
         let n_cols = desc.len().map_err(host_err)?;
 
+        let mut names = HashSet::new();
         let mut kinds = Vec::with_capacity(n_cols);
         for c in 0..n_cols {
             let item = desc.get_item(c).map_err(host_err)?;
+            names.insert(item.get_item(0).map_err(host_err)?.to_string());
             let type_obj = item.get_item(1).map_err(host_err)?;
             let type_str = type_obj.str().map_err(host_err)?;
             let s = type_str.to_str().map_err(host_err)?;
@@ -65,40 +67,35 @@ impl<'py> Connection for PyDuckConn<'py> {
             kinds.push(kind);
         }
 
-        let is_bulk_numeric = !kinds.is_empty()
-            && kinds.iter().all(|k| matches!(k, ColKind::Number))
-            && (sql.contains("GROUP BY l0") || sql.contains("_cells\""));
-
-        if is_bulk_numeric {
+        // fetchnumpy returns a dict, so it loses columns with equal names
+        if names.len() == n_cols && kinds.iter().all(|k| matches!(k, ColKind::Number)) {
             if let Ok(np) = self.py.import("numpy") {
                 let dtype = np.getattr("float64").map_err(host_err)?;
                 let dict_obj = cursor.call_method0("fetchnumpy").map_err(host_err)?;
                 let dict = dict_obj.cast::<PyDict>().map_err(|e| host_err(e.into()))?;
-                if dict.len() == n_cols {
-                    let mut out = Vec::with_capacity(n_cols);
-                    for val in dict.values() {
-                        let arr = if val.hasattr("filled").unwrap_or(false) {
-                            val.call_method1("filled", (f64::NAN,)).map_err(host_err)?
-                        } else {
-                            val
-                        };
-                        let contig = np
-                            .call_method1("ascontiguousarray", (arr, &dtype))
-                            .map_err(host_err)?;
-                        let bytes_obj = contig.call_method0("tobytes").map_err(host_err)?;
-                        let bytes = bytes_obj
-                            .cast::<PyBytes>()
-                            .map_err(|e| host_err(e.into()))?
-                            .as_bytes();
-                        let (chunks, _) = bytes.as_chunks::<8>();
-                        let mut vec = Vec::with_capacity(chunks.len());
-                        for &chunk in chunks {
-                            vec.push(f64::from_ne_bytes(chunk));
-                        }
-                        out.push(Column::Number(vec));
+                let mut out = Vec::with_capacity(n_cols);
+                for val in dict.values() {
+                    let arr = if val.hasattr("filled").unwrap_or(false) {
+                        val.call_method1("filled", (f64::NAN,)).map_err(host_err)?
+                    } else {
+                        val
+                    };
+                    let contig = np
+                        .call_method1("ascontiguousarray", (arr, &dtype))
+                        .map_err(host_err)?;
+                    let bytes_obj = contig.call_method0("tobytes").map_err(host_err)?;
+                    let bytes = bytes_obj
+                        .cast::<PyBytes>()
+                        .map_err(|e| host_err(e.into()))?
+                        .as_bytes();
+                    let (chunks, _) = bytes.as_chunks::<8>();
+                    let mut vec = Vec::with_capacity(chunks.len());
+                    for &chunk in chunks {
+                        vec.push(f64::from_ne_bytes(chunk));
                     }
-                    return Ok(out);
+                    out.push(Column::Number(vec));
                 }
+                return Ok(out);
             }
         }
 
@@ -179,35 +176,7 @@ impl<'py> Connection for PyDuckConn<'py> {
             return Ok(());
         }
 
-        if let Ok(pa) = self.py.import("pyarrow") {
-            let float_type = pa.call_method0("float64").map_err(host_err)?;
-            let array_cls = pa.getattr("Array").map_err(host_err)?;
-            let dict = PyDict::new(self.py);
-            for (col_name, vals) in columns {
-                let mut raw = Vec::with_capacity(vals.len() * 8);
-                for &v in vals {
-                    raw.extend_from_slice(&v.to_ne_bytes());
-                }
-                let py_bytes = PyBytes::new(self.py, &raw);
-                let py_buf = pa.call_method1("py_buffer", (py_bytes,)).map_err(host_err)?;
-                let buffers = PyList::new(
-                    self.py,
-                    [self.py.None(), py_buf.into_any().unbind()],
-                )
-                .map_err(host_err)?;
-                let arr = array_cls
-                    .call_method1("from_buffers", (&float_type, n_rows, buffers))
-                    .map_err(host_err)?;
-                dict.set_item(col_name, arr).map_err(host_err)?;
-            }
-            let table = pa.call_method1("table", (dict,)).map_err(host_err)?;
-            self.con
-                .call_method1("register", (name, table))
-                .map_err(host_err)?;
-            return Ok(());
-        }
-
-        // Pure-SQL fallback when neither pyarrow nor pandas is installed.
+        // Pure-SQL fallback when pandas is not installed.
         let qname = format!("\"{}\"", name.replace('"', "\"\""));
         let schema = columns
             .iter()

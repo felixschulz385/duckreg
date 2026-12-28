@@ -580,6 +580,53 @@ pub fn build_reduced_matrix(
     Ok(a)
 }
 
+/// `ap -= N^T diag(inv_na) N p` in one pass over the cells. A fixed `K` lets the compiler
+/// unroll the loops over columns, which take most of the time of a large solve.
+fn subtract_cross<const K: usize>(n_mat: &CsrMatrix, inv_na: &[f64], p: &[f64], ap: &mut [f64]) {
+    let (p, _) = p.as_chunks::<K>();
+    let (ap, _) = ap.as_chunks_mut::<K>();
+    for (row, &inv) in inv_na.iter().enumerate() {
+        let cells = n_mat.row_ptr[row]..n_mat.row_ptr[row + 1];
+        let (cols, values) = (&n_mat.col_idx[cells.clone()], &n_mat.values[cells]);
+        let mut t = [0.0f64; K];
+        for (&col, &v) in cols.iter().zip(values) {
+            let p_row = &p[col as usize];
+            for c in 0..K {
+                t[c] += v * p_row[c];
+            }
+        }
+        for x in &mut t {
+            *x *= inv;
+        }
+        for (&col, &v) in cols.iter().zip(values) {
+            let ap_row = &mut ap[col as usize];
+            for c in 0..K {
+                ap_row[c] -= v * t[c];
+            }
+        }
+    }
+}
+
+/// [`subtract_cross`] for any number of columns `k`.
+fn subtract_cross_any(n_mat: &CsrMatrix, inv_na: &[f64], p: &[f64], ap: &mut [f64], k: usize) {
+    let mut t = vec![0.0f64; k];
+    for (row, &inv) in inv_na.iter().enumerate() {
+        let cells = n_mat.row_ptr[row]..n_mat.row_ptr[row + 1];
+        let (cols, values) = (&n_mat.col_idx[cells.clone()], &n_mat.values[cells]);
+        t.fill(0.0);
+        for (&col, &v) in cols.iter().zip(values) {
+            for (x, &pv) in t.iter_mut().zip(&p[col as usize * k..]) {
+                *x += v * inv * pv;
+            }
+        }
+        for (&col, &v) in cols.iter().zip(values) {
+            for (x, &tv) in ap[col as usize * k..].iter_mut().zip(&t) {
+                *x -= v * tv;
+            }
+        }
+    }
+}
+
 /// Jacobi-preconditioned CG for `A g = b` on all columns of `b` (r x k row-major) at once,
 /// matching `two_way_solve.pcg`.
 pub fn solve_pcg(
@@ -623,7 +670,6 @@ pub fn solve_pcg(
         }
     }
 
-    let nt_mat = n_mat.transpose();
     let inv_na: Vec<f64> = n_a
         .iter()
         .map(|&v| if v > 0.0 { 1.0 / v } else { 0.0 })
@@ -650,7 +696,6 @@ pub fn solve_pcg(
         }
     }
 
-    let mut tmp = vec![0.0f64; l_a * k];
     let mut ap = vec![0.0f64; r * k];
     let mut max_rel = vec![0.0f64; k];
     let mut pap = vec![0.0f64; k];
@@ -674,47 +719,30 @@ pub fn solve_pcg(
             return Ok(g);
         }
 
-        // tmp = diag(1 / n_a) * (N * p)
-        tmp.fill(0.0);
-        for row in 0..l_a {
-            let inv = inv_na[row];
-            if inv == 0.0 {
-                continue;
-            }
-            let t_row = &mut tmp[row * k..(row + 1) * k];
-            for pos in n_mat.row_ptr[row]..n_mat.row_ptr[row + 1] {
-                let col = n_mat.col_idx[pos] as usize;
-                let val = n_mat.values[pos] * inv;
-                let p_row = &p[col * k..(col + 1) * k];
-                for c in 0..k {
-                    t_row[c] += val * p_row[c];
-                }
+        // ap = (diag(n_rest) * p - N^T * diag(1 / n_a) * N * p) * free
+        for ((ap_row, p_row), &n) in ap.chunks_mut(k).zip(p.chunks(k)).zip(n_rest) {
+            for (x, &pv) in ap_row.iter_mut().zip(p_row) {
+                *x = n * pv;
             }
         }
-
-        // ap = (diag(n_rest) * p - N^T * tmp) * free
+        match k {
+            1 => subtract_cross::<1>(n_mat, &inv_na, &p, &mut ap),
+            2 => subtract_cross::<2>(n_mat, &inv_na, &p, &mut ap),
+            3 => subtract_cross::<3>(n_mat, &inv_na, &p, &mut ap),
+            4 => subtract_cross::<4>(n_mat, &inv_na, &p, &mut ap),
+            5 => subtract_cross::<5>(n_mat, &inv_na, &p, &mut ap),
+            6 => subtract_cross::<6>(n_mat, &inv_na, &p, &mut ap),
+            7 => subtract_cross::<7>(n_mat, &inv_na, &p, &mut ap),
+            8 => subtract_cross::<8>(n_mat, &inv_na, &p, &mut ap),
+            _ => subtract_cross_any(n_mat, &inv_na, &p, &mut ap, k),
+        }
         pap.fill(0.0);
-        for l in 0..r {
-            if !free[l] {
-                ap[l * k..(l + 1) * k].fill(0.0);
-                continue;
+        for ((ap_row, p_row), &is_free) in ap.chunks_mut(k).zip(p.chunks(k)).zip(&free) {
+            if !is_free {
+                ap_row.fill(0.0);
             }
-            let nl = n_rest[l];
-            let p_row = &p[l * k..(l + 1) * k];
-            let ap_row = &mut ap[l * k..(l + 1) * k];
-            for c in 0..k {
-                ap_row[c] = nl * p_row[c];
-            }
-            for pos in nt_mat.row_ptr[l]..nt_mat.row_ptr[l + 1] {
-                let a_row = nt_mat.col_idx[pos] as usize;
-                let val = nt_mat.values[pos];
-                let t_row = &tmp[a_row * k..(a_row + 1) * k];
-                for c in 0..k {
-                    ap_row[c] -= val * t_row[c];
-                }
-            }
-            for c in 0..k {
-                pap[c] += p_row[c] * ap_row[c];
+            for ((sum, &x), &pv) in pap.iter_mut().zip(&*ap_row).zip(p_row) {
+                *sum += pv * x;
             }
         }
 
@@ -758,6 +786,18 @@ pub fn solve_pcg(
 mod tests {
     use super::*;
     use crate::host::Column;
+
+    #[test]
+    fn fixed_and_any_width_agree() {
+        let cells: Vec<_> = (0..40).map(|i| (i % 8, i % 5, 1.0 + (i % 3) as f64)).collect();
+        let n_mat = from_triplets(8, 5, &cells);
+        let inv_na = [0.5, 0.25, 0.2, 0.1, 1.0, 0.0, 0.3, 0.7];
+        let p: Vec<f64> = (0..15).map(|i| (i as f64).sin()).collect();
+        let (mut a, mut b) = (vec![1.0; 15], vec![1.0; 15]);
+        subtract_cross::<3>(&n_mat, &inv_na, &p, &mut a);
+        subtract_cross_any(&n_mat, &inv_na, &p, &mut b, 3);
+        assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-12));
+    }
 
     fn from_triplets(nrows: usize, ncols: usize, cells: &[(usize, usize, f64)]) -> CsrMatrix {
         let rows: Vec<f64> = cells.iter().map(|c| c.0 as f64).collect();

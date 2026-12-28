@@ -11,37 +11,41 @@ pub struct CsrMatrix {
     pub nrows: usize,
     pub ncols: usize,
     pub row_ptr: Vec<usize>,
-    pub col_idx: Vec<usize>,
+    pub col_idx: Vec<u32>,
     pub values: Vec<f64>,
 }
 
 impl CsrMatrix {
-    pub fn from_triplets(nrows: usize, ncols: usize, triplets: &[(usize, usize, f64)]) -> Self {
-        let mut counts = vec![0usize; nrows];
-        for &(r, _, _) in triplets {
-            counts[r] += 1;
+    /// Entry `i` is `values[i]` at (`rows[i]`, `cols[i]`), in any order, each pair once.
+    /// Columns are sorted within a row: products then read memory in order.
+    pub fn from_cells(nrows: usize, ncols: usize, rows: &[f64], cols: &[f64], values: &[f64]) -> Self {
+        Self::by_column(nrows, ncols, rows, cols, values).transpose()
+    }
+
+    /// The transposed matrix, with entries in the order given.
+    fn by_column(nrows: usize, ncols: usize, rows: &[f64], cols: &[f64], values: &[f64]) -> Self {
+        let mut row_ptr = vec![0usize; ncols + 1];
+        for &c in cols {
+            row_ptr[c as usize + 1] += 1;
         }
-        let mut row_ptr = Vec::with_capacity(nrows + 1);
-        row_ptr.push(0);
-        for c in &counts {
-            row_ptr.push(row_ptr[row_ptr.len() - 1] + c);
+        for i in 0..ncols {
+            row_ptr[i + 1] += row_ptr[i];
         }
-        let nnz = row_ptr[nrows];
-        let mut col_idx = vec![0usize; nnz];
-        let mut values = vec![0.0f64; nnz];
-        let mut next = row_ptr[..nrows].to_vec();
-        for &(r, c, v) in triplets {
-            let pos = next[r];
-            col_idx[pos] = c;
-            values[pos] = v;
-            next[r] += 1;
+        let mut col_idx = vec![0u32; values.len()];
+        let mut out = vec![0.0f64; values.len()];
+        let mut next = row_ptr[..ncols].to_vec();
+        for ((&r, &c), &v) in rows.iter().zip(cols).zip(values) {
+            let pos = &mut next[c as usize];
+            col_idx[*pos] = r as u32;
+            out[*pos] = v;
+            *pos += 1;
         }
         Self {
-            nrows,
-            ncols,
+            nrows: ncols,
+            ncols: nrows,
             row_ptr,
             col_idx,
-            values,
+            values: out,
         }
     }
 
@@ -52,7 +56,7 @@ impl CsrMatrix {
     pub fn transpose(&self) -> Self {
         let mut counts = vec![0usize; self.ncols];
         for &c in &self.col_idx {
-            counts[c] += 1;
+            counts[c as usize] += 1;
         }
         let mut row_ptr = Vec::with_capacity(self.ncols + 1);
         row_ptr.push(0);
@@ -60,14 +64,14 @@ impl CsrMatrix {
             row_ptr.push(row_ptr[row_ptr.len() - 1] + c);
         }
         let nnz = self.values.len();
-        let mut col_idx = vec![0usize; nnz];
+        let mut col_idx = vec![0u32; nnz];
         let mut values = vec![0.0f64; nnz];
         let mut next = row_ptr[..self.ncols].to_vec();
         for r in 0..self.nrows {
             for pos in self.row_ptr[r]..self.row_ptr[r + 1] {
-                let c = self.col_idx[pos];
+                let c = self.col_idx[pos] as usize;
                 let dst = next[c];
-                col_idx[dst] = r;
+                col_idx[dst] = r as u32;
                 values[dst] = self.values[pos];
                 next[c] += 1;
             }
@@ -528,7 +532,7 @@ pub fn build_reduced_matrix(
             let inv_sqrt = if n_a[row] > 0.0 { 1.0 / n_a[row].sqrt() } else { 0.0 };
             let s_row = &mut s_dense[row * r..(row + 1) * r];
             for pos in n_mat.row_ptr[row]..n_mat.row_ptr[row + 1] {
-                s_row[n_mat.col_idx[pos]] = n_mat.values[pos] * inv_sqrt;
+                s_row[n_mat.col_idx[pos] as usize] = n_mat.values[pos] * inv_sqrt;
             }
         }
         for row in 0..l_a {
@@ -556,10 +560,10 @@ pub fn build_reduced_matrix(
             let start = n_mat.row_ptr[row];
             let end = n_mat.row_ptr[row + 1];
             for p1 in start..end {
-                let j = n_mat.col_idx[p1];
+                let j = n_mat.col_idx[p1] as usize;
                 let vj = n_mat.values[p1] * inv_n;
                 for p2 in start..end {
-                    let k = n_mat.col_idx[p2];
+                    let k = n_mat.col_idx[p2] as usize;
                     if k >= j {
                         a[j * r + k] -= vj * n_mat.values[p2];
                     }
@@ -604,7 +608,7 @@ pub fn solve_pcg(
         }
         let inv_na = 1.0 / na;
         for pos in n_mat.row_ptr[row]..n_mat.row_ptr[row + 1] {
-            let col = n_mat.col_idx[pos];
+            let col = n_mat.col_idx[pos] as usize;
             let v = n_mat.values[pos];
             diag[col] -= v * v * inv_na;
         }
@@ -679,7 +683,7 @@ pub fn solve_pcg(
             }
             let t_row = &mut tmp[row * k..(row + 1) * k];
             for pos in n_mat.row_ptr[row]..n_mat.row_ptr[row + 1] {
-                let col = n_mat.col_idx[pos];
+                let col = n_mat.col_idx[pos] as usize;
                 let val = n_mat.values[pos] * inv;
                 let p_row = &p[col * k..(col + 1) * k];
                 for c in 0..k {
@@ -702,7 +706,7 @@ pub fn solve_pcg(
                 ap_row[c] = nl * p_row[c];
             }
             for pos in nt_mat.row_ptr[l]..nt_mat.row_ptr[l + 1] {
-                let a_row = nt_mat.col_idx[pos];
+                let a_row = nt_mat.col_idx[pos] as usize;
                 let val = nt_mat.values[pos];
                 let t_row = &tmp[a_row * k..(a_row + 1) * k];
                 for c in 0..k {
@@ -754,6 +758,13 @@ pub fn solve_pcg(
 mod tests {
     use super::*;
     use crate::host::Column;
+
+    fn from_triplets(nrows: usize, ncols: usize, cells: &[(usize, usize, f64)]) -> CsrMatrix {
+        let rows: Vec<f64> = cells.iter().map(|c| c.0 as f64).collect();
+        let cols: Vec<f64> = cells.iter().map(|c| c.1 as f64).collect();
+        let values: Vec<f64> = cells.iter().map(|c| c.2).collect();
+        CsrMatrix::from_cells(nrows, ncols, &rows, &cols, &values)
+    }
 
     struct DummyConn;
     impl Connection for DummyConn {
@@ -820,7 +831,7 @@ mod tests {
             (2, 2, 4.0),
             (3, 2, 5.0),
         ];
-        let n_mat = CsrMatrix::from_triplets(4, 3, &triplets);
+        let n_mat = from_triplets(4, 3, &triplets);
         let n_a = vec![4.0, 4.0, 4.0, 5.0];
         let n_rest = vec![3.0, 5.0, 9.0];
         let a_mat = build_reduced_matrix(&mut conn, &n_mat, &n_a, &n_rest).unwrap();
@@ -884,7 +895,7 @@ mod tests {
                 n_rest[f2] += c2;
             }
         }
-        let n_mat = CsrMatrix::from_triplets(30, 12, &triplets);
+        let n_mat = from_triplets(30, 12, &triplets);
         let a_mat = build_reduced_matrix(&mut conn, &n_mat, &n_a, &n_rest).unwrap();
         let g_true: Vec<f64> = (0..12).map(|i| (i as f64) * 0.7 - 2.0).collect();
         let mut b = vec![0.0; 12];

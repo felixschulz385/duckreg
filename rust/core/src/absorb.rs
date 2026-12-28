@@ -364,21 +364,14 @@ pub fn absorb(
         let l0_vals = as_numbers(&cell_cols[1])?;
         let c_vals = as_numbers(&cell_cols[2])?;
 
-        let mut triplets = Vec::with_capacity(ca_vals.len());
         let mut n_a = vec![0.0f64; l_a];
         let mut n_rest = vec![0.0f64; r];
-        for i in 0..ca_vals.len() {
-            let a_i = ca_vals[i].round() as usize;
-            let b_i = l0_vals[i].round() as usize;
-            let cnt = c_vals[i];
-            if a_i < l_a && b_i < r {
-                triplets.push((a_i, b_i, cnt));
-                n_a[a_i] += cnt;
-                n_rest[b_i] += cnt;
-            }
+        for ((&a, &l), &count) in ca_vals.iter().zip(l0_vals).zip(c_vals) {
+            n_a[a as usize] += count;
+            n_rest[l as usize] += count;
         }
-        let n_mat = CsrMatrix::from_triplets(l_a, r, &triplets);
-        drop(triplets);
+        let n_mat = CsrMatrix::from_cells(l_a, r, ca_vals, l0_vals, c_vals);
+        drop(cell_cols);
 
         let gamma = if exact {
             method = "direct".to_string();

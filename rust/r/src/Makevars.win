@@ -1,0 +1,23 @@
+STATLIB = rust/libomnireg_r.a
+PKG_LIBS = $(STATLIB) -lws2_32 -ladvapi32 -luserenv -lbcrypt -lntdll
+
+all: $(SHLIB) cleanup_rust
+
+$(SHLIB): $(STATLIB)
+
+$(STATLIB):
+	mkdir -p rust/.cargo
+	if [ ! -d rust/vendor ] && [ -f rust/vendor.tar.xz ]; then \
+		tar -xf rust/vendor.tar.xz -C rust; \
+	fi
+	printf '%s\n' '[source.crates-io]' 'replace-with = "vendored-sources"' '' '[source.vendored-sources]' 'directory = "vendor"' > rust/.cargo/config.toml
+	if [ "$(WIN)" = "64" ]; then TARGET=x86_64-pc-windows-gnu; else TARGET=i686-pc-windows-gnu; fi; \
+	PATH="$$PATH:$$USERPROFILE/.cargo/bin:$$HOME/.cargo/bin" CARGO_HOME="$$(pwd)/rust/.cargo" \
+		cargo build --target "$$TARGET" --release --offline -j 2 --manifest-path rust/Cargo.toml --target-dir rust/target && \
+	cp "rust/target/$$TARGET/release/libomnireg_r.a" $(STATLIB)
+
+cleanup_rust: $(SHLIB)
+	rm -rf rust/target rust/vendor rust/.cargo $(STATLIB)
+
+clean:
+	rm -rf $(SHLIB) $(OBJECTS) $(STATLIB) rust/target rust/vendor rust/.cargo

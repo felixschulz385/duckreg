@@ -10,6 +10,7 @@ import pandas as pd
 import pytest
 
 from duckreg import duckreg
+from duckreg.core import loaders
 from duckreg.core.engines.array import ArrayEngine
 from duckreg.core.engines.contract import LevelTable, Scores
 from duckreg.core.engines.duckdb_engine import DuckDBEngine
@@ -17,6 +18,8 @@ from duckreg.core.spec import SampleSpec, Term, from_formula
 from duckreg.core.vcov import (SSCConfig, VcovContext, compute_cluster_vcov, compute_hetero_vcov,
                                compute_iid_vcov, compute_twoway_cluster_vcov)
 from duckreg.utils.formula_parser import FormulaParser
+
+from tests.sqlite_engine import SQLiteConnection, SQLiteEngine
 
 
 def _array():
@@ -36,8 +39,16 @@ def _duckdb():
     return SimpleNamespace(engine=DuckDBEngine(conn), load=load, close=conn.close, conn=conn)
 
 
+def _sqlite():
+    pytest.importorskip("pyarrow")
+    conn = SQLiteConnection()
+    engine = SQLiteEngine(conn)
+    return SimpleNamespace(engine=engine, load=lambda df: loaders.load(loaders.FrameSource(df), engine),
+                           close=conn.close, conn=conn)
+
+
 # one entry per engine: how to build it and how to hand it a DataFrame
-ENGINES = {"array": _array, "duckdb": _duckdb}
+ENGINES = {"array": _array, "duckdb": _duckdb, "sqlite": _sqlite}
 
 
 @pytest.fixture(params=list(ENGINES))
@@ -847,7 +858,8 @@ def _mobility_graph(seed=13):
 
 
 def test_reproduces_duckreg_with_absorb(engine):
-    assert "absorb" in engine.engine.capabilities
+    if "absorb" not in engine.engine.capabilities:
+        pytest.skip("no absorption of its own")
     reg_df = regression_data()
     reg_df["state"] = reg_df["f1"] // 5
     staggered = _staggered_panel()
@@ -874,6 +886,8 @@ def test_reproduces_duckreg_with_absorb(engine):
 
 
 def test_absorb_metadata_methods_and_error_takeover(engine, monkeypatch):
+    if "absorb" not in engine.engine.capabilities:
+        pytest.skip("no absorption of its own")
     staggered = _staggered_panel()
     frame = prepare(engine, staggered, terms("y", "x1", "x2", "u", "t", "s", "g"),
                     effects=["u", "t", "s"], keys=["x1", "g"])

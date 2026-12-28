@@ -1,4 +1,5 @@
-"""DuckDB engine. A frame is a TEMP VIEW or TEMP TABLE with positional columns:
+"""SQL engines: the portable part, and DuckDB on top of it. A frame is a TEMP VIEW or
+TEMP TABLE with positional columns:
 ``k{i}`` identity, ``v{i}`` value and, if compressed, ``n`` and ``w{i}_{j}``.
 """
 
@@ -56,7 +57,13 @@ def _has_expr(expr) -> bool:
     return True
 
 
-def _sql(expr):
+def _struct(parts):
+    fields = ", ".join(f"f{i} := {p}" for i, p in enumerate(parts))
+    return f"struct_pack({fields})"
+
+
+def _sql(expr, cell=_struct, nan=_NAN):
+    """SQL text of an expression; ``cell`` and ``nan`` are the parts that differ by database."""
     op, *args = expr
     if op == "col":
         return _quote(args[0])
@@ -64,11 +71,10 @@ def _sql(expr):
         return _literal(args[0])
     if op == "sql":
         return f"({args[0]})"
-    parts = [_sql(a) for a in args]
+    parts = [_sql(a, cell, nan) for a in args]
     if op == "cell":
         any_null = " OR ".join(f"{p} IS NULL" for p in parts)
-        fields = ", ".join(f"f{i} := {p}" for i, p in enumerate(parts))
-        return f"CASE WHEN {any_null} THEN NULL ELSE struct_pack({fields}) END"
+        return f"CASE WHEN {any_null} THEN NULL ELSE {cell(parts)} END"
     if op == "not":
         return f"(NOT {parts[0]})"
     if op in ("==", "!=", "<", "<=", ">", ">=", "and", "or"):
@@ -83,10 +89,10 @@ def _sql(expr):
         out = f"CASE WHEN {rest[0]} <> 0 THEN {a} / {rest[0]} END"
     else:
         out = f"({a} {op} {rest[0]})"
-    return f"NULLIF({out}, {_NAN})"  # NaN is a value in DuckDB, missing in the contract
+    return f"NULLIF({out}, {nan})" if nan else out  # NaN is a value in DuckDB, missing in the contract
 
 
-class _DuckFrame(Frame):
+class _SQLFrame(Frame):
     def __init__(self, conn, table, cols, n_obs, numeric, position, k_col, v_col,
                  off=None, keys=None, group_keys=(), dropped=None,
                  is_view=False, cells=None, moved=frozenset(), n_patterns=None):
@@ -145,8 +151,30 @@ class _DuckFrame(Frame):
         return f"w{i}_{j}"
 
 
-class DuckDBEngine:
-    capabilities = frozenset({"compress", "sql", "absorb"})
+class SQLEngine:
+    """The contract in portable SQL. ``conn`` offers ``execute``, ``register`` and ``unregister``
+    like a DuckDB connection. The database needs window functions, ``var_pop``, ``covar_pop``,
+    ``greatest``, ``isfinite``, ``ln``, ``exp``, ``sqrt`` and ``pow``.
+    """
+
+    capabilities = frozenset({"compress", "sql"})
+    nan = None  # SQL text for NaN, if the database has it as a value
+    grouping_sets = False
+
+    def _cell(self, parts):
+        """One key from several non-missing ones."""
+        raise NotImplementedError
+
+    def _types(self, query):
+        """Column name to DuckDB type name."""
+        raise NotImplementedError
+
+    def _nan_to_null(self, source, cols):
+        """``source`` with NaN in ``cols`` made NULL; called only if ``nan`` is set."""
+        raise NotImplementedError
+
+    def _expr(self, expr):
+        return _sql(expr, self._cell, self.nan)
 
     def __init__(self, conn):
         self.conn = conn  # not owned
@@ -185,7 +213,7 @@ class DuckDBEngine:
                 raise ValueError(f"no column {name!r} in terms")
 
         source = _source_relation_sql(relation)
-        source_types = {row[0]: row[1] for row in self._rows(f"DESCRIBE SELECT * FROM {source}")}
+        source_types = self._types(f"SELECT * FROM {source}")
         floats = {col for col, dtype in source_types.items() if dtype in ("FLOAT", "DOUBLE")}
         term_cols = list(dict.fromkeys(c for expr in by_name.values() for c in columns(expr)))
         where_cols = set(columns(sample.where)) if sample.where is not None else set()
@@ -193,16 +221,15 @@ class DuckDBEngine:
             _has_sql(e) for e in by_name.values()
         )
         nullif_floats = floats if has_sql else (floats & (where_cols - set(term_cols)))
-        if nullif_floats:  # NaN stays missing even in Parquet scans
-            clean = ", ".join(f"NULLIF({_quote(c)}, {_NAN}) AS {_quote(c)}" for c in nullif_floats)
-            source = f"(SELECT * REPLACE ({clean}) FROM {source})"
+        if nullif_floats and self.nan:  # NaN stays missing even in Parquet scans
+            source = self._nan_to_null(source, nullif_floats)
 
         where_parts = [
             f"isfinite({_quote(c)})" if c in floats else f"{_quote(c)} IS NOT NULL"
             for c in term_cols
         ]
         if sample.where is not None:
-            where_parts.append(_sql(sample.where))
+            where_parts.append(self._expr(sample.where))
         base_where = f" WHERE {' AND '.join(where_parts)}" if where_parts else ""
         position = {name: i for i, name in enumerate(by_name)}
 
@@ -223,10 +250,10 @@ class DuckDBEngine:
             nonfinite = 0
             query = f"SELECT {', '.join(proj_parts)} FROM {source}{base_where}"
         else:
-            selected = ", ".join(f"{_sql(e)} AS c{i}" for i, e in enumerate(by_name.values()))
+            selected = ", ".join(f"{self._expr(e)} AS c{i}" for i, e in enumerate(by_name.values()))
             evaluated = (f"SELECT {selected} FROM {source}{base_where}" if selected
                          else f"SELECT 1 AS _empty FROM {source}{base_where}")
-            types = [row[1] for row in self._rows(f"DESCRIBE {evaluated}")] if selected else []
+            types = list(self._types(evaluated).values()) if selected else []
             numeric = {name for name, i in position.items() if _NUMERIC.fullmatch(types[i])}
 
             k_col, v_col, proj_parts, keep_parts = {}, {}, [], []
@@ -267,7 +294,7 @@ class DuckDBEngine:
         try:
             if not has_singletons:
                 self.conn.execute(f"CREATE TEMP VIEW {obj_name} AS {query}")
-                return _DuckFrame(
+                return _SQLFrame(
                     self.conn, obj_name, by_name, None, numeric, position, k_col, v_col,
                     group_keys=group_keys, dropped={"nonfinite": nonfinite, "singletons": 0},
                     is_view=True, cells=cells,
@@ -282,7 +309,7 @@ class DuckDBEngine:
                 singletons_dropped += removed
                 if sample.singletons == "one_pass" or removed == 0:
                     break
-            return _DuckFrame(
+            return _SQLFrame(
                 self.conn, obj_name, by_name, None, numeric, position, k_col, v_col,
                 group_keys=group_keys, dropped={"nonfinite": nonfinite, "singletons": singletons_dropped},
                 is_view=False, cells=cells,
@@ -351,7 +378,7 @@ class DuckDBEngine:
             raise
         out_cols = tuple(dict.fromkeys((*keys, *by, *cols)))
         total = {c: off[c] + frame.off.get(c, 0.0) for c in cols}
-        return _DuckFrame(
+        return _SQLFrame(
             self.conn, table, out_cols, frame.n_obs, frozenset((*keys, *cols)) & frame.numeric,
             frame.position, k_col, v_col, off=total, keys=keys, group_keys=frozenset(by),
             dropped=frame.dropped, is_view=False, n_patterns=n_patterns,
@@ -482,25 +509,22 @@ class DuckDBEngine:
                     terms[c] += f" - g{t}.s{j}"
 
             new_v_col = dict(frame.v_col)
-            replace_parts, add_parts = [], []
+            changed = {}
             for c in cols:
                 v_name = f"v{frame.position[c]}"
                 base_expr = f"f.{frame.v_col[c]}" if c in frame.v_col else f"CAST(f.{frame.k(c)} AS DOUBLE)"
                 expr = f"{base_expr}{terms[c]}"
-                if c in frame.v_col:
-                    replace_parts.append(f"{expr} AS {v_name}")
-                else:
+                if c not in frame.v_col:
                     # numeric key modified for the first time: add v{i}, keeping k{i} intact
                     new_v_col[c] = v_name
-                    add_parts.append(f", {expr} AS {v_name}")
-            replace = f" REPLACE ({', '.join(replace_parts)})" if replace_parts else ""
-            extra = "".join(add_parts)
-            # the outer SELECT keeps only the frame's own columns
-            table = self._create(f"SELECT f.*{replace}{extra} FROM {frame.table} f {' '.join(joins)}")
+                changed[new_v_col[c]] = expr
+            select = [f"{changed.get(name, f'f.{name}')} AS {name}"
+                      for name in dict.fromkeys((*frame.k_col.values(), *new_v_col.values()))]
+            table = self._create(f"SELECT {', '.join(select)} FROM {frame.table} f {' '.join(joins)}")
         finally:
             for name in names:
                 self.conn.unregister(name)
-        return _DuckFrame(
+        return _SQLFrame(
             self.conn, table, frame.cols, frame._n_obs, frame.numeric, frame.position,
             frame.k_col, new_v_col, group_keys=frame.group_keys, dropped=frame.dropped, is_view=False,
             cells=frame.cells, moved=frame.moved | (set(cols) & frame.group_keys),
@@ -579,6 +603,8 @@ class DuckDBEngine:
 
         def grouped_many(groupings):
             unique_sets = list(dict.fromkeys(frozenset(g) for g in groupings))
+            if len(unique_sets) > 1 and not self.grouping_sets:
+                return {s: m for g in groupings for s, m in grouped_many([g]).items()}
             all_keys = list(dict.fromkeys(k for g in groupings for k in g))
             k_cols = [frame.k(k) for k in all_keys]
             if f1 == "1" and f2 == "1":
@@ -648,6 +674,54 @@ class DuckDBEngine:
         empty_res = ungrouped() if any(not g for g in by) else None
         return tuple(empty_res if not g else grouped_res[frozenset(g)] for g in by)
 
+    def patterns(self, frame) -> dict:
+        select = ["CAST(1 AS BIGINT) AS _p_n" if frame.keys is None else "CAST(n AS BIGINT) AS _p_n"]
+        val_aliases = {}
+        for i, c in enumerate(frame.cols):
+            alias = f"_p_v{i}"
+            val_aliases[c] = alias
+            expr = frame.centred(c, 0.0) if c in frame.numeric else frame.k(c)
+            select.append(f"{expr} AS {alias}")
+        by_aliases = {}
+        sorted_by = sorted(frame.group_keys)
+        for i, b in enumerate(sorted_by):
+            alias = f"_p_b{i}"
+            by_aliases[b] = alias
+            select.append(f"{frame.k(b)} AS {alias}")
+        keys_set = set(frame.keys or ())
+        within_cols = [c for c in frame.numeric if c not in keys_set]
+        within_aliases = {}
+        for i, c in enumerate(within_cols):
+            alias = f"_p_w{i}"
+            within_aliases[c] = alias
+            w_expr = frame.within(c, c)
+            select.append(f"{'CAST(0.0 AS DOUBLE)' if w_expr is None else f'CAST({w_expr} AS DOUBLE)'} AS {alias}")
+        out = self.conn.execute(f"SELECT {', '.join(select)} FROM {frame.table}").fetchnumpy()
+        return {
+            "n": np.asarray(out["_p_n"], dtype=np.int64),
+            "values": {c: np.asarray(out[val_aliases[c]]) for c in frame.cols},
+            "by": {b: np.asarray(out[by_aliases[b]]) for b in sorted_by},
+            "within": {c: np.asarray(out[within_aliases[c]], dtype=np.float64) for c in within_cols},
+        }
+
+    def drop(self, frame):
+        kind = "VIEW" if frame.is_view else "TABLE"
+        self.conn.execute(f"DROP {kind} IF EXISTS {frame.table}")
+
+
+class DuckDBEngine(SQLEngine):
+    capabilities = SQLEngine.capabilities | {"absorb"}
+    nan = _NAN
+    grouping_sets = True
+    _cell = staticmethod(_struct)
+
+    def _types(self, query):
+        return {row[0]: row[1] for row in self._rows(f"DESCRIBE {query}")}
+
+    def _nan_to_null(self, source, cols):
+        clean = ", ".join(f"NULLIF({_quote(c)}, {_NAN}) AS {_quote(c)}" for c in cols)
+        return f"(SELECT * REPLACE ({clean}) FROM {source})"
+
     def fetch(self, frame):
         if frame.keys is not None:
             raise ValueError("cannot fetch a compressed frame")
@@ -700,40 +774,6 @@ class DuckDBEngine:
             return {}, []
         data = self.conn.execute(f"SELECT {', '.join(select_parts)} FROM {frame.table}").fetchnumpy()
         return data, plain_terms
-
-    def patterns(self, frame) -> dict:
-        select = ["CAST(1 AS BIGINT) AS _p_n" if frame.keys is None else "CAST(n AS BIGINT) AS _p_n"]
-        val_aliases = {}
-        for i, c in enumerate(frame.cols):
-            alias = f"_p_v{i}"
-            val_aliases[c] = alias
-            expr = frame.centred(c, 0.0) if c in frame.numeric else frame.k(c)
-            select.append(f"{expr} AS {alias}")
-        by_aliases = {}
-        sorted_by = sorted(frame.group_keys)
-        for i, b in enumerate(sorted_by):
-            alias = f"_p_b{i}"
-            by_aliases[b] = alias
-            select.append(f"{frame.k(b)} AS {alias}")
-        keys_set = set(frame.keys or ())
-        within_cols = [c for c in frame.numeric if c not in keys_set]
-        within_aliases = {}
-        for i, c in enumerate(within_cols):
-            alias = f"_p_w{i}"
-            within_aliases[c] = alias
-            w_expr = frame.within(c, c)
-            select.append(f"{'CAST(0.0 AS DOUBLE)' if w_expr is None else f'CAST({w_expr} AS DOUBLE)'} AS {alias}")
-        out = self.conn.execute(f"SELECT {', '.join(select)} FROM {frame.table}").fetchnumpy()
-        return {
-            "n": np.asarray(out["_p_n"], dtype=np.int64),
-            "values": {c: np.asarray(out[val_aliases[c]]) for c in frame.cols},
-            "by": {b: np.asarray(out[by_aliases[b]]) for b in sorted_by},
-            "within": {c: np.asarray(out[within_aliases[c]], dtype=np.float64) for c in within_cols},
-        }
-
-    def drop(self, frame):
-        kind = "VIEW" if frame.is_view else "TABLE"
-        self.conn.execute(f"DROP {kind} IF EXISTS {frame.table}")
 
     def absorb(
         self,
@@ -798,7 +838,7 @@ class DuckDBEngine:
             new_v_col = dict(frame.v_col)
             for c, v_sql in zip(cols, var_sql):
                 new_v_col[c] = transformer.residual_column_name(v_sql)
-            out = _DuckFrame(
+            out = _SQLFrame(
                 self.conn, result_table, frame.cols, transformer.n_obs, frame.numeric,
                 frame.position, frame.k_col, new_v_col, group_keys=frame.group_keys,
                 dropped=frame.dropped, is_view=False, cells=frame.cells,

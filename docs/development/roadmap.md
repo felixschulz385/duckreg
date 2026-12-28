@@ -48,7 +48,7 @@ The [architecture](design/architecture.md) document describes the target. Each s
   - [x] 2SLS
   - [x] Mediation
 - [x] 6. Add the loader registry. NumPy no longer needs DuckDB to read tables in memory and Parquet files.
-- [ ] 7. Run the engine tests on SQLite, in the test suite only.
+- [x] 7. Run the engine tests on SQLite, in the test suite only.
 - [ ] 8. Merge `fitter` and `demean_backend` into one `engine` option, with a transition period.
 - [ ] 9. First R package around the core. Julia follows the same way later.
 

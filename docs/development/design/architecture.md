@@ -94,7 +94,8 @@ Engine (Protocol)
 ├── ArrayEngine             # NumPy with SciPy
 ├── TorchEngine             # later
 └── SQLEngine               # portable SQL
-    ├── DuckDBEngine        # adds direct file reading, out-of-core solver
+    ├── DuckDBEngine        # adds GROUPING SETS, out-of-core solver
+    ├── SQLiteEngine        # in the tests only, tests/sqlite_engine.py
     └── PostgresEngine, ... # connection, temporary tables, dialect
 
 # statistics
@@ -110,6 +111,8 @@ Result
 ```
 
 Estimators do not inherit from each other. OLS, fixed effects, 2SLS and mediation now share one pipeline, `duckreg/estimators/linear.py`; its numerical parts (`fit_linear`, `fit_iv`, `fit_mediation`) use only engine operations. `DuckEstimator` still holds shared connection, options and result helpers.
+
+`SQLEngine` holds all SQL that DuckDB and SQLite share. A new database needs a connection with three methods (`execute`, `register`, `unregister`) and says how it combines several columns into one key and how it reports column types. It must have the functions listed in the docstring of `SQLEngine`; the SQLite tests define the missing ones in Python. SQLite has no solver for fixed effects of its own, so the tests absorb them through `group_sum` and `subtract`.
 
 NumPy and SciPy form **one** engine. SciPy has no tables or grouping of its own; it supplies sparse matrices and factorizations.
 

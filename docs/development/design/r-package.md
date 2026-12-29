@@ -66,7 +66,7 @@ A can be replaced by B later without changes for R users.
 
 ## Not in the first version
 
-CRAN, `predict` and `residuals`, `etable` from `fixest`, `i()` (comes to the core in v0.8.1), weights, and the options for the solver.
+CRAN, `predict` and `residuals`, `etable` from `fixest`, `i()` (comes to the core in v0.9.1), weights, and the options for the solver.
 
 ## Steps
 

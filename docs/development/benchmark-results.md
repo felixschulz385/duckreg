@@ -14,10 +14,12 @@
 | Mediation, two-way, 5 periods per unit | 8 GB | 1 | 890 s | 703 s | 0.79 | 0.83 | 5.4 GB | 5.4 GB |
 | 2SLS, large fixed effects (1M and 200,000 levels) | 8 GB | 1 | 8,758 s | 7,279 s | 0.83 | 0.99 | 5.2 GB | 5.1 GB |
 | Mediation, large fixed effects | 8 GB | 1 | 5,157 s | 4,191 s | 0.81 | 0.99 | 5.0 GB | 5.1 GB |
+| 2SLS, large fixed effects | 2 GB | 1 | 30,112 s | 25,564 s | 0.85 | 0.97 | 1.7 GB | 1.7 GB |
+| Mediation, large fixed effects | 2 GB | 1 | 27,402 s | 24,371 s | 0.89 | 0.99 | 1.6 GB | 1.6 GB |
 
 Coefficients and standard errors agree to a relative difference of at most 6e-11.
 
-Elapsed times are rough: there are one or two pairs per case, and the jobs shared nodes with each other.
+Elapsed times are rough: there are one or two pairs per case, and the jobs shared nodes with each other. Repeated on another node, the two v0.8.0 fits at 2 GB with large fixed effects took 28,170 s (2SLS) and 22,467 s (mediation).
 
 HC3 without fixed effects takes 2.6 s instead of 3.4 s at 10M rows (three pairs, 64 GB).
 

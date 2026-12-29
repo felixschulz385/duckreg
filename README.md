@@ -11,10 +11,10 @@ On 100M-row Parquet files, v0.7.0 (still called `duckreg` in the figure) finishe
 ## Installation
 
 ```bash
-pip install .
+pip install https://github.com/felixschulz385/omnireg/releases/download/v0.8.0/omnireg-0.8.0-py3-none-any.whl
 ```
 
-This compiles the Rust core and needs [Rust](https://rustup.rs). Releases have finished wheels for Linux (x86-64), macOS (Intel and Apple) and Windows (x86-64), which do not need it.
+The package is not on PyPI. The development version (`pip install .` in a clone) compiles the Rust core and needs [Rust](https://rustup.rs).
 
 Python 3.10 to 3.13. Runtime dependencies: `duckdb`, `numpy`, `pandas`, `scipy`.
 

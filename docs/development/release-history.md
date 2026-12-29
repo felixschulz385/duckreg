@@ -2,6 +2,35 @@
 
 What each release did and why. Current plans are in the [roadmap](roadmap.md). What users must change is in the [migration notes](../guide/migration.md).
 
+## v0.8.0 (December 2026, PRs #21 to #44)
+
+`duckreg` is now `omnireg`, and `duckreg()` is now `ols()`. Existing scripts need changes, see the [migration notes](../guide/migration.md#080).
+
+**One core for all models** (PRs #21, #22, #29, #30, #31, #33 to #35)
+
+- OLS, fixed effects, 2SLS and mediation run on the same core, with NumPy or DuckDB. The [architecture](design/architecture.md) document describes it.
+- One option, `engine`, replaces `fitter` and `demean_backend`.
+- NumPy fits read tables in memory and Parquet files without DuckDB.
+- The old fitting functions, such as `wls` and `ridge_closed_form`, are gone.
+
+**Speed and memory** (PRs #24 to #26, #28)
+
+- Three and more fixed effects are solved exactly in memory, and most fits skip the rounds of alternating means that came before the solve.
+- At 100M rows, 2SLS and mediation take 11 to 49% less time than v0.7.0. See the [benchmark results](benchmark-results.md).
+
+**Statistics** (PRs #22, #32)
+
+- `I(-x^2)` had the wrong sign.
+- With `compression=<digits>`, a cluster variable that is also a regressor was rounded, which gave wrong standard errors.
+- HC2 and HC3 on DuckDB work with 40 and more regressors.
+- With two-way clustering and very few clusters, a negative variance gives a standard error of `NaN` instead of zero.
+
+**R, Windows and names** (PRs #39 to #43)
+
+- First [R package](../../r/README.md). It takes `fixest`-style formulas and installs Python and the core by itself.
+- `omnireg` runs on Windows. Before, every fit with default options failed there.
+- Interactions are named as in the formula, `x:z`.
+
 ## v0.7.0 (December 2026, PRs #9 to #20)
 
 **Statistics and accuracy** (PRs #9, #12)

@@ -1,6 +1,6 @@
 # Plan: first R package
 
-Date: 2026-12-28. Status: **built, not released.** The R package is in [`r/`](../../../r/README.md). The recommended options below were accepted on 2026-12-28. This is step 10 of the [roadmap](../roadmap.md#v080-exchangeable-engines). That R wraps the Python core is [already decided](architecture.md#languages). This plan settles how.
+Date: 2026-12-28. Status: **built, first released with v0.8.0.** The R package is in [`r/`](../../../r/README.md). The recommended options below were accepted on 2026-12-28. This is step 10 of the [roadmap](../roadmap.md#v080-exchangeable-engines). That R wraps the Python core is [already decided](architecture.md#languages). This plan settles how.
 
 ## What the user gets
 
@@ -74,13 +74,13 @@ CRAN, `predict` and `residuals`, `etable` from `fixest`, `i()` (comes to the cor
 2. Done: the R package with `ols()`, the methods above and its help pages.
 3. Done: tests in R against `fixest`: OLS, fixed effects, instruments, clustering, missing values in each column type.
 4. Done: CI job for R on Linux, macOS and Windows.
-5. Done: a [release workflow](../../../.github/workflows/release.yml) that builds the wheel and attaches it. It runs for the first time with v0.8.0.
+5. Done: a [release workflow](../../../.github/workflows/release.yml) that builds the wheel and attaches it.
 
-Steps 1 to 4 need no release: until then the R package installs the core from the repository. The first R version can only be published after v0.8.0, because it needs that wheel.
+A released R package installs the wheel of its own version. A development version installs the core from the repository.
 
 **Done when** a user with R and no Python can install the package, fit a model on a Parquet file and print it with `modelsummary`.
 
 ## Risks
 
-- **Two copies of the Arrow library**, one from R and one from Python, run in one process. This worked on an Intel Mac. The CI job must show it on Linux and Windows. If it fails, `nanoarrow` is the lighter way to hand over a table.
+- **Two copies of the Arrow library**, one from R and one from Python, run in one process. This works on Linux, macOS and Windows in CI. If it ever fails, `nanoarrow` is the lighter way to hand over a table.
 - **First use downloads Python and its packages.** On a cluster without internet access, users must point `RETICULATE_PYTHON` to an environment that has the core.

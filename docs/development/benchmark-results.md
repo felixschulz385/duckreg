@@ -1,5 +1,30 @@
 # Benchmark results
 
+## v0.8.0: 2SLS and mediation at 100M rows
+
+**Every fit finishes, down to 2 GB, in less time than v0.7.0 and with about the same memory or less.** Time of v0.8.0 (`aa01708`) relative to v0.7.0 (`7c0709e`):
+
+| Model, 100M rows | Memory limit | Pairs | v0.7.0 | v0.8.0 | Ratio of times | Ratio of processor times | Peak memory, v0.7.0 | Peak memory, v0.8.0 |
+|---|---|---|---|---|---|---|---|---|
+| 2SLS, small fixed effects (1,000 and 100 levels) | 4 GB | 2 | 1,121 s | 570 s | 0.51 | 0.61 | 3.1 GB | 2.6 GB |
+| 2SLS, small fixed effects | 2 GB | 2 | 1,905 s | 1,296 s | 0.70 | 0.78 | 1.8 GB | 1.5 GB |
+| Mediation, small fixed effects | 4 GB | 2 | 1,320 s | 693 s | 0.53 | 0.61 | 3.1 GB | 2.6 GB |
+| Mediation, small fixed effects | 2 GB | 2 | 1,433 s | 944 s | 0.68 | 0.68 | 1.7 GB | 1.4 GB |
+| 2SLS, two-way, 5 periods per unit | 8 GB | 1 | 1,603 s | 1,430 s | 0.89 | 0.92 | 5.5 GB | 5.5 GB |
+| Mediation, two-way, 5 periods per unit | 8 GB | 1 | 890 s | 703 s | 0.79 | 0.83 | 5.4 GB | 5.4 GB |
+| 2SLS, large fixed effects (1M and 200,000 levels) | 8 GB | 1 | 8,758 s | 7,279 s | 0.83 | 0.99 | 5.2 GB | 5.1 GB |
+| Mediation, large fixed effects | 8 GB | 1 | 5,157 s | 4,191 s | 0.81 | 0.99 | 5.0 GB | 5.1 GB |
+| 2SLS, large fixed effects | 2 GB | 1 | 30,112 s | 25,564 s | 0.85 | 0.97 | 1.7 GB | 1.7 GB |
+| Mediation, large fixed effects | 2 GB | 1 | 27,402 s | 24,371 s | 0.89 | 0.99 | 1.6 GB | 1.6 GB |
+
+Coefficients and standard errors agree to a relative difference of at most 6e-11.
+
+Elapsed times are rough: there are one or two pairs per case, and the jobs shared nodes with each other. Repeated on another node, the two v0.8.0 fits at 2 GB with large fixed effects took 28,170 s (2SLS) and 22,467 s (mediation).
+
+HC3 without fixed effects takes 2.6 s instead of 3.4 s at 10M rows (three pairs, 64 GB).
+
+**Setup.** 2SLS has five covariates, one endogenous variable and one instrument. Mediation has one exposure and two mediators. Errors are clustered by the first effect. Four threads, DuckDB as the engine with 60% of the job's memory, data and temporary files on the node's own disk, December 2026.
+
 ## v0.8.0: solving without trial rounds at 10M rows
 
 **Fits that need the solver take 34 to 57% less time when they skip the rounds of alternating means before a solve in memory.** Easy panels, which converged in those rounds, take 6 to 35% less, except one: a panel of 10,526 x 1,000 levels with 5% of cells missing takes 44% more on DuckDB (2.0 s).

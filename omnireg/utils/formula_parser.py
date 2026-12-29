@@ -70,10 +70,9 @@ class Variable:
 class Interaction:
     """Immutable representation of an interaction term."""
 
-    var1: Variable
-    var2: Variable
     name: str
     sql_name: str
+    components: Tuple[Variable, ...]
 
 
 @dataclass(frozen=True)
@@ -171,10 +170,9 @@ class FormulaParser:
             covariates=tuple(_decode_var(v) for v in data["covariates"]),
             interactions=tuple(
                 Interaction(
-                    var1=_decode_var(i["var1"]),
-                    var2=_decode_var(i["var2"]),
                     name=i["name"],
                     sql_name=i["sql_name"],
+                    components=tuple(_decode_var(c) for c in i["components"]),
                 )
                 for i in data["interactions"]
             ),

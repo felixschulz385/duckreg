@@ -72,11 +72,13 @@ def ols(
     Args:
         formula: Regression formula.  Supports the lfe/fixest pipe syntax::
 
-            "y ~ x1 + x2 | fe1 + fe2 | (endog ~ inst1 + inst2)"
+            "y ~ x1 + x2 | fe1 + fe2 | endog ~ inst1 + inst2"
 
             Fixed effects are the 2nd pipe segment.
-            Instrumental variables use fixest-style ``(endog ~ instruments)``
-            in the 3rd pipe segment.
+            Instrumental variables use ``endog ~ instruments`` in the last pipe
+            segment, with or without parentheses.
+            ``x:z`` is the product of the variables, ``x*z`` adds the variables
+            themselves; both take more than two.
             ``i(f)``, ``i(f, x)`` and ``i(f, ref=2000)`` give one coefficient
             per level of ``f``; text columns are read as ``i(f)``.
 
@@ -152,7 +154,7 @@ def ols(
 
         IV with fixest-style syntax::
 
-            ols("y ~ x1 | unit + year | (endog ~ z1 + z2)", data=df)
+            ols("y ~ x1 | unit + year | endog ~ z1 + z2", data=df)
 
         Mediation through ``m``::
 

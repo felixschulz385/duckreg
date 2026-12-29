@@ -47,12 +47,12 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 | Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
-| `y ~ x \| fe \| endog ~ z` | ● | ● | ◐ needs parentheses | Parser only | S | planned |
+| `y ~ x \| fe \| endog ~ z` | ● | ● | ● | | | done |
 | Fixed-effects interactions `a^b` | ● | ● | ● | | | done |
 | `log()`, `exp()`, arithmetic in `I()` | ● | ● | ● | | | done |
 | Any function of the host language | ● | ● | ◐ fixed list, SQL in `I()` | By design: terms must translate to SQL | | no |
 | `a:b`, `a*b` with two variables | ● | ● | ● | | | done |
-| Interactions of three or more | ● | ● | – | Product of columns | S | planned |
+| Interactions of three or more | ● | ● | ● | | | done |
 | Factor variables `i(f)`, `C(f)`, text columns | ● | ● | ● | | | done |
 | `i(f, x)`, reference levels, binning | ● | ● | ◐ no binning, one reference level | | | done |
 | Lags, leads, differences `l()`, `f()`, `d()` | ● | – | – | Very good: window functions, with a check for gaps in time | M | planned |

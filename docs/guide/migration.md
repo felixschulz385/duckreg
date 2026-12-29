@@ -2,6 +2,11 @@
 
 What to check when you update. The full list of changes is in the [release history](../development/release-history.md).
 
+## 0.9.1 (planned)
+
+- `x:x` and `x*x` raise an error. Before, `x:x` was the square of `x`, which `fixest` reads as `x`. Write `I(x^2)`.
+- `z*w` among the instruments now means `z + w + z:w`, as in `fixest`. Before, it was only the product. Run such models again.
+
 ## Next release
 
 - `engine="numpy"` is now `engine="memory"`, and `model.resolved_engine` says `"memory"`. The old name raises an error.

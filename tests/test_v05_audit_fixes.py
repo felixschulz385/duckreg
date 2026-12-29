@@ -449,15 +449,13 @@ def test_auto_compression_samples_post_demeaning_for_fe():
     assert m.metadata["compression_sample_ratio"] > 0.75
 
 
-def test_formula_parser_rejects_unknown_funcs_3way_interactions_and_lags():
-    """Findings 6 & 15: reject unknown functions, 3-way interactions, lags; allow I(x*2) and log/log."""
+def test_formula_parser_rejects_unknown_funcs_and_lags():
+    """Findings 6 & 15: reject unknown functions and lags; allow I(x*2) and log/log."""
     parser = FormulaParser()
     with pytest.raises(ValueError, match="Unsupported transform function"):
         parser.parse("y ~ abs(x)")
     with pytest.raises(ValueError, match="Unsupported transform function"):
         parser.parse("y ~ log10(x)")
-    with pytest.raises(ValueError, match="2-way interactions"):
-        parser.parse("y ~ x1 * x2 * x3")
     with pytest.raises(NotImplementedError, match="Lag/lead"):
         parser.parse("y ~ L.x")
 

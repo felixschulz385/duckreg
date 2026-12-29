@@ -133,7 +133,7 @@ class TestFormulaParserIV:
         assert "x1" in exog
 
     def test_legacy_iv_syntax_raises_clear_error(self, parser):
-        with pytest.raises(ValueError, match="fixest-style syntax"):
+        with pytest.raises(ValueError, match="IV part is written"):
             parser.parse("y ~ x1 | fe1 | endog(z1 + z2)")
 
 

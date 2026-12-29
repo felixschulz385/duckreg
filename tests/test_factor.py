@@ -149,8 +149,6 @@ def test_mundlak(engine):
 def test_matches_pyfixest(ours, theirs, engine):
     pf = pytest.importorskip("pyfixest")
     want = pf.feols(theirs or ours, DF, vcov={"CRV1": "firm"})
-    if theirs:
-        ours = ours.replace("d ~ z", "(d ~ z)")
     got = ols(ours, DF, se_method={"CRV1": "firm"}, engine=engine)
     # pyfixest may order and name the terms differently
     np.testing.assert_allclose(np.sort(got.coef()), np.sort(want.coef()), rtol=1e-6)

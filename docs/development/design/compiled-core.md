@@ -139,7 +139,7 @@ One pull request per step. Each deletes the Python version it replaces, as in th
 
 ### Progress of step 1
 
-On branch `feature/rust-port-ols`, 28 December 2026. `ols()` uses the Rust core for OLS and fixed effects. 2SLS and mediation still use the engines in Python.
+On branch `feature/rust-port-ols`, 28 December 2026. `ols()` uses the Rust core for OLS and fixed effects.
 
 - [x] Every kind of standard error on DuckDB, with HC2, HC3 and two-way clustering.
 - [x] Three or more fixed effects and declared nesting.
@@ -151,11 +151,34 @@ On branch `feature/rust-port-ols`, 28 December 2026. `ols()` uses the Rust core 
 - [x] The Python package calls the Rust core for OLS and fixed effects. Time of `ols()` against the Python core, 1M rows: 15 to 35% in memory, 84 to 103% on DuckDB (laptop, 4 threads, median of 3, pooled models and one to three effects). `rust/tests` compares the two cores.
 - [x] Packaging, decided on 28 December 2026: `omnireg` stays one package and contains the core as `omnireg._core`. Each release has a wheel for Linux and Windows (x86-64) and for Intel and Apple Macs. One wheel serves every Python from 3.10 on. Other systems build from source and need Rust.
 
-The Python functions `fit_linear` and both engines stay until step 3, because 2SLS and mediation use them. Their pipeline (`_run_numpy_ols_or_demean`, `_run_duckdb_ols_or_demean`) is shared as well, so step 1 deleted only the Mundlak code.
+The Python function `fit_linear` and both engines stay until step 3, because mediation uses them. Their pipeline (`_run_numpy_ols_or_demean`, `_run_duckdb_ols_or_demean`) is shared as well, so step 1 deleted only the Mundlak code.
 
 `fe_order` and `drop_constant_variables` are not options of the Rust core. The solvers order the effects by size, and a constant column is dropped as collinear either way.
 
 If an allocation fails inside the Rust core, the process stops and there is no `MemoryError`, so the automatic change to DuckDB does not happen. The memory estimate before the fit still sends large problems to DuckDB.
+
+### Progress of step 2
+
+29 December 2026. `ols()` uses the Rust core for 2SLS too. Only mediation still uses the engines in Python.
+
+- [x] First and second stage on both engines, with zero or more fixed effects and `iid`, `HC1` and clustered errors.
+- [x] First-stage results and `retain_compressed` with the fitted values.
+- [x] `fit_iv` in Python is deleted from the package. A copy in `rust/tests/python_iv.py` is the reference for the comparison tests until step 3.
+
+In 1,335 random small models, the two cores agree in all but one (163 of them give the same error in both). That one has 36 observations and fits exactly, so its first-stage F is rounding error in both.
+
+Time of `ols()` against the Python core, 1M rows, one endogenous variable and two instruments (laptop, 4 threads, median of 3):
+
+| Model | In memory | DuckDB |
+| --- | ---: | ---: |
+| Pooled, `HC1` | 0.19 | 1.00 |
+| Pooled, clustered | 0.26 | 0.99 |
+| One fixed effect, clustered | 0.38 | 0.81 |
+| Two fixed effects, clustered | 0.36 | 0.76 |
+
+`fe_order` and `drop_constant_variables` no longer affect 2SLS, as for OLS.
+
+Both cores report a meaningless first-stage F, often above 1e15, when the covariance matrix of the instruments' coefficients is singular. This happens when there are no more clusters than instruments, or when negative eigenvalues of a two-way clustered matrix are set to zero. The comparison above leaves out F in these cases.
 
 ## What we do until then
 

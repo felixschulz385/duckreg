@@ -6,8 +6,9 @@ Architecture follows OOP best practices:
 - core/vcov.py: Bootstrap and variance-covariance computation (DRY)
 - core/engines: array and DuckDB engines
 - utils/summary.py: Unified formatting for regression and 2SLS results
-- linear.py: Engine-backed OLS, fixed-effects, 2SLS and mediation pipeline
-- Duck2SLS.py: IV/2SLS estimator on that pipeline
+- linear.py: Pipeline shared by all estimators, with mediation on the Python engines
+- compiled.py: OLS, fixed effects and 2SLS in the Rust core
+- Duck2SLS.py: IV/2SLS estimator
 - DuckMediation.py: Parallel mediation estimator on that pipeline
 """
 

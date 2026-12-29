@@ -79,4 +79,4 @@ t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `
 - Special cases: `test_econ_audit_batch1.py::test_single_cluster_raises_value_error`, `::test_saturated_n_le_dfk_warns_and_returns_nan_inference`, `test_engine_contract.py::test_leverage_is_floored`, `test_audit_v07.py::test_twoway_psd_warning_does_not_depend_on_units`
 - Cluster as regressor: `test_linear_engines.py::test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters`
 
-Code: the formulas are in `omnireg/core/vcov.py`; `M` comes from `meat` of each engine; `fit_linear` in `omnireg/estimators/linear.py` puts them together. [2SLS](2sls.md) and [mediation](mediation.md) use the same code.
+Code for OLS and [2SLS](2sls.md): `variance` in `rust/core/src/vcov.rs`, with `M` from `meat` of each engine. For [mediation](mediation.md): the formulas are in `omnireg/core/vcov.py`, and `fit_linear` in `omnireg/estimators/linear.py` puts them together.

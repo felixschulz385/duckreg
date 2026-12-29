@@ -110,7 +110,7 @@ Planner -> Plan(engine, solver, compression)
 Result
 ```
 
-Estimators do not inherit from each other. OLS, fixed effects, 2SLS and mediation now share one pipeline, `omnireg/estimators/linear.py`; its numerical parts (`fit_linear`, `fit_iv`, `fit_mediation`) use only engine operations. `DuckEstimator` still holds shared connection, options and result helpers.
+Estimators do not inherit from each other. They share one pipeline, `omnireg/estimators/linear.py`. OLS, fixed effects and 2SLS are computed in the [Rust core](compiled-core.md). Mediation is still computed in Python, by `fit_linear` and `fit_mediation`, which use only engine operations. `DuckEstimator` still holds shared connection, options and result helpers.
 
 `SQLEngine` holds all SQL that DuckDB and SQLite share. A new database needs a connection with three methods (`execute`, `register`, `unregister`) and says how it combines several columns into one key and how it reports column types. It must have the functions listed in the docstring of `SQLEngine`; the SQLite tests define the missing ones in Python. SQLite has no solver for fixed effects of its own, so the tests absorb them through `group_sum` and `subtract`.
 

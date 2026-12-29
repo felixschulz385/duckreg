@@ -1088,8 +1088,8 @@ pub fn prepare<'a, 'h>(
         }
     }
 
-    // Validate outcomes & exogenous are numeric.
-    for t in spec.outcomes.iter().chain(spec.exogenous.iter()) {
+    // Outcome and right-hand side must be numeric.
+    for t in spec.outcomes.iter().chain(spec.right_hand_side()) {
         if !numeric.contains(&t.name) {
             return Err(Error::Message(format!(
                 "column '{}' must be numeric",

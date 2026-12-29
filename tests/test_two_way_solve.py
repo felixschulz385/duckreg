@@ -160,27 +160,6 @@ def _run_both_ways(monkeypatch, fit):
     return out
 
 
-def test_2sls_two_way_fe_direct_matches_pcg(monkeypatch):
-    from omnireg import ols
-
-    df = _staggered_df()
-    rng = np.random.default_rng(5)
-    df["z"] = rng.standard_normal(len(df)) + 0.5 * df["x2"]
-    df["x2"] = df["x2"] + 0.5 * df["z"]
-
-    methods = []
-
-    def fit():
-        m = ols("y ~ x1 | unit + year | (x2 ~ z)", data=df, se_method="HC1")
-        methods.append(m.demean_method)
-        return np.asarray(m.point_estimate), np.sqrt(np.diag(m.vcov))
-
-    r = _run_both_ways(monkeypatch, fit)
-    assert methods == ["direct", "pcg-memory"]
-    for a, b in zip(r["direct"], r["pcg"]):
-        np.testing.assert_allclose(a, b, rtol=1e-6)
-
-
 def test_mediation_two_way_fe_direct_matches_pcg(monkeypatch):
     from omnireg import DuckMediation
 
@@ -254,9 +233,8 @@ def test_duckdb_sql_pcg_matches_numpy(shape, monkeypatch):
     df["crop"] = rng.integers(0, 8, len(df))
     if shape == "level_nested":  # a crop level sits inside one unit: zero Jacobi diagonal
         df.loc[df["unit"] == df["unit"].iloc[0], "crop"] = 99
-    df["z"] = df["x2"] + rng.normal(size=len(df))
     kw = dict(se_method="HC1", remove_singletons=False)
-    formula = "y ~ x1 | unit + year + crop | (x2 ~ z)"  # OLS has its own solver in the compiled core
+    formula = "y ~ x1 + via(x2) | unit + year + crop"  # the other models use the compiled core
     a = ols(formula, data=df, engine="duckdb", **kw)
     b = ols(formula, data=df, engine="numpy", **kw)
     assert a.demean_method == "pcg-sql"

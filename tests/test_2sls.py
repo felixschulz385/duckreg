@@ -11,6 +11,7 @@ are deliberately NOT re-tested here because they are covered by other suites:
 """
 
 import logging
+import warnings
 import os
 import tempfile
 
@@ -18,6 +19,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from omnireg import ols
 from omnireg.estimators.Duck2SLS import Duck2SLS
 from omnireg.utils.formula_parser import FormulaParser
 from tests.helpers import assert_coef_near_true, make_iv_panel_data
@@ -1004,3 +1006,24 @@ class TestSingletonRemoval2SLS:
         assert m.vcov is not None
         se = np.sqrt(np.diag(m.vcov))
         assert np.all(se > 0), "SEs must be positive after singleton removal"
+
+
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_no_first_stage_f_with_too_few_clusters(engine):
+    rng = np.random.default_rng(12)
+    df = pd.DataFrame(rng.normal(size=(300, 5)), columns=["x", "z1", "z2", "z3", "v"])
+    df["d1"] = df.z1 + 0.5 * df.z2 + df.x + df.v
+    df["y"] = df.d1 + df.v + rng.normal(size=300)
+    df["g"] = np.arange(300) % 3  # three clusters: the covariance matrix has rank 2
+    kw = dict(data=df, se_method={"CRV1": "g"}, engine=engine)
+    model = ols("y ~ x | 0 | (d1 ~ z1 + z2 + z3)", **kw)
+    with pytest.warns(UserWarning, match="first-stage F of 'd1'"):
+        assert model.first_stage["d1"].f_statistic is None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        assert not model.has_weak_instruments()
+        model.summary()
+    df["z1"] *= 1e8  # units do not matter
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert ols("y ~ x | 0 | (d1 ~ z1 + z2)", **kw).first_stage["d1"].f_statistic > 0

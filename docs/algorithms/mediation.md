@@ -1,7 +1,7 @@
 # Parallel linear mediation
 
-Status: built (on the engine core since v0.8.0).
-Last checked against the code: 2026-12-27.
+Status: built (in the Rust core since December 2026).
+Last checked against the code: 2026-12-29.
 References: MacKinnon (2008), *Introduction to Statistical Mediation Analysis*; Sobel (1982) for delta-method standard errors; Cameron, Gelbach and Miller (2011) for two-way clustering.
 
 ## 1. Purpose
@@ -72,6 +72,7 @@ Cluster, singleton, and two-way non-PSD cases follow [variance](variance.md#6-sp
 - Each equation matches `omnireg` OLS/FE; stacked influence-function SEs for `iid`, `HC1`, `CRV1`, two-way `CRV1`, 0–2 effects, 1 and 3 correlated mediators, mean `1e8` exposure: `test_mediation.py`
 - Clustered cross-equation SEs and non-positive transform drops: `test_audit_v07.py`
 - Correlated mediators and collinearity rules: `test_audit_v06.py`, `test_econ_audit_batch1.py`
+- The earlier Python version, `rust/tests/python_mediation.py`, with controls, small samples and negative variances: `rust/tests/test_mediation_core.py`
 - Two-way clustering and no-intercept parity: `test_vcov.py`, `test_econ_audit_batch4.py`
 
-Code: `fit_mediation` in `omnireg/estimators/linear.py`; `DuckMediation` in `omnireg/estimators/DuckMediation.py`.
+Code: `fit_mediation` in `rust/core/src/vcov.rs`; `DuckMediation` in `omnireg/estimators/DuckMediation.py`.

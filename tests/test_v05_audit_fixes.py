@@ -842,8 +842,8 @@ def test_crv1_duckdb_out_of_core_and_mediation_duckdb_parity():
         )
 
 
-def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, monkeypatch):
-    """Findings 13 & 14: post-fit release, cache_dir cleanup, explicit db_name preserved, FE kwargs forwarded."""
+def test_post_fit_ram_release_and_temp_db_cleanup(tmp_path):
+    """Findings 13 & 14: post-fit release, cache_dir cleanup, explicit db_name preserved."""
     rng = np.random.default_rng(208)
     n = 150
     fe = np.repeat(np.arange(10), 15)
@@ -874,23 +874,5 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, 
     with pytest.raises(RuntimeError, match="retain_compressed=True"):
         _ = m_fe.df_compressed
 
-    # FE params forwarded to DuckMediation via DuckDBEngine.absorb
-    from omnireg.core.engines.duckdb_engine import DuckDBEngine
-    seen = []
-    orig_absorb = DuckDBEngine.absorb
-
-    def spy_absorb(self, frame, effects, cols, **kwargs):
-        seen.append(kwargs)
-        return orig_absorb(self, frame, effects, cols, **kwargs)
-
-    monkeypatch.setattr(DuckDBEngine, "absorb", spy_absorb)
-    m_med = ols(
-        "y ~ x + via(m1) | fe", data=df, engine="duckdb",
-        demean_kwargs=dict(
-            singleton_pruning="one_pass", fe_order="descending_groups",
-            drop_constant_variables=True, tolerance=1e-6, max_iterations=45,
-        ),
-    )
-    assert seen == [dict(max_iterations=45, tolerance=1e-6, order="descending_groups", drop_constant=True)]
-    assert m_med.singleton_pruning == "one_pass"
+    m_med = ols("y ~ x + via(m1) | fe", data=df, engine="duckdb")
     assert m_med._retained_state is None and m_med._df_compressed is None

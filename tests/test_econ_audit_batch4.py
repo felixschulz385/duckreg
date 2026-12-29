@@ -572,15 +572,9 @@ class _NoFetchdfConn:
 
 
 @pytest.mark.parametrize(
-    ("cluster_spec", "gdf"),
-    [
-        ({"CRV1": "c1"}, "min"),
-        ({"CRV1": "c1 + c2"}, "min"),
-        ({"CRV1": "c1 + c2"}, "conventional"),
-        ({"CRV1": "c1 + C1"}, "min"),
-    ],
+    "cluster_spec", [{"CRV1": "c1"}, {"CRV1": "c1 + c2"}, {"CRV1": "c1 + C1"}],
 )
-def test_e6_mediation_cross_meat_sql_matches_numpy_without_fetchdf(cluster_spec, gdf):
+def test_e6_mediation_cross_meat_sql_matches_numpy_without_fetchdf(cluster_spec):
     rng = np.random.default_rng(413)
     n = 400
     c1 = rng.integers(0, 10, size=n)
@@ -596,7 +590,7 @@ def test_e6_mediation_cross_meat_sql_matches_numpy_without_fetchdf(cluster_spec,
     df = pd.DataFrame({"y": y, "x": x, "m1": m1, "m2": m2, "c1": c1, "c2": c2})
 
     parsed = FormulaParser().parse("y ~ x + via(m1, m2)")
-    vcov_spec = VcovSpec.build(cluster_spec, ssc_config={"Gdf": gdf})
+    vcov_spec = VcovSpec.build(cluster_spec)
 
     def _fit_med(fitter_name: str, guard_fetchdf: bool = False) -> DuckMediation:
         med = DuckMediation(

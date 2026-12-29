@@ -159,7 +159,7 @@ If an allocation fails inside the Rust core, the process stops and there is no `
 
 ### Progress of step 2
 
-29 December 2026. `ols()` uses the Rust core for 2SLS too. Only mediation still uses the engines in Python.
+29 December 2026. `ols()` uses the Rust core for 2SLS too.
 
 - [x] First and second stage on both engines, with zero or more fixed effects and `iid`, `HC1` and clustered errors.
 - [x] First-stage results and `retain_compressed` with the fitted values.
@@ -179,6 +179,27 @@ Time of `ols()` against the Python core, 1M rows, one endogenous variable and tw
 `fe_order` and `drop_constant_variables` no longer affect 2SLS, as for OLS.
 
 The comparison leaves out the first-stage F when the covariance matrix of the instruments' coefficients is singular. Both cores then reported a meaningless number. Now they report none, see [2SLS](../../algorithms/2sls.md#2-definition).
+
+### Progress of step 3
+
+29 December 2026. `ols()` uses the Rust core for every model.
+
+- [x] Mediation on both engines, with zero or more fixed effects, controls and every kind of standard error, including the covariance between the equations under clustering.
+- [x] `fit_mediation` in Python is deleted from the package. A copy in `rust/tests/python_mediation.py` is the reference for the comparison tests.
+- [ ] Delete the Python engines and solvers. Only tests use their fitting code now: the comparison with the Rust core, the tests of the engine contract, and SQLite as an example of another database. The package still uses the parts that read data (`prepare` and `fetch`).
+
+2,891 random small models were compared. The numbers differ in 2 models without mediators: where a variance is undefined, the standard error of the total indirect effect is 0 instead of `NaN`. In 14 more, both cores give an error, but with another text.
+
+Time of `ols()` against the Python core, 1M rows, one exposure and two mediators (laptop, 4 threads, median of 3):
+
+| Model | In memory | DuckDB |
+| --- | ---: | ---: |
+| Pooled, `HC1` | 0.16 | 0.97 |
+| Pooled, clustered | 0.22 | 1.03 |
+| One fixed effect, clustered | 0.53 | 0.84 |
+| Two fixed effects, clustered | 0.38 | 0.87 |
+
+`fe_order` and `drop_constant_variables` now have no effect in any model. `DuckMediation` accepts only the default small-sample correction, as the other estimators do.
 
 ## What we do until then
 

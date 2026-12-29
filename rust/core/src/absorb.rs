@@ -51,7 +51,7 @@ fn query_memory_limit_bytes(conn: &mut dyn Connection) -> Result<Option<u128>> {
 
 /// A frame that is still a view (e.g. with `singletons = "keep"`) becomes a table, so that several
 /// queries do not scan the source again.
-fn materialize(conn: &mut dyn Connection, cleanup: &mut TempCleanup, frame: &mut SqlFrame) -> Result<()> {
+pub fn materialize(conn: &mut dyn Connection, cleanup: &mut TempCleanup, frame: &mut SqlFrame) -> Result<()> {
     if !frame.is_view {
         return Ok(());
     }

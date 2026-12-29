@@ -1,4 +1,4 @@
-"""OLS, fixed effects and 2SLS in the compiled core (`omnireg._core`, sources in `rust/`)."""
+"""All models in the compiled core (`omnireg._core`, sources in `rust/`)."""
 
 import json
 import logging
@@ -21,7 +21,7 @@ from .linear import LinearFitResult, _LinearEstimator
 
 logger = logging.getLogger(__name__)
 
-_NUMERIC = ("outcomes", "exogenous", "endogenous", "instruments")
+_NUMERIC = ("outcomes", "exogenous", "endogenous", "instruments", "mediators")
 _TERMS = (*_NUMERIC, "effects", "clusters")
 
 

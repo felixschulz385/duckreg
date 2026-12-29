@@ -63,6 +63,11 @@ pub struct ModelSpec {
     /// With these the fit is two-stage least squares.
     pub endogenous: Vec<Term>,
     pub instruments: Vec<Term>,
+    /// Parallel mediators, which are regressors of the outcome.
+    pub mediators: Vec<Term>,
+    /// Set for a mediation model: the last terms of `exogenous` that are controls, the others are
+    /// exposures.
+    pub n_controls: Option<usize>,
     pub effects: Vec<Term>,
     pub clusters: Vec<Term>,
     /// Effects that the user declares to be nested in another variable, which is only checked.
@@ -77,9 +82,13 @@ impl ModelSpec {
         !self.endogenous.is_empty()
     }
 
+    pub fn is_mediation(&self) -> bool {
+        self.n_controls.is_some()
+    }
+
     /// Every numeric term but the outcome.
     pub fn right_hand_side(&self) -> impl Iterator<Item = &Term> {
-        self.exogenous.iter().chain(&self.endogenous).chain(&self.instruments)
+        self.exogenous.iter().chain(&self.endogenous).chain(&self.instruments).chain(&self.mediators)
     }
 }
 
@@ -96,6 +105,9 @@ pub struct Options {
     /// Fixed effects through the group means of the regressors, on balanced panels, instead of
     /// demeaning.
     pub mundlak: bool,
+    /// Fit a mediation model in which the last `controls` exogenous terms are controls. Models with
+    /// mediators have none by default.
+    pub controls: Option<usize>,
     /// On DuckDB: a temporary table with this name keeps the rows of the regression, see
     /// `engine::retain_rows`.
     pub retain: Option<String>,
@@ -112,6 +124,7 @@ impl Default for Options {
             tolerance: 1e-8,
             max_iterations: None,
             mundlak: false,
+            controls: None,
             retain: None,
             n_rows: None,
         }
@@ -171,7 +184,7 @@ struct RawModelSpec {
     #[serde(default)]
     instruments: Vec<RawTerm>,
     #[serde(default)]
-    mediators: Vec<Value>,
+    mediators: Vec<RawTerm>,
     #[serde(default)]
     effects: Vec<RawTerm>,
     #[serde(default)]
@@ -336,9 +349,9 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
             "endogenous variables and instruments need each other".into(),
         ));
     }
-    if !raw.mediators.is_empty() {
+    if !raw.mediators.is_empty() && !raw.endogenous.is_empty() {
         return Err(Error::Message(
-            "mediators are not supported in omnireg-core".into(),
+            "mediators cannot be combined with instrumental variables".into(),
         ));
     }
     if raw.clusters.len() > 2 {
@@ -400,6 +413,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
     let exogenous = parse_terms(raw.exogenous)?;
     let endogenous = parse_terms(raw.endogenous)?;
     let instruments = parse_terms(raw.instruments)?;
+    let mediators = parse_terms(raw.mediators)?;
     let effects = parse_terms(raw.effects)?;
     // Deduplicate identical effects by name (matching linear.py's dict.fromkeys)
     let mut dedup_effects: Vec<Term> = Vec::with_capacity(effects.len());
@@ -421,7 +435,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
     let nested = children.into_iter().zip(parse_terms(parents)?).collect();
     let where_expr = raw.sample.where_expr.as_ref().map(parse_expr).transpose()?;
 
-    let no_regressor = exogenous.is_empty() && endogenous.is_empty();
+    let no_regressor = exogenous.is_empty() && endogenous.is_empty() && mediators.is_empty();
     if no_regressor && !effects.is_empty() {
         return Err(Error::Message(
             "fixed effects without a regressor are not supported".into(),
@@ -438,6 +452,8 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         exogenous,
         endogenous,
         instruments,
+        n_controls: (!mediators.is_empty()).then_some(0),
+        mediators,
         effects,
         clusters,
         nested,

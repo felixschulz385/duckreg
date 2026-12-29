@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! OLS, fixed effects and 2SLS, on the DuckDB connection of the calling language or on its arrays.
+//! OLS, fixed effects, 2SLS and mediation, on the DuckDB connection of the calling language or on its arrays.
 //! Plan: `docs/development/design/compiled-core.md`.
 
 mod absorb;
@@ -22,7 +22,7 @@ use engine::{
 };
 use spec::{parse_and_validate_spec, source_relation_sql, ModelSpec, Term};
 pub use spec::{Compression, Options};
-use vcov::{check_nested, compute_fe_nesting_stats, fit_iv, fit_linear, Sizes};
+use vcov::{check_nested, compute_fe_nesting_stats, fit_iv, fit_linear, fit_mediation, Sizes};
 
 const COMPRESSION_RATIO_THRESHOLD: f64 = 0.75;
 
@@ -40,8 +40,8 @@ fn spec_layout(spec: &ModelSpec) -> SpecLayout {
     let outcome_name = spec.outcomes[0].name.clone();
     let mut cov_names: Vec<String> = Vec::new();
     for t in spec.right_hand_side() {
-        // an instrument can also be a regressor; the solve then drops it as collinear
-        if !spec.is_iv() || !cov_names.contains(&t.name) {
+        // a column can have two roles, such as regressor and instrument; the fit then decides
+        if !(spec.is_iv() || spec.is_mediation()) || !cov_names.contains(&t.name) {
             cov_names.push(t.name.clone());
         }
     }
@@ -90,6 +90,8 @@ fn finish_fit(
 ) -> Result<String> {
     let res = if spec.is_iv() {
         fit_iv(engine, spec, regressors, sizes, options.collin_tol, pre_demean_ss, method, warnings)?
+    } else if spec.is_mediation() {
+        fit_mediation(engine, spec, regressors, sizes, options.collin_tol, pre_demean_ss, method, warnings)?
     } else {
         let outcome = &spec.outcomes[0].name;
         fit_linear(
@@ -105,6 +107,7 @@ fn finish_fit(
             method,
             warnings,
         )?
+        .0
     };
     serde_json::to_string(&res)
         .map_err(|e| Error::Message(format!("failed to serialize fit result: {e}")))
@@ -113,8 +116,8 @@ fn finish_fit(
 fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
     let mut spec = parse_and_validate_spec(spec_json)?;
     if options.mundlak {
-        if spec.is_iv() {
-            return Err(Error::Message("fe_method='mundlak' does not support instruments".into()));
+        if spec.is_iv() || spec.is_mediation() || options.controls.is_some() {
+            return Err(Error::Message("fe_method='mundlak' supports neither instruments nor mediators".into()));
         }
         if !(1..=2).contains(&spec.effects.len()) {
             return Err(Error::Message(format!(
@@ -125,12 +128,18 @@ fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
         // a panel with singletons is not balanced: that is an error, not a smaller sample
         spec.sample.singletons = "keep".into();
     }
+    if let Some(n) = options.controls {
+        if spec.is_iv() || n > spec.exogenous.len() {
+            return Err(Error::Message(format!("invalid number of controls: {n}")));
+        }
+        spec.n_controls = Some(n);
+    }
     Ok(spec)
 }
 
-/// 2SLS needs the values of every column, so its rows are never compressed.
+/// 2SLS and mediation need the values of every column, so their rows are never compressed.
 fn compression(spec: &ModelSpec, options: &Options) -> Compression {
-    if spec.is_iv() { Compression::Never } else { options.compression }
+    if spec.is_iv() || spec.is_mediation() { Compression::Never } else { options.compression }
 }
 
 /// Fit the model in `spec_json` (as written by `omnireg.core.spec.to_json`) on `relation`,
@@ -375,6 +384,9 @@ fn fit_inner(
         method = "ols".to_string();
     }
 
+    if spec.is_mediation() && spec.vcov != "none" {
+        absorb::materialize(conn, cleanup, &mut frame)?; // each equation reads the rows
+    }
     let mut engine = SqlEngine { conn: &mut *conn, frame };
     let nesting = compute_fe_nesting_stats(&mut engine, spec, &levels_map, &redundant)?;
     frame = engine.frame;

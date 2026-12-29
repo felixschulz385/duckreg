@@ -1,17 +1,12 @@
-"""Parallel linear mediation on the engine contract.
-
-The pipeline is that of OLS, fixed effects, and 2SLS (``linear.py``); only
-the step that turns the prepared frame into estimates differs
-(``fit_mediation``). Method: ``docs/algorithms/mediation.md``.
-"""
+"""Parallel linear mediation in the compiled core. Method: ``docs/algorithms/mediation.md``."""
 
 import re
 from dataclasses import replace
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from ..core.results import MediationResults, RegressionResults
+from ..core.results import MediationEffects, MediationResults, RegressionResults
 from ..core.spec import ModelSpec, SampleSpec, Term, _parse
 from ..core.vcov import VcovSpec
 from ..utils.formula_parser import (
@@ -21,14 +16,15 @@ from ..utils.formula_parser import (
     _make_sql_safe_name,
     _translate_formula_expression_to_sql,
 )
-from .linear import LinearFitResult, _LinearEstimator, fit_mediation
+from .compiled import CoreEstimator
+from .linear import LinearFitResult
 
 
-class DuckMediation(_LinearEstimator):
+class DuckMediation(CoreEstimator):
     """System-of-equations linear mediation estimator.
 
     Fits a parallel mediation system (no mediator-to-mediator paths)
-    on the engine contract with optional fixed-effect absorption.
+    with optional fixed-effect absorption.
     """
 
     _allows_no_formula = True
@@ -212,49 +208,44 @@ class DuckMediation(_LinearEstimator):
             ),
         )
 
-    def _fit_frame(
-        self, engine, frame, outcome: str, regressors: Sequence[str], *, intercept: bool, **kwargs
-    ) -> LinearFitResult:
-        med_fit = fit_mediation(
-            engine,
-            frame,
-            outcome,
-            self._exposure_names,
-            self._mediator_names,
-            self._control_names,
-            intercept=intercept,
-            **kwargs,
-        )
-        if med_fit.outcome.n_obs == 0:
-            self.mediation_results = None
-            return med_fit.outcome
+    def _core_options(self, **extra) -> str:
+        return super()._core_options(controls=len(self._control_names), **extra)
 
-        def _to_reg_res(fit: LinearFitResult) -> RegressionResults:
-            meta = fit.vcov_meta or {}
+    def _read_fit(self, fit, spec, initial_compression, **rows) -> LinearFitResult:
+        def _to_reg_res(eq) -> RegressionResults:
+            res = self._linear_result(eq)
             return RegressionResults(
-                coefficients=fit.coefficients.reshape(-1, 1),
-                coef_names=fit.coef_names,
-                vcov=fit.vcov,
-                n_obs=fit.n_obs,
-                se_type=fit.se_type,
-                df_t=int(meta["dft"]) if meta.get("dft") is not None else None,
-                dropped_collinear=list(fit.dropped_collinear),
+                coefficients=res.coefficients.reshape(-1, 1),
+                coef_names=res.coef_names,
+                vcov=res.vcov,
+                n_obs=res.n_obs,
+                se_type=res.se_type,
+                df_t=eq["df_t"],
+                dropped_collinear=list(res.dropped_collinear),
             )
 
-        med_results = {
-            self._med_sql_map.get(m, m): _to_reg_res(fit)
-            for m, fit in med_fit.mediators.items()
+        mediators = fit.get("mediators", [])
+        ne, nm = len(self._exposure_names), len(self._mediator_names)
+        effects = {
+            key: None if value is None else np.array(value, dtype=np.float64)
+            for key, value in fit["effects"].items()
         }
-        out_res = _to_reg_res(med_fit.outcome)
+        for key in ("indirect", "indirect_se"):
+            if effects[key] is not None:
+                effects[key] = effects[key].reshape(ne, nm)
         self.mediation_results = MediationResults(
-            mediator_results=med_results,
-            outcome_result=out_res,
-            effects=med_fit.effects,
-            n_obs=med_fit.outcome.n_obs,
-            se_type=med_fit.outcome.se_type,
+            mediator_results={self._med_sql_map.get(m, m): _to_reg_res(eq) for m, eq in mediators},
+            outcome_result=_to_reg_res(fit),
+            effects=MediationEffects(
+                exposure_names=list(self._exposure_names), mediator_names=list(self._mediator_names), **effects
+            ),
+            n_obs=fit["n_obs"],
+            se_type=fit["se_type"],
         )
         self._results = None
-        return replace(med_fit.outcome, dropped_collinear=list(med_fit.dropped_collinear))
+        dropped = dict.fromkeys(c for _, eq in mediators for c in eq["dropped_collinear"])
+        dropped.update(dict.fromkeys(fit["dropped_collinear"]))
+        return replace(super()._read_fit(fit, spec, initial_compression, **rows), dropped_collinear=list(dropped))
 
     @property
     def results(self):

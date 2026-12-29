@@ -147,46 +147,6 @@ def test_regressor_absorbed_by_two_way_fe_drops_with_warning(backend):
     np.testing.assert_allclose(fit.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
 
 
-def _run_both_ways(monkeypatch, fit):
-    """Run ``fit()`` on the direct path and on PCG (`MAX_DENSE_LEVELS=0`); return both."""
-    import omnireg.core.transformers.iterative_demean as idm
-    import omnireg.core.transformers.numpy_demean as nd
-
-    out = {}
-    for name, limit in (("direct", 10_000), ("pcg", 0)):
-        monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", limit)
-        monkeypatch.setattr(nd, "MAX_DENSE_LEVELS", limit)
-        out[name] = fit()
-    return out
-
-
-def test_mediation_two_way_fe_direct_matches_pcg(monkeypatch):
-    from omnireg import DuckMediation
-
-    df = _staggered_df()
-    df["m1"] = 0.5 * df["x1"] + np.random.default_rng(6).standard_normal(len(df))
-    df["y"] = df["y"] + df["m1"]
-
-    methods = []
-
-    def fit():
-        med = DuckMediation(
-            db_name=":memory:", table_name="data", outcome="y", exposures=["x1"],
-            mediators=["m1"], controls=[], fe_cols=["unit", "year"], fe_method="demean",
-            cluster_col=None, engine="numpy", seed=1,
-        )
-        med.conn.register("data", df)
-        med.fit(se_method="HC1")
-        methods.append(med.demean_method)
-        e = med.mediation_results.effects
-        return np.ravel(e.total_indirect), np.ravel(e.total_indirect_se)
-
-    r = _run_both_ways(monkeypatch, fit)
-    for a, b in zip(r["direct"], r["pcg"]):
-        np.testing.assert_allclose(a, b, rtol=1e-6)
-    assert methods == ["direct", "pcg-memory"]
-
-
 def test_three_fe_numpy_matches_pyfixest():
     pf = pytest.importorskip("pyfixest")
     from omnireg import ols
@@ -219,24 +179,3 @@ def test_weakly_connected_graph_exact_at_any_scale(scale):
     for backend in ("numpy", "duckdb"):
         fit = ols("y ~ x | w + f", data=df, engine=backend, remove_singletons=False)
         np.testing.assert_allclose(float(fit.point_estimate[0]), beta, rtol=1e-8)
-
-
-@pytest.mark.parametrize("shape", ["three_fe", "level_nested"])
-def test_duckdb_sql_pcg_matches_numpy(shape, monkeypatch):
-    from omnireg import ols
-    from omnireg.core.transformers import IterativeDemeanTransformer
-
-    monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
-
-    df = _staggered_df(n_units=300)
-    rng = np.random.default_rng(4)
-    df["crop"] = rng.integers(0, 8, len(df))
-    if shape == "level_nested":  # a crop level sits inside one unit: zero Jacobi diagonal
-        df.loc[df["unit"] == df["unit"].iloc[0], "crop"] = 99
-    kw = dict(se_method="HC1", remove_singletons=False)
-    formula = "y ~ x1 + via(x2) | unit + year + crop"  # the other models use the compiled core
-    a = ols(formula, data=df, engine="duckdb", **kw)
-    b = ols(formula, data=df, engine="numpy", **kw)
-    assert a.demean_method == "pcg-sql"
-    np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-7)
-    np.testing.assert_allclose(np.sqrt(np.diag(a.vcov)), np.sqrt(np.diag(b.vcov)), rtol=1e-7)

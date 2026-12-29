@@ -205,6 +205,9 @@ pub trait Engine {
     /// One meat per grouping, in the order of `by`; an empty grouping sums over observations.
     /// Leverage is only defined for the empty grouping.
     fn meat(&mut self, scores: &Scores, by: &[Vec<String>]) -> Result<Vec<Meat>>;
+    /// For each grouping the sum over groups of (sum of left scores)(sum of right scores)', with
+    /// one row per left score. No leverage and no empty grouping.
+    fn cross_meat(&mut self, left: &Scores, right: &Scores, by: &[Vec<String>]) -> Result<Vec<Vec<f64>>>;
 }
 
 pub struct SqlEngine<'a> {
@@ -223,6 +226,13 @@ impl Engine for SqlEngine<'_> {
 
     fn meat(&mut self, scores: &Scores, by: &[Vec<String>]) -> Result<Vec<Meat>> {
         meat(self.conn, &mut self.frame, scores, by)
+    }
+
+    fn cross_meat(&mut self, left: &Scores, right: &Scores, by: &[Vec<String>]) -> Result<Vec<Vec<f64>>> {
+        let (left, right) = (score_sql(&self.frame, left)?, score_sql(&self.frame, right)?);
+        let groupings: Vec<&[String]> = by.iter().map(Vec::as_slice).collect();
+        let found = grouped_meats(self.conn, &self.frame, &left, Some(&right), &groupings)?;
+        Ok(found.into_iter().map(|m| m.matrix).collect())
     }
 }
 
@@ -1206,12 +1216,8 @@ fn unpack_symmetric(cols: &[Column], k: usize, row: usize) -> Result<Vec<f64>> {
     Ok(mat)
 }
 
-fn meat(
-    conn: &mut dyn Connection,
-    frame: &mut SqlFrame,
-    scores: &Scores,
-    by: &[Vec<String>],
-) -> Result<Vec<Meat>> {
+/// SQL of the centred score columns and of the residual.
+fn score_sql(frame: &SqlFrame, scores: &Scores) -> Result<(Vec<String>, String)> {
     let center = |c: &String| scores.centers.get(c).copied().unwrap_or(0.0);
     let s: Vec<String> = scores
         .cols
@@ -1228,7 +1234,16 @@ fn meat(
     } else {
         format!("({})", e_parts.join(" + "))
     };
+    Ok((s, e_expr))
+}
 
+fn meat(
+    conn: &mut dyn Connection,
+    frame: &mut SqlFrame,
+    scores: &Scores,
+    by: &[Vec<String>],
+) -> Result<Vec<Meat>> {
+    let sql = score_sql(frame, scores)?;
     let groupings: Vec<&[String]> = by.iter().map(Vec::as_slice).filter(|g| !g.is_empty()).collect();
     if scores.leverage.is_some() && !groupings.is_empty() {
         return Err(Error::Message("leverage is not defined for grouped scores".into()));
@@ -1236,13 +1251,13 @@ fn meat(
     let mut grouped = if groupings.is_empty() {
         Vec::new()
     } else {
-        grouped_meats(conn, frame, &s, &e_expr, &groupings)?
+        grouped_meats(conn, frame, &sql, None, &groupings)?
     }
     .into_iter();
     by.iter()
         .map(|g| {
             if g.is_empty() {
-                ungrouped_meat(conn, frame, scores, &s, &e_expr)
+                ungrouped_meat(conn, frame, scores, &sql.0, &sql.1)
             } else {
                 grouped
                     .next()
@@ -1252,15 +1267,15 @@ fn meat(
         .collect()
 }
 
-/// Scores summed per group first; several groupings share one scan.
+/// Scores summed per group first; several groupings share one scan. Without `right` the meat of
+/// `left` with itself.
 fn grouped_meats(
     conn: &mut dyn Connection,
     frame: &SqlFrame,
-    s: &[String],
-    e_expr: &str,
+    left: &(Vec<String>, String),
+    right: Option<&(Vec<String>, String)>,
     groupings: &[&[String]],
 ) -> Result<Vec<Meat>> {
-    let k = s.len();
     let mut keys: Vec<&String> = Vec::new();
     for key in groupings.iter().copied().flatten() {
         if !keys.contains(&key) {
@@ -1272,13 +1287,20 @@ fn grouped_meats(
         .enumerate()
         .map(|(i, key)| Ok(format!("{} AS _k{i}", frame.k(key)?)))
         .collect::<Result<Vec<_>>>()?;
-    sub_proj.extend(s.iter().enumerate().map(|(i, sc)| format!("{sc} AS _s1_{i}")));
     let w = frame.weight();
-    sub_proj.push(if w == "1" {
-        format!("{e_expr} AS _we1")
-    } else {
-        format!("{w} * {e_expr} AS _we1")
-    });
+    let mut inner = Vec::new();
+    for (side, (s, e_expr)) in std::iter::once(left).chain(right).enumerate() {
+        for (i, sc) in s.iter().enumerate() {
+            sub_proj.push(format!("{sc} AS _s{side}_{i}"));
+            inner.push(format!("SUM(_s{side}_{i} * _we{side}) AS a{side}_{i}"));
+        }
+        sub_proj.push(if w == "1" {
+            format!("{e_expr} AS _we{side}")
+        } else {
+            format!("{w} * {e_expr} AS _we{side}")
+        });
+    }
+    let inner = inner.join(", ");
 
     // Bit i of a grouping id is set when key i is not part of the grouping.
     let id = |g: &[String]| -> usize {
@@ -1313,14 +1335,13 @@ fn grouped_meats(
         format!("GROUPING SETS ({})", list.join(", "))
     };
 
-    let inner = (0..k)
-        .map(|i| format!("SUM(_s1_{i} * _we1) AS a{i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let outer = (0..k)
-        .flat_map(|i| (i..k).map(move |j| format!("CAST(SUM(a{i} * a{j}) AS DOUBLE)")))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let k = left.0.len();
+    let pair = |i: usize, side: usize, j: usize| format!("CAST(SUM(a0_{i} * a{side}_{j}) AS DOUBLE)");
+    let outer: Vec<String> = match right {
+        None => (0..k).flat_map(|i| (i..k).map(move |j| pair(i, 0, j))).collect(),
+        Some(r) => (0..k).flat_map(|i| (0..r.0.len()).map(move |j| pair(i, 1, j))).collect(),
+    };
+    let outer = outer.join(", ");
     let rows = conn.query(&format!(
         "SELECT CAST(_gid AS DOUBLE), CAST(COUNT(*) AS DOUBLE), {outer} FROM (SELECT {gid_sql} AS _gid, {inner} FROM (SELECT {} FROM {}) GROUP BY {group_sql}) GROUP BY _gid",
         sub_proj.join(", "),
@@ -1333,10 +1354,13 @@ fn grouped_meats(
             let gid = if sets.len() == 1 { 0 } else { id(g) };
             match gids.iter().position(|&v| v == gid as f64) {
                 Some(row) => Ok(Meat {
-                    matrix: unpack_symmetric(&rows[2..], k, row)?,
+                    matrix: match right {
+                        None => unpack_symmetric(&rows[2..], k, row)?,
+                        Some(_) => rows[2..].iter().map(|c| Ok(as_numbers(c)?[row])).collect::<Result<_>>()?,
+                    },
                     n_groups: as_numbers(&rows[1])?[row].round() as usize,
                 }),
-                None => Ok(Meat { matrix: vec![0.0; k * k], n_groups: 0 }),
+                None => Ok(Meat { matrix: vec![0.0; k * right.map_or(k, |r| r.0.len())], n_groups: 0 }),
             }
         })
         .collect()

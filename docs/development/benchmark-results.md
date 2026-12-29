@@ -1,5 +1,97 @@
 # Benchmark results
 
+## v0.9.0: the Rust core against v0.8.0 at 10M rows
+
+**With 8 GB per job, no model is slower than v0.8.0 in the median, and most take 6 to 43% less time.** Mediation with small fixed effects or 5 periods per unit takes the same time. With 2 GB, mediation with large fixed effects takes 20% more time, see [below](#solving-in-sql).
+
+| Model, 10M rows | v0.8.0 | Rust core | Ratio of times | Range over pairs | Ratio of processor times | Peak memory, v0.8.0 | Peak memory, Rust core |
+|---|---|---|---|---|---|---|---|
+| OLS without fixed effects, `HC1` | 2.65 s | 2.06 s | 0.79 | 0.52 to 0.82 | 0.89 | 1.2 GB | 0.9 GB |
+| OLS without fixed effects, `HC3` | 2.84 s | 2.33 s | 0.82 | 0.80 to 1.14 | 0.91 | 1.2 GB | 1.1 GB |
+| OLS, small fixed effects | 3.34 s | 3.10 s | 0.92 | 0.62 to 0.95 | 0.93 | 2.9 GB | 3.0 GB |
+| OLS, large fixed effects | 22.1 s | 16.4 s | 0.74 | 0.73 to 0.76 | 0.81 | 3.0 GB | 2.7 GB |
+| OLS, two-way, 5 periods per unit | 9.38 s | 8.36 s | 0.90 | 0.88 to 0.92 | 0.92 | 2.9 GB | 2.6 GB |
+| OLS, three-way, 8 periods per unit | 13.6 s | 10.6 s | 0.79 | 0.77 to 0.79 | 0.89 | 3.4 GB | 3.2 GB |
+| 2SLS, small fixed effects | 3.84 s | 3.63 s | 0.94 | 0.75 to 1.02 | 0.93 | 3.1 GB | 3.2 GB |
+| 2SLS, large fixed effects | 24.6 s | 16.8 s | 0.70 | 0.66 to 0.83 | 0.81 | 2.9 GB | 3.0 GB |
+| 2SLS, two-way, 5 periods per unit | 11.1 s | 10.2 s | 0.91 | 0.71 to 1.15 | 0.94 | 2.9 GB | 2.7 GB |
+| Mediation, small fixed effects | 3.26 s | 3.17 s | 1.00 | 0.42 to 1.07 | 0.97 | 1.9 GB | 2.0 GB |
+| Mediation, large fixed effects | 21.2 s | 12.2 s | 0.57 | 0.47 to 0.65 | 0.70 | 2.1 GB | 1.9 GB |
+| Mediation, two-way, 5 periods per unit | 8.71 s | 8.31 s | 0.99 | 0.59 to 1.08 | 0.96 | 2.2 GB | 1.9 GB |
+
+Coefficients and standard errors agree to a relative difference of at most 3e-11.
+
+In the first five pairs, mediation with small fixed effects took 14% more time in the median, with 4% less processor time. The table shows a repetition with 11 pairs on another node.
+
+### Solving in SQL
+
+With 2 GB, large systems do not fit in memory and are solved in SQL. v0.8.0 first tries up to eight rounds of alternating means there. The Rust core starts the solver at once. This helps hard panels, and can cost time on easy ones:
+
+| Model, 10M rows, 2 GB | Pairs | v0.8.0 | Rust core | Ratio of times | Range over pairs | Ratio of processor times |
+|---|---|---|---|---|---|---|
+| OLS, two-way, 5 periods per unit | 3 | 81.6 s | 23.8 s | 0.29 | 0.16 to 0.30 | 0.37 |
+| OLS, large fixed effects | 3 | 77.7 s | 65.3 s | 0.85 | 0.84 to 0.87 | 1.00 |
+| Mediation, large fixed effects | 3 | 40.0 s | 49.3 s | 1.20 | 1.08 to 1.25 | 1.31 |
+
+That the missing rounds cause the longer time for mediation is likely, but not tested.
+
+**Setup.** `master` at `bd2d8a0` against v0.8.0 (`3a01ea6`), five pairs unless noted, with [`compare_versions.py`](../../benchmarks/README.md#compare-two-versions-or-two-engines). Both versions alternate on the same node, which other jobs shared, with data and temporary files on its own disk. Four threads, DuckDB 2.0.1 as the engine with 60% of the job's memory, December 2026. Small fixed effects have 1,000 and 100 levels, large ones 100,000 and 20,000. Errors are clustered by the first effect unless noted.
+
+## v0.9.0: the in-memory engine against DuckDB
+
+**With four threads, the in-memory engine is at most 4% slower than DuckDB and up to 47% faster. With 16 threads, DuckDB is faster at 10M rows in four of the six models tested.** The in-memory engine needs 30 to 47% less memory and much less processor time.
+
+| Model | Rows | DuckDB, 4 threads | In memory, 4 threads | Ratio, 4 threads | Ratio, 16 threads | Peak memory, DuckDB | Peak memory, in memory |
+|---|---|---|---|---|---|---|---|
+| OLS without fixed effects, `HC1` | 1,000,000 | 0.44 s | 0.25 s | 0.57 | 0.51 | 0.3 GB | 0.2 GB |
+| OLS, small fixed effects | 1,000,000 | 0.60 s | 0.39 s | 0.62 | 0.58 | 0.4 GB | 0.3 GB |
+| OLS without fixed effects, `HC1` | 10,000,000 | 2.06 s | 1.71 s | 0.83 | 0.88 | 1.1 GB | 0.8 GB |
+| OLS, small fixed effects | 10,000,000 | 3.02 s | 3.05 s | 1.00 | 1.33 | 2.9 GB | 1.6 GB |
+| OLS, large fixed effects | 10,000,000 | 16.2 s | 15.7 s | 0.97 | 1.14 | 2.7 GB | 1.7 GB |
+| OLS, two-way, 5 periods per unit | 10,000,000 | 8.53 s | 4.51 s | 0.53 | 0.91 | 2.8 GB | 1.9 GB |
+| OLS, three-way, 8 periods per unit | 10,000,000 | 9.96 s | 5.64 s | 0.60 |  | 3.5 GB | 2.1 GB |
+| 2SLS, small fixed effects | 10,000,000 | 3.62 s | 3.67 s | 1.00 | 1.46 | 3.2 GB | 1.7 GB |
+| 2SLS, large fixed effects | 10,000,000 | 15.9 s | 15.5 s | 0.97 |  | 3.0 GB | 1.9 GB |
+| Mediation, small fixed effects | 10,000,000 | 3.13 s | 3.26 s | 1.04 | 1.20 | 1.9 GB | 1.0 GB |
+
+The automatic choice sends fixed-effects models to memory while they need less than 2 GiB by its estimate, which is just below 10M rows in these models. That limit still makes sense, because the better engine above it depends on the number of threads. Models without fixed effects go to DuckDB from 50,000 rows on. For them, the in-memory engine was faster at 1M and 10M rows with either number of threads, so this limit is too low.
+
+**Setup.** Code and data as above, five pairs, 64 GB per job. Peak memory is from the runs with four threads.
+
+## v0.9.0 against `fixest` on data that fit in memory
+
+**`omnireg` is faster than `fixest` in 12 of 19 cases and at most 23% slower in the others, except for OLS without fixed effects on 100,000 rows.** That case takes 0.14 s instead of 0.04 s and runs in DuckDB. 2SLS takes 33 to 59% less time at every size. Peak memory is 22 to 74% lower.
+
+Each fit starts from a Parquet file, and `omnireg` chooses the engine itself:
+
+| Model | Rows | Engine chosen | `fixest` | `omnireg` | Ratio of times | Peak memory, `fixest` | Peak memory, `omnireg` |
+|---|---|---|---|---|---|---|---|
+| OLS without fixed effects, `HC1` | 100,000 | DuckDB | 0.04 s | 0.14 s | 3.30 | 0.3 GB | 0.2 GB |
+| OLS without fixed effects, `HC1` | 1,000,000 | DuckDB | 0.30 s | 0.31 s | 1.05 | 0.6 GB | 0.4 GB |
+| OLS without fixed effects, `HC1` | 10,000,000 | DuckDB | 2.38 s | 1.81 s | 0.76 | 3.8 GB | 1.0 GB |
+| Small fixed effects | 100,000 | memory | 0.06 s | 0.06 s | 1.06 | 0.3 GB | 0.1 GB |
+| Small fixed effects | 1,000,000 | memory | 0.39 s | 0.42 s | 1.07 | 0.6 GB | 0.3 GB |
+| Small fixed effects | 10,000,000 | DuckDB | 2.84 s | 3.48 s | 1.23 | 4.0 GB | 3.1 GB |
+| 2SLS, small fixed effects | 100,000 | memory | 0.11 s | 0.04 s | 0.41 | 0.4 GB | 0.1 GB |
+| 2SLS, small fixed effects | 1,000,000 | memory | 0.88 s | 0.47 s | 0.54 | 1.0 GB | 0.3 GB |
+| 2SLS, small fixed effects | 10,000,000 | DuckDB | 6.69 s | 4.50 s | 0.67 | 7.3 GB | 3.1 GB |
+| Large fixed effects | 100,000 | memory | 0.07 s | 0.08 s | 1.12 | 0.3 GB | 0.1 GB |
+| Large fixed effects | 1,000,000 | memory | 1.00 s | 0.92 s | 0.92 | 0.7 GB | 0.3 GB |
+| Large fixed effects | 10,000,000 | DuckDB | 19.0 s | 15.1 s | 0.79 | 4.1 GB | 2.9 GB |
+| 2SLS, large fixed effects | 100,000 | memory | 0.12 s | 0.08 s | 0.63 | 0.4 GB | 0.1 GB |
+| 2SLS, large fixed effects | 1,000,000 | memory | 1.75 s | 0.96 s | 0.55 | 1.0 GB | 0.4 GB |
+| 2SLS, large fixed effects | 10,000,000 | DuckDB | 33.0 s | 16.4 s | 0.50 | 7.4 GB | 3.5 GB |
+| Two-way, 5 periods per unit | 1,000,000 | memory | 0.93 s | 0.47 s | 0.50 | 0.7 GB | 0.3 GB |
+| Two-way, 5 periods per unit | 10,000,000 | DuckDB | 10.2 s | 8.95 s | 0.88 | 4.1 GB | 3.0 GB |
+| Workers and 2,000 firms, 300 movers | 1,000,000 | memory | 0.99 s | 0.78 s | 0.78 | 0.7 GB | 0.4 GB |
+| Workers and 2,000 firms, 300 movers | 10,000,000 | DuckDB | 8.14 s | 8.96 s | 1.10 | 4.1 GB | 3.0 GB |
+
+Coefficients agree to a relative difference of at most 1e-7, standard errors to 2.2e-6.
+
+Reading the file is part of the time. A `fixest` user whose data are already loaded saves that time on each fit.
+
+**Setup.** Code of `master` at `bd2d8a0`, `fixest` 0.14.2, DuckDB 2.0.1, four threads, sciCORE, December 2026. Median of five fits after one untimed first fit. Both packages ran one after the other on the same node, which other jobs shared, so differences below about 10% mean little. Each model has five covariates and a treatment. Small fixed effects have 1,000 and 100 levels, large ones one level per 100 and per 500 rows. Errors are clustered by the first effect unless noted. To repeat it, use the profile `fixest` of the [benchmark suite](../../benchmarks/README.md).
+
 ## v0.8.0: 2SLS and mediation at 100M rows
 
 **Every fit finishes, down to 2 GB, in less time than v0.7.0 and with about the same memory or less.** Time of v0.8.0 (`aa01708`) relative to v0.7.0 (`7c0709e`):
@@ -175,42 +267,6 @@ All five pairs at 8 GB and below are slower, with the same processor time. To se
 | 2 GB | 787 GB | 824 GB | 1.05 |
 
 The new core moves 3 to 8% more data, mostly in writes (6 to 10% more). That is too little to explain 13 to 37% more time by volume alone. Varying load on the shared disk is a likely reason, since unchanged 2SLS code differed by up to 39% between paired runs there, but five slower pairs out of five leave room for a real effect. Temporary files belong on a local disk when memory is tight: at 2 GB, both versions also ran faster there.
-
-## v0.8.0 against `fixest` on data that fit in memory
-
-**`omnireg` is about as fast as `fixest` from 1M rows on, and slower on 100,000 rows.** At 10M rows it takes between 31% less and 26% more time. It is faster for OLS without fixed effects and for 2SLS, and slower in three of the four fixed-effects cases. At 1M rows, small fixed effects take 81% more time. At 100,000 rows, four of five cases take 1.4 to 3.5 times as long, which is at most 0.17 s more. Peak memory is 17 to 74% lower in every case.
-
-Each fit starts from a Parquet file, and `omnireg` chooses the engine itself:
-
-| Model | Rows | Engine chosen | `fixest` | `omnireg` | Ratio of times | Peak memory, `fixest` | Peak memory, `omnireg` |
-|---|---|---|---|---|---|---|---|
-| OLS without fixed effects, `HC1` | 100,000 | DuckDB | 0.05 s | 0.16 s | 2.99 | 0.3 GB | 0.2 GB |
-| OLS without fixed effects, `HC1` | 1,000,000 | DuckDB | 0.33 s | 0.37 s | 1.12 | 0.6 GB | 0.3 GB |
-| OLS without fixed effects, `HC1` | 10,000,000 | DuckDB | 3.16 s | 2.19 s | 0.69 | 4.0 GB | 1.0 GB |
-| Small fixed effects | 100,000 | NumPy | 0.06 s | 0.12 s | 1.99 | 0.3 GB | 0.1 GB |
-| Small fixed effects | 1,000,000 | NumPy | 0.45 s | 0.81 s | 1.81 | 0.6 GB | 0.4 GB |
-| Small fixed effects | 10,000,000 | DuckDB | 4.47 s | 5.64 s | 1.26 | 3.8 GB | 3.1 GB |
-| 2SLS, small fixed effects | 100,000 | NumPy | 0.11 s | 0.07 s | 0.63 | 0.3 GB | 0.2 GB |
-| 2SLS, small fixed effects | 1,000,000 | NumPy | 1.01 s | 0.96 s | 0.95 | 1.0 GB | 0.4 GB |
-| 2SLS, small fixed effects | 10,000,000 | DuckDB | 7.61 s | 5.82 s | 0.76 | 7.4 GB | 3.3 GB |
-| Large fixed effects | 100,000 | NumPy | 0.07 s | 0.23 s | 3.51 | 0.3 GB | 0.1 GB |
-| Large fixed effects | 1,000,000 | NumPy | 0.98 s | 1.29 s | 1.32 | 0.6 GB | 0.5 GB |
-| Large fixed effects | 10,000,000 | DuckDB | 24.2 s | 26.6 s | 1.10 | 4.1 GB | 3.3 GB |
-| 2SLS, large fixed effects | 100,000 | NumPy | 0.12 s | 0.17 s | 1.36 | 0.4 GB | 0.2 GB |
-| 2SLS, large fixed effects | 1,000,000 | NumPy | 1.90 s | 1.64 s | 0.86 | 1.0 GB | 0.5 GB |
-| 2SLS, large fixed effects | 10,000,000 | DuckDB | 34.7 s | 25.2 s | 0.73 | 7.5 GB | 3.8 GB |
-| Two-way, 5 periods per unit | 1,000,000 | NumPy | 1.14 s | 0.98 s | 0.87 | 0.7 GB | 0.4 GB |
-| Two-way, 5 periods per unit | 10,000,000 | DuckDB | 14.0 s | 13.3 s | 0.95 | 4.1 GB | 3.3 GB |
-| Workers and 2,000 firms, 300 movers | 1,000,000 | NumPy | 1.38 s | 1.32 s | 0.96 | 0.7 GB | 0.5 GB |
-| Workers and 2,000 firms, 300 movers | 10,000,000 | DuckDB | 11.4 s | 13.6 s | 1.19 | 4.0 GB | 3.3 GB |
-
-Coefficients agree to a relative difference of at most 1e-7, standard errors to 2.2e-6.
-
-Reading the file is part of the time. For `fixest` it takes 0.01 to 0.02 s at 100,000 rows, 0.07 s at 1M and 0.5 to 0.7 s at 10M. A `fixest` user whose data are already loaded saves that time on each fit.
-
-At 10M rows, the automatic choice of DuckDB is right: in three fixed-effects cases with two runs each, NumPy took 7.2 s instead of 5.0 s (small), 28.1 s instead of 24.1 s (large) and 12.0 s instead of 10.9 s (5 periods per unit).
-
-**Setup.** Code of v0.8.0 (`7c020b5`), `fixest` 0.14.2, DuckDB 2.0.1, four threads, sciCORE, December 2026. Median of five fits after one untimed first fit. Both packages ran one after the other on the same node, which other jobs shared, so differences below about 10% mean little. Each model has five covariates and a treatment. Small fixed effects have 1,000 and 100 levels, large ones one level per 100 and per 500 rows. Errors are clustered by the first effect unless noted. To repeat it, use the profile `fixest` of the [benchmark suite](../../benchmarks/README.md).
 
 ## v0.7.0 against `fixest` and `pyfixest`
 

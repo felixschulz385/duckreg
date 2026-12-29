@@ -48,7 +48,7 @@ The data can be a data frame, an Arrow table, a file or a folder of Parquet file
 
 - Standard errors are robust to heteroskedasticity (`HC1`) unless you set `vcov`.
 - `subset` is SQL text: `subset = "year >= 2000"`.
-- R functions such as `poly()` and factor variables (`i()`, text columns as regressors) do not work in formulas. Create the columns first.
+- R functions such as `poly()` do not work in formulas. Create the columns first.
 - Column names with spaces do not work, and neither do two columns whose names differ only in case, such as `x` and `X`.
 - There is no `predict()` or `residuals()` yet.
 - For data that fit in memory, `fixest` can be faster.

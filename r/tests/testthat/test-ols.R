@@ -52,6 +52,26 @@ test_that("instruments match fixest, with and without fixed effects", {
   expect_same(ols(y ~ x | d ~ z, panel), feols(y ~ x | d ~ z, panel, vcov = "hetero"))
 })
 
+test_that("factor variables match fixest", {
+  panel$plain <- as.character(panel$factor)
+  for (engine in c("memory", "duckdb")) {
+    expect_same(ols(y ~ x + i(t, ref = 3), panel, engine = engine),
+                feols(y ~ x + i(t, ref = 3), panel, vcov = "hetero"))
+    expect_same(ols(y ~ i(t, x, ref = 3) | f + t, panel, vcov = ~f, engine = engine),
+                feols(y ~ i(t, x, ref = 3) | f + t, panel, vcov = ~f))
+    expect_same(ols(y ~ x + i(text, ref = "g2") | t, panel[panel$x > 0, ], engine = engine),
+                feols(y ~ x + i(text, ref = "g2") | t, panel[panel$x > 0, ], vcov = "hetero"))
+    for (v in c("factor", "plain")) {
+      m <- ols(stats::reformulate(c("x", v), "y"), panel, engine = engine)
+      ref <- feols(y ~ x + i(text, ref = "g0"), panel, vcov = "hetero")
+      expect_equal(names(coef(m))[-(1:2)], paste0(v, "::g", 1:6))
+      expect_equal(unname(coef_table(m)[, 1:2]), unname(as.matrix(fixest::coeftable(ref)[, 1:2])),
+                   tolerance = 1e-6, ignore_attr = TRUE)
+    }
+  }
+  expect_error(ols(y ~ i(t, ref = 99), panel), "'99' is not in 't'")
+})
+
 test_that("missing values are dropped in every column type", {
   for (engine in c("memory", "duckdb")) {
     for (v in c("int", "num", "flag")) {

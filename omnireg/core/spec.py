@@ -23,6 +23,11 @@ def _check(expr) -> Expr:
         if not args or not all(isinstance(a, str) for a in args):
             raise ValueError(f"bad {op!r} node: {expr!r}")
         return tuple(expr)
+    if op == "factor":  # column, reference level, name and expression of the numeric variable
+        column, reference, name, by = args
+        if not isinstance(column, str) or (name is None) != (by is None):
+            raise ValueError(f"bad {op!r} node: {expr!r}")
+        return (op, column, reference, name, None if by is None else _check(by))
     if op in _LEAVES:
         if (len(args) != 1 or not isinstance(args[0], _LEAVES[op]) or isinstance(args[0], bool)
                 or (isinstance(args[0], float) and not math.isfinite(args[0]))):
@@ -39,12 +44,18 @@ def columns(expr):
         yield expr[1]
     elif expr[0] == "sql":
         yield from expr[2:]
+    elif expr[0] == "factor":
+        yield expr[1]
+        if expr[4] is not None:
+            yield from columns(expr[4])
     elif expr[0] not in _LEAVES:
         for arg in expr[1:]:
             yield from columns(arg)
 
 
 def has_sql(expr) -> bool:
+    if expr[0] == "factor":
+        return expr[4] is not None and has_sql(expr[4])
     return expr[0] == "sql" or expr[0] not in _LEAVES and any(map(has_sql, expr[1:]))
 
 

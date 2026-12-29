@@ -4,6 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::arrays::{ArrayColumn, OwnedColumn};
 use crate::engine::{as_numbers, as_texts, describe_query, query_scalar_usize, SqlFrame, TempCleanup, TempKind};
+use crate::factor::has_factors;
 use crate::host::{Column, Connection, Result};
 use crate::spec::{quote_ident, source_relation_sql, Expr, ModelSpec, Options};
 use crate::SpecLayout;
@@ -59,7 +60,8 @@ pub fn fits(spec: &ModelSpec, layout: &SpecLayout, n_rows: usize, limit: &str) -
     } else {
         (n_rows < MAX_POOLED_ROWS, pooled_estimate(spec, layout, n_rows))
     };
-    (small && estimate < budget(limit), estimate)
+    // the number of levels of a factor is not known yet
+    (small && !has_factors(spec) && estimate < budget(limit), estimate)
 }
 
 fn memory_limit(conn: &mut dyn Connection) -> Result<String> {

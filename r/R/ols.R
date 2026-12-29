@@ -7,6 +7,9 @@
 #'   `outcome ~ regressors | fixed effects | endogenous ~ instruments`.
 #'   Mark mediators with `via()`, for example `y ~ x + via(m1, m2) | unit`.
 #'   Transformations: `log()`, `log1p()`, `exp()`, `sqrt()`, powers and `I()`.
+#'   Factors: `i(f)`, `i(f, x)` and `i(f, ref = 2000)` give one coefficient per
+#'   level, as in `fixest`. Text and factor columns are read as `i(f)`, with
+#'   their levels in alphabetical order.
 #'   Other R functions, such as `poly()`, are not available.
 #' @param data A data frame, an Arrow table, or the path of a Parquet, CSV,
 #'   JSON or Feather file, or of a folder of Parquet files.

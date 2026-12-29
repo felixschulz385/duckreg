@@ -70,6 +70,8 @@ def core_columns(relation, spec: ModelSpec):
     for name in relation:
         data = relation[name]
         if isinstance(getattr(data, "dtype", None), pd.CategoricalDtype):
+            if name in numbers and pd.api.types.infer_dtype(data.cat.categories) != "string":
+                raise NotImplementedError(f"the levels of {name!r} are not text")
             out[name] = np.ascontiguousarray(data.cat.codes, dtype=np.int32), [str(v) for v in data.cat.categories]
             levels[name] = data.cat.categories.to_numpy()
             continue
@@ -95,6 +97,8 @@ def core_columns(relation, spec: ModelSpec):
             codes = codes.astype(np.int32)
             codes[missing] = -1
             text = pd.api.types.infer_dtype(found, skipna=False) == "string"
+            if name in numbers and not text:
+                raise NotImplementedError(f"{name!r} is neither a number nor text")
             out[name] = codes, [str(v) for v in (found if text else range(len(found)))]
             levels[name] = np.asarray(found)
     if lost is not None:  # rows that the model drops anyway
@@ -206,6 +210,10 @@ class CoreEstimator(_LinearEstimator):
         self.resolved_engine = fit["engine"]
         self.n_obs = self.n_compression_base_rows = fit["n_obs"]
         self.n_compressed_rows = fit["n_patterns"]
+        if "expanded" in fit:
+            self.covariates, instruments = fit["expanded"]
+            if self._is_iv:
+                self.exogenous_vars, self.instrument_vars, self.covariates = self.covariates, instruments, []
         self.n_rows_dropped_singletons = fit["n_dropped_singletons"]
         if spec.effects:
             self.demean_method = fit["method"]

@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::absorb::{check_balanced, group_mean_name};
 use crate::engine::{dedupe_terms, Engine, Gram, Meat, Scores};
+use crate::factor::FactorLevels;
 use crate::host::{Error, Interrupt, Result};
 use crate::linalg::{
     build_reduced_matrix, solve_pcg, solve_reduced, CsrMatrix, InterruptTimer,
@@ -864,6 +865,169 @@ fn sum_scores(
     Ok(agg)
 }
 
+/// Check the codes of factors, and give duplicate levels the code of their first occurrence.
+fn canonical_factors(
+    host: &mut dyn Interrupt,
+    columns: &HashMap<String, ArrayColumn<'_>>,
+) -> Result<HashMap<String, Vec<i32>>> {
+    let mut canonical_factors: HashMap<String, Vec<i32>> = HashMap::new();
+    let mut timer = InterruptTimer::new();
+    for (cname, col) in columns {
+        if let ArrayColumn::Factor { codes, levels } = col {
+            let n_lv = levels.len();
+            for (idx, &c) in codes.iter().enumerate() {
+                if idx & 65535 == 0 {
+                    timer.poll(host)?;
+                }
+                if c >= 0 && (c as usize) >= n_lv {
+                    return Err(Error::Message(format!(
+                        "factor column '{cname}' has out-of-bounds code {c} (levels={n_lv})"
+                    )));
+                }
+            }
+            if let Some(first_occ) = check_duplicate_levels(levels) {
+                let mut new_codes = Vec::with_capacity(codes.len());
+                for (idx, &c) in codes.iter().enumerate() {
+                    if idx & 65535 == 0 {
+                        timer.poll(host)?;
+                    }
+                    new_codes.push(if c < 0 { -1 } else { first_occ[c as usize] as i32 });
+                }
+                canonical_factors.insert(cname.clone(), new_codes);
+            }
+        }
+    }
+    Ok(canonical_factors)
+}
+
+/// Rows in the sample without a missing value in `term_cols`.
+fn keep_rows(
+    host: &mut dyn Interrupt,
+    columns: &HashMap<String, ArrayColumn<'_>>,
+    canonical_factors: &HashMap<String, Vec<i32>>,
+    term_cols: &[String],
+    where_expr: Option<&Expr>,
+    n_raw: usize,
+) -> Result<Vec<bool>> {
+    let mut timer = InterruptTimer::new();
+    // Evaluate sample.where.
+    let mut base_keep = vec![true; n_raw];
+    if let Some(w) = where_expr {
+        let (val, mask) = eval_expr(host, w, columns, canonical_factors, n_raw)?;
+        let nums = val.as_f64_slice()?;
+        for i in 0..n_raw {
+            if i & 65535 == 0 {
+                timer.poll(host)?;
+            }
+            let missing = mask.as_ref().is_some_and(|m| m[i]);
+            let v = match nums {
+                NumView::Slice(s) => s[i],
+                NumView::Bool(b) => f64::from(u8::from(b[i])),
+                NumView::Int(s) => s[i] as f64,
+                NumView::Scalar(v) => v,
+            };
+            if missing || v == 0.0 || !v.is_finite() {
+                base_keep[i] = false;
+            }
+        }
+    }
+
+    // Check missingness/finiteness of every source column referenced by terms.
+    for c in term_cols {
+        match &columns[c] {
+            ArrayColumn::Float(s) => {
+                for (i, &v) in s.iter().enumerate() {
+                    if i & 65535 == 0 {
+                        timer.poll(host)?;
+                    }
+                    if !v.is_finite() {
+                        base_keep[i] = false;
+                    }
+                }
+            }
+            ArrayColumn::Integer(_) | ArrayColumn::Bool(_) => {}
+            ArrayColumn::Factor { codes, .. } => {
+                for (i, &code) in codes.iter().enumerate() {
+                    if i & 65535 == 0 {
+                        timer.poll(host)?;
+                    }
+                    if code < 0 {
+                        base_keep[i] = false;
+                    }
+                }
+            }
+            ArrayColumn::Time(s) => {
+                for (i, &v) in s.iter().enumerate() {
+                    if i & 65535 == 0 {
+                        timer.poll(host)?;
+                    }
+                    if v == i64::MIN {
+                        base_keep[i] = false;
+                    }
+                }
+            }
+        }
+    }
+    Ok(base_keep)
+}
+
+/// The same for columns that were not checked yet.
+pub fn sample_rows(
+    host: &mut dyn Interrupt,
+    columns: &HashMap<String, ArrayColumn<'_>>,
+    term_cols: &[String],
+    where_expr: Option<&Expr>,
+) -> Result<Vec<bool>> {
+    let mut used: Vec<&str> = term_cols.iter().map(String::as_str).collect();
+    if let Some(w) = where_expr {
+        w.collect_columns(&mut used);
+    }
+    let n = columns.values().next().map_or(0, ArrayColumn::len);
+    for c in used {
+        match columns.get(c) {
+            None => return Err(Error::Message(format!("no column '{c}' in input"))),
+            Some(column) if column.len() != n => {
+                return Err(Error::Message(format!(
+                    "column '{c}' length ({}) does not match length ({n})",
+                    column.len()
+                )))
+            }
+            _ => {}
+        }
+    }
+    let canonical_factors = canonical_factors(host, columns)?;
+    keep_rows(host, columns, &canonical_factors, term_cols, where_expr, n)
+}
+
+/// The distinct values of `column` in the kept rows.
+pub fn distinct_levels(column: &ArrayColumn<'_>, keep: &[bool], name: &str) -> Result<FactorLevels> {
+    let rows = || (0..keep.len()).filter(|&i| keep[i]);
+    Ok(match column {
+        ArrayColumn::Float(s) => {
+            // -0.0 and 0.0 are one level
+            let bits: HashSet<u64> = rows().map(|i| (s[i] + 0.0).to_bits()).collect();
+            FactorLevels::Number(bits.into_iter().map(f64::from_bits).collect())
+        }
+        ArrayColumn::Integer(s) => {
+            let values: HashSet<i64> = rows().map(|i| s[i]).collect();
+            FactorLevels::Number(values.into_iter().map(|v| v as f64).collect())
+        }
+        ArrayColumn::Bool(s) => {
+            let values: HashSet<bool> = rows().map(|i| s[i]).collect();
+            FactorLevels::Bool(values.into_iter().collect())
+        }
+        ArrayColumn::Factor { codes, levels } => {
+            let mut used = vec![false; levels.len()];
+            rows().for_each(|i| used[codes[i] as usize] = true);
+            let values: HashSet<&String> = levels.iter().zip(used).filter(|(_, u)| *u).map(|(l, _)| l).collect();
+            FactorLevels::Text(values.into_iter().cloned().collect())
+        }
+        ArrayColumn::Time(_) => {
+            return Err(Error::Unsupported(format!("DuckDB must read the dates in the factor '{name}'")))
+        }
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn prepare<'a, 'h>(
     host: &'h mut dyn Interrupt,
@@ -923,93 +1087,9 @@ pub fn prepare<'a, 'h>(
         }
     }
 
-    // Validate Factor codes and remap duplicate level strings to their first occurrence.
-    let mut canonical_factors: HashMap<String, Vec<i32>> = HashMap::new();
+    let canonical_factors = canonical_factors(host, columns)?;
+    let base_keep = keep_rows(host, columns, &canonical_factors, &term_cols, spec.sample.where_expr.as_ref(), n_raw)?;
     let mut timer = InterruptTimer::new();
-    for (cname, col) in columns {
-        if let ArrayColumn::Factor { codes, levels } = col {
-            let n_lv = levels.len();
-            for (idx, &c) in codes.iter().enumerate() {
-                if idx & 65535 == 0 {
-                    timer.poll(host)?;
-                }
-                if c >= 0 && (c as usize) >= n_lv {
-                    return Err(Error::Message(format!(
-                        "factor column '{cname}' has out-of-bounds code {c} (levels={n_lv})"
-                    )));
-                }
-            }
-            if let Some(first_occ) = check_duplicate_levels(levels) {
-                let mut new_codes = Vec::with_capacity(codes.len());
-                for (idx, &c) in codes.iter().enumerate() {
-                    if idx & 65535 == 0 {
-                        timer.poll(host)?;
-                    }
-                    new_codes.push(if c < 0 { -1 } else { first_occ[c as usize] as i32 });
-                }
-                canonical_factors.insert(cname.clone(), new_codes);
-            }
-        }
-    }
-
-    // Evaluate sample.where.
-    let mut base_keep = vec![true; n_raw];
-    if let Some(ref w) = spec.sample.where_expr {
-        let (val, mask) = eval_expr(host, w, columns, &canonical_factors, n_raw)?;
-        let nums = val.as_f64_slice()?;
-        for i in 0..n_raw {
-            if i & 65535 == 0 {
-                timer.poll(host)?;
-            }
-            let missing = mask.as_ref().is_some_and(|m| m[i]);
-            let v = match nums {
-                NumView::Slice(s) => s[i],
-                NumView::Bool(b) => f64::from(u8::from(b[i])),
-                NumView::Int(s) => s[i] as f64,
-                NumView::Scalar(v) => v,
-            };
-            if missing || v == 0.0 || !v.is_finite() {
-                base_keep[i] = false;
-            }
-        }
-    }
-
-    // Check missingness/finiteness of every source column referenced by terms.
-    for c in &term_cols {
-        match &columns[c] {
-            ArrayColumn::Float(s) => {
-                for (i, &v) in s.iter().enumerate() {
-                    if i & 65535 == 0 {
-                        timer.poll(host)?;
-                    }
-                    if !v.is_finite() {
-                        base_keep[i] = false;
-                    }
-                }
-            }
-            ArrayColumn::Integer(_) | ArrayColumn::Bool(_) => {}
-            ArrayColumn::Factor { codes, .. } => {
-                for (i, &code) in codes.iter().enumerate() {
-                    if i & 65535 == 0 {
-                        timer.poll(host)?;
-                    }
-                    if code < 0 {
-                        base_keep[i] = false;
-                    }
-                }
-            }
-            ArrayColumn::Time(s) => {
-                for (i, &v) in s.iter().enumerate() {
-                    if i & 65535 == 0 {
-                        timer.poll(host)?;
-                    }
-                    if v == i64::MIN {
-                        base_keep[i] = false;
-                    }
-                }
-            }
-        }
-    }
 
     let mut keep = base_keep.clone();
     let mut numeric = HashSet::new();
@@ -2149,6 +2229,7 @@ fn eval_expr<'a>(
         },
         Expr::Num(v) => Ok((EvalCol::ScalarNum(*v), None)),
         Expr::Str(s) => Ok((EvalCol::ScalarStr(s.clone()), None)),
+        Expr::Factor { .. } => unreachable!("factors are expanded first"),
         Expr::Sql(text, _) => Err(Error::Unsupported(format!(
             "this engine cannot evaluate SQL text: {text:?}"
         ))),

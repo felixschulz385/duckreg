@@ -43,6 +43,9 @@ pub struct FitResultJson {
     pub mediators: Vec<(String, FitResultJson)>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effects: Option<EffectsJson>,
+    /// Models with factors: the names of the exogenous terms and of the instruments, by level.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<(Vec<String>, Vec<String>)>,
 }
 
 /// Effects of a mediation model, one row per exposure. The standard errors are `None` without a

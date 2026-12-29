@@ -6,6 +6,7 @@
 mod absorb;
 mod arrays;
 mod engine;
+mod factor;
 mod formula;
 mod host;
 mod linalg;
@@ -119,6 +120,12 @@ fn to_json(fit: &FitResultJson) -> Result<String> {
     serde_json::to_string(fit).map_err(|e| Error::Message(format!("failed to serialize fit result: {e}")))
 }
 
+fn with_levels(mut fit: FitResultJson, spec: &ModelSpec, has_factors: bool) -> FitResultJson {
+    let names = |terms: &[Term]| terms.iter().map(|t| t.name.clone()).collect();
+    fit.expanded = has_factors.then(|| (names(&spec.exogenous), names(&spec.instruments)));
+    fit
+}
+
 fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
     let mut spec = parse_and_validate_spec(spec_json)?;
     if options.mundlak {
@@ -160,13 +167,14 @@ pub fn fit(
     spec_json: &str,
     options: &Options,
 ) -> Result<String> {
-    let spec = read_spec(spec_json, options)?;
+    let mut spec = read_spec(spec_json, options)?;
+    let has_factors = factor::expand_in_duckdb(conn, relation, &mut spec)?;
     let mut cleanup = TempCleanup::new();
     let res = match options.engine {
         EngineChoice::Duckdb => fit_in_duckdb(conn, &mut cleanup, relation, &spec, options),
         _ => fit_chosen(conn, &mut cleanup, relation, &spec, options),
     }
-    .and_then(|fit| to_json(&fit));
+    .and_then(|fit| to_json(&with_levels(fit, &spec, has_factors)));
     if let (Ok(_), Some(table)) = (&res, &options.retain) {
         cleanup.release(table);
     }
@@ -250,8 +258,10 @@ pub fn fit_arrays(
     options: &Options,
     retained: Option<&mut Vec<OwnedColumn>>,
 ) -> Result<String> {
-    let spec = read_spec(spec_json, options)?;
-    to_json(&fit_in_memory(host, columns, &spec, options, retained, Vec::new())?)
+    let mut spec = read_spec(spec_json, options)?;
+    let has_factors = factor::expand_in_memory(host, columns, &mut spec)?;
+    let fit = fit_in_memory(host, columns, &spec, options, retained, Vec::new())?;
+    to_json(&with_levels(fit, &spec, has_factors))
 }
 
 fn fit_in_memory(

@@ -40,6 +40,8 @@ pub enum Expr {
     Num(f64),
     Sql(String, Vec<String>),
     Cell(Vec<Expr>),
+    /// `i(column, by, ref = reference)`. `factor` replaces it before anything is evaluated.
+    Factor { column: String, reference: Option<String>, by: Option<Box<Term>> },
     Unary { op: UnaryOp, arg: Box<Expr> },
     Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
 }
@@ -293,6 +295,16 @@ fn parse_expr(val: &Value) -> Result<Expr> {
             }
             Ok(Expr::Cell(parsed))
         }
+        "factor" => {
+            let [Value::String(column), reference, name, by] = args else {
+                return Err(Error::Message("bad 'factor' node".into()));
+            };
+            let by = match name {
+                Value::String(name) => Some(Box::new(Term { name: name.clone(), expr: parse_expr(by)? })),
+                _ => None,
+            };
+            Ok(Expr::Factor { column: column.clone(), reference: reference.as_str().map(str::to_string), by })
+        }
         "neg" | "not" | "log" | "log1p" | "exp" | "sqrt" => {
             if args.len() != 1 {
                 return Err(Error::Message(format!("wrong arity for unary op '{op}'")));
@@ -527,6 +539,12 @@ impl Expr {
                     a.collect_columns(out);
                 }
             }
+            Expr::Factor { column, by, .. } => {
+                out.push(column.as_str());
+                if let Some(by) = by {
+                    by.expr.collect_columns(out);
+                }
+            }
             Expr::Unary { arg, .. } => arg.collect_columns(out),
             Expr::Binary { left, right, .. } => {
                 left.collect_columns(out);
@@ -540,6 +558,7 @@ impl Expr {
             Expr::Sql(_, _) => true,
             Expr::Col(_) | Expr::Num(_) | Expr::Str(_) => false,
             Expr::Cell(args) => args.iter().any(Expr::has_sql),
+            Expr::Factor { by, .. } => by.as_ref().is_some_and(|by| by.expr.has_sql()),
             Expr::Unary { arg, .. } => arg.has_sql(),
             Expr::Binary { left, right, .. } => left.has_sql() || right.has_sql(),
         }
@@ -574,6 +593,7 @@ impl Expr {
                     .join(", ");
                 format!("CASE WHEN {any_null} THEN NULL ELSE struct_pack({fields}) END")
             }
+            Expr::Factor { .. } => unreachable!("factors are expanded first"),
             Expr::Unary { op, arg } => {
                 let p = arg.to_sql();
                 if *op == UnaryOp::Not {

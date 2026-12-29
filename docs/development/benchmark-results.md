@@ -21,7 +21,7 @@
 
 Coefficients and standard errors agree to a relative difference of at most 3e-11.
 
-In the first five pairs, mediation with small fixed effects took 14% more time in the median, with 4% less processor time. The table shows a repetition with 11 pairs on another node.
+In the first five pairs, mediation with small fixed effects took 14% more time in the median, with 4% less processor time. The table shows a later repetition with 11 pairs on the same node.
 
 ### Solving in SQL
 

@@ -127,7 +127,7 @@ def ols(
             (``"iterative"`` | ``"one_pass"``), ``fe_order``
             (``"input"`` | ``"ascending_groups"`` | ``"descending_groups"``),
             ``drop_constant_variables`` (bool, default ``False``). The last two
-            only affect mediation.
+            have no effect any more.
         **kwargs: DuckDB session and reproducibility settings:
 
             * ``threads`` (int) – number of DuckDB threads.

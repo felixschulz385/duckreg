@@ -9,8 +9,8 @@ use crate::spec::{quote_ident, source_relation_sql, Expr, ModelSpec, Options};
 use crate::SpecLayout;
 
 const GIB: f64 = 1_073_741_824.0;
-/// Pooled fits with more rows stay in DuckDB, which reads only what it needs.
-const MAX_POOLED_ROWS: usize = 50_000;
+/// Pooled fits with more rows stay in DuckDB. Up to 10M rows, memory was faster with 4 and 16 threads.
+const MAX_POOLED_ROWS: usize = 10_000_000;
 const TEXT_KEY_BYTES: usize = 64;
 
 /// Bytes in a setting of DuckDB such as `8GB` or `2.5 GiB`.

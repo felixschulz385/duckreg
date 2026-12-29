@@ -125,7 +125,7 @@ def test_retain_compressed():
     assert m_cmp.n_compressed_rows == 4
 
 
-def test_auto_fitter_routes_large_uncompressed_to_duckdb():
+def test_auto_engine_uses_duckdb_when_a_pooled_fit_exceeds_the_budget():
     rng = np.random.default_rng(16)
     n = 55_000
     x = rng.normal(size=n)
@@ -133,14 +133,14 @@ def test_auto_fitter_routes_large_uncompressed_to_duckdb():
     y = 1.0 + 2.0 * x + 0.5 * g + rng.normal(0, 0.5, size=n)
     df = pd.DataFrame({"y": y, "x": x, "g": g})
 
-    m_uncomp = ols("y ~ x", data=df, se_method="HC1", engine="auto", compression=-1)
+    m_uncomp = ols("y ~ x", data=df, se_method="HC1", engine="auto", compression=-1, memory_limit="10MB", resources="off")
     assert m_uncomp.resolved_engine == "duckdb"
     assert m_uncomp.metadata["estimated_memory"] is not None
 
-    m_comp = ols("y ~ g", data=df, se_method="HC1", engine="auto", compression=None)
+    m_comp = ols("y ~ g", data=df, se_method="HC1", engine="auto", compression=None, memory_limit="10MB", resources="off")
     assert m_comp.resolved_engine == "duckdb"
 
-    m_small = ols("y ~ x", data=df.iloc[:1_000], se_method="HC1", engine="auto", compression=-1)
+    m_small = ols("y ~ x", data=df, se_method="HC1", engine="auto", compression=-1)
     assert m_small.resolved_engine == "memory"
 
 

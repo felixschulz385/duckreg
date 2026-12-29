@@ -490,7 +490,7 @@ impl Reduced {
         let stop: Vec<f64> = self.sd.iter().map(|s| 0.1 * options.tolerance * s).collect();
         let max_iter = options.max_iterations.unwrap_or((2 * r).max(200));
         let effects_name = cleanup.name("eff");
-        cleanup.track(TempKind::Registered, effects_name.clone());
+        cleanup.track(TempKind::Table, effects_name.clone());
         let gamma = if fits {
             let cells = self.fetch_cells(conn, &qcells, &offsets)?;
             cleanup.drop_now(conn, TempKind::Table, &cells_tbl);
@@ -507,10 +507,10 @@ impl Reduced {
             g
         };
 
-        register_effects(conn, &effects_name, &gamma, r, k)?;
+        store_effects(conn, cleanup, &effects_name, &gamma, r, k)?;
         let qeff = quote_ident(&effects_name);
         for i in 0..m {
-            joins += &format!(" JOIN {qeff} g{i} ON {} = CAST(g{i}.lvl AS INTEGER)", level(i));
+            joins += &format!(" JOIN {qeff} g{i} ON {} = g{i}.lvl", level(i));
         }
         for (j, rn) in resid_names.iter().enumerate() {
             let e = format!("({} - ({}))", centered[j], effect_sum(m, j));
@@ -520,7 +520,7 @@ impl Reduced {
             "CREATE TEMP TABLE {qout} AS SELECT {} FROM {qwork} src{joins}",
             select_parts.join(", ")
         ))?;
-        cleanup.drop_now(conn, TempKind::Registered, &effects_name);
+        cleanup.drop_now(conn, TempKind::Table, &effects_name);
         for i in 0..=m {
             let dict = cleanup.name(&format!("dict{i}"));
             cleanup.drop_now(conn, TempKind::Table, &dict);
@@ -639,12 +639,29 @@ fn by_level(rows: &[Column], r: usize, k: usize) -> Result<Vec<f64>> {
     Ok(out)
 }
 
-fn register_effects(conn: &mut dyn Connection, name: &str, g: &[f64], r: usize, k: usize) -> Result<()> {
+/// Write level effects to the table `name`. DuckDB scans it faster than registered data.
+fn store_effects(
+    conn: &mut dyn Connection,
+    cleanup: &mut TempCleanup,
+    name: &str,
+    g: &[f64],
+    r: usize,
+    k: usize,
+) -> Result<()> {
     let mut columns = vec![("lvl".to_string(), (0..r).map(|l| l as f64).collect::<Vec<f64>>())];
     for j in 0..k {
         columns.push((format!("g{j}"), g.iter().skip(j).step_by(k).copied().collect()));
     }
-    conn.register(name, &columns)
+    let view = cleanup.name("eff_data");
+    cleanup.track(TempKind::Registered, view.clone());
+    conn.register(&view, &columns)?;
+    conn.execute(&format!(
+        "CREATE OR REPLACE TEMP TABLE {} AS SELECT * REPLACE (CAST(lvl AS INTEGER) AS lvl) FROM {}",
+        quote_ident(name),
+        quote_ident(&view)
+    ))?;
+    cleanup.drop_now(conn, TempKind::Registered, &view);
+    Ok(())
 }
 
 /// The solve of `solve_pcg` with the cells on disk: only vectors with one entry per level are in
@@ -677,7 +694,7 @@ fn pcg_in_sql(
 
     let qeff = quote_ident(effects_name);
     let joins = (0..m)
-        .map(|i| format!(" JOIN {qeff} g{i} ON c.l{i} = CAST(g{i}.lvl AS INTEGER)"))
+        .map(|i| format!(" JOIN {qeff} g{i} ON c.l{i} = g{i}.lvl"))
         .collect::<String>();
     let means_tbl = cleanup.name("pcg_means");
     cleanup.track(TempKind::Table, means_tbl.clone());
@@ -700,14 +717,13 @@ fn pcg_in_sql(
         )
     };
     let gamma = pcg(&diag, &n_l, b, stop, max_iter, |p, ap| {
-        register_effects(conn, effects_name, p, r, k)?;
+        store_effects(conn, cleanup, effects_name, p, r, k)?;
         conn.execute(&format!(
             "CREATE OR REPLACE TEMP TABLE {qmeans} AS SELECT c.ca, {means} FROM {qcells} c{joins} GROUP BY c.ca"
         ))?;
         let got = conn.query(&format!(
             "SELECT CAST({level} AS DOUBLE), {sums} FROM {qcells} c{joins} JOIN {qmeans} s USING (ca) GROUP BY {grouping}"
         ))?;
-        conn.unregister(effects_name)?;
         ap.copy_from_slice(&by_level(&got, r, k)?);
         Ok(())
     })?;

@@ -12,9 +12,11 @@ import duckdb
 import numpy as np
 import pandas as pd
 import pytest
+from python_iv import fit_frame
 
 import omnireg._core as omnireg_core
 from omnireg import ols
+from omnireg.estimators.Duck2SLS import Duck2SLS
 from omnireg.core.spec import from_formula, to_json
 from omnireg.core.vcov import VcovSpec
 from omnireg.estimators.compiled import CoreEstimator
@@ -56,11 +58,12 @@ def build_spec_json(
 
 @contextmanager
 def python_core():
-    """`ols()` with the engines in Python, which 2SLS and mediation still use."""
+    """`ols()` with the engines in Python, which mediation still uses."""
     names = ("_run_numpy_ols_or_demean", "_run_duckdb_ols_or_demean")
     with pytest.MonkeyPatch.context() as patch:
         for name in names:
             patch.setattr(CoreEstimator, name, getattr(_LinearEstimator, name))
+        patch.setattr(Duck2SLS, "_fit_frame", fit_frame)
         yield
 
 
@@ -661,11 +664,6 @@ def test_uncovered_features_raise():
             "CREATE TEMP TABLE t AS SELECT 1.0 AS y, 2.0 AS x, 3.0 AS d, 4.0 AS z, "
             "5.0 AS m, 1 AS f1, 1 AS f2, 1 AS f3, 1 AS c1, 2 AS c2"
         )
-
-        # 1. Instruments & endogenous
-        spec_iv = build_spec_json("y ~ x | f1 | (d ~ z)", se_method="HC1")
-        with pytest.raises(ValueError, match="endogenous|instruments"):
-            omnireg_core.fit(con, "t", spec_iv)
 
         # 2. Mediators
         spec_med = build_spec_json("y ~ x + via(m)", se_method="HC1")

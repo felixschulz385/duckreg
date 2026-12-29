@@ -1,22 +1,17 @@
-"""Two-stage least squares on the engine contract.
+"""Two-stage least squares in the compiled core. Method: ``docs/algorithms/2sls.md``."""
 
-The pipeline is that of OLS and fixed effects (``linear.py``); only the step that
-turns the prepared frame into estimates differs (``fit_iv``). Method:
-``docs/algorithms/2sls.md``.
-"""
-
-from typing import Dict, Optional, Sequence
+from typing import Dict, Optional
 
 import numpy as np
 import pandas as pd
 
 from ..core.results import FirstStageResults, RegressionResults
-from ..core.spec import from_formula
 from ..core.vcov import VcovSpec
-from .linear import LinearFitResult, _LinearEstimator, fit_iv
+from .compiled import CoreEstimator
+from .linear import LinearFitResult
 
 
-class Duck2SLS(_LinearEstimator):
+class Duck2SLS(CoreEstimator):
     """Two-Stage Least Squares estimator with optional FE absorption.
 
     Parameters
@@ -101,43 +96,31 @@ class Duck2SLS(_LinearEstimator):
             if fs.is_weak_instrument is not None
         )
 
-    def _fit_frame(
-        self, engine, frame, outcome: str, regressors: Sequence[str], *, intercept: bool, **kwargs
-    ) -> LinearFitResult:
-        spec = from_formula(self.formula, vcov="iid")
-        second, first, instruments = fit_iv(
-            engine,
-            frame,
-            outcome,
-            [t.name for t in spec.exogenous],
-            [t.name for t in spec.endogenous],
-            [t.name for t in spec.instruments],
-            intercept=intercept,
-            **kwargs,
-        )
+    def _read_fit(self, fit, spec, initial_compression, **rows) -> LinearFitResult:
         self._first_stage_results = {}
         self._first_stage_fit = {}
-        for endog, fit in first.items():
-            names, coefs = fit.coef_names, fit.coefficients
+        for endog, first in fit["first_stages"]:
+            res = self._linear_result(first)
+            names, coefs = res.coef_names, res.coefficients
+            const = int("Intercept" in names[:1])
             self._first_stage_fit[endog] = (
-                float(coefs[0]) if intercept else 0.0,
-                dict(zip(names[int(intercept):], coefs[int(intercept):])),
+                float(coefs[0]) if const else 0.0,
+                dict(zip(names[const:], coefs[const:])),
             )
-            meta = fit.vcov_meta or {}
             self._first_stage_results[endog] = FirstStageResults(
                 endog_var=endog,
                 results=RegressionResults(
                     coefficients=coefs.reshape(-1, 1),
                     coef_names=names,
-                    vcov=fit.vcov,
-                    n_obs=fit.n_obs,
-                    se_type=fit.se_type,
-                    df_t=int(meta["dft"]) if meta.get("dft") is not None else None,
-                    dropped_collinear=list(second.dropped_collinear),
+                    vcov=res.vcov,
+                    n_obs=res.n_obs,
+                    se_type=res.se_type,
+                    df_t=first["df_t"],
+                    dropped_collinear=list(fit["dropped_collinear"]),
                 ),
-                instrument_names=instruments,
+                instrument_names=fit["instruments"],
             )
-        return second
+        return super()._read_fit(fit, spec, initial_compression, **rows)
 
     def _build_df_compressed(self, engine, frame, outcome, regressors, clusters) -> pd.DataFrame:
         """One row per observation, with the first-stage fitted values."""

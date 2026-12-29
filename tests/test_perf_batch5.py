@@ -7,8 +7,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from omnireg import ols
-from omnireg.core.engines.array import ArrayEngine
+from omnireg import _core, ols
 from omnireg.estimators.Duck2SLS import Duck2SLS
 from omnireg.utils.formula_parser import FormulaParser
 
@@ -360,16 +359,11 @@ def test_memory_error_fallback_numpy_to_duckdb(monkeypatch):
 
     ref_nofe = ols("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine="duckdb")
 
-    for formula, expected, method, flag in [
-        ("y ~ x | fe1 | (d1 ~ z1)", ref, "absorb", "numpy_demean_memory_fallback"),
-        ("y ~ x | fe1 | (d1 ~ z1)", ref, "gram", "numpy_memory_fallback"),
-        ("y ~ x | 0 | (d1 ~ z1)", ref_nofe, "gram", "numpy_memory_fallback"),
-        ("y ~ x | fe1 | (d1 ~ z1)", ref, "meat", "numpy_memory_fallback"),
-    ]:
-        with patch.object(ArrayEngine, method, side_effect=MemoryError("oom")):
+    for formula, expected in [("y ~ x | fe1 | (d1 ~ z1)", ref), ("y ~ x | 0 | (d1 ~ z1)", ref_nofe)]:
+        with patch.object(_core, "fit_arrays", side_effect=MemoryError("oom")):
             m = ols(formula, data=df, se_method="HC1", engine="auto")
         assert m.resolved_engine == "duckdb"
-        assert m.metadata.get(flag) is True
+        assert m.metadata.get("numpy_memory_fallback") is True
         np.testing.assert_allclose(m.point_estimate, expected.point_estimate, rtol=1e-10)
         np.testing.assert_allclose(m.vcov, expected.vcov, rtol=1e-10)
 

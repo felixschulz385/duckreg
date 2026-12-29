@@ -23,9 +23,7 @@ from omnireg.utils.formula_parser import FormulaParser
 
 # --------------------------------------------------------------------------- E1
 @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
-def test_near_balanced_2fe_probe_drops_absorbed_sum(engine, monkeypatch):
-    # Without memory for the solver, DuckDB absorbs by alternating means; NumPy solves directly.
-    monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
+def test_near_balanced_2fe_drops_absorbed_sum(engine):
     rng = np.random.default_rng(101)
     n_u, n_t = 40, 20
     rows = [(u, t) for u in range(n_u) for t in range(n_t) if not (u < 5 and t == 0)]
@@ -51,7 +49,7 @@ def test_near_balanced_2fe_probe_drops_absorbed_sum(engine, monkeypatch):
         engine=engine,
     )
     assert m.metadata["resolved_engine"] == engine
-    assert m.demean_method == ("probe" if engine == "duckdb" else "direct")
+    assert m.demean_method == "direct"
     assert m.results.dropped_collinear == ["ab"]
     assert list(m.coef_names_) == ["x"]
     np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-8)

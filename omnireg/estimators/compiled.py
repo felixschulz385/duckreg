@@ -1,4 +1,4 @@
-"""OLS and fixed effects in the compiled core (`omnireg._core`, sources in `rust/`)."""
+"""OLS, fixed effects and 2SLS in the compiled core (`omnireg._core`, sources in `rust/`)."""
 
 import json
 import logging
@@ -21,7 +21,8 @@ from .linear import LinearFitResult, _LinearEstimator
 
 logger = logging.getLogger(__name__)
 
-_TERMS = ("outcomes", "exogenous", "effects", "clusters")
+_NUMERIC = ("outcomes", "exogenous", "endogenous", "instruments")
+_TERMS = (*_NUMERIC, "effects", "clusters")
 
 
 def _all_terms(spec: ModelSpec) -> list:
@@ -37,7 +38,7 @@ def core_columns(relation, spec: ModelSpec):
     in_terms = {c for t in terms for c in columns(t.expr)}
     # a plain grouping column only needs equal codes for equal values
     keys = {t.expr[1] for t in (*spec.effects, *spec.clusters) if t.expr[0] == "col"}
-    numbers = {c for t in (*spec.outcomes, *spec.exogenous) for c in columns(t.expr)}
+    numbers = {c for field in _NUMERIC for t in getattr(spec, field) for c in columns(t.expr)}
     out, levels, lost = {}, {}, None
     for name in relation:
         data = relation[name]
@@ -168,7 +169,7 @@ class CoreEstimator(_LinearEstimator):
                 64 if t.expr[0] == "cell" or any(c in levels for c in columns(t.expr)) else 8 for t in spec.effects
             )
             self.estimated_memory = 3 * (fit["n_obs"] + fit["n_dropped_singletons"]) * (
-                8 * (len(spec.exogenous) + 1) + key_bytes
+                8 * len({t.name for field in _NUMERIC for t in getattr(spec, field)}) + key_bytes
             )
         if rows is not None:
             first = len(fit["regressors"])
@@ -226,6 +227,10 @@ class CoreEstimator(_LinearEstimator):
             retained = _RetainedRows(outcome, fit["regressors"], clusters, **rows)
             self._finalize_frame_retention(retained, None, outcome, fit["regressors"], clusters)
 
+        return self._linear_result(fit)
+
+    def _linear_result(self, fit: Dict[str, Any]) -> LinearFitResult:
+        """One equation of the core's report."""
         vcov = meta = None
         if fit["vcov"] is not None:
             names = fit["coef_names"]

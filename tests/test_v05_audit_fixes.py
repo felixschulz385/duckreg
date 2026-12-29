@@ -476,34 +476,6 @@ def test_auto_compression_samples_post_demeaning_for_fe():
     assert m.metadata["compression_sample_ratio"] > 0.75
 
 
-def test_2sls_memory_error_fallback_recovers_on_duckdb(monkeypatch):
-    """Finding 5: MemoryError in a 2SLS fit on NumPy falls back to DuckDB cleanly."""
-    from omnireg.core.engines.array import ArrayEngine
-
-    rng = np.random.default_rng(109)
-    n = 300
-    unit = np.repeat(np.arange(30), 10)
-    x = rng.standard_normal(n)
-    z = rng.standard_normal(n)
-    endog = 0.8 * z + 0.2 * x + rng.normal(0, 0.3, n)
-    y = 1.0 + 2.0 * endog + 0.5 * x + rng.standard_normal(30)[unit] + rng.normal(0, 0.3, n)
-    df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog, "unit": unit})
-
-    for formula in ("y ~ x | 0 | (endog ~ z)", "y ~ x | unit | (endog ~ z)"):
-        expected = ols(formula, data=df, se_method="HC1", engine="duckdb")
-
-        def boom(self, *args, **kwargs):
-            raise MemoryError
-
-        monkeypatch.setattr(ArrayEngine, "gram", boom)
-        actual = ols(formula, data=df, se_method="HC1", engine="auto")
-        assert actual.resolved_engine == "duckdb"
-        assert actual.metadata.get("numpy_memory_fallback") is True
-        np.testing.assert_allclose(actual.coef().to_numpy(), expected.coef().to_numpy(), rtol=1e-6)
-        np.testing.assert_allclose(actual.se().to_numpy(), expected.se().to_numpy(), rtol=1e-5)
-        monkeypatch.undo()
-
-
 def test_formula_parser_rejects_unknown_funcs_3way_interactions_and_lags():
     """Findings 6 & 15: reject unknown functions, 3-way interactions, lags; allow I(x*2) and log/log."""
     parser = FormulaParser()
@@ -902,7 +874,7 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, 
     with pytest.raises(RuntimeError, match="retain_compressed=True"):
         _ = m_fe.df_compressed
 
-    # FE params forwarded to DuckMediation and Duck2SLS via DuckDBEngine.absorb
+    # FE params forwarded to DuckMediation via DuckDBEngine.absorb
     from omnireg.core.engines.duckdb_engine import DuckDBEngine
     seen = []
     orig_absorb = DuckDBEngine.absorb
@@ -922,14 +894,3 @@ def test_post_fit_ram_release_temp_db_cleanup_and_fe_param_forwarding(tmp_path, 
     assert seen == [dict(max_iterations=45, tolerance=1e-6, order="descending_groups", drop_constant=True)]
     assert m_med.singleton_pruning == "one_pass"
     assert m_med._retained_state is None and m_med._df_compressed is None
-
-    seen.clear()
-    m_iv = ols(
-        "y ~ x | fe | (endog ~ z)", data=df, engine="duckdb",
-        demean_kwargs=dict(
-            singleton_pruning="one_pass", fe_order="ascending_groups",
-            drop_constant_variables=True, tolerance=1e-6, max_iterations=40,
-        ),
-    )
-    assert seen == [dict(max_iterations=40, tolerance=1e-6, order="ascending_groups", drop_constant=True)]
-    assert m_iv.singleton_pruning == "one_pass"

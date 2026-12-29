@@ -2,6 +2,14 @@
 
 What to check when you update. The full list of changes is in the [release history](../development/release-history.md).
 
+## Next release
+
+- The core in Rust computes all fits. Results stay the same up to rounding.
+- `fe_order` and `drop_constant_variables` are still accepted, but have no effect.
+- These internal modules and functions are gone: `omnireg.core.engines`, `omnireg.core.transformers`, `omnireg.core.linalg`, `compute_ssc` and the `compute_*_vcov` functions in `omnireg.core.vcov`, and `VcovContext`.
+- `DuckMediation` accepts only the default small-sample correction, as the other estimators do.
+- After running out of memory in NumPy, `model.metadata` has `numpy_memory_fallback` in every case. `numpy_demean_memory_fallback` is gone.
+
 ## 0.8.0
 
 - **The package is now called `omnireg`, and `duckreg()` is now `ols()`.** Write `from omnireg import ols`. The arguments stay the same. The old names are gone, without a transition period.
@@ -20,7 +28,7 @@ What to check when you update. The full list of changes is in the [release histo
 - 2SLS and mediation now choose the engine as OLS does.
 - For 2SLS and mediation, `singleton_pruning="one_pass"` checks all effects once, so it may keep a few more rows.
 - `prepare_data`, `compress_data`, `estimate` and `fit_vcov` raise an error on all estimators. Use `fit()`.
-- With two-way clustering, first-stage and mediation standard errors change where the variance matrix has to be adjusted.
+- With two-way clustering, standard errors change where negative eigenvalues of the variance matrix are set to zero. The adjustment now uses centred regressors.
 - With two-way clustering and very few clusters, a negative variance now gives a standard error of `NaN`. Before, it was reported as zero.
 - HC3 and HC2 on DuckDB work with 40 and more regressors. Before, they stopped with an error.
 - These names are gone, without a deprecation period: `wls`, `wls_duckdb`, `NumpyFitter`, `DuckDBFitter`, `get_fitter` and `FitterResult`. Use `ols()` with `engine="numpy"` or `engine="duckdb"`. `ols()` has no weights yet.

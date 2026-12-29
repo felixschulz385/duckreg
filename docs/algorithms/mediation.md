@@ -36,7 +36,7 @@ As for [absorption](absorption.md#3-sample). Columns of `y`, `X`, `M`, `C`, effe
 1. Absorb fixed effects from `y`, `X`, `M`, and `C` together.
 2. Compute one cross-product matrix over `[y, X, M, C]`.
 3. Check rank of `[X, C]` (if `p > 0`) and `[X, M, C]`. Stop with an error if any exposure or mediator is collinear or absorbed. Drop collinear or absorbed controls with a warning.
-4. Solve each mediator equation and the outcome equation by `fit_linear` on the shared cross-products.
+4. Solve each mediator equation and the outcome equation by least squares on the shared cross-products.
 5. Under `CRV1`, make one pass per mediator for cluster-score cross-products with the outcome equation.
 6. When `p >= 2`, make one pass for the combined residual `sum_k B_k u_k` to get `B' Cov(A_{j,.}) B`.
 
@@ -72,7 +72,7 @@ Cluster, singleton, and two-way non-PSD cases follow [variance](variance.md#6-sp
 - Each equation matches `omnireg` OLS/FE; stacked influence-function SEs for `iid`, `HC1`, `CRV1`, two-way `CRV1`, 0–2 effects, 1 and 3 correlated mediators, mean `1e8` exposure: `test_mediation.py`
 - Clustered cross-equation SEs and non-positive transform drops: `test_audit_v07.py`
 - Correlated mediators and collinearity rules: `test_audit_v06.py`, `test_econ_audit_batch1.py`
-- The earlier Python version, `rust/tests/python_mediation.py`, with controls, small samples and negative variances: `rust/tests/test_mediation_core.py`
+- Saved results of the earlier Python version, with controls, random models, small samples and negative variances: `rust/tests/test_mediation_core.py`
 - Two-way clustering and no-intercept parity: `test_vcov.py`, `test_econ_audit_batch4.py`
 
 Code: `fit_mediation` in `rust/core/src/vcov.rs`; `DuckMediation` in `omnireg/estimators/DuckMediation.py`.

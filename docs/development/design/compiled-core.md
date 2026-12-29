@@ -4,7 +4,7 @@ Date: 2026-12-28. Status: **the language is decided (Rust) and the trial is runn
 
 ## Purpose
 
-R and Julia users could fit models without Python in the background, and all three languages would run the same code. This is way B in the [architecture](architecture.md#languages). Speed is not the reason, see the [Rust note](rust-backend.md).
+R and Julia users could fit models without Python in the background, and all three languages would run the same code. This is way B in the [plan for v0.8.0](../archive/exchangeable-engines.md#languages). Speed is not the reason, see the [Rust note](rust-backend.md).
 
 Until then, R and Julia use thin packages around the Python core. They keep their user interface if the core is replaced later.
 
@@ -151,7 +151,7 @@ On branch `feature/rust-port-ols`, 28 December 2026. `ols()` uses the Rust core 
 - [x] The Python package calls the Rust core for OLS and fixed effects. Time of `ols()` against the Python core, 1M rows: 15 to 35% in memory, 84 to 103% on DuckDB (laptop, 4 threads, median of 3, pooled models and one to three effects). `rust/tests` compares the two cores.
 - [x] Packaging, decided on 28 December 2026: `omnireg` stays one package and contains the core as `omnireg._core`. Each release has a wheel for Linux and Windows (x86-64) and for Intel and Apple Macs. One wheel serves every Python from 3.10 on. Other systems build from source and need Rust.
 
-The Python function `fit_linear` and both engines stay until step 3, because mediation uses them. Their pipeline (`_run_numpy_ols_or_demean`, `_run_duckdb_ols_or_demean`) is shared as well, so step 1 deleted only the Mundlak code.
+The Python function `fit_linear` and both engines stayed until step 3, because mediation used them.
 
 `fe_order` and `drop_constant_variables` are not options of the Rust core. The solvers order the effects by size, and a constant column is dropped as collinear either way.
 
@@ -163,7 +163,7 @@ If an allocation fails inside the Rust core, the process stops and there is no `
 
 - [x] First and second stage on both engines, with zero or more fixed effects and `iid`, `HC1` and clustered errors.
 - [x] First-stage results and `retain_compressed` with the fitted values.
-- [x] `fit_iv` in Python is deleted from the package. A copy in `rust/tests/python_iv.py` is the reference for the comparison tests until step 3.
+- [x] `fit_iv` in Python is deleted.
 
 In 1,335 random small models, the two cores agree in all but one (163 of them give the same error in both). That one has 36 observations and fits exactly, so its first-stage F is rounding error in both.
 
@@ -185,8 +185,8 @@ The comparison leaves out the first-stage F when the covariance matrix of the in
 29 December 2026. `ols()` uses the Rust core for every model.
 
 - [x] Mediation on both engines, with zero or more fixed effects, controls and every kind of standard error, including the covariance between the equations under clustering.
-- [x] `fit_mediation` in Python is deleted from the package. A copy in `rust/tests/python_mediation.py` is the reference for the comparison tests.
-- [ ] Delete the Python engines and solvers. Only tests use their fitting code now: the comparison with the Rust core, the tests of the engine contract, and SQLite as an example of another database. The package still uses the parts that read data (`prepare` and `fetch`).
+- [x] `fit_mediation` in Python is deleted.
+- [x] The Python engines, solvers and variance formulas are deleted. 1,355 of their results are saved in `rust/tests/reference.json.gz`, and the tests in `rust/tests` compare the Rust core with them. The file cannot be written again without the old code. SQLite, the example of another database, is gone too.
 
 2,891 random small models were compared. The numbers differ in 2 models without mediators: where a variance is undefined, the standard error of the total indirect effect is 0 instead of `NaN`. In 14 more, both cores give an error, but with another text.
 
@@ -204,7 +204,7 @@ Time of `ols()` against the Python core, 1M rows, one exposure and two mediators
 ## What we do until then
 
 - Only formula text, plain data and Arrow cross the border to R and Julia.
-- New tests call public functions or the engine contract, so that they can check a new core.
+- New tests call public functions.
 - Shared estimator code gets no new special cases for one engine.
 
 ## Risks

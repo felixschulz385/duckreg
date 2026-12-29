@@ -74,9 +74,9 @@ t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `
 ## 8. Checks
 
 - `pyfixest`: `test_vcov.py`, `test_pooled_ols.py`, `test_fe_demean.py`, `test_two_way_solve.py::test_staggered_panel_matches_pyfixest`
-- Closed form, both engines: `test_engine_contract.py::test_meat`, `test_econ_audit_batch4.py::test_e4_pooled_ols_no_intercept_matches_closed_form`
+- Closed form, both engines: `test_econ_audit_batch4.py::test_e4_pooled_ols_no_intercept_matches_closed_form`
 - Nested effects: `test_audit_v06.py::test_fe_nesting_detected_in_either_fe_order`, `test_linear_engines.py::test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted`
-- Special cases: `test_econ_audit_batch1.py::test_single_cluster_raises_value_error`, `::test_saturated_n_le_dfk_warns_and_returns_nan_inference`, `test_engine_contract.py::test_leverage_is_floored`, `test_audit_v07.py::test_twoway_psd_warning_does_not_depend_on_units`
+- Special cases: `test_econ_audit_batch1.py::test_single_cluster_raises_value_error`, `::test_saturated_n_le_dfk_warns_and_returns_nan_inference`, `test_audit_v07.py::test_twoway_psd_warning_does_not_depend_on_units`
 - Cluster as regressor: `test_linear_engines.py::test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters`
 
 Code: `variance` in `rust/core/src/vcov.rs`, with `M` from `meat` of each engine. [2SLS](2sls.md) and [mediation](mediation.md) use the same code.

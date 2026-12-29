@@ -101,16 +101,15 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 
 ## 8. Checks
 
-- Regression on dummies: `test_two_way_solve.py::test_matches_dummy_regression`, six difficult graphs with both solvers in memory; `::test_duckdb_matches_dummy_regression`, the same graphs with all three solvers of DuckDB
+- Regression on dummies: `test_two_way_solve.py::test_matches_dummy_regression`, six difficult graphs in memory and on DuckDB
 - `pyfixest`: `::test_staggered_panel_matches_pyfixest`, `::test_three_fe_numpy_matches_pyfixest`
 - Conjugate gradients in SQL against the exact solve: `rust/tests/test_trial.py::test_solve_in_sql_when_memory_is_short`
-- Compiled core against the Python core: `rust/tests/`
-- Choice of the solver by memory: `::test_solver_choice_by_memory`
-- Repeated runs: `benchmarks/stress_solver.py` repeats the exact solve and saves the input if a run fails
+- Saved results of the earlier Python version, for each solver: `rust/tests/`
+- Repeated runs: `benchmarks/stress_solver.py` repeats a fit and saves the input if a run fails
 - Weakly connected effects: `::test_weakly_connected_graph_exact_at_any_scale`
-- Singletons: `test_engine_contract.py::test_singletons`, `test_fe_demean.py::TestSingletonRemovalDemean`
-- Nested effects: `test_fe_demean.py::test_nested_fe_dropped_from_sweeps`, `::test_nested_formula_matches_plain_absorption`
+- Singletons: `rust/tests/test_arrays.py::test_nonfinite_domain_results_and_singletons`, `test_fe_demean.py::TestSingletonRemovalDemean`
+- Nested effects: `rust/tests/test_arrays.py::test_three_and_more_effects`, `test_fe_demean.py::test_nested_formula_matches_plain_absorption`
 - Absorbed regressors: `test_econ_audit_batch1.py::test_near_balanced_2fe_drops_absorbed_sum`, `::test_3fe_pcg_drops_absorbed_sum`
-- Balanced panel: `test_fe_demean.py::TestDuckDBMemoryBehavior::test_balanced_cartesian_shortcut_matches_solver`
+- Balanced panel: `rust/tests/test_arrays.py::test_fixed_effects_topologies`
 
-Code: `absorb.rs` (DuckDB), `arrays.rs` (in memory) and `linalg.rs` in `rust/core/src/`. The earlier Python solvers in `omnireg/core/transformers/` are only used by tests. The [demeaning plan](../development/archive/demeaning-plan.md) keeps the original experiments.
+Code: `absorb.rs` (DuckDB), `arrays.rs` (in memory) and `linalg.rs` in `rust/core/src/`. The [demeaning plan](../development/archive/demeaning-plan.md) keeps the original experiments.

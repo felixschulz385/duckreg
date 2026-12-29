@@ -2,7 +2,7 @@
 
 ## v0.9.0: the Rust core against v0.8.0 at 10M rows
 
-**With 8 GB per job, no model is slower than v0.8.0 in the median, and most take 6 to 43% less time.** Mediation with small fixed effects or 5 periods per unit takes the same time. With 2 GB, mediation with large fixed effects takes 20% more time, see [below](#solving-in-sql).
+**With 8 GB per job, no model is slower than v0.8.0 in the median, and most take 6 to 43% less time.** Mediation with small fixed effects or 5 periods per unit takes the same time. With 2 GB, the first version was slower in one case and has been fixed, see [below](#solving-in-sql).
 
 | Model, 10M rows | v0.8.0 | Rust core | Ratio of times | Range over pairs | Ratio of processor times | Peak memory, v0.8.0 | Peak memory, Rust core |
 |---|---|---|---|---|---|---|---|
@@ -25,15 +25,14 @@ In the first five pairs, mediation with small fixed effects took 14% more time i
 
 ### Solving in SQL
 
-With 2 GB, large systems do not fit in memory and are solved in SQL. v0.8.0 first tries up to eight rounds of alternating means there. The Rust core starts the solver at once. This helps hard panels, and can cost time on easy ones:
+With 2 GB, large systems do not fit in memory and an iterative solver works in SQL. The first version of the Rust core (`bd2d8a0`) was slower there than v0.8.0 for mediation with large fixed effects. Each step joined the level effects as registered data, where v0.8.0 used a table. The fix ([PR #57](https://github.com/felixschulz385/omnireg/pull/57)) uses a table again:
 
-| Model, 10M rows, 2 GB | Pairs | v0.8.0 | Rust core | Ratio of times | Range over pairs | Ratio of processor times |
-|---|---|---|---|---|---|---|
-| OLS, two-way, 5 periods per unit | 3 | 81.6 s | 23.8 s | 0.29 | 0.16 to 0.30 | 0.37 |
-| OLS, large fixed effects | 3 | 77.7 s | 65.3 s | 0.85 | 0.84 to 0.87 | 1.00 |
-| Mediation, large fixed effects | 3 | 40.0 s | 49.3 s | 1.20 | 1.08 to 1.25 | 1.31 |
+| Model, 10M rows, 2 GB | Pairs | v0.8.0 | First version | With the fix | First version, ratio of times | Fix, ratio of times | Fix, ratio of processor times |
+|---|---|---|---|---|---|---|---|
+| Mediation, large fixed effects | 3 | 56.8 s | 67.1 s | 45.9 s | 1.18 | 0.81 | 0.84 |
+| OLS, large fixed effects | 2 | 101.7 s | 89.2 s | 66.2 s | 0.88 | 0.65 | 0.72 |
 
-That the missing rounds cause the longer time for mediation is likely, but not tested.
+In an earlier run on another node, the first version took 0.29 of the time of v0.8.0 for OLS with 5 periods per unit (three pairs). v0.8.0 first tries up to eight rounds of alternating means, which do not help on such panels.
 
 **Setup.** `master` at `bd2d8a0` against v0.8.0 (`3a01ea6`), five pairs unless noted, with [`compare_versions.py`](../../benchmarks/README.md#compare-two-versions-or-two-engines). Both versions alternate on the same node, which other jobs shared, with data and temporary files on its own disk. Four threads, DuckDB 2.0.1 as the engine with 60% of the job's memory, December 2026. Small fixed effects have 1,000 and 100 levels, large ones 100,000 and 20,000. Errors are clustered by the first effect unless noted.
 
@@ -54,7 +53,7 @@ That the missing rounds cause the longer time for mediation is likely, but not t
 | 2SLS, large fixed effects | 10,000,000 | 15.9 s | 15.5 s | 0.97 |  | 3.0 GB | 1.9 GB |
 | Mediation, small fixed effects | 10,000,000 | 3.13 s | 3.26 s | 1.04 | 1.20 | 1.9 GB | 1.0 GB |
 
-The automatic choice sends fixed-effects models to memory while they need less than 2 GiB by its estimate, which is just below 10M rows in these models. That limit still makes sense, because the better engine above it depends on the number of threads. Models without fixed effects go to DuckDB from 50,000 rows on. For them, the in-memory engine was faster at 1M and 10M rows with either number of threads, so this limit is too low.
+The automatic choice sends fixed-effects models to memory while they need less than 2 GiB by its estimate, which is just below 10M rows in these models. That limit still makes sense, because the better engine above it depends on the number of threads. Models without fixed effects went to DuckDB from 50,000 rows on in these versions. For them, the in-memory engine was faster at 1M and 10M rows with either number of threads, so PR #57 raises the limit to 10 million rows.
 
 **Setup.** Code and data as above, five pairs, 64 GB per job. Peak memory is from the runs with four threads.
 

@@ -1,8 +1,8 @@
 # omnireg
 
-`omnireg` runs least-squares regressions on data of any size, in memory with NumPy or out of core with DuckDB. One function, `ols()`, covers OLS, fixed effects, 2SLS and mediation; the formula decides which.
+`omnireg` runs least-squares regressions on data of any size, in memory or out of core with DuckDB. One function, `ols()`, covers OLS, fixed effects, 2SLS and mediation; the formula decides which.
 
-The project was called `duckreg` until v0.7.0. It started as a fork of [`py-econometrics/duckreg`](https://github.com/py-econometrics/duckreg) and extends it with a `fixest`-style formula API, out-of-core DuckDB fitting and resource planning, general multi-way fixed-effects solvers (exact Cholesky + NumPy/SQL Jacobi-PCG), a balanced-panel Mundlak estimator, 2SLS/IV and mediation models, collinearity drop-with-warning, and analytical `iid`/`HC1`–`HC3`/one-way & two-way `CRV1` standard errors.
+The project was called `duckreg` until v0.7.0. It started as a fork of [`py-econometrics/duckreg`](https://github.com/py-econometrics/duckreg) and extends it with a `fixest`-style formula API, out-of-core DuckDB fitting and resource planning, general multi-way fixed-effects solvers (exact Cholesky + Jacobi-PCG), a balanced-panel Mundlak estimator, 2SLS/IV and mediation models, collinearity drop-with-warning, and analytical `iid`/`HC1`–`HC3`/one-way & two-way `CRV1` standard errors.
 
 ![duckreg v0.7.0 benchmarks](docs/img/benchmark-speed.svg)
 
@@ -39,10 +39,10 @@ model.tidy()
 ## What it does
 
 - pooled OLS with sufficient-statistics compression,
-- general multi-way fixed-effects absorption (`fe_method="demean"`: exact Cholesky, NumPy/SQL Jacobi-PCG, singleton removal, nested-FE pruning, strict convergence checks),
+- general multi-way fixed-effects absorption (`fe_method="demean"`: exact Cholesky, Jacobi-PCG, singleton removal, nested-FE pruning, strict convergence checks),
 - balanced-panel Mundlak regression (`fe_method="mundlak"` for verified 1-way and 2-way balanced panels with analytic `CRV1`, raising `ValueError` on unbalanced panels),
 - 2SLS / instrumental-variables regression and mediation models (`via(...)`),
-- automatic DuckDB memory/scratch resource planning (`resources="auto"`) alongside explicit `numpy` and out-of-core `duckdb` engines,
+- automatic DuckDB memory/scratch resource planning (`resources="auto"`) alongside explicit `memory` and out-of-core `duckdb` engines,
 - collinearity and FE-absorbed regressor dropping with `UserWarning` (parity with `fixest`/`pyfixest`),
 - analytical `iid`, `HC1`, `HC2`, `HC3`, one-way `CRV1`, and two-way Cameron–Gelbach–Miller `CRV1` standard errors,
 - tests, generated API docs, and reproducible benchmark suites.

@@ -5,7 +5,7 @@
 The top-level structure is:
 
 - [`omnireg`](../../omnireg): package source.
-- [`r`](../../r): R package, a thin layer that calls `omnireg/bridge.py`.
+- [`r`](../../r): R package, connects the core to R.
 - [`tests`](../../tests): unit and integration tests.
 - [`benchmarks`](../../benchmarks): benchmark suite.
 - [`docs`](../../docs): documentation, see its [overview](../README.md).
@@ -13,10 +13,10 @@ The top-level structure is:
 Within the package:
 
 - `omnireg/api.py` contains the main high-level API.
-- `omnireg/utils/formula_parser.py` implements formula parsing and SQL-safe expression handling.
+- `omnireg/utils/formula_parser.py` holds the parsed formula. The parser itself is in `rust/core/src/formula.rs`.
 - `omnireg/estimators/` contains estimator implementations such as pooled OLS, FE, 2SLS, and mediation.
-- `rust/` contains the compiled core, installed as `omnireg._core`. It fits OLS and fixed effects; `omnireg/estimators/compiled.py` calls it.
-- `omnireg/core/` contains the model description, the engines, fixed-effect solvers, variance estimation, linear algebra helpers, and result containers.
+- `rust/` contains the compiled core, installed as `omnireg._core`. It parses formulas and fits every model; `omnireg/estimators/compiled.py` calls it.
+- `omnireg/core/` contains the loaders, the DuckDB connection, the options for standard errors and the result containers.
 
 ## Development
 
@@ -31,12 +31,19 @@ pytest
 
 After a change to the Rust code, run `pip install -e .` again.
 
-Test the R package against the core in this checkout, from the repository root:
+Test the core itself, and compare it with the saved results of the former Python core:
 
 ```bash
-export RETICULATE_PYTHON="$PWD/.venv/bin/python"
-Rscript -e 'roxygen2::roxygenise("r")'
+(cd rust && cargo clippy --all-targets -- -D warnings && cargo test --release)
+pytest rust/tests
+```
+
+Install and test the R package, from the repository root. Bundle again after each change to the core:
+
+```bash
+sh r/tools/bundle.sh
 R CMD INSTALL r && (cd r/tests && Rscript testthat.R)
+Rscript -e 'roxygen2::roxygenise("r")'  # after a change to the help pages
 ```
 
 Generate API documentation:
@@ -48,8 +55,8 @@ pdoc omnireg -o site/ --math
 The GitHub Actions configuration currently:
 
 - runs tests on Python 3.10, 3.11, 3.12, and 3.13 on `master`/`main` and `v*` tags,
-- checks the R package on Linux, macOS and Windows,
-- builds one wheel per system on `v*` tags and attaches them to the GitHub release, where the R package finds them by name,
+- checks the Rust core and the R package on Linux, macOS and Windows,
+- on `v*` tags, builds one wheel per system, the R source package and R binaries for Windows and macOS, and attaches them to the GitHub release,
 - builds and deploys `pdoc` documentation on `master`/`main` and `v*` tags.
 
 ### Versioning and releases
@@ -61,7 +68,7 @@ git tag -a vX.Y.Z -m "vX.Y.Z"
 git push origin vX.Y.Z
 ```
 
-The tag builds the wheel and creates the GitHub release. Before the tag, set `Version` in `r/DESCRIPTION` to `X.Y.Z`; the R package installs the core of the same version. Afterwards set it to `X.Y.Z.9000`, which installs the core from `master`.
+The tag builds the packages and creates the GitHub release. Before the tag, set `Version` in `r/DESCRIPTION` to `X.Y.Z`. Afterwards set it to `X.Y.Z.9000`.
 
 ## Writing documentation
 

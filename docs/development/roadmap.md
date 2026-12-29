@@ -65,12 +65,12 @@ Decided on 2026-12-29: v0.9.0 is the first release with the [Rust core](design/c
 
 - [x] Trial in Rust, called from Python and R.
 - [x] Port OLS, fixed effects, 2SLS and mediation. Delete the Python versions.
-- [ ] Port the formula parser. (M)
-- [ ] Port the preparation of the data in DuckDB, the choice of the engine and the first-stage F. (M)
-- [ ] R package that calls the core on R's own DuckDB connection, without Python. (L)
+- [x] Port the formula parser. (M)
+- [x] Port the preparation of the data in DuckDB, the choice of the engine and the first-stage F. (M)
+- [x] R package that calls the core on R's own DuckDB connection, without Python. (L)
 - [ ] Repeat the 10M-row and 100M-row benchmarks before the release.
 
-The three open ports go into one pull request. Julia follows later in the same way as R.
+Julia follows later in the same way as R.
 
 ## v0.9.1: everyday regression
 

@@ -38,7 +38,7 @@ Design documents:
 - [design/rust-backend.md](development/design/rust-backend.md): why Rust would not make fits faster
 - [design/r-package.md](development/design/r-package.md): how the R package calls the core
 - [design/algorithm-specs.md](development/design/algorithm-specs.md): which algorithm definitions we will write, and the template
-- [design/compiled-core.md](development/design/compiled-core.md): plan for a core in Rust, without Python, shared by all languages
+- [design/compiled-core.md](development/design/compiled-core.md): the core in Rust, shared by all languages
 
 Archive:
 

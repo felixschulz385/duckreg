@@ -30,9 +30,10 @@ With 2 GB, large systems do not fit in memory and an iterative solver works in S
 | Model, 10M rows, 2 GB | Pairs | v0.8.0 | First version | With the fix | First version, ratio of times | Fix, ratio of times | Fix, ratio of processor times |
 |---|---|---|---|---|---|---|---|
 | Mediation, large fixed effects | 3 | 56.8 s | 67.1 s | 45.9 s | 1.18 | 0.81 | 0.84 |
-| OLS, large fixed effects | 2 | 101.7 s | 89.2 s | 66.2 s | 0.88 | 0.65 | 0.72 |
+| OLS, large fixed effects | 3 | 101.8 s | 89.4 s | 65.8 s | 0.89 | 0.65 | 0.74 |
+| OLS, two-way, 5 periods per unit | 3 | 105.2 s | 31.3 s | 30.1 s | 0.30 | 0.29 | 0.38 |
 
-In an earlier run on another node, the first version took 0.29 of the time of v0.8.0 for OLS with 5 periods per unit (three pairs). v0.8.0 first tries up to eight rounds of alternating means, which do not help on such panels.
+v0.8.0 first tries up to eight rounds of alternating means, which do not help on panels with 5 periods per unit.
 
 **Setup.** `master` at `bd2d8a0` against v0.8.0 (`3a01ea6`), five pairs unless noted, with [`compare_versions.py`](../../benchmarks/README.md#compare-two-versions-or-two-engines). Both versions alternate on the same node, which other jobs shared, with data and temporary files on its own disk. Four threads, DuckDB 2.0.1 as the engine with 60% of the job's memory, December 2026. Small fixed effects have 1,000 and 100 levels, large ones 100,000 and 20,000. Errors are clustered by the first effect unless noted.
 
@@ -59,15 +60,15 @@ The automatic choice sends fixed-effects models to memory while they need less t
 
 ## v0.9.0 against `fixest` on data that fit in memory
 
-**`omnireg` is faster than `fixest` in 12 of 19 cases and at most 23% slower in the others, except for OLS without fixed effects on 100,000 rows.** That case takes 0.14 s instead of 0.04 s and runs in DuckDB. 2SLS takes 33 to 59% less time at every size. Peak memory is 22 to 74% lower.
+**`omnireg` is faster than `fixest` in 14 of 19 cases and at most 23% slower in the others.** 2SLS takes 33 to 59% less time at every size. Peak memory is 22 to 71% lower.
 
 Each fit starts from a Parquet file, and `omnireg` chooses the engine itself:
 
 | Model | Rows | Engine chosen | `fixest` | `omnireg` | Ratio of times | Peak memory, `fixest` | Peak memory, `omnireg` |
 |---|---|---|---|---|---|---|---|
-| OLS without fixed effects, `HC1` | 100,000 | DuckDB | 0.04 s | 0.14 s | 3.30 | 0.3 GB | 0.2 GB |
-| OLS without fixed effects, `HC1` | 1,000,000 | DuckDB | 0.30 s | 0.31 s | 1.05 | 0.6 GB | 0.4 GB |
-| OLS without fixed effects, `HC1` | 10,000,000 | DuckDB | 2.38 s | 1.81 s | 0.76 | 3.8 GB | 1.0 GB |
+| OLS without fixed effects, `HC1` | 100,000 | memory | 0.05 s | 0.04 s | 0.86 | 0.3 GB | 0.2 GB |
+| OLS without fixed effects, `HC1` | 1,000,000 | memory | 0.32 s | 0.24 s | 0.75 | 0.6 GB | 0.3 GB |
+| OLS without fixed effects, `HC1` | 10,000,000 | DuckDB | 2.36 s | 1.73 s | 0.73 | 4.1 GB | 1.4 GB |
 | Small fixed effects | 100,000 | memory | 0.06 s | 0.06 s | 1.06 | 0.3 GB | 0.1 GB |
 | Small fixed effects | 1,000,000 | memory | 0.39 s | 0.42 s | 1.07 | 0.6 GB | 0.3 GB |
 | Small fixed effects | 10,000,000 | DuckDB | 2.84 s | 3.48 s | 1.23 | 4.0 GB | 3.1 GB |
@@ -89,7 +90,7 @@ Coefficients agree to a relative difference of at most 1e-7, standard errors to 
 
 Reading the file is part of the time. A `fixest` user whose data are already loaded saves that time on each fit.
 
-**Setup.** Code of `master` at `bd2d8a0`, `fixest` 0.14.2, DuckDB 2.0.1, four threads, sciCORE, December 2026. Median of five fits after one untimed first fit. Both packages ran one after the other on the same node, which other jobs shared, so differences below about 10% mean little. Each model has five covariates and a treatment. Small fixed effects have 1,000 and 100 levels, large ones one level per 100 and per 500 rows. Errors are clustered by the first effect unless noted. To repeat it, use the profile `fixest` of the [benchmark suite](../../benchmarks/README.md).
+**Setup.** Code of `master` at `bd2d8a0`, for OLS without fixed effects at `5c01499` with the higher limit for fits in memory, `fixest` 0.14.2, DuckDB 2.0.1, four threads, sciCORE, December 2026. Median of five fits after one untimed first fit. Both packages ran one after the other on the same node, which other jobs shared, so differences below about 10% mean little. Each model has five covariates and a treatment. Small fixed effects have 1,000 and 100 levels, large ones one level per 100 and per 500 rows. Errors are clustered by the first effect unless noted. To repeat it, use the profile `fixest` of the [benchmark suite](../../benchmarks/README.md).
 
 ## v0.8.0: 2SLS and mediation at 100M rows
 

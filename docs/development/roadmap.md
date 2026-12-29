@@ -24,6 +24,7 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 | Which further backend? | None yet. SQLite ran in the tests until the Rust core replaced the Python engines | [plan](archive/exchangeable-engines.md) |
 | Own Rust code for speed? | No. The Rust core exists so that all languages share one implementation | [Rust note](design/rust-backend.md) |
 | Library of algorithm definitions? | Yes, about eight short pages, each written when its algorithm next changes | [algorithm definitions](design/algorithm-specs.md) |
+| Formulas for standard errors and tests? | Yes, from v0.9.1 on (decided 2026-12-29). The usual names stay as shorthands, and `se_method` becomes `vcov` | [plan](design/formula-syntax.md) |
 | Poisson with fixed effects? | Yes, in v0.9.6, once weights exist. It is the most important missing estimator, in our judgment | [survey](surveys/fixest-feature-survey.md) |
 
 ## v0.7.0: release what is built
@@ -76,7 +77,10 @@ Julia follows later in the same way as R.
 
 - [ ] Factor variables: `i(f)`, `i(f, x)`, `C(f)`, text columns, reference level. Gives simple event studies. (M)
 - [ ] Interactions of three or more variables; IV part without parentheses. (S)
-- [ ] R², adjusted and within R², RMSE, information criteria, Wald tests, level of confidence intervals. (S)
+- [ ] R², adjusted and within R², RMSE, information criteria, level of confidence intervals. (S)
+- [ ] [Tests written as formulas](design/formula-syntax.md#tests): `fit.test("x1 = x2")`, joint and nonlinear. (M)
+- [ ] [Clusters written as a formula](design/formula-syntax.md#standard-errors): `vcov="~ firm^year + state"`, up to four terms. Renames `se_method` to `vcov`. (M)
+- [ ] `subset` as a formula, in addition to SQL text. (S)
 - [ ] Small-sample correction as a public option. (S)
 - [ ] Weights: analytic and frequency. Last in this release, because it touches the solvers and every variance. (M–L)
 
@@ -85,10 +89,9 @@ Julia follows later in the same way as R.
 ## v0.9.2: panels, event studies and spatial errors
 
 - [ ] Lags, leads and differences, with a check for gaps in time. (M)
-- [ ] Clustering on interactions and on three or more variables. (S)
-- [ ] Driscoll-Kraay and Newey-West standard errors. (M)
+- [ ] Driscoll-Kraay and Newey-West standard errors through `near()` in the [`vcov` formula](design/formula-syntax.md#standard-errors), and `panel = ~ firm + year`. (M)
 - [ ] Sun-Abraham, then local projections. (M each)
-- [ ] Conley (spatial) standard errors. Sum the scores per location first, then pair nearby locations. (L)
+- [ ] Conley (spatial) standard errors through `dist()`, also combined with the others. Sum the scores per location first, then pair nearby locations. (L)
 
 ## v0.9.3: many models, tables and plots
 

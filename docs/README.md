@@ -39,6 +39,7 @@ Design documents:
 - [design/r-package.md](development/design/r-package.md): how the R package calls the core
 - [design/algorithm-specs.md](development/design/algorithm-specs.md): which algorithm definitions we will write, and the template
 - [design/compiled-core.md](development/design/compiled-core.md): the core in Rust, shared by all languages
+- [design/formula-syntax.md](development/design/formula-syntax.md): the plan for standard errors and tests written as formulas
 
 Archive:
 

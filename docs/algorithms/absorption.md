@@ -43,7 +43,7 @@ Then the first case that applies is used:
 | At most 2,000 levels outside the largest effect, solve fits in memory | exact: eliminate the largest effect, solve the rest by pivoted Cholesky | both |
 | More levels, solve fits in memory | eliminate the largest effect, solve the rest by conjugate gradients with a diagonal preconditioner | both |
 | Solve does not fit in memory, OLS | conjugate gradients in SQL, out of core | DuckDB |
-| Solve does not fit in memory, 2SLS and mediation | up to 8 rounds of alternating group means; if they do not converge, conjugate gradients in SQL, out of core | DuckDB |
+| Solve does not fit in memory, mediation | up to 8 rounds of alternating group means; if they do not converge, conjugate gradients in SQL, out of core | DuckDB |
 
 NumPy always solves in memory.
 
@@ -96,13 +96,13 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 | No row left after dropping singletons | error |
 | Two effects with a one-to-one relation | one of them is skipped |
 | Graph of the effects falls into several parts, or an effect appears twice | exact, one level fixed per undetermined direction |
-| `drop_constant_variables=True` | constant columns are set to zero and not swept (2SLS and mediation; OLS drops them as collinear) |
+| `drop_constant_variables=True` | constant columns are set to zero and not swept (mediation; the other models drop them as collinear) |
 | Fixed effects without a regressor | error |
 
 ## 7. Differences
 
 - `fixest` and `pyfixest` iterate until the values change little. We check the remaining group means, which are zero in the exact solution.
-- For 2SLS and mediation, only the DuckDB engine has the balanced-panel shortcut. NumPy reaches the same result with the exact or iterative solve.
+- For mediation, only the DuckDB engine has the balanced-panel shortcut. NumPy reaches the same result with the exact or iterative solve.
 - `fe_method="mundlak"` does not absorb. It adds group means as regressors, for balanced panels only.
 
 ## 8. Checks
@@ -120,4 +120,4 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 - Absorbed regressors: `test_econ_audit_batch1.py::test_near_balanced_2fe_probe_drops_absorbed_sum`, `::test_3fe_pcg_drops_absorbed_sum`
 - Balanced panel: `test_fe_demean.py::TestDuckDBMemoryBehavior::test_balanced_cartesian_shortcut_matches_solver`
 
-Code for OLS: `absorb.rs` (DuckDB), `arrays.rs` (in memory) and `linalg.rs` in `rust/core/src/`. For 2SLS and mediation: `two_way_solve.py`, `numpy_demean.py` and `iterative_demean.py` in `omnireg/core/transformers/`, called by `absorb` of each engine. The [demeaning plan](../development/archive/demeaning-plan.md) keeps the original experiments.
+Code for OLS and 2SLS: `absorb.rs` (DuckDB), `arrays.rs` (in memory) and `linalg.rs` in `rust/core/src/`. For mediation: `two_way_solve.py`, `numpy_demean.py` and `iterative_demean.py` in `omnireg/core/transformers/`, called by `absorb` of each engine. The [demeaning plan](../development/archive/demeaning-plan.md) keeps the original experiments.

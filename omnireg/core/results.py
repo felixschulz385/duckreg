@@ -36,6 +36,9 @@ class RegressionResults:
     se_type: Optional[str] = None
     df_t: Optional[int] = None
     dropped_collinear: List[str] = field(default_factory=list)
+    # rmse, r2, adj_r2, loglik, aic, bic; with fixed effects also within_r2 and adj_within_r2.
+    # 2SLS has no loglik, aic and bic. Empty for Mundlak
+    fit_stats: Dict[str, float] = field(default_factory=dict)
     # Version and timestamp for reproducibility
     omnireg_version: str = field(default_factory=lambda: __version__)
     computed_at: str = field(default_factory=_get_timestamp)
@@ -57,14 +60,20 @@ class RegressionResults:
         np.divide(coef, se, out=out, where=valid)
         return out
 
-    @property
-    def _crit_95(self) -> float:
+    def _crit(self, level: float) -> float:
         from scipy import stats
+        if not 0 < level < 1:
+            raise ValueError(f"level must be between 0 and 1, got {level!r}")
+        upper = (1 + level) / 2
         if self.df_t is not None:
             if self.df_t <= 0:
                 return float("nan")
-            return float(stats.t.ppf(0.975, self.df_t))
-        return float(stats.norm.ppf(0.975))
+            return float(stats.t.ppf(upper, self.df_t))
+        return float(stats.norm.ppf(upper))
+
+    @property
+    def _crit_95(self) -> float:
+        return self._crit(0.95)
     
     @property
     def p_values(self) -> Optional[np.ndarray]:
@@ -138,11 +147,11 @@ class RegressionResults:
             return pd.Series(dtype=float, name="p_value")
         return pd.Series(self.p_values, index=self.coef_names, name="p_value")
 
-    def confint(self) -> pd.DataFrame:
-        """Return 95% confidence intervals indexed by variable name."""
+    def confint(self, level: float = 0.95) -> pd.DataFrame:
+        """Return confidence intervals indexed by variable name."""
+        crit = self._crit(level)
         if self.std_errors is None:
             return pd.DataFrame(columns=["ci_lower", "ci_upper"], index=self.coef_names)
-        crit = self._crit_95
         values = np.column_stack(
             [
                 self.coefficients.flatten() - crit * self.std_errors,
@@ -191,6 +200,10 @@ class RegressionResults:
             lines.append("Significance codes: *** p<0.001, ** p<0.01, * p<0.05, . p<0.10")
         if self.dropped_collinear:
             lines.append(f"Dropped (collinear): {', '.join(self.dropped_collinear)}")
+        if self.fit_stats:
+            from ..utils.summary import format_fit_stats
+
+            lines.append(format_fit_stats(self.fit_stats, precision))
         
         lines.append("=" * 80)
         return "\n".join(lines)
@@ -224,6 +237,7 @@ class RegressionResults:
             'coef_names': self.coef_names,
             'n_obs': self.n_obs,
             'n_compressed': self.n_compressed,
+            'fit_stats': dict(self.fit_stats),
         }
         if self.vcov is not None:
             crit = self._crit_95

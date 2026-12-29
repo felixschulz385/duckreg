@@ -1,7 +1,9 @@
 #' Methods for omnireg models
 #'
 #' `coef()`, `vcov()`, `nobs()`, `df.residual()` and `confint()` work as for
-#' [stats::lm()]. `tidy()` and `glance()` return the data frames that `broom`
+#' [stats::lm()]. `logLik()`, `AIC()` and `BIC()` count parameters as `fixest`
+#' does, without the error variance. They are not available with instruments.
+#' `tidy()` and `glance()` return the data frames that `broom`
 #' and `modelsummary` expect.
 #'
 #' @param object,x A model fitted with [ols()].
@@ -10,7 +12,7 @@
 #' @param conf.int Add the confidence interval?
 #' @param digits Number of significant digits.
 #' @param ... Not used.
-#' @importFrom stats confint nobs vcov
+#' @importFrom stats confint logLik nobs vcov
 #' @name omnireg-methods
 NULL
 
@@ -45,6 +47,15 @@ confint.omnireg <- function(object, parm, level = 0.95, ...) {
 
 #' @rdname omnireg-methods
 #' @export
+logLik.omnireg <- function(object, ...) {
+  s <- object$fit_stats
+  if (is.null(s$loglik)) stop("this model has no log-likelihood", call. = FALSE)
+  # AIC = 2 * parameters - 2 * log-likelihood
+  structure(s$loglik, df = round(s$aic / 2 + s$loglik), nobs = object$nobs, class = "logLik")
+}
+
+#' @rdname omnireg-methods
+#' @export
 print.omnireg <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
   cat(x$estimator, ": ", x$formula, "\n", sep = "")
   cat("Observations: ", format(x$nobs, big.mark = ","), "\n", sep = "")
@@ -54,6 +65,13 @@ print.omnireg <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
   if (length(x$dropped)) cat("Dropped (collinear): ", toString(x$dropped), "\n", sep = "")
   cat("\n")
   stats::printCoefmat(coef_table(x), digits = digits, has.Pvalue = TRUE)
+  labels <- c(rmse = "RMSE", r2 = "R2", adj_r2 = "Adj. R2", within_r2 = "Within R2",
+              adj_within_r2 = "Adj. within R2", aic = "AIC", bic = "BIC")
+  shown <- intersect(names(labels), names(x$fit_stats))
+  if (length(shown)) {
+    values <- vapply(x$fit_stats[shown], format, "", digits = digits)
+    cat("\n", paste0(labels[shown], ": ", values, collapse = "  "), "\n", sep = "")
+  }
   for (d in names(x$first_stage)) {
     s <- x$first_stage[[d]]
     if (!is.null(s$f_statistic)) {
@@ -97,9 +115,13 @@ tidy.omnireg <- function(x, conf.int = FALSE, conf.level = 0.95, ...) {
 #' @rdname omnireg-methods
 #' @export
 glance.omnireg <- function(x, ...) {
+  stat <- function(name) if (is.null(x$fit_stats[[name]])) NA_real_ else x$fit_stats[[name]]
   data.frame(
     estimator = x$estimator, nobs = x$nobs,
     df.residual = if (is.null(x$df.residual)) NA_integer_ else x$df.residual,
-    se.type = if (is.null(x$se_type)) NA_character_ else x$se_type
+    se.type = if (is.null(x$se_type)) NA_character_ else x$se_type,
+    r.squared = stat("r2"), adj.r.squared = stat("adj_r2"),
+    within.r.squared = stat("within_r2"), adj.within.r.squared = stat("adj_within_r2"),
+    rmse = stat("rmse"), logLik = stat("loglik"), AIC = stat("aic"), BIC = stat("bic")
   )
 }

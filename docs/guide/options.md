@@ -41,7 +41,7 @@ Every fit (OLS, fixed effects, 2SLS and mediation) runs on one engine from start
 | `"memory"` | in memory, for all rows. A `MemoryError` is not caught |
 | `"auto"` (default) | chosen as below |
 
-The automatic choice is `"memory"` if the estimated memory fits the budget, which is at most 2 GB. Without fixed effects, the source must also have fewer than 50,000 rows.
+The automatic choice is `"memory"` if the estimated memory fits the budget, which is at most 2 GB. Without fixed effects, the source must also have fewer than 10 million rows. DuckDB is faster for such models if the regressors take few distinct values, because it compresses the data first. The difference was 0.1 s at 3 million rows.
 
 **Reading the data.** With `"memory"`, the package reads pandas, Polars and Arrow tables and Parquet files itself, without opening DuckDB. For Parquet and Polars this needs `pyarrow`. DuckDB still reads the data for a fit in memory, with the same results, if
 

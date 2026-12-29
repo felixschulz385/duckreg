@@ -368,7 +368,7 @@ def test_memory_error_fallback_numpy_to_duckdb(monkeypatch):
         np.testing.assert_allclose(m.vcov, expected.vcov, rtol=1e-10)
 
 
-def test_auto_fitter_routes_large_2sls_to_duckdb(tmp_path):
+def test_auto_engine_uses_duckdb_when_2sls_exceeds_the_budget(tmp_path):
     rng = np.random.default_rng(511)
     n = 55_000
     x = rng.normal(size=n)
@@ -377,15 +377,16 @@ def test_auto_fitter_routes_large_2sls_to_duckdb(tmp_path):
     y = 1.0 + 1.5 * d + 0.5 * x + rng.normal(0, 0.3, size=n)
     df = pd.DataFrame({"y": y, "x": x, "d": d, "z": z})
 
-    m_large = ols("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", engine="auto")
+    m_large = ols("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", engine="auto", memory_limit="10MB", resources="off")
     assert m_large.resolved_engine == "duckdb"
 
-    # Also works when compression=None or Duck2SLS is instantiated directly
+    # Also works when compression=None
     m_comp_none = ols(
-        "y ~ x | 0 | (d ~ z)", data=df, se_method="none", engine="auto", compression=None
+        "y ~ x | 0 | (d ~ z)", data=df, se_method="none", engine="auto", compression=None, memory_limit="10MB", resources="off"
     )
     assert m_comp_none.resolved_engine == "duckdb"
 
+    # Duck2SLS on its own has no such limit
     pq_path = tmp_path / "large.parquet"
     df.to_parquet(pq_path, index=False)
     m_direct = Duck2SLS(
@@ -395,9 +396,9 @@ def test_auto_fitter_routes_large_2sls_to_duckdb(tmp_path):
         engine="auto",
     )
     m_direct.fit(se_method="none")
-    assert m_direct.resolved_engine == "duckdb"
+    assert m_direct.resolved_engine == "memory"
 
-    m_small = ols("y ~ x | 0 | (d ~ z)", data=df.iloc[:1_000], se_method="HC1", engine="auto")
+    m_small = ols("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", engine="auto")
     assert m_small.resolved_engine == "memory"
 
 

@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from omnireg import _core, ols
+from omnireg.core.spec import from_formula, to_json
 from omnireg.estimators import DuckFE, DuckRegression
 from omnireg.utils.formula_parser import FormulaParser
 
@@ -36,34 +37,21 @@ def test_engine_choice(engine, formula):
     assert model.resolved_engine == model.metadata["resolved_engine"] == expected
 
 
-def test_auto_pooled_threshold_and_memory_budget():
-    rng = np.random.default_rng(19)
-    n_large = 50_000
-    df_large = pd.DataFrame({
-        "y": rng.normal(size=n_large),
-        "x": rng.normal(size=n_large),
-        "g": rng.integers(0, 5, size=n_large).astype(float),
-    })
-
+def test_auto_pooled_memory_budget():
+    df = _sample_df(50_010)
+    tight = dict(memory_limit="10MB", resources="off")
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(_core, "fit_arrays", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not fit in memory")))
-        m_large_comp = ols("y ~ g", data=df_large, se_method="HC1", compression=None)
-        m_large_auto = ols("y ~ g", data=df_large, se_method="HC1", compression="auto")
-        m_large_round = ols("y ~ x", data=df_large, se_method="HC1", compression=2)
-    assert m_large_comp.resolved_engine == "duckdb"
-    assert m_large_auto.resolved_engine == "duckdb"
-    assert m_large_round.resolved_engine == "duckdb"
+        for compression in (None, "auto", 2):
+            assert ols("y ~ x1", df, se_method="HC1", compression=compression, **tight).resolved_engine == "duckdb"
+    for compression in (None, "auto", 2, -1):
+        assert ols("y ~ x1", df, se_method="HC1", compression=compression).resolved_engine == "memory"
 
-    # Below 50k rows fits in memory -> numpy; if memory_limit is tiny -> duckdb
-    df_small = df_large.iloc[:49_999].copy()
-    m_small = ols("y ~ x", data=df_small, se_method="none", compression=-1)
-    assert m_small.resolved_engine == "memory"
 
-    m_tight = ols(
-        "y ~ x", data=df_small, se_method="none", compression=-1,
-        memory_limit="1MB", resources="off",
-    )
-    assert m_tight.resolved_engine == "duckdb"
+def test_auto_pooled_row_limit():
+    spec = to_json(from_formula(FormulaParser().parse("y ~ x1"), vcov="HC1"))
+    for n, small in [(9_999_999, True), (10_000_000, False)]:
+        assert _core.fits_in_memory(spec, n, "100GB") == (small, 3 * 8 * 4 * n)
 
 
 def test_auto_fe_uses_duckdb_under_tight_memory():

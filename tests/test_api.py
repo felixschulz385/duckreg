@@ -6,12 +6,9 @@ import pytest
 import duckdb
 
 from omnireg import DuckRegression, ols
+from omnireg.core.spec import from_formula
 from omnireg.utils.formula_parser import (
     FormulaParser,
-    Formula,
-    MergedFixedEffect,
-    Variable,
-    VariableRole,
     needs_quoting,
     quote_identifier,
 )
@@ -99,10 +96,9 @@ class TestFormulaParserFE:
     def test_nested_fe_absorbs_only_child(self, parser):
         f = parser.parse("y ~ x1 | pixel_id %in% country + country^year")
         assert f.get_fe_names() == ["pixel_id", "country_year"]
-        nesting = f.get_fe_nesting()
-        assert len(nesting) == 1
-        assert nesting[0].child_name == "pixel_id"
-        assert nesting[0].parent_name == "country"
+        assert len(f.nested_fes) == 1
+        assert f.nested_fes[0].child_name == "pixel_id"
+        assert f.nested_fes[0].parent_name == "country"
 
     def test_fe_segment_star_raises_clear_error(self, parser):
         with pytest.raises(ValueError, match="uses '\\^' instead of '\\*'"):
@@ -132,98 +128,13 @@ class TestFormulaParserIV:
 
     def test_exogenous_covariates_exclude_endogenous(self, parser):
         f = parser.parse("y ~ x1 + endog | fe1 | (endog ~ z1)")
-        exog = f.get_exogenous_covariate_names()
+        exog = [t.name for t in from_formula(f, vcov="HC1").exogenous]
         assert "endog" not in exog
         assert "x1" in exog
 
     def test_legacy_iv_syntax_raises_clear_error(self, parser):
         with pytest.raises(ValueError, match="fixest-style syntax"):
             parser.parse("y ~ x1 | fe1 | endog(z1 + z2)")
-
-
-class TestFormulaParserNullCheck:
-    """Source-column null-check helpers."""
-
-    def test_null_check_includes_all_variables(self, parser):
-        f = parser.parse("y ~ x1 + x2 | fe1")
-        cols = f.get_source_columns_for_null_check()
-        for col in ["y", "x1", "x2", "fe1"]:
-            assert col in cols
-
-    def test_null_check_excludes_intercept(self, parser):
-        f = parser.parse("y ~ x1")
-        cols = f.get_source_columns_for_null_check()
-        assert "_intercept" not in cols
-        assert "1" not in cols
-
-    def test_expression_outcome_is_not_treated_as_source_column(self, parser):
-        f = parser.parse("(y == 1) ~ x1 | fe1")
-        assert f.outcomes[0].is_expression
-        assert "(y == 1)" not in f.get_source_columns_for_null_check()
-        assert "((y = 1)) IS NOT NULL" in f.get_where_clause_sql()
-
-    def test_quadratic_expression_stays_numeric(self, parser):
-        f = parser.parse("y ~ x + x^2")
-        quad = f.get_covariate_by_name("x^2")
-        assert quad is not None
-        assert quad.is_expression
-        assert not quad.expression_is_boolean
-        assert quad.sql_name == "x_pow_2"
-        assert f.get_covariates_select_sql() == "x AS x, POW(x, 2) AS x_pow_2"
-
-    def test_identity_wrapped_quadratic_is_supported(self, parser):
-        f = parser.parse("y ~ x + I((x + 1)^2)")
-        quad = f.get_covariate_by_name("(x + 1)^2")
-        assert quad is not None
-        assert quad.is_expression
-        assert f.get_covariates_select_sql() == "x AS x, POW((x + 1), 2) AS x_1_pow_2"
-
-    def test_squared_transform_expression_uses_sql_transform(self, parser):
-        f = parser.parse("y ~ log(ntl_harm + 0.01) + log(ntl_harm + 0.01)^2")
-        assert f.get_covariate_display_names() == [
-            "log(ntl_harm+0.01)",
-            "log(ntl_harm + 0.01)^2",
-        ]
-        assert f.get_covariates_select_sql() == (
-            "LN((ntl_harm + 0.01)) AS log_ntl_harm_0_01, "
-            "POW(LN((ntl_harm + 0.01)), 2) AS log_ntl_harm_0_01_pow_2"
-        )
-        cols = f.get_source_columns_for_null_check()
-        assert cols == ["y", "ntl_harm"] or cols == ["ntl_harm", "y"]
-
-    def test_nested_fe_parent_is_included_in_null_check(self, parser):
-        f = parser.parse("y ~ x1 | pixel_id %in% country + country^year")
-        cols = f.get_source_columns_for_null_check()
-        assert "country" in cols
-
-    def test_resolve_numeric_merge_accepts_relation_expression(self):
-        conn = duckdb.connect()
-        formula = Formula(
-            outcomes=(),
-            covariates=(),
-            interactions=(),
-            fixed_effects=(),
-            merged_fes=(
-                MergedFixedEffect(
-                    name="country_year",
-                    sql_name="country_year",
-                    components=(
-                        Variable("country", VariableRole.FIXED_EFFECT),
-                        Variable("year", VariableRole.FIXED_EFFECT),
-                    ),
-                ),
-            ),
-            cluster=None,
-            raw_formula="",
-        )
-
-        resolved = FormulaParser.resolve_numeric_merge(
-            formula,
-            conn,
-            "(SELECT 1 AS country, 2000 AS year)",
-        )
-
-        assert resolved.merged_fes[0].use_numeric_merge
 
 
 # ============================================================================

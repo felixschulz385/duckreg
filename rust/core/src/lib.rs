@@ -6,6 +6,7 @@
 mod absorb;
 mod arrays;
 mod engine;
+mod formula;
 mod host;
 mod linalg;
 mod memory;
@@ -16,6 +17,7 @@ mod vcov;
 use std::collections::{HashMap, HashSet};
 
 pub use arrays::{ArrayColumn, OwnedColumn};
+pub use formula::{model_spec, parse_formula};
 pub use host::{Column, Connection, Error, Interrupt, Result};
 
 use engine::{

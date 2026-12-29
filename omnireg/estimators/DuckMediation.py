@@ -1,21 +1,15 @@
 """Parallel linear mediation in the compiled core. Method: ``docs/algorithms/mediation.md``."""
 
-import re
+import json
 from dataclasses import replace
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from .. import _core
 from ..core.results import MediationEffects, MediationResults, RegressionResults
-from ..core.spec import ModelSpec, SampleSpec, Term, _parse
+from ..core.spec import ModelSpec, SampleSpec, Term, _check, from_json
 from ..core.vcov import VcovSpec
-from ..utils.formula_parser import (
-    _EXPR_COLUMN_RE,
-    _FORMULA_FUNCTION_NAMES,
-    _SQL_RESERVED_WORDS,
-    _make_sql_safe_name,
-    _translate_formula_expression_to_sql,
-)
 from .compiled import CoreEstimator
 from .linear import LinearFitResult
 
@@ -33,24 +27,16 @@ class DuckMediation(CoreEstimator):
     @staticmethod
     def _col_alias(name: str) -> str:
         """Return the SQL-safe alias for a column name or parenthesised expression."""
-        return _make_sql_safe_name(name) if name.startswith("(") else name
+        if name.startswith("("):
+            return json.loads(_core.parse_formula(f"y ~ {name}"))["covariates"][0]["sql_name"]
+        return name
 
     @staticmethod
     def _raw_term(raw: str) -> Term:
         if raw.startswith("("):
-            alias = _make_sql_safe_name(raw)
-            sql_expr = _translate_formula_expression_to_sql(raw)
-            expr = _parse(raw, sql_expr)
-            if expr[0] == "sql":
-                stripped = re.sub(r"'(?:''|[^'])*'", " ", raw)
-                cols = {
-                    ident
-                    for ident in _EXPR_COLUMN_RE.findall(stripped)
-                    if ident.upper() not in _SQL_RESERVED_WORDS
-                    and ident.lower() not in _FORMULA_FUNCTION_NAMES
-                }
-                expr = ("sql", expr[1], *sorted(cols))
-            return Term(alias, expr)
+            alias = json.loads(_core.parse_formula(f"y ~ {raw}"))["covariates"][0]["sql_name"]
+            expr = json.loads(_core.model_spec(f"y ~ {raw}", "{}"))["exogenous"][0]["expr"]
+            return Term(alias, _check(expr))
         return Term(raw, ("col", raw))
 
     def __init__(
@@ -203,7 +189,8 @@ class DuckMediation(CoreEstimator):
             intercept=self._no_fe_has_intercept,
             vcov=vcov_label,
             sample=SampleSpec(
-                _parse(subset_clean, subset_clean, is_subset=True) if subset_clean else None,
+                from_json(_core.model_spec("y ~ 1", json.dumps({"subset": subset_clean, "singletons": singleton_mode}))).sample.where
+                if subset_clean else None,
                 singleton_mode,
             ),
         )

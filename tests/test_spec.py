@@ -41,7 +41,8 @@ def test_merged_cluster_mediators_and_intercept():
 def test_names_equal_the_display_names():
     parsed = FormulaParser().parse("y ~ I(x^2) + (q == 3) + exp(x - 2) + x*log(z)")
     names = [t.name for t in from_formula(parsed, vcov="iid").exogenous]
-    assert names == parsed.get_covariate_display_names()
+    expected = [v.display_name for v in parsed.covariates] + [i.name for i in parsed.interactions]
+    assert names == expected
 
 
 @pytest.mark.parametrize("text, expr", [
@@ -54,6 +55,7 @@ def test_names_equal_the_display_names():
     ("q != 3 and not c == 'a'", ("and", ("!=", col("q"), num(3)), ("not", ("==", col("c"), ("str", "a"))))),
     ("c == 'a^b'", ("==", col("c"), ("str", "a^b"))),
     ("x >= 1e3 or x < -1", ("or", (">=", col("x"), num(1000.0)), ("<", col("x"), ("neg", num(1))))),
+    ("ﬁ + 1", ("+", col("ﬁ"), num(1))),  # Rust keeps NFKC-normalised names as columns
 ])
 def test_expression_text_becomes_nodes(text, expr):
     assert spec(f"y ~ I({text})").exogenous[0].expr == expr
@@ -62,7 +64,7 @@ def test_expression_text_becomes_nodes(text, expr):
 @pytest.mark.parametrize("text", [
     "q = 3", "c LIKE 'a%'", "q IN (1, 2)", "CAST(x AS INTEGER)", "x % 2", "x // 2", "a & b", "a | b",
     "1 < x < 2", 'c == "a"', "c == 'it''s'", "c == 'a' 'b'", "true", "x > null", "d < current_date",
-    "a AND b", "a.b + 1", "abs(x)", "x == True", "x > 0x10", "x - -1 --1", "x # 2", "ﬁ + 1", "log(x, 2)",
+    "a AND b", "a.b + 1", "abs(x)", "x == True", "x > 0x10", "x - -1 --1", "x # 2", "log(x, 2)",
 ])
 def test_anything_else_stays_sql(text):
     node = spec("y ~ x", subset=text).sample.where

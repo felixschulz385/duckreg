@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-from types import SimpleNamespace
 import numpy as np
 import pandas as pd
-from omnireg.core.transformers.numpy_demean import absorb_arrays
 
 
 def make_fe_regression_panel(
@@ -164,15 +162,3 @@ def assert_coef_se_close(
     )
 
 
-def absorb_frame(df, fe_cols, variables, **kwargs):
-    """``absorb_arrays`` on the columns of a DataFrame; no singleton removal."""
-    codes = [pd.factorize(df[fe])[0] for fe in fe_cols]
-    values, _, _, redundant, n_iterations, _, method = absorb_arrays(
-        df[variables].to_numpy(dtype=np.float64, copy=True),
-        codes,
-        [np.bincount(c).astype(np.float64) for c in codes],
-        list(fe_cols),
-        list(variables),
-        **kwargs,
-    )
-    return SimpleNamespace(values=values, redundant=redundant, n_iterations=n_iterations, method=method)

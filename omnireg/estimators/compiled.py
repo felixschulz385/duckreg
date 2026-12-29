@@ -11,9 +11,8 @@ import numpy as np
 import pandas as pd
 
 from .. import _core
-from ..core.engines.array import ArrayEngine, _column
-from ..core.engines.duckdb_engine import DuckDBEngine
-from ..core.loaders import load
+from ..core.duckdb_engine import DuckDBEngine
+from ..core.loaders import ArrayEngine, load
 from ..core.spec import ModelSpec, SampleSpec, columns, to_json
 from ..core.vcov import SSCConfig
 from ..utils.formula_parser import quote_identifier
@@ -27,6 +26,35 @@ _TERMS = (*_NUMERIC, "effects", "clusters")
 
 def _all_terms(spec: ModelSpec) -> list:
     return [t for field in _TERMS for t in getattr(spec, field)] + [p for _, p in spec.nested]
+
+
+def _column(data):
+    """A source column as (plain NumPy array, missing mask)."""
+    if type(data) is np.ndarray and data.dtype != object:
+        if data.dtype.kind == "f":
+            return data, ~np.isfinite(data)
+        if data.dtype.kind in "biu":
+            return data, np.zeros(len(data), dtype=bool)
+        if data.dtype.kind == "M":
+            return data, np.isnat(data)
+    series = pd.Series(data)
+    if isinstance(series.dtype, pd.CategoricalDtype):
+        series = series.astype(object)
+    if isinstance(series.dtype, pd.DatetimeTZDtype):
+        series = series.dt.tz_convert("UTC").dt.tz_localize(None)
+    missing = series.isna().to_numpy()
+    if isinstance(series.dtype, pd.api.extensions.ExtensionDtype) and series.dtype.kind in "biuf":
+        return series.to_numpy(series.dtype.numpy_dtype, na_value=0), missing
+    values = series.to_numpy()
+    if values.dtype == object:
+        kind = pd.api.types.infer_dtype(values, skipna=True)
+        target = {"integer": np.int64, "boolean": bool, "floating": float, "decimal": float,
+                  "mixed-integer-float": float, "date": "datetime64[us]", "datetime": "datetime64[us]"}.get(kind)
+        if target:
+            out = np.zeros(len(values), dtype=target)
+            out[~missing] = values[~missing].astype(target)
+            values = out
+    return values, missing
 
 
 def core_columns(relation, spec: ModelSpec):
@@ -82,7 +110,7 @@ class _RetainedRows:
     def __init__(self, outcome, regressors, clusters, arrays=None, conn=None, table=None):
         self.names, self.arrays, self.conn, self.table = (outcome, regressors, clusters), arrays, conn, table
 
-    def patterns(self, _frame) -> Dict[str, Any]:
+    def patterns(self) -> Dict[str, Any]:
         outcome, regressors, clusters = self.names
         arrays = self.arrays
         if arrays is None:
@@ -93,7 +121,7 @@ class _RetainedRows:
         return {"n": n, "values": {**dict(zip(regressors, arrays)), outcome: mean}, "by": by,
                 "within": {outcome: within}}
 
-    def drop(self, _frame) -> None:
+    def drop(self) -> None:
         self.arrays = None
         if self.table is not None and self.conn is not None:
             self.conn.execute(f"DROP TABLE IF EXISTS {quote_identifier(self.table)}")
@@ -123,9 +151,8 @@ class CoreEstimator(_LinearEstimator):
             **extra,
         })
 
-    def _run_numpy_ols_or_demean(
-        self, direct, arr_engine, spec, all_terms, all_keys, outcome_name, cov_names, fe_names, clusters,
-        vcov_spec, initial_compression, pre_prepared_db_frame=None,
+    def _run_in_memory(
+        self, direct, spec, all_terms, all_keys, initial_compression, db_frame=None
     ) -> LinearFitResult:
         spec = self._core_spec(spec)
         if direct:
@@ -133,7 +160,7 @@ class CoreEstimator(_LinearEstimator):
             if spec.sample.where is not None:
                 needed.update(dict.fromkeys(columns(spec.sample.where)))
             try:
-                relation = load(self._source, arr_engine, list(needed))
+                relation = load(self._source, ArrayEngine(), list(needed))
                 self._integer_columns = {c for c, v in relation.items() if getattr(v.dtype, "kind", "O") in "biu"}
                 return self._fit_arrays(relation, spec, initial_compression, direct=True)
             except (ImportError, KeyError, NotImplementedError, TypeError) as exc:
@@ -141,13 +168,10 @@ class CoreEstimator(_LinearEstimator):
                 self._integer_columns = None
 
         db_engine = DuckDBEngine(self.conn)
-        db_frame = pre_prepared_db_frame
         if db_frame is None:
-            db_frame = db_engine.prepare(
-                self.table_name, all_terms, SampleSpec(spec.sample.where, "keep"), effects=fe_names, keys=all_keys
-            )
+            db_frame = db_engine.prepare(self.table_name, all_terms, spec.sample.where, all_keys)
             self._live_cleanup.append(("frame", db_frame, db_engine))
-            self._warn_nonfinite(db_frame.dropped["nonfinite"])
+            self._warn_nonfinite(db_frame.n_nonfinite)
         relation, plain = db_engine.fetch(db_frame)
         db_engine.drop(db_frame)
         plain = {t.name: t for t in plain}
@@ -183,12 +207,7 @@ class CoreEstimator(_LinearEstimator):
                     rows[i] = rows[i].astype(bool)
         return self._read_fit(fit, spec, initial_compression, arrays=rows)
 
-    def _run_duckdb_ols_or_demean(
-        self, db_engine, spec, all_terms, all_keys, outcome_name, cov_names, fe_names, clusters,
-        vcov_spec, initial_compression, pre_prepared_db_frame=None,
-    ) -> LinearFitResult:
-        if pre_prepared_db_frame is not None:
-            db_engine.drop(pre_prepared_db_frame)
+    def _run_in_duckdb(self, spec, initial_compression) -> LinearFitResult:
         spec = self._core_spec(spec)
         table = f"_omnireg_rows_{uuid.uuid4().hex}" if self.retain_compressed or self.keep_connection_open else None
         options = self._core_options(retain=table, n_rows=getattr(self, "_source_n_rows", None))
@@ -225,7 +244,7 @@ class CoreEstimator(_LinearEstimator):
         outcome, clusters = spec.outcomes[0].name, [t.name for t in spec.clusters]
         if self.retain_compressed or self.keep_connection_open:
             retained = _RetainedRows(outcome, fit["regressors"], clusters, **rows)
-            self._finalize_frame_retention(retained, None, outcome, fit["regressors"], clusters)
+            self._finalize_retention(retained, outcome, fit["regressors"], clusters)
 
         return self._linear_result(fit)
 

@@ -7,7 +7,6 @@ from reference import reference
 from test_trial import MUNDLAK_ERRORS, MUNDLAK_FORMULAS, balanced_panel, build_spec_json, mundlak_fails
 
 import omnireg._core as omnireg_core
-from omnireg import ols
 
 
 
@@ -54,7 +53,7 @@ def compare_arrays(
     remove_singletons = singletons != "keep"
     # on a balanced panel Mundlak gives the numbers of demeaning
     ref = reference(
-        df, formula, ols, se_method=se_method, subset=subset, remove_singletons=remove_singletons,
+        df, formula, se_method=se_method, subset=subset, remove_singletons=remove_singletons,
         engine="numpy", compression=py_comp, demean_kwargs={"singleton_pruning": singletons},
     )
 

@@ -1,6 +1,5 @@
 """Tests for perf-batch-3 optimizations (S5-S8)."""
 
-from unittest.mock import patch
 
 import duckdb
 import numpy as np
@@ -8,10 +7,6 @@ import pandas as pd
 import pytest
 
 from omnireg import DuckMediation, ols
-from omnireg.core.engines.array import ArrayEngine
-from omnireg.core.engines.duckdb_engine import DuckDBEngine
-from omnireg.core.transformers import IterativeDemeanTransformer
-from tests.helpers import absorb_frame
 
 
 class _SQLRecorder:
@@ -32,11 +27,6 @@ class _SQLRecorder:
 # ---------------------------------------------------------------------------
 # S5: Early probe abort + skip failed-probe join + reuse _dict_fe_*
 # ---------------------------------------------------------------------------
-
-@pytest.fixture
-def solve_in_sql(monkeypatch):
-    """No memory for the solver: DuckDB tries sweeps first, then PCG in SQL."""
-    monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
 
 
 def _make_staggered_panel(n_units: int = 300, window: int = 3, n_periods: int = 30, seed: int = 42):
@@ -65,167 +55,9 @@ def _make_near_balanced_panel(n_units: int = 80, n_periods: int = 10, seed: int 
     return df.loc[keep].reset_index(drop=True)
 
 
-@pytest.mark.parametrize("backend", ["duckdb", "numpy"])
-@pytest.mark.parametrize("panel", ["staggered", "near_balanced"])
-def test_s5_solve_in_memory_runs_without_sweeps(backend, panel):
-    df = _make_staggered_panel() if panel == "staggered" else _make_near_balanced_panel()
-    if backend == "numpy":
-        out = absorb_frame(df, ["unit", "year"], ["x", "y"], tolerance=1e-8)
-        assert (out.method, out.n_iterations) == ("direct", 1)
-        return
-    with duckdb.connect() as conn:
-        conn.register("d", df)
-        t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8)
-        t.fit_transform(["x", "y"])
-    assert (t.demean_method, t.n_iterations) == ("direct", 1)
-
-
-def test_s5_early_probe_abort_on_staggered_panel(solve_in_sql):
-    df = _make_staggered_panel()
-    conn = duckdb.connect()
-    conn.register("staggered", df)
-    t = IterativeDemeanTransformer(conn=conn, table_name="staggered", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8)
-    t.fit_transform(["x", "y"])
-    assert t.demean_method == "pcg-sql"
-    # 3 sweeps before contraction abort + 1 solve = 4
-    assert t.n_iterations == 4
-    conn.close()
-
-
-def test_s5_near_balanced_still_converges_in_probe(solve_in_sql):
-    df = _make_near_balanced_panel()
-    conn = duckdb.connect()
-    conn.register("near_bal", df)
-    t = IterativeDemeanTransformer(conn=conn, table_name="near_bal", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8)
-    t.fit_transform(["x", "y"])
-    assert t.demean_method == "probe"
-    assert 2 <= t.n_iterations <= 8
-    conn.close()
-
-
-def test_s5_easy_panel_converges_early_at_sweep_2(solve_in_sql):
-    rng = np.random.default_rng(11)
-    n_u, n_t = 60, 8
-    unit = np.repeat(np.arange(n_u), n_t)
-    year = np.tile(np.arange(n_t), n_u)
-    df = pd.DataFrame({
-        "unit": unit,
-        "year": year,
-        "x": rng.standard_normal(len(unit)) + 0.1 * (unit % 4),
-    })
-    # Drop a single cell so complete-Cartesian shortcut doesn't fire, leaving rho ~ 1/n_u
-    df = df.iloc[1:].reset_index(drop=True)
-    conn = duckdb.connect()
-    conn.register("easy", df)
-    t = IterativeDemeanTransformer(conn=conn, table_name="easy", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-2)
-    t.fit_transform(["x"])
-    assert t.demean_method == "probe"
-    assert t.n_iterations == 2
-    conn.close()
-
-
-def test_s5_skip_failed_probe_join_and_reuse_dicts(solve_in_sql):
-    df = _make_staggered_panel()
-    raw_conn = duckdb.connect()
-    raw_conn.register("staggered", df)
-    rec = _SQLRecorder(raw_conn)
-
-    t = IterativeDemeanTransformer(
-        conn=rec, table_name="staggered", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8
-    )
-    t.fit_transform(["x", "y"])
-
-    assert t.demean_method == "pcg-sql"
-    # Failed probe must not rebuild demeaned_data from _fe_store JOIN _resid_store
-    assert not any('JOIN "_resid_store"' in q for q in rec.queries)
-    # The solve must reuse the _dict_fe_* tables of the probe
-    assert sum('CREATE OR REPLACE TABLE "_dict_fe_' in q for q in rec.queries) == 2
-    # _dict_fe_* tables must be dropped after fit_transform finishes
-    tables = set(raw_conn.execute("SELECT table_name FROM information_schema.tables").fetchdf()["table_name"])
-    assert "_dict_fe_0" not in tables and "_dict_fe_1" not in tables
-    assert t._fe_dicts_ready is False
-    raw_conn.close()
-
-
-def test_s5_stale_dict_fe_not_reused_when_probe_skipped(monkeypatch):
-    import omnireg.core.transformers.iterative_demean as idm
-
-    monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
-    df = _make_staggered_panel(n_units=30, window=4, n_periods=10)
-    raw_conn = duckdb.connect()
-    raw_conn.register("staggered", df)
-    # Plant a bogus stale _dict_fe_0 table on the same connection
-    raw_conn.execute('CREATE TABLE "_dict_fe_0" AS SELECT 999999 AS unit, 0::UINTEGER AS "_code_fe_0"')
-
-    t = IterativeDemeanTransformer(
-        conn=raw_conn, table_name="staggered", fe_cols=["unit", "year"], remove_singletons=False, tolerance=1e-8
-    )
-    t.fit_transform(["x"])
-    assert t.demean_method == "direct"
-    assert t.n_obs == len(df)
-    res = raw_conn.execute(f"SELECT {t.transform_query(['x'])} FROM {t._RESULT_TABLE}").fetchdf()
-    assert len(res) == len(df)
-    assert np.all(np.isfinite(res["x"].to_numpy()))
-
-    # Also with 3 FEs and the SQL solver
-    monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
-    df3 = df.assign(s=(df["unit"] + df["year"]) % 5)
-    raw_conn.register("stag3", df3)
-    rec = _SQLRecorder(raw_conn)
-    t3 = IterativeDemeanTransformer(
-        conn=rec, table_name="stag3", fe_cols=["unit", "year", "s"], remove_singletons=False, tolerance=1e-8
-    )
-    t3.fit_transform(["x"])
-    assert t3.demean_method == "pcg-sql"
-    tables = set(raw_conn.execute("SELECT table_name FROM information_schema.tables").fetchdf()["table_name"])
-    assert not tables & {"_dict_fe_0", "_dict_fe_1", "_dict_fe_2", "_cells", "_level_effects", "_pcg_s"}
-    raw_conn.close()
-
-
 # ---------------------------------------------------------------------------
 # S6: SQL-PCG GROUPING SETS matvec + two-way CRV1 SQL + pd.factorize
 # ---------------------------------------------------------------------------
-
-def test_s6_sql_pcg_grouping_sets_3fe_and_4fe_with_level_nested(monkeypatch):
-    monkeypatch.setattr(IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
-    rng = np.random.default_rng(101)
-    # 3-FE staggered panel with some levels appearing in only one level of fe0 (zero-diag level_nested)
-    n_u = 180
-    u = np.repeat(np.arange(n_u), 5)
-    starts = rng.integers(0, 12, size=n_u)
-    t = (starts[:, None] + np.arange(5)).ravel()
-    s = (u * 3 + t) % 25
-    # Force one level of s (s == 24) to appear in only one level of u
-    s[s == 24] = 0
-    s[:3] = 24
-    u[:3] = 0
-    f4 = (u + 2 * t + s) % 11
-    x = rng.standard_normal(len(u)) + 0.3 * (u % 7) + 0.2 * t - 0.1 * s + 0.15 * f4
-    y = 2.0 * x + 0.4 * (u % 5) - 0.3 * t + rng.standard_normal(len(u)) * 0.2
-    df = pd.DataFrame({"u": u, "t": t, "s": s, "f4": f4, "x": x, "y": y})
-
-    df = df.sort_values(["u", "t", "s"]).reset_index(drop=True)
-    for fe_cols in (["u", "t", "s"], ["u", "t", "s", "f4"]):
-        conn_sql = duckdb.connect()
-        conn_sql.register("p", df)
-        rec = _SQLRecorder(conn_sql)
-        t_sql = IterativeDemeanTransformer(
-            conn=rec, table_name="p", fe_cols=fe_cols, remove_singletons=False, tolerance=1e-9
-        )
-        t_sql.fit_transform(["x", "y"])
-        out_np = absorb_frame(df, fe_cols, ["x", "y"], tolerance=1e-9)
-
-        assert t_sql.demean_method == "pcg-sql"
-        assert out_np.method == "direct"
-        # Verify single-scan GROUPING SETS matvec was used and the probe's dicts were reused
-        assert any("GROUP BY GROUPING SETS" in q and '"_cells"' in q for q in rec.queries)
-        assert sum('CREATE OR REPLACE TABLE "_dict_fe_' in q for q in rec.queries) == len(fe_cols)
-
-        out_sql = conn_sql.execute(
-            f"SELECT {t_sql.transform_query(['x', 'y'])} FROM {t_sql._RESULT_TABLE} ORDER BY u, t, s"
-        ).fetchdf()
-        np.testing.assert_allclose(out_sql[["x", "y"]].to_numpy(), out_np.values, atol=1e-8)
-        conn_sql.close()
 
 
 def test_s6_twoway_crv1_sql_single_scan_matches_numpy():
@@ -306,16 +138,6 @@ def test_s7_fe_nesting_reused_across_backends_and_estimators():
     assert med_m.get_vcov_fe_params()[1:] == ols_m.get_vcov_fe_params()[1:]
 
 
-def test_s7_absorb_arrays_reports_nested_when_all_vars_constant():
-    df = pd.DataFrame({
-        "firm": [0, 0, 1, 1],
-        "industry": [0, 0, 0, 0],
-        "x": [3.0, 3.0, 3.0, 3.0],
-    })
-    out = absorb_frame(df, ["firm", "industry"], ["x"], drop_constant=True)
-    assert out.redundant == {"industry"}
-
-
 def test_s7_bijective_and_3fe_chain():
     rng = np.random.default_rng(61)
     n = 120
@@ -340,8 +162,9 @@ def test_s7_bijective_and_3fe_chain():
 # S8: DuckFE on NumPy without compressed rows
 # ---------------------------------------------------------------------------
 
+
 @pytest.mark.parametrize("se_method", ["HC1", {"CRV1": "unit"}, {"CRV1": "unit + year"}])
-def test_s8_duckfe_numpy_uncompressed_bypasses_compressed_view_fetch(se_method):
+def test_s8_uncompressed_fits_agree_and_keep_no_rows(se_method):
     rng = np.random.default_rng(33)
     n_u, n_t = 40, 8
     unit = np.repeat(np.arange(n_u), n_t)
@@ -351,18 +174,7 @@ def test_s8_duckfe_numpy_uncompressed_bypasses_compressed_view_fetch(se_method):
     y = 1.4 * x1 - 0.7 * x2 + 0.2 * unit + 0.3 * year + rng.standard_normal(len(unit))
     df = pd.DataFrame({"unit": unit, "year": year, "x1": x1, "x2": x2, "y": y})
 
-    with patch.object(
-        ArrayEngine, "patterns",
-        side_effect=AssertionError("DuckFE(numpy, compression=-1) must not call patterns when retain_compressed=False"),
-    ):
-        m_np = ols(
-            "y ~ x1 + x2 | unit + year",
-            data=df,
-            se_method=se_method,
-            engine="numpy",
-            compression=-1,
-        )
-
+    m_np = ols("y ~ x1 + x2 | unit + year", data=df, se_method=se_method, engine="numpy", compression=-1)
     m_duck = ols(
         "y ~ x1 + x2 | unit + year",
         data=df,
@@ -375,7 +187,7 @@ def test_s8_duckfe_numpy_uncompressed_bypasses_compressed_view_fetch(se_method):
     np.testing.assert_allclose(m_np.vcov, m_duck.vcov, rtol=1e-10, atol=1e-10)
 
 
-def test_s8_duckfe_numpy_bypass_edge_cases():
+def test_s8_edge_cases_agree():
     rng = np.random.default_rng(44)
     n = 200
     df = pd.DataFrame({
@@ -394,17 +206,7 @@ def test_s8_duckfe_numpy_bypass_edge_cases():
         ("y ~ x | unit + year", "iid", "auto"),
         ("y ~ x + x_dup | unit", "HC1", -1),
     ):
-        with patch.object(
-            ArrayEngine, "patterns",
-            side_effect=AssertionError("Must not call patterns when retain_compressed=False"),
-        ), patch.object(
-            DuckDBEngine, "patterns",
-            side_effect=AssertionError("Must not call DuckDBEngine.patterns when retain_compressed=False"),
-        ):
-            m_np = ols(
-                formula, data=df, se_method=se,
-                engine="numpy", compression=comp,
-            )
+        m_np = ols(formula, data=df, se_method=se, engine="numpy", compression=comp)
         m_duck = ols(
             formula, data=df, se_method=se,
             engine="duckdb", compression=comp,

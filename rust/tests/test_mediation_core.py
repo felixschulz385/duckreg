@@ -43,7 +43,7 @@ def fit_class(formula, df, *, se_method, engine, **kw):
 
 def assert_same(df, formula, fit=ols, rtol=1e-7, atol=1e-10, **kw):
     """The fit reports what the reference does; returns the fit, or the text of its error."""
-    ref = reference(df, formula, fit, **kw)
+    ref = reference(df, formula, **kw)
     fits = []
     new = run(lambda *a, **k: fits.append(fit(*a, **k)) or fits[0], formula, df, **kw)
     same(new, ref, rtol, atol)

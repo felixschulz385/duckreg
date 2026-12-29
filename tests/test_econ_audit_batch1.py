@@ -2,22 +2,12 @@
 
 import warnings
 
-import duckdb
 import numpy as np
 import pandas as pd
 import pytest
 
 from omnireg import DuckMediation, ols
-from omnireg.core.linalg import collinear_columns
 from omnireg.core.results import FirstStageResults, RegressionResults
-from omnireg.core.transformers.iterative_demean import IterativeDemeanTransformer
-from omnireg.core.vcov import (
-    SSCConfig,
-    VcovContext,
-    compute_cluster_vcov,
-    compute_ssc,
-    compute_twoway_cluster_vcov,
-)
 from omnireg.utils.formula_parser import FormulaParser
 
 
@@ -158,15 +148,6 @@ def test_mixed_scale_and_tiny_sole_regressor_kept(engine, with_fe):
     np.testing.assert_allclose(m_tiny.coef()["x_tiny"], 3e13, rtol=1e-3)
 
 
-def test_collinear_columns_extreme_scales_no_overflow():
-    # d ~ 1e200 and d ~ 1e-200 must not overflow/underflow sqrt(d_i * d_j).
-    assert collinear_columns(np.diag([1e200, 1e200])) == []
-    assert collinear_columns(np.diag([1e-200, 1e-200])) == []
-    assert collinear_columns(np.array([[1e200, 1e200], [1e200, 1e200]])) == [1]
-    assert collinear_columns(np.array([[1e-200, 1e-200], [1e-200, 1e-200]])) == [1]
-    assert collinear_columns(np.array([[1e200, 0.5], [0.5, 1e-200]])) == []
-
-
 @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
 def test_2sls_and_mediation_2fe_absorbed_variables(engine):
     rng = np.random.default_rng(105)
@@ -213,29 +194,6 @@ def test_2sls_and_mediation_2fe_absorbed_variables(engine):
 
 
 # --------------------------------------------------------------------------- E3
-def test_iterative_demean_direct_two_way_honors_custom_tolerance():
-    rng = np.random.default_rng(106)
-    rows = [(u, t) for u in range(60) for t in range(u % 5, u % 5 + 5)]
-    df = pd.DataFrame(rows, columns=["u", "t"])
-    df["x"] = rng.normal(size=len(df))
-    df["y"] = df["x"] + rng.normal(size=len(df))
-
-    conn = duckdb.connect()
-    conn.register("t_in", df)
-    tr = IterativeDemeanTransformer(
-        conn=conn, table_name="t_in", fe_cols=["u", "t"], tolerance=1e-11
-    )
-    tr.fit_transform(["x", "y"])
-    assert tr.demean_method == "direct"
-
-    # Impossibly tight tolerance must trigger the post-solve guard (proves rtol is not hardcoded 1e-8).
-    conn2 = duckdb.connect()
-    conn2.register("t_in", df)
-    tr2 = IterativeDemeanTransformer(
-        conn=conn2, table_name="t_in", fe_cols=["u", "t"], tolerance=1e-18
-    )
-    with pytest.raises(RuntimeError, match=r"1\.0e-18"):
-        tr2.fit_transform(["x", "y"])
 
 
 # --------------------------------------------------------------------------- E4
@@ -277,31 +235,6 @@ def test_allowed_zero_and_minus_one_inside_parens_or_fe():
 
 
 # --------------------------------------------------------------------------- E5
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
-def test_single_cluster_raises_value_error(engine):
-    bread = np.eye(2)
-    ctx = VcovContext(N=20, k=2)
-    with pytest.raises(ValueError, match="at least 2 clusters"):
-        compute_cluster_vcov(bread, np.ones((2, 2)), ctx, G=1)
-
-    with pytest.raises(ValueError, match="at least 2 clusters"):
-        compute_twoway_cluster_vcov(
-            bread, ctx,
-            meat_1=np.eye(2), G1=1,
-            meat_2=np.eye(2), G2=5,
-            meat_12=np.eye(2), G12=5,
-        )
-
-    df = pd.DataFrame({
-        "y": [1.0, 2.0, 3.0, 4.0],
-        "x": [0.0, 1.0, 2.0, 3.0],
-        "g1": [1, 1, 1, 1],
-        "g2": [1, 2, 1, 2],
-    })
-    with pytest.raises(ValueError, match="at least 2 clusters"):
-        ols("y ~ x", data=df, se_method={"CRV1": "g1"}, engine=engine)
-    with pytest.raises(ValueError, match="at least 2 clusters"):
-        ols("y ~ x", data=df, se_method={"CRV1": "g1 + g2"}, engine=engine)
 
 
 @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
@@ -322,13 +255,55 @@ def test_saturated_n_le_dfk_warns_and_returns_nan_inference(engine, se_method):
     assert np.all(np.isnan(m.confint().to_numpy()))
 
 
-def test_compute_ssc_and_results_degenerate_df_guards():
-    with pytest.warns(UserWarning, match="degrees of freedom"):
-        ssc, dfk, dft = compute_ssc(SSCConfig(kadj=True), VcovContext(N=4, k=5), vcov_type="iid")
-    assert np.isnan(ssc)
-    assert dfk == 5
-    assert dft == -1
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("with_fe", [False, True])
+def test_2sls_rss_uses_actual_x(engine, with_fe):
+    rng = np.random.default_rng(107)
+    n = 400
+    fe = np.repeat(np.arange(20), 20)
+    z = rng.normal(size=n)
+    u = rng.normal(size=n)
+    w = rng.normal(size=n)
+    d = 0.8 * z + 0.5 * w + 0.6 * u + rng.normal(0, 0.3, size=n)
+    y = 1.0 + 1.5 * d - 0.5 * w + 0.4 * (fe % 5) + u
+    df = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "fe": fe})
 
+    formula = "y ~ w | fe | (d ~ z)" if with_fe else "y ~ w | 0 | (d ~ z)"
+    m = ols(formula, data=df, se_method="HC1", engine=engine)
+    beta = m.coef().to_numpy()
+
+    if with_fe:
+        # Within-demeaned actual X and y
+        df_c = df.copy()
+        for col in ("y", "w", "d"):
+            df_c[col] = df_c[col] - df_c.groupby("fe")[col].transform("mean")
+        X_actual = np.column_stack([df_c["w"], df_c["d"]])
+        y_vec = df_c["y"].to_numpy()
+    else:
+        X_actual = np.column_stack([np.ones(n), df["w"], df["d"]])
+        y_vec = df["y"].to_numpy()
+
+    expected_rss = float(np.sum((y_vec - X_actual @ beta) ** 2))
+    m_iid = ols(formula, data=df, se_method="iid", engine=engine)
+    rss = m_iid.vcov_meta["sigma2"] * (m_iid.n_obs - 1)
+    np.testing.assert_allclose(rss, expected_rss, rtol=1e-10)
+
+
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+def test_single_cluster_raises_value_error(engine):
+    df = pd.DataFrame({
+        "y": [1.0, 2.0, 3.0, 4.0],
+        "x": [0.0, 1.0, 2.0, 3.0],
+        "g1": [1, 1, 1, 1],
+        "g2": [1, 2, 1, 2],
+    })
+    with pytest.raises(ValueError, match="at least 2 clusters"):
+        ols("y ~ x", data=df, se_method={"CRV1": "g1"}, engine=engine)
+    with pytest.raises(ValueError, match="at least 2 clusters"):
+        ols("y ~ x", data=df, se_method={"CRV1": "g1 + g2"}, engine=engine)
+
+
+def test_results_degenerate_df_guards():
     # RegressionResults with df_t <= 0 must not fall back to Normal z; df_t is None still uses z
     res_zero = RegressionResults(
         coefficients=np.array([[1.0]]),
@@ -389,37 +364,3 @@ def test_compute_ssc_and_results_degenerate_df_guards():
     f_stat, f_pval = fs_zero_df.compute_f_statistic()
     assert np.isfinite(f_stat)
     assert np.isnan(f_pval)
-
-
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
-@pytest.mark.parametrize("with_fe", [False, True])
-def test_2sls_rss_uses_actual_x(engine, with_fe):
-    rng = np.random.default_rng(107)
-    n = 400
-    fe = np.repeat(np.arange(20), 20)
-    z = rng.normal(size=n)
-    u = rng.normal(size=n)
-    w = rng.normal(size=n)
-    d = 0.8 * z + 0.5 * w + 0.6 * u + rng.normal(0, 0.3, size=n)
-    y = 1.0 + 1.5 * d - 0.5 * w + 0.4 * (fe % 5) + u
-    df = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "fe": fe})
-
-    formula = "y ~ w | fe | (d ~ z)" if with_fe else "y ~ w | 0 | (d ~ z)"
-    m = ols(formula, data=df, se_method="HC1", engine=engine)
-    beta = m.coef().to_numpy()
-
-    if with_fe:
-        # Within-demeaned actual X and y
-        df_c = df.copy()
-        for col in ("y", "w", "d"):
-            df_c[col] = df_c[col] - df_c.groupby("fe")[col].transform("mean")
-        X_actual = np.column_stack([df_c["w"], df_c["d"]])
-        y_vec = df_c["y"].to_numpy()
-    else:
-        X_actual = np.column_stack([np.ones(n), df["w"], df["d"]])
-        y_vec = df["y"].to_numpy()
-
-    expected_rss = float(np.sum((y_vec - X_actual @ beta) ** 2))
-    m_iid = ols(formula, data=df, se_method="iid", engine=engine)
-    rss = m_iid.vcov_meta["sigma2"] * (m_iid.n_obs - 1)
-    np.testing.assert_allclose(rss, expected_rss, rtol=1e-10)

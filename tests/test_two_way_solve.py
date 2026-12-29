@@ -1,7 +1,8 @@
 import numpy as np
+import pandas as pd
 import pytest
 
-from omnireg.core.transformers.two_way_solve import demean_reduced
+from omnireg import ols
 
 
 def _dummy_resid(codes, X):
@@ -32,78 +33,6 @@ def _graph(shape):
     else:  # level_nested: a level of `crop` sits inside one unit
         codes = [unit, year, np.where(unit == 0, 99, crop)]
     return [np.unique(c, return_inverse=True)[1] for c in codes]
-
-
-@pytest.mark.parametrize("exact", [True, False])
-@pytest.mark.parametrize(
-    "shape", ["staggered", "separate_blocks", "three_movers", "three_fe", "repeated_fe", "level_nested"]
-)
-def test_matches_dummy_regression(shape, exact):
-    codes = _graph(shape)
-    X = np.random.default_rng(2).standard_normal((len(codes[0]), 3)) + 0.3 * codes[0][:, None]
-    X[:, 2] += 1e7  # mean >> SD must not cost precision
-    before = X.copy()
-    out = demean_reduced(codes, X, exact=exact)
-    np.testing.assert_array_equal(X, before)
-    np.testing.assert_allclose(out, _dummy_resid(codes, X), atol=1e-6)
-
-
-@pytest.mark.parametrize("method", ["direct", "pcg-memory", "pcg-sql"])
-@pytest.mark.parametrize(
-    "shape", ["staggered", "separate_blocks", "three_movers", "three_fe", "repeated_fe", "level_nested"]
-)
-def test_duckdb_matches_dummy_regression(shape, method, monkeypatch):
-    import duckdb
-    import pandas as pd
-    import omnireg.core.transformers.iterative_demean as idm
-
-    codes = _graph(shape)
-    X = np.random.default_rng(2).standard_normal((len(codes[0]), 3)) + 0.3 * codes[0][:, None]
-    X[:, 2] += 1e7  # mean >> SD must not cost precision
-    fes = [f"f{i}" for i in range(len(codes))]
-    df = pd.DataFrame({"row": np.arange(len(X)), **dict(zip(fes, codes)), **{f"x{j}": X[:, j] for j in range(3)}})
-    monkeypatch.setattr(idm, "PROBE_SWEEPS", 0)
-    if method != "direct":
-        monkeypatch.setattr(idm, "MAX_DENSE_LEVELS", 0)
-    if method == "pcg-sql":
-        monkeypatch.setattr(idm.IterativeDemeanTransformer, "_memory_limit_bytes", lambda self: 0)
-    with duckdb.connect() as conn:
-        conn.register("d", df)
-        t = idm.IterativeDemeanTransformer(
-            conn=conn, table_name="d", fe_cols=fes, carry_cols=["row"], remove_singletons=False)
-        table = t.fit_transform(["x0", "x1", "x2"])
-        out = conn.execute(f"SELECT {t.transform_query(['x0', 'x1', 'x2'])} FROM {table} ORDER BY row").fetchdf()
-        assert [r[0] for r in conn.execute("SELECT table_name FROM duckdb_tables()").fetchall()] == [table]
-    assert t.demean_method == method
-    np.testing.assert_allclose(out.to_numpy(), _dummy_resid(codes, X), atol=1e-6)
-
-
-@pytest.mark.parametrize("n_obs, levels, limit, method", [
-    (100_000_000, [20_000_000, 100], 8e9, "pcg-sql"),
-    (100_000_000, [20_000_000, 100], 32e9, "direct"),
-    (100_000_000, [1_000, 50], 1e9, "direct"),  # many rows, few cells
-    (10_000_000, [2_000_000, 100, 1_000], 4e9, "direct"),
-    (10_000_000, [2_000_000, 100, 1_000], 1.2e9, "pcg-sql"),
-    (10_000_000, [2_000_000, 10_000], 4e9, "pcg-memory"),
-    (10_000_000, [2_000_000, 10_000], None, "pcg-memory"),
-])
-def test_solver_choice_by_memory(n_obs, levels, limit, method, monkeypatch):
-    import duckdb
-    from omnireg.core.transformers import IterativeDemeanTransformer
-
-    with duckdb.connect() as conn:
-        t = IterativeDemeanTransformer(conn=conn, table_name="d", fe_cols=["a", "b"])
-        t._n_obs = n_obs
-        monkeypatch.setattr(t, "_memory_limit_bytes", lambda: limit)
-        assert t._choose_solver(levels, 7) == method
-
-
-def test_absorbed_column_does_not_trip_guard():
-    a = np.repeat(np.arange(10), 4)
-    b = np.tile(np.arange(4), 10)
-    X = np.column_stack([a * 1.0 + b, np.random.default_rng(1).standard_normal(40)])
-    out = demean_reduced([a, b], X, exact=True)
-    assert np.abs(out[:, 0]).max() < 1e-10
 
 
 def _staggered_df(seed=0, n_units=400, T=30, W=5):
@@ -179,3 +108,18 @@ def test_weakly_connected_graph_exact_at_any_scale(scale):
     for backend in ("numpy", "duckdb"):
         fit = ols("y ~ x | w + f", data=df, engine=backend, remove_singletons=False)
         np.testing.assert_allclose(float(fit.point_estimate[0]), beta, rtol=1e-8)
+
+
+@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize(
+    "shape", ["staggered", "separate_blocks", "three_movers", "three_fe", "repeated_fe", "level_nested"]
+)
+def test_matches_dummy_regression(shape, engine):
+    codes = _graph(shape)
+    X = np.random.default_rng(2).standard_normal((len(codes[0]), 3)) + 0.3 * codes[0][:, None]
+    X[:, 2] += 1e7  # mean >> SD must not cost precision
+    df = pd.DataFrame({"y": X[:, 0], "x": X[:, 1], "z": X[:, 2], **{f"f{i}": c for i, c in enumerate(codes)}})
+    effects = " + ".join(f"f{i}" for i in range(len(codes)))
+    fit = ols(f"y ~ x + z | {effects}", df, engine=engine, remove_singletons=False)
+    r = _dummy_resid(codes, X)
+    np.testing.assert_allclose(fit.point_estimate, np.linalg.lstsq(r[:, 1:], r[:, 0], rcond=None)[0], atol=1e-6)

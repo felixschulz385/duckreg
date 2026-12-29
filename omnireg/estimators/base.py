@@ -6,11 +6,10 @@ from typing import Optional, Dict, Any, List
 import duckdb
 import numpy as np
 
-from ..core.engines.duckdb_engine import DuckDBEngine
+from ..core.duckdb_engine import DuckDBEngine
 from ..core.loaders import load
 from ..core.session import (
     close_estimator_resources,
-    get_column_names_by_type,
     open_connection,
 )
 
@@ -268,19 +267,6 @@ class DuckEstimator(ABC):
     # -------------------------------------------------------------------------
     # Common utility methods
     # -------------------------------------------------------------------------
-
-    def _get_float_columns(self) -> set:
-        """Floating-point model columns of the source table (cached)."""
-        if getattr(self, "_float_cols", None) is not None:
-            return self._float_cols
-        formula = getattr(self, "formula", None) or getattr(self, "_formula", None)
-        table = getattr(self, "table_name", None)
-        if formula is None or table is None or self.conn is None:
-            return set()
-        self._float_cols = get_column_names_by_type(
-            self.conn, table, formula.get_source_columns_for_null_check(), ("DOUBLE", "FLOAT"),
-        )
-        return self._float_cols
 
     def _raise_if_no_observations(self) -> None:
         """Raise an informative error when the analytic sample is empty."""

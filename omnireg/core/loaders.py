@@ -15,10 +15,13 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from .engines.array import ArrayEngine
-from .engines.duckdb_engine import DuckDBEngine
+from .duckdb_engine import DuckDBEngine
 
 VIEW_NAME = "_omnireg_data"  # an in-memory table inside DuckDB
+
+
+class ArrayEngine:
+    """Target of a loader that returns a dict of NumPy or pandas columns."""
 
 
 @dataclass(frozen=True, eq=False)
@@ -57,7 +60,7 @@ _LOADERS = {}
 
 
 def register_loader(source_type, target_type):
-    """Register ``loader(source, engine, columns)``, which returns what ``engine.prepare`` reads.
+    """Register ``loader(source, engine, columns)``, which returns what the engine reads.
 
     With ``ArrowSource`` as target it returns an ``ArrowSource`` and gets no engine.
     ``columns=None`` means all columns.

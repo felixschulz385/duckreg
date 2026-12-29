@@ -7,8 +7,6 @@ import pandas as pd
 import pytest
 
 import omnireg as omnireg_pkg
-import omnireg.core as omnireg_core
-import omnireg.core.transformers as omnireg_transformers
 import omnireg.estimators as omnireg_estimators
 from omnireg import ols
 from omnireg.core.vcov import VcovTypeNotSupportedError
@@ -138,13 +136,6 @@ def test_resolve_db_path_defaults_to_memory_and_unique_cache_paths(tmp_path):
     p2 = _resolve_db_path("panel.parquet", str(tmp_path), None)
     assert p1 != p2
     assert Path(p1).parent == tmp_path
-
-
-def test_all_exports_exist():
-    """Finding 11: every symbol in __all__ must exist on its module."""
-    for mod in (omnireg_pkg, omnireg_core, omnireg_estimators, omnireg_transformers):
-        for name in mod.__all__:
-            assert hasattr(mod, name), f"{mod.__name__}.__all__ lists missing symbol {name!r}"
 
 
 def test_numpy_demean_validates_nesting_and_handles_nulls():
@@ -605,7 +596,6 @@ def test_small_scale_regressor_not_shrunk_by_default_alpha():
 
 def test_2sls_merged_fe_cluster():
     """Findings 12 & 17: no stray 'None' column, merged-FE clustering works, XtX reused."""
-    from unittest.mock import patch
 
     rng = np.random.default_rng(149)
     n_a, n_b, rep = 6, 4, 10
@@ -876,3 +866,10 @@ def test_post_fit_ram_release_and_temp_db_cleanup(tmp_path):
 
     m_med = ols("y ~ x + via(m1) | fe", data=df, engine="duckdb")
     assert m_med._retained_state is None and m_med._df_compressed is None
+
+
+def test_all_exports_exist():
+    """Finding 11: every symbol in __all__ must exist on its module."""
+    for mod in (omnireg_pkg, omnireg_estimators):
+        for name in mod.__all__:
+            assert hasattr(mod, name), f"{mod.__name__}.__all__ lists missing symbol {name!r}"

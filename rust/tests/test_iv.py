@@ -32,7 +32,7 @@ def iv_data(n=600, seed=0):
 
 def assert_same(df, formula, rtol=1e-7, atol=1e-10, **kw):
     """The fit reports what the reference does; returns the fit, or the text of its error."""
-    ref = reference(df, formula, ols, **kw)
+    ref = reference(df, formula, **kw)
     fits = []
     new = run(lambda *a, **k: fits.append(ols(*a, **k)) or fits[0], formula, df, **kw)
     if "error" in ref:
@@ -112,7 +112,7 @@ def test_retained_rows(effects, engine):
     df, kw = iv_data(n=200, seed=4), dict(se_method={"CRV1": "c1"}, engine=engine, retain_compressed=True)
     formula = f"y ~ x | {effects} | (d1 ~ z1)"
     a = ols(formula, df, **kw).df_compressed
-    b = pd.DataFrame(reference(df, formula, ols, **kw)["retained"])
+    b = pd.DataFrame(reference(df, formula, **kw)["retained"])
     assert list(a) == list(b) and "fitted_d1" in a
     by = ["x", "z1"]  # DuckDB does not promise an order of the rows
     a, b = (t.sort_values(by, ignore_index=True) for t in (a, b))

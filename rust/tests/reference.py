@@ -1,6 +1,7 @@
 """Saved results of the former fitting core in Python, and their comparison with new fits.
 
-`reference.json.gz` was written from the Python code at the commit that added this file.
+`reference.json.gz` cannot be written again: the Python code is only in the git history. The commit that added this
+file ("Save the results of the Python core as the reference") shows how it was made.
 """
 
 import gzip
@@ -13,7 +14,7 @@ from pathlib import Path
 import numpy as np
 
 STORE = Path(__file__).with_name("reference.json.gz")
-_saved = json.loads(gzip.decompress(STORE.read_bytes())) if STORE.exists() else {}
+_saved = json.loads(gzip.decompress(STORE.read_bytes()))
 _calls = Counter()
 
 
@@ -67,28 +68,12 @@ def _data_check(df) -> list:
     return [len(df), float(np.nansum(np.where(np.isfinite(numbers), numbers, 0.0)))]
 
 
-def _short(value):
-    if isinstance(value, float):
-        return float(f"{value:.13e}")
-    if isinstance(value, dict):
-        return {k: _short(v) for k, v in value.items()}
-    return [_short(v) for v in value] if isinstance(value, list) else value
-
-
-def reference(df, formula, fit=None, **kw) -> dict:
+def reference(df, formula, **kw) -> dict:
     """The saved result for this model in the running test."""
     test = os.environ["PYTEST_CURRENT_TEST"].split("::", 1)[1].rsplit(" (", 1)[0]
     call = f"{test} {formula} {json.dumps(kw, sort_keys=True)}"
     _calls[call] += 1
     key = f"{call} #{_calls[call]}"
-    if "OMNIREG_RECORD" in os.environ:
-        from test_trial import python_core
-
-        with python_core():
-            out = run(fit, formula, df, **kw)
-        with open(f"{os.environ['OMNIREG_RECORD']}.{os.getpid()}", "a") as file:
-            file.write(json.dumps([key, _short({**out, "data": _data_check(df)})]) + "\n")
-        return out
     out = dict(_saved[key])
     np.testing.assert_allclose(_data_check(df), out.pop("data"), rtol=1e-9, err_msg="not the data of the reference")
     return out

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Trial core: OLS and two-way fixed effects on the DuckDB connection of the calling language.
+//! OLS, fixed effects and 2SLS, on the DuckDB connection of the calling language or on its arrays.
 //! Plan: `docs/development/design/compiled-core.md`.
 
 mod absorb;
@@ -22,7 +22,7 @@ use engine::{
 };
 use spec::{parse_and_validate_spec, source_relation_sql, ModelSpec, Term};
 pub use spec::{Compression, Options};
-use vcov::{check_nested, compute_fe_nesting_stats, fit_linear, Sizes};
+use vcov::{check_nested, compute_fe_nesting_stats, fit_iv, fit_linear, Sizes};
 
 const COMPRESSION_RATIO_THRESHOLD: f64 = 0.75;
 
@@ -38,7 +38,13 @@ struct SpecLayout {
 
 fn spec_layout(spec: &ModelSpec) -> SpecLayout {
     let outcome_name = spec.outcomes[0].name.clone();
-    let cov_names: Vec<String> = spec.exogenous.iter().map(|t| t.name.clone()).collect();
+    let mut cov_names: Vec<String> = Vec::new();
+    for t in spec.right_hand_side() {
+        // an instrument can also be a regressor; the solve then drops it as collinear
+        if !spec.is_iv() || !cov_names.contains(&t.name) {
+            cov_names.push(t.name.clone());
+        }
+    }
     let fe_names: Vec<String> = spec.effects.iter().map(|t| t.name.clone()).collect();
     let clusters: Vec<String> = spec.clusters.iter().map(|t| t.name.clone()).collect();
 
@@ -53,7 +59,7 @@ fn spec_layout(spec: &ModelSpec) -> SpecLayout {
 
     let mut all_terms: Vec<Term> = Vec::new();
     all_terms.extend(spec.outcomes.iter().cloned());
-    all_terms.extend(spec.exogenous.iter().cloned());
+    all_terms.extend(spec.right_hand_side().cloned());
     all_terms.extend(spec.effects.iter().cloned());
     all_terms.extend(spec.clusters.iter().cloned());
     all_terms.extend(spec.nested.iter().map(|(_, parent)| parent.clone()));
@@ -82,17 +88,24 @@ fn finish_fit(
     method: &str,
     warnings: &mut Vec<String>,
 ) -> Result<String> {
-    let res = fit_linear(
-        engine,
-        spec,
-        regressors,
-        n_group_means,
-        sizes,
-        options.collin_tol,
-        pre_demean_ss,
-        method,
-        warnings,
-    )?;
+    let res = if spec.is_iv() {
+        fit_iv(engine, spec, regressors, sizes, options.collin_tol, pre_demean_ss, method, warnings)?
+    } else {
+        let outcome = &spec.outcomes[0].name;
+        fit_linear(
+            engine,
+            spec,
+            outcome,
+            regressors,
+            None,
+            n_group_means,
+            sizes,
+            options.collin_tol,
+            pre_demean_ss,
+            method,
+            warnings,
+        )?
+    };
     serde_json::to_string(&res)
         .map_err(|e| Error::Message(format!("failed to serialize fit result: {e}")))
 }
@@ -100,6 +113,9 @@ fn finish_fit(
 fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
     let mut spec = parse_and_validate_spec(spec_json)?;
     if options.mundlak {
+        if spec.is_iv() {
+            return Err(Error::Message("fe_method='mundlak' does not support instruments".into()));
+        }
         if !(1..=2).contains(&spec.effects.len()) {
             return Err(Error::Message(format!(
                 "fe_method='mundlak' supports 1 or 2 fixed effects; got {}. Use fe_method='demean' instead.",
@@ -110,6 +126,11 @@ fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
         spec.sample.singletons = "keep".into();
     }
     Ok(spec)
+}
+
+/// 2SLS needs the values of every column, so its rows are never compressed.
+fn compression(spec: &ModelSpec, options: &Options) -> Compression {
+    if spec.is_iv() { Compression::Never } else { options.compression }
 }
 
 /// Fit the model in `spec_json` (as written by `omnireg.core.spec.to_json`) on `relation`,
@@ -198,7 +219,7 @@ pub fn fit_arrays(
     let nesting = compute_fe_nesting_stats(&mut frame, &spec, &levels_map, &redundant)?;
 
     let mut sampled_ratio = None;
-    let should_compress = match options.compression {
+    let should_compress = match compression(&spec, options) {
         Compression::Auto => {
             let ratio = arrays::distinct_ratio(&mut frame, &regressors, &layout.clusters, options.seed)?;
             sampled_ratio = Some(ratio);
@@ -263,7 +284,7 @@ fn fit_inner(
     let layout = spec_layout(spec);
 
     // Pooled models decide on a sample of the source, before any table exists.
-    let mut compress = match options.compression {
+    let mut compress = match compression(spec, options) {
         Compression::Auto => None,
         choice => Some(choice != Compression::Never),
     };

@@ -60,6 +60,9 @@ pub struct SampleSpec {
 pub struct ModelSpec {
     pub outcomes: Vec<Term>,
     pub exogenous: Vec<Term>,
+    /// With these the fit is two-stage least squares.
+    pub endogenous: Vec<Term>,
+    pub instruments: Vec<Term>,
     pub effects: Vec<Term>,
     pub clusters: Vec<Term>,
     /// Effects that the user declares to be nested in another variable, which is only checked.
@@ -67,6 +70,17 @@ pub struct ModelSpec {
     pub intercept: bool,
     pub vcov: String,
     pub sample: SampleSpec,
+}
+
+impl ModelSpec {
+    pub fn is_iv(&self) -> bool {
+        !self.endogenous.is_empty()
+    }
+
+    /// Every numeric term but the outcome.
+    pub fn right_hand_side(&self) -> impl Iterator<Item = &Term> {
+        self.exogenous.iter().chain(&self.endogenous).chain(&self.instruments)
+    }
 }
 
 /// How to compute the fit; the model itself is a `ModelSpec`. Defaults are those of `ols()`.
@@ -153,9 +167,9 @@ struct RawModelSpec {
     #[serde(default)]
     exogenous: Vec<RawTerm>,
     #[serde(default)]
-    endogenous: Vec<Value>,
+    endogenous: Vec<RawTerm>,
     #[serde(default)]
-    instruments: Vec<Value>,
+    instruments: Vec<RawTerm>,
     #[serde(default)]
     mediators: Vec<Value>,
     #[serde(default)]
@@ -317,14 +331,9 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
     let raw: RawModelSpec = serde_json::from_str(spec_json)
         .map_err(|e| Error::Message(format!("invalid ModelSpec JSON: {e}")))?;
 
-    if !raw.endogenous.is_empty() {
+    if raw.endogenous.is_empty() != raw.instruments.is_empty() {
         return Err(Error::Message(
-            "endogenous variables (2SLS/IV) are not supported in omnireg-core".into(),
-        ));
-    }
-    if !raw.instruments.is_empty() {
-        return Err(Error::Message(
-            "instruments (2SLS/IV) are not supported in omnireg-core".into(),
+            "endogenous variables and instruments need each other".into(),
         ));
     }
     if !raw.mediators.is_empty() {
@@ -374,6 +383,12 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         )));
     }
 
+    if matches!(vcov.as_str(), "HC2" | "HC3") && !raw.endogenous.is_empty() {
+        return Err(Error::Message(format!(
+            "{vcov} standard errors are not supported for regressions with instrumental variables."
+        )));
+    }
+
     let singletons = raw.sample.singletons;
     if !matches!(singletons.as_str(), "iterative" | "one_pass" | "keep") {
         return Err(Error::Message(format!(
@@ -383,6 +398,8 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
 
     let outcomes = parse_terms(raw.outcomes)?;
     let exogenous = parse_terms(raw.exogenous)?;
+    let endogenous = parse_terms(raw.endogenous)?;
+    let instruments = parse_terms(raw.instruments)?;
     let effects = parse_terms(raw.effects)?;
     // Deduplicate identical effects by name (matching linear.py's dict.fromkeys)
     let mut dedup_effects: Vec<Term> = Vec::with_capacity(effects.len());
@@ -404,12 +421,13 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
     let nested = children.into_iter().zip(parse_terms(parents)?).collect();
     let where_expr = raw.sample.where_expr.as_ref().map(parse_expr).transpose()?;
 
-    if exogenous.is_empty() && !effects.is_empty() {
+    let no_regressor = exogenous.is_empty() && endogenous.is_empty();
+    if no_regressor && !effects.is_empty() {
         return Err(Error::Message(
             "fixed effects without a regressor are not supported".into(),
         ));
     }
-    if exogenous.is_empty() && !raw.intercept {
+    if no_regressor && !raw.intercept {
         return Err(Error::Message(
             "model has neither an intercept nor any regressors".into(),
         ));
@@ -418,6 +436,8 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
     Ok(ModelSpec {
         outcomes,
         exogenous,
+        endogenous,
+        instruments,
         effects,
         clusters,
         nested,

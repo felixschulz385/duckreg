@@ -2,10 +2,10 @@ use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 
-use crate::engine::{Engine, Meat, Scores};
+use crate::engine::{Engine, Gram, Meat, Scores};
 use crate::host::{Error, Result};
 use crate::linalg::{collinear_columns, eigh, matmul, safe_inv, safe_solve, symmetrize};
-use crate::spec::{ModelSpec, INTERCEPT_MARKER};
+use crate::spec::{ModelSpec, Term, INTERCEPT_MARKER};
 
 #[derive(Serialize)]
 pub struct FitResultJson {
@@ -23,6 +23,12 @@ pub struct FitResultJson {
     /// Regressors of the regression, with the group means of Mundlak.
     pub regressors: Vec<String>,
     pub warnings: Vec<String>,
+    /// 2SLS: each endogenous variable with its first stage.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub first_stages: Vec<(String, FitResultJson)>,
+    /// 2SLS: the instruments left after collinear ones were dropped.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub instruments: Vec<String>,
 }
 
 /// Counts that come out of the preparation of the data.
@@ -128,12 +134,14 @@ pub fn compute_fe_nesting_stats(
 }
 
 /// `regressors` start with `n_group_means` group means (`Some` for Mundlak), which are estimated
-/// with an intercept but not reported.
+/// with an intercept but not reported. `gram` is that of the outcome and the regressors, if known.
 #[allow(clippy::too_many_arguments)]
 pub fn fit_linear(
     engine: &mut dyn Engine,
     spec: &ModelSpec,
+    outcome: &str,
     regressors: &[String],
+    gram: Option<Gram>,
     n_group_means: Option<usize>,
     sizes: Sizes,
     collin_tol: f64,
@@ -141,12 +149,14 @@ pub fn fit_linear(
     method: &str,
     warnings: &mut Vec<String>,
 ) -> Result<FitResultJson> {
-    let outcome = &spec.outcomes[0].name;
     let mut cols = Vec::with_capacity(1 + regressors.len());
-    cols.push(outcome.clone());
+    cols.push(outcome.to_string());
     cols.extend(regressors.iter().cloned());
 
-    let g = engine.gram(&cols)?;
+    let g = match gram {
+        Some(g) => g,
+        None => engine.gram(&cols)?,
+    };
     let n_obs = g.n;
     if n_obs == 0 {
         return Err(Error::Message(
@@ -248,13 +258,13 @@ pub fn fit_linear(
             score_cols.extend(kept_x.iter().cloned());
 
             let mut centers = HashMap::new();
-            centers.insert(outcome.clone(), y_mean);
+            centers.insert(outcome.to_string(), y_mean);
             for (name, xm) in kept_x.iter().zip(x_means_k.iter()) {
                 centers.insert(name.clone(), *xm);
             }
 
             let mut resid = Vec::with_capacity(1 + m);
-            resid.push((outcome.clone(), 1.0));
+            resid.push((outcome.to_string(), 1.0));
             for (name, &b) in kept_x.iter().zip(beta_1.iter()) {
                 resid.push((name.clone(), -b));
             }
@@ -289,7 +299,7 @@ pub fn fit_linear(
             let theta = safe_solve(&xtx_k, &xty_k, k_dim, warnings)?;
             let bread = safe_inv(&xtx_k, k_dim)?;
             let score_cols = kept_names.clone();
-            let mut resid = vec![(outcome.clone(), 1.0)];
+            let mut resid = vec![(outcome.to_string(), 1.0)];
             for (name, &b) in kept_names.iter().zip(theta.iter()) {
                 resid.push((name.clone(), -b));
             }
@@ -346,7 +356,7 @@ pub fn fit_linear(
         let bread = safe_inv(&xtx_k, k_dim)?;
 
         let mut resid = Vec::with_capacity(1 + k_dim);
-        resid.push((outcome.clone(), 1.0));
+        resid.push((outcome.to_string(), 1.0));
         for (name, &b) in kept_names.iter().zip(theta.iter()) {
             resid.push((name.clone(), -b));
         }
@@ -364,7 +374,6 @@ pub fn fit_linear(
     };
 
     // the group means and their intercept come first
-    let dim = theta.len();
     let hidden = if first_reported == 0 {
         0
     } else {
@@ -372,7 +381,6 @@ pub fn fit_linear(
         1 + kept_names[1..].iter().take_while(|n| means.contains(n)).count()
     };
     let kept_names = kept_names[hidden..].to_vec();
-    let k_eff = kept_names.len();
     let coefs_json: Vec<Option<f64>> = theta[hidden..].iter().copied().map(opt_f64).collect();
 
     if spec.vcov == "none" {
@@ -389,11 +397,283 @@ pub fn fit_linear(
             sizes,
             regressors: regressors.to_vec(),
             warnings: warnings.clone(),
+            first_stages: Vec::new(),
+            instruments: Vec::new(),
         });
     }
 
+    let dim = theta.len();
+    let scores = Scores { cols: &score_cols, resid: &resid, centers: &centers, leverage: None };
+    let (vcov_rows, meta) = variance(
+        engine, spec, sizes, n_obs, &bread, dim, hidden, &scores, None, shift.as_deref(), warnings,
+    )?;
+
+    Ok(FitResultJson {
+        coef_names: kept_names,
+        coefficients: coefs_json,
+        vcov: Some(vcov_rows),
+        n_obs,
+        df_t: Some(meta.dft),
+        se_type: spec.vcov.clone(),
+        vcov_meta: Some(meta),
+        dropped_collinear: dropped,
+        method: method.to_string(),
+        sizes,
+        regressors: regressors.to_vec(),
+        warnings: warnings.clone(),
+        first_stages: Vec::new(),
+        instruments: Vec::new(),
+    })
+}
+
+/// Two-stage least squares, `docs/algorithms/2sls.md`. `columns` are the names of the right-hand
+/// side, each once.
+#[allow(clippy::too_many_arguments)]
+pub fn fit_iv(
+    engine: &mut dyn Engine,
+    spec: &ModelSpec,
+    columns: &[String],
+    sizes: Sizes,
+    collin_tol: f64,
+    pre_demean_ss: Option<&HashMap<String, f64>>,
+    method: &str,
+    warnings: &mut Vec<String>,
+) -> Result<FitResultJson> {
+    let names = |terms: &[Term]| -> Vec<String> { terms.iter().map(|t| t.name.clone()).collect() };
+    let outcome = &spec.outcomes[0].name;
+    let (exogenous, endogenous) = (names(&spec.exogenous), names(&spec.endogenous));
+    let z_full = [exogenous.clone(), names(&spec.instruments)].concat();
+
+    let mut cols = vec![outcome.clone()];
+    cols.extend(columns.iter().filter(|c| *c != outcome).cloned());
+    let g = engine.gram(&cols)?;
+    let n_obs = g.n;
+    if n_obs == 0 {
+        return Err(Error::Message(
+            "No observations remain for estimation after filtering/compression.".into(),
+        ));
+    }
+    let n = n_obs as f64;
+    let sizes = Sizes { n_patterns: Some(n_obs), ..sizes };
+    let pos: HashMap<&str, usize> = cols.iter().enumerate().map(|(i, c)| (c.as_str(), i)).collect();
+    let at = |names: &[String]| -> Vec<usize> { names.iter().map(|c| pos[c.as_str()]).collect() };
+    let means = |idx: &[usize]| -> Vec<f64> { idx.iter().map(|&i| g.means[i]).collect() };
+    let cross = |idx: &[usize]| slice_square(&g.cross, cols.len(), idx);
+
+    let intercept = spec.intercept && spec.effects.is_empty();
+    let first = usize::from(intercept); // columns before the regressors
+    let with_intercept = |names: &[String]| -> Vec<String> {
+        let mut out = if intercept { vec!["Intercept".to_string()] } else { Vec::new() };
+        out.extend(names.iter().cloned());
+        out
+    };
+    // X'X from centred cross-products: with an intercept block-diagonal, without one uncentred
+    let normal_matrix = |s: &[f64], m: &[f64]| -> Vec<f64> {
+        let (k, dim) = (m.len(), first + m.len());
+        let mut out = vec![0.0f64; dim * dim];
+        if intercept {
+            out[0] = n;
+        }
+        for i in 0..k {
+            for j in 0..k {
+                let shift = if intercept { 0.0 } else { n * m[i] * m[j] };
+                out[(first + i) * dim + first + j] = s[i * k + j] + shift;
+            }
+        }
+        out
+    };
+    let collinear = |xtx: &[f64], names: &[String]| -> Result<Vec<usize>> {
+        let before: Option<Vec<Option<f64>>> = pre_demean_ss
+            .filter(|_| !intercept)
+            .map(|ss| names.iter().map(|c| ss.get(c).copied()).collect());
+        collinear_columns(xtx, first + names.len(), collin_tol, before.as_deref())
+    };
+
+    // collinear or absorbed exogenous regressors and instruments go once, for both stages
+    let idx = at(&z_full);
+    let bad = collinear(&normal_matrix(&cross(&idx), &means(&idx)), &z_full)?;
+    let (mut kept_exog, mut kept_inst, mut dropped) = (Vec::new(), Vec::new(), Vec::new());
+    for (i, name) in z_full.iter().enumerate() {
+        let list = if bad.contains(&(first + i)) {
+            &mut dropped
+        } else if i < exogenous.len() {
+            &mut kept_exog
+        } else {
+            &mut kept_inst
+        };
+        list.push(name.clone());
+    }
+    if kept_exog.is_empty() && kept_inst.is_empty() && !intercept {
+        return Err(Error::Message(format!(
+            "All regressors are perfectly collinear or absorbed by fixed effects: {}.",
+            name_list(&z_full)
+        )));
+    }
+    if kept_inst.len() < endogenous.len() {
+        return Err(Error::Message(format!(
+            "Model is underidentified after dropping collinear/FE-absorbed variables (dropped: {}; {} instrument(s) remain for {} endogenous variable(s)).",
+            name_list(&dropped),
+            kept_inst.len(),
+            endogenous.len()
+        )));
+    }
+    if !dropped.is_empty() {
+        warnings.push(format!(
+            "The following collinear variable(s) have been dropped: {}",
+            name_list(&dropped)
+        ));
+    }
+    let z = [kept_exog.clone(), kept_inst.clone()].concat();
+
+    let mut first_stages = Vec::with_capacity(endogenous.len());
+    for d in &endogenous {
+        let idx = at(&[std::slice::from_ref(d), z.as_slice()].concat());
+        let gram = Gram { n: n_obs, means: means(&idx), cross: cross(&idx) };
+        let mut fit = fit_linear(
+            engine, spec, d, &z, Some(gram), None, sizes, collin_tol, pre_demean_ss, method, warnings,
+        )?;
+        fit.warnings.clear(); // reported once, with the second stage
+        first_stages.push((d.clone(), fit));
+    }
+
+    // second stage: the regressors are X_hat = Z L, so every moment follows from the Gram
+    let regressors = [kept_exog.clone(), endogenous.clone()].concat();
+    let coef_names = with_intercept(&regressors);
+    let (p, q) = (z.len(), regressors.len());
+    let mut l = vec![0.0f64; p * q];
+    for i in 0..kept_exog.len() {
+        l[i * q + i] = 1.0;
+    }
+    for (j, (_, fit)) in first_stages.iter().enumerate() {
+        for (i, b) in fit.coefficients[first..].iter().enumerate() {
+            l[i * q + kept_exog.len() + j] = b.unwrap_or(f64::NAN);
+        }
+    }
+    let idx_z = at(&z);
+    let project = |v: &[f64]| -> Vec<f64> {
+        (0..q).map(|j| (0..p).map(|i| l[i * q + j] * v[i]).sum()).collect()
+    };
+    let mut s_xx = congruence(&l, &cross(&idx_z), p, q);
+    symmetrize(&mut s_xx, q);
+    let z_y: Vec<f64> = idx_z.iter().map(|&i| g.cross[i * cols.len()]).collect();
+    let mut s_xy = project(&z_y);
+    let y_mean = g.means[0];
+    // with an intercept the mean of X_hat is that of the actual values, without one it is L'z_bar
+    let x_means = if intercept { means(&at(&regressors)) } else { project(&means(&idx_z)) };
+
+    let xtx = normal_matrix(&s_xx, &x_means);
+    let bad = collinear(&xtx, &regressors)?;
+    if !bad.is_empty() {
+        let bad: Vec<String> = bad.iter().map(|&i| coef_names[i].clone()).collect();
+        return Err(Error::Message(format!("Perfectly collinear regressors: {}.", name_list(&bad))));
+    }
+
+    let dim = first + q;
+    let mut theta = Vec::with_capacity(dim);
+    let beta;
+    let bread;
+    if intercept {
+        beta = safe_solve(&s_xx, &s_xy, q, warnings)?;
+        theta.push(y_mean - x_means.iter().zip(&beta).map(|(m, b)| m * b).sum::<f64>());
+        bread = bordered(1.0 / n, &safe_inv(&s_xx, q)?, q, q);
+        l = bordered(1.0, &l, p, q);
+    } else {
+        for (s, m) in s_xy.iter_mut().zip(&x_means) {
+            *s += n * m * y_mean;
+        }
+        beta = safe_solve(&xtx, &s_xy, q, warnings)?;
+        bread = safe_inv(&xtx, q)?;
+    }
+    theta.extend(&beta);
+
+    let (mut vcov, mut meta) = (None, None);
+    if spec.vcov != "none" {
+        let mut score_cols = z.clone();
+        let mut centers = HashMap::new();
+        if intercept {
+            score_cols.insert(0, INTERCEPT_MARKER.to_string());
+            centers.extend(cols.iter().cloned().zip(g.means.iter().copied()));
+        }
+        // residuals use the actual endogenous values
+        let mut resid = vec![(outcome.clone(), 1.0)];
+        resid.extend(regressors.iter().cloned().zip(beta.iter().map(|b| -b)));
+        let scores = Scores { cols: &score_cols, resid: &resid, centers: &centers, leverage: None };
+        let shift = intercept.then_some(x_means.as_slice());
+        let (v, m) = variance(
+            engine, spec, sizes, n_obs, &bread, dim, 0, &scores, Some(&l), shift, warnings,
+        )?;
+        (vcov, meta) = (Some(v), Some(m));
+    }
+    let mut seen = HashSet::new();
+    warnings.retain(|w| seen.insert(w.clone())); // the stages can repeat each other
+
+    Ok(FitResultJson {
+        coef_names,
+        coefficients: theta.into_iter().map(opt_f64).collect(),
+        vcov,
+        n_obs,
+        df_t: meta.as_ref().map(|m| m.dft),
+        se_type: spec.vcov.clone(),
+        vcov_meta: meta,
+        dropped_collinear: dropped,
+        method: method.to_string(),
+        sizes,
+        regressors: columns.to_vec(),
+        warnings: warnings.clone(),
+        first_stages,
+        instruments: kept_inst,
+    })
+}
+
+fn name_list(names: &[String]) -> String {
+    if names.is_empty() { "[]".into() } else { format!("['{}']", names.join("', '")) }
+}
+
+/// L'ML, with L of `p` rows and `q` columns.
+fn congruence(l: &[f64], m: &[f64], p: usize, q: usize) -> Vec<f64> {
+    let ml = matmul(m, l, p, p, q);
+    let mut out = vec![0.0f64; q * q];
+    for i in 0..p {
+        for a in 0..q {
+            for b in 0..q {
+                out[a * q + b] += l[i * q + a] * ml[i * q + b];
+            }
+        }
+    }
+    out
+}
+
+/// `a` (`p` x `q`) with a first row and column that are zero but for `corner`.
+fn bordered(corner: f64, a: &[f64], p: usize, q: usize) -> Vec<f64> {
+    let mut out = vec![0.0f64; (1 + p) * (1 + q)];
+    out[0] = corner;
+    for i in 0..p {
+        out[(1 + i) * (1 + q) + 1..][..q].copy_from_slice(&a[i * q..][..q]);
+    }
+    out
+}
+
+/// The sandwich variance and how it was computed. `bread` has `dim` columns, of which the first
+/// `hidden` are not reported. With `map`, a matrix L with one row per score column, the regressors
+/// are the score columns times L, so every meat M becomes L'ML (the second stage of 2SLS). `shift`
+/// holds the means of the regressors after a centred intercept.
+#[allow(clippy::too_many_arguments)]
+fn variance(
+    engine: &mut dyn Engine,
+    spec: &ModelSpec,
+    sizes: Sizes,
+    n_obs: usize,
+    bread: &[f64],
+    dim: usize,
+    hidden: usize,
+    scores: &Scores,
+    map: Option<&[f64]>,
+    shift: Option<&[f64]>,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<Vec<Option<f64>>>, VcovMeta)> {
     // Degrees of freedom using pre-compression FE nesting stats
     let n_fe = spec.effects.len();
+    let k_eff = dim - hidden;
     let Sizes { k_fe, k_fe_nested, n_fe_fully_nested, .. } = sizes;
     let k_fe_adj = if n_fe > 1 {
         k_fe.saturating_sub(n_fe - 1)
@@ -410,13 +690,21 @@ pub fn fit_linear(
     };
 
     let reported: Vec<usize> = (hidden..dim).collect();
-    let scores = Scores { cols: &score_cols, resid: &resid, centers: &centers, leverage: None };
     let sandwich = |scale: f64, meat: &[f64]| -> Vec<f64> {
-        let bm = matmul(&bread, meat, dim, dim, dim);
-        let mut v = matmul(&bm, &bread, dim, dim, dim);
+        let bm = matmul(bread, meat, dim, dim, dim);
+        let mut v = matmul(&bm, bread, dim, dim, dim);
         v.iter_mut().for_each(|x| *x *= scale);
         symmetrize(&mut v, dim);
         slice_square(&v, dim, &reported)
+    };
+    let meats = |engine: &mut dyn Engine, scores: &Scores, by: &[Vec<String>]| -> Result<Vec<Meat>> {
+        let mut parts = engine.meat(scores, by)?;
+        if let Some(l) = map {
+            for m in &mut parts {
+                m.matrix = congruence(l, &m.matrix, scores.cols.len(), dim);
+            }
+        }
+        Ok(parts)
     };
     let adj_value = ssc_adj_value(n_obs, dfk, &spec.vcov, warnings);
     let mut meta = VcovMeta {
@@ -429,7 +717,7 @@ pub fn fit_linear(
     };
     let mut vcov_mat = match (spec.vcov.as_str(), spec.clusters.as_slice()) {
         ("CRV1", [cluster]) => {
-            let m = one(engine.meat(&scores, &[vec![cluster.name.clone()]])?)?;
+            let m = one(meats(engine, scores, &[vec![cluster.name.clone()]])?)?;
             if m.n_groups < 2 {
                 return Err(Error::Message(
                     "Cluster-robust standard errors require at least 2 clusters.".into(),
@@ -444,7 +732,7 @@ pub fn fit_linear(
         }
         ("CRV1", [c1, c2]) => {
             let (a, b) = (c1.name.clone(), c2.name.clone());
-            let parts = engine.meat(&scores, &[vec![a.clone()], vec![b.clone()], vec![a, b]])?;
+            let parts = meats(engine, scores, &[vec![a.clone()], vec![b.clone()], vec![a, b]])?;
             let [m1, m2, m12] = <[Meat; 3]>::try_from(parts)
                 .map_err(|_| Error::Message("expected three meats".into()))?;
             let g_min = m1.n_groups.min(m2.n_groups);
@@ -472,7 +760,7 @@ pub fn fit_linear(
         }
         ("iid", _) => {
             let only_e = [INTERCEPT_MARKER.to_string()];
-            let rss = one(engine.meat(&Scores { cols: &only_e, ..scores }, &[vec![]])?)?.matrix[0];
+            let rss = one(engine.meat(&Scores { cols: &only_e, ..*scores }, &[vec![]])?)?.matrix[0];
             let sigma2 = rss / (n_obs.saturating_sub(1).max(1) as f64);
             meta.vcov_type = "iid";
             meta.sigma2 = opt_f64(sigma2);
@@ -482,16 +770,16 @@ pub fn fit_linear(
         }
         (kind, _) => {
             let leverage = match kind {
-                "HC2" => Some((bread.as_slice(), 0.5)),
-                "HC3" => Some((bread.as_slice(), 1.0)),
+                "HC2" => Some((bread, 0.5)),
+                "HC3" => Some((bread, 1.0)),
                 _ => None,
             };
-            let m = one(engine.meat(&Scores { leverage, ..scores }, &[vec![]])?)?;
+            let m = one(meats(engine, &Scores { leverage, ..*scores }, &[vec![]])?)?;
             sandwich(adj_value, &m.matrix)
         }
     };
 
-    if let (Some(x_means), 0) = (&shift, hidden) {
+    if let (Some(x_means), 0) = (shift, hidden) {
         uncentre_intercept(&mut vcov_mat, x_means);
     }
 
@@ -504,20 +792,7 @@ pub fn fit_linear(
         vcov_rows.push(row);
     }
 
-    Ok(FitResultJson {
-        coef_names: kept_names,
-        coefficients: coefs_json,
-        vcov: Some(vcov_rows),
-        n_obs,
-        df_t: Some(meta.dft),
-        se_type: spec.vcov.clone(),
-        vcov_meta: Some(meta),
-        dropped_collinear: dropped,
-        method: method.to_string(),
-        sizes,
-        regressors: regressors.to_vec(),
-        warnings: warnings.clone(),
-    })
+    Ok((vcov_rows, meta))
 }
 
 fn one(parts: Vec<Meat>) -> Result<Meat> {

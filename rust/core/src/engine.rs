@@ -552,8 +552,8 @@ pub fn prepare_frame(
         query = format!("SELECT {proj} FROM ({evaluated}) _e{keep_sql}");
     }
 
-    // Validate outcome and exogenous terms are numeric.
-    for t in spec.outcomes.iter().chain(spec.exogenous.iter()) {
+    // Outcome and right-hand side must be numeric.
+    for t in spec.outcomes.iter().chain(spec.right_hand_side()) {
         if !numeric.contains(&t.name) {
             return Err(Error::Message(format!(
                 "column '{}' must be numeric",
@@ -752,7 +752,7 @@ pub fn sample_filter_for_source(
     for t in spec
         .outcomes
         .iter()
-        .chain(spec.exogenous.iter())
+        .chain(spec.right_hand_side())
         .chain(spec.clusters.iter())
     {
         let mut cvec = Vec::new();
@@ -775,7 +775,7 @@ pub fn sample_filter_for_source(
         })
         .collect();
 
-    for t in spec.outcomes.iter().chain(spec.exogenous.iter()) {
+    for t in spec.outcomes.iter().chain(spec.right_hand_side()) {
         if !matches!(t.expr, Expr::Col(_)) {
             parts.push(format!("isfinite(CAST({} AS DOUBLE))", t.expr.to_sql()));
         }

@@ -9,12 +9,17 @@ deterministic workloads, isolated package processes, numerical parity checks,
 and immutable run manifests. Benchmark outputs are written below `runs/` and
 are ignored by Git.
 
-Create the dedicated Python 3.11 benchmark environment with:
+Create the dedicated Python 3.11 benchmark environment. The install compiles the
+core and needs [Rust](https://rustup.rs):
 
 ```bash
 uv venv --python 3.11 && source .venv/bin/activate
 uv pip install -e . pyfixest matplotlib pyarrow
 ```
+
+Compute nodes without internet or Rust can use the Linux wheel that the `release`
+workflow builds: unpack it into the root of the source folder, so that
+`omnireg/_core.abi3.so` lies next to the Python files.
 
 ## Profiles
 
@@ -125,6 +130,23 @@ python benchmarks/bench.py report --run-id RUN_ID
 ```
 
 Use `--dry-run` with `submit` to inspect the generated `sbatch` commands.
+
+## Compare two versions or two engines
+
+`compare_versions.py` alternates fits of two or more versions or engines on one
+node, with one process per fit. Different nodes vary by more than 10%, so separate
+runs of the suite cannot show a small change in speed. Give each version its own
+folder with its `omnireg` package:
+
+```bash
+python benchmarks/compare_versions.py gen high 10000000 DATA_DIR
+python benchmarks/compare_versions.py run out.jsonl 8 3 DATA_DIR \
+  old=OLD_FOLDER:duckdb,new=NEW_FOLDER:duckdb high:10000000:fe high:10000000:iv
+python benchmarks/compare_versions.py report out.jsonl
+```
+
+This makes three pairs with 60% of 8 GB as DuckDB's limit. Set the job's own limit
+with `sbatch --mem=8G`. The shapes and models are listed at the top of the script.
 
 ## Measurement contract
 

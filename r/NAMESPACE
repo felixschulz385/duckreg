@@ -10,9 +10,13 @@ S3method(vcov,omnireg)
 export(glance)
 export(ols)
 export(tidy)
-importFrom(generics,glance)
-importFrom(generics,tidy)
-importFrom(stats,confint)
-importFrom(stats,nobs)
-importFrom(stats,vcov)
+importFrom(generics,
+  glance,
+  tidy
+)
+importFrom(stats,
+  confint,
+  nobs,
+  vcov
+)
 useDynLib(omnireg, .registration = TRUE)

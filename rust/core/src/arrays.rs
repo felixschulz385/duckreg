@@ -214,6 +214,25 @@ impl<'a, 'h> ArrayFrame<'a, 'h> {
 }
 
 impl ArrayFrame<'_, '_> {
+    fn check_scores(&mut self, scores: &Scores) -> Result<()> {
+        for c in scores.cols {
+            if c != INTERCEPT_MARKER {
+                self.ensure_x(c)?;
+                if self.keys.is_some() && !self.keys.as_ref().is_some_and(|ks| ks.contains(c)) {
+                    return Err(Error::Message(format!(
+                        "column '{c}' is not a key of the compressed frame"
+                    )));
+                }
+            }
+        }
+        for (c, _) in scores.resid {
+            if c != INTERCEPT_MARKER {
+                self.ensure_x(c)?;
+            }
+        }
+        Ok(())
+    }
+
     /// The columns of `engine::retain_rows`, in the same order.
     pub fn retain_rows(&self, regressors: &[String], outcome: &str, clusters: &[String]) -> Vec<OwnedColumn> {
         let value = |name: &String| {
@@ -440,25 +459,9 @@ impl Engine for ArrayFrame<'_, '_> {
                 "leverage is not defined for grouped scores".into(),
             ));
         }
-        for c in scores.cols {
-            if c != INTERCEPT_MARKER {
-                self.ensure_x(c)?;
-                if self.keys.is_some() && !self.keys.as_ref().is_some_and(|ks| ks.contains(c)) {
-                    return Err(Error::Message(format!(
-                        "column '{c}' is not a key of the compressed frame"
-                    )));
-                }
-            }
-        }
-        for (c, _) in scores.resid {
-            if c != INTERCEPT_MARKER {
-                self.ensure_x(c)?;
-            }
-        }
-        for g in by {
-            for key in g {
-                self.ensure_codes(key)?;
-            }
+        self.check_scores(scores)?;
+        for key in by.iter().flatten() {
+            self.ensure_codes(key)?;
         }
         let grouped_ids: Vec<Option<(Vec<u32>, usize)>> = by
             .iter()
@@ -479,40 +482,7 @@ impl Engine for ArrayFrame<'_, '_> {
         let k = scores.cols.len();
         let rows = self.rows();
 
-        // Pre-resolve column pointers & centering shifts.
-        enum ScoreSource<'a> {
-            Const(f64),
-            Col(&'a [f64], f64),
-        }
-
-        let score_sources: Vec<ScoreSource<'_>> = scores
-            .cols
-            .iter()
-            .map(|c| {
-                let center = scores.centers.get(c).copied().unwrap_or(0.0);
-                if c == INTERCEPT_MARKER {
-                    ScoreSource::Const(1.0 - center)
-                } else {
-                    let shift = center - self.off.get(c).copied().unwrap_or(0.0);
-                    ScoreSource::Col(self.x[c].as_ref(), shift)
-                }
-            })
-            .collect();
-
-        let resid_sources: Vec<(ScoreSource<'_>, f64)> = scores
-            .resid
-            .iter()
-            .map(|(c, coef)| {
-                let center = scores.centers.get(c).copied().unwrap_or(0.0);
-                let src = if c == INTERCEPT_MARKER {
-                    ScoreSource::Const(1.0 - center)
-                } else {
-                    let shift = center - self.off.get(c).copied().unwrap_or(0.0);
-                    ScoreSource::Col(self.x[c].as_ref(), shift)
-                };
-                (src, *coef)
-            })
-            .collect();
+        let (score_sources, resid_sources) = score_sources(&self.x, &self.off, scores);
 
         // Precompute within-pattern linear combination weights if compressed.
         let within_weights: Option<Vec<f64>> = self.within.as_ref().map(|_| {
@@ -703,79 +673,9 @@ impl Engine for ArrayFrame<'_, '_> {
                     (Cow::Borrowed(ids.as_slice()), *n_g)
                 };
 
-                let mut agg = vec![0.0f64; n_groups * k];
-                let ids = ids_cow.as_ref();
-
-                for start in (0..rows).step_by(BLOCK_ROWS) {
-                    timer.poll(self.host)?;
-                    let end = (start + BLOCK_ROWS).min(rows);
-                    let len = end - start;
-
-                    e_buf[..len].fill(0.0);
-                    for (src, coef) in &resid_sources {
-                        let b = *coef;
-                        match src {
-                            ScoreSource::Const(v) => {
-                                let add = b * v;
-                                for ev in &mut e_buf[..len] {
-                                    *ev += add;
-                                }
-                            }
-                            ScoreSource::Col(col, shift) => {
-                                let s = *shift;
-                                let blk = &col[start..end];
-                                if s == 0.0 && b == 1.0 {
-                                    for (ev, &x) in e_buf[..len].iter_mut().zip(blk) {
-                                        *ev += x;
-                                    }
-                                } else if s == 0.0 && b == -1.0 {
-                                    for (ev, &x) in e_buf[..len].iter_mut().zip(blk) {
-                                        *ev -= x;
-                                    }
-                                } else if s == 0.0 {
-                                    for (ev, &x) in e_buf[..len].iter_mut().zip(blk) {
-                                        *ev += b * x;
-                                    }
-                                } else {
-                                    for (ev, &x) in e_buf[..len].iter_mut().zip(blk) {
-                                        *ev += b * (x - s);
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    if let Some(w) = self.weight.as_deref() {
-                        for (ev, &wv) in e_buf[..len].iter_mut().zip(&w[start..end]) {
-                            *ev *= wv;
-                        }
-                    }
-
-                    for (j, src) in score_sources.iter().enumerate() {
-                        let dst = &mut s_buf[j][..len];
-                        match src {
-                            ScoreSource::Const(v) => dst.fill(*v),
-                            ScoreSource::Col(col, shift) => {
-                                let s = *shift;
-                                if s == 0.0 {
-                                    dst.copy_from_slice(&col[start..end]);
-                                } else {
-                                    for (dv, &x) in dst.iter_mut().zip(&col[start..end]) {
-                                        *dv = x - s;
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    for (t, &gid) in ids[start..end].iter().enumerate() {
-                        let we = e_buf[t];
-                        let row = &mut agg[gid as usize * k..(gid as usize + 1) * k];
-                        for j in 0..k {
-                            row[j] += we * s_buf[j][t];
-                        }
-                    }
-                }
+                let agg = sum_scores(
+                    self.host, &score_sources, &resid_sources, self.weight.as_deref(), rows, ids_cow.as_ref(), n_groups,
+                )?;
 
                 let mut mat = vec![0.0f64; k * k];
                 for (grp, row) in agg.chunks_exact(k).enumerate() {
@@ -806,6 +706,162 @@ impl Engine for ArrayFrame<'_, '_> {
 
         Ok(out)
     }
+
+    fn cross_meat(&mut self, left: &Scores, right: &Scores, by: &[Vec<String>]) -> Result<Vec<Vec<f64>>> {
+        self.check_scores(left)?;
+        self.check_scores(right)?;
+        let mut out = Vec::with_capacity(by.len());
+        for g in by {
+            for key in g {
+                self.ensure_codes(key)?;
+            }
+            let (ids, n_groups) = match g.as_slice() {
+                [key] => {
+                    let (ref codes, n) = self.codes[key];
+                    (Cow::Borrowed(codes.as_slice()), n)
+                }
+                _ => {
+                    let coded: Vec<&[u32]> = g.iter().map(|k| self.codes[k].0.as_slice()).collect();
+                    let (ids, n) = group_many_u32(self.host, &coded)?;
+                    (Cow::Owned(ids), n)
+                }
+            };
+            let rows = self.rows();
+            let mut sums = Vec::with_capacity(2);
+            for scores in [left, right] {
+                let (cols, resid) = score_sources(&self.x, &self.off, scores);
+                sums.push(sum_scores(
+                    self.host, &cols, &resid, self.weight.as_deref(), rows, &ids, n_groups,
+                )?);
+            }
+            let (p, q) = (left.cols.len(), right.cols.len());
+            let mut mat = vec![0.0f64; p * q];
+            for (a, b) in sums[0].chunks_exact(p).zip(sums[1].chunks_exact(q)) {
+                for (row, &ai) in mat.chunks_exact_mut(q).zip(a) {
+                    for (m, &bj) in row.iter_mut().zip(b) {
+                        *m += ai * bj;
+                    }
+                }
+            }
+            out.push(mat);
+        }
+        Ok(out)
+    }
+}
+
+/// A score or residual column with the shift to subtract from it.
+enum ScoreSource<'a> {
+    Const(f64),
+    Col(&'a [f64], f64),
+}
+
+type ScoreSources<'a> = (Vec<ScoreSource<'a>>, Vec<(ScoreSource<'a>, f64)>);
+
+fn score_sources<'a>(
+    x: &'a HashMap<String, Cow<'a, [f64]>>,
+    off: &HashMap<String, f64>,
+    scores: &Scores,
+) -> ScoreSources<'a> {
+    let source = |c: &String| {
+        let center = scores.centers.get(c).copied().unwrap_or(0.0);
+        if c == INTERCEPT_MARKER {
+            ScoreSource::Const(1.0 - center)
+        } else {
+            ScoreSource::Col(x[c].as_ref(), center - off.get(c).copied().unwrap_or(0.0))
+        }
+    };
+    (
+        scores.cols.iter().map(source).collect(),
+        scores.resid.iter().map(|(c, coef)| (source(c), *coef)).collect(),
+    )
+}
+
+/// Scores summed within each group: one row per group, one column per score.
+fn sum_scores(
+    host: &mut dyn Interrupt,
+    score_sources: &[ScoreSource<'_>],
+    resid_sources: &[(ScoreSource<'_>, f64)],
+    weight: Option<&[f64]>,
+    rows: usize,
+    ids: &[u32],
+    n_groups: usize,
+) -> Result<Vec<f64>> {
+    let k = score_sources.len();
+    let mut timer = InterruptTimer::new();
+    let mut e_buf = vec![0.0f64; BLOCK_ROWS];
+    let mut s_buf: Vec<Vec<f64>> = (0..k).map(|_| vec![0.0f64; BLOCK_ROWS]).collect();
+    let mut agg = vec![0.0f64; n_groups * k];
+    for start in (0..rows).step_by(BLOCK_ROWS) {
+        timer.poll(host)?;
+        let end = (start + BLOCK_ROWS).min(rows);
+        let len = end - start;
+
+        e_buf[..len].fill(0.0);
+        for (src, coef) in resid_sources {
+            let b = *coef;
+            match src {
+                ScoreSource::Const(v) => {
+                    let add = b * v;
+                    for ev in &mut e_buf[..len] {
+                        *ev += add;
+                    }
+                }
+                ScoreSource::Col(col, shift) => {
+                    let s = *shift;
+                    let blk = &col[start..end];
+                    if s == 0.0 && b == 1.0 {
+                        for (ev, &x) in e_buf[..len].iter_mut().zip(blk) {
+                            *ev += x;
+                        }
+                    } else if s == 0.0 && b == -1.0 {
+                        for (ev, &x) in e_buf[..len].iter_mut().zip(blk) {
+                            *ev -= x;
+                        }
+                    } else if s == 0.0 {
+                        for (ev, &x) in e_buf[..len].iter_mut().zip(blk) {
+                            *ev += b * x;
+                        }
+                    } else {
+                        for (ev, &x) in e_buf[..len].iter_mut().zip(blk) {
+                            *ev += b * (x - s);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(w) = weight {
+            for (ev, &wv) in e_buf[..len].iter_mut().zip(&w[start..end]) {
+                *ev *= wv;
+            }
+        }
+
+        for (j, src) in score_sources.iter().enumerate() {
+            let dst = &mut s_buf[j][..len];
+            match src {
+                ScoreSource::Const(v) => dst.fill(*v),
+                ScoreSource::Col(col, shift) => {
+                    let s = *shift;
+                    if s == 0.0 {
+                        dst.copy_from_slice(&col[start..end]);
+                    } else {
+                        for (dv, &x) in dst.iter_mut().zip(&col[start..end]) {
+                            *dv = x - s;
+                        }
+                    }
+                }
+            }
+        }
+
+        for (t, &gid) in ids[start..end].iter().enumerate() {
+            let we = e_buf[t];
+            let row = &mut agg[gid as usize * k..(gid as usize + 1) * k];
+            for j in 0..k {
+                row[j] += we * s_buf[j][t];
+            }
+        }
+    }
+    Ok(agg)
 }
 
 #[allow(clippy::too_many_arguments)]

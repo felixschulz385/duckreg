@@ -407,9 +407,22 @@ fn fit_arrays(
     Ok(json)
 }
 
+#[pyfunction]
+fn parse_formula(formula: &str) -> PyResult<String> {
+    core_result_to_py(core_rs::parse_formula(formula))
+}
+
+#[pyfunction]
+#[pyo3(signature = (formula, options_json = "{}"))]
+fn model_spec(formula: &str, options_json: &str) -> PyResult<String> {
+    core_result_to_py(core_rs::model_spec(formula, options_json))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fit, m)?)?;
     m.add_function(wrap_pyfunction!(fit_arrays, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_formula, m)?)?;
+    m.add_function(wrap_pyfunction!(model_spec, m)?)?;
     Ok(())
 }

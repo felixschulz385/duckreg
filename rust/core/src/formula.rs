@@ -1,0 +1,2270 @@
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize, Serializer};
+
+use crate::host::{Error, Result};
+
+const MAX_EXPR_DEPTH: usize = 256;
+
+const SQL_RESERVED_WORDS: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "GROUP", "ORDER", "BY", "AS", "AND", "OR", "NOT", "NULL", "TRUE",
+    "FALSE", "JOIN", "LEFT", "RIGHT", "INNER", "OUTER", "ON", "IN", "IS", "LIKE", "BETWEEN",
+    "CASE", "WHEN", "THEN", "ELSE", "END", "HAVING", "LIMIT", "OFFSET", "UNION", "ALL",
+    "DISTINCT", "CREATE", "TABLE", "INSERT", "UPDATE", "DELETE", "DROP", "ALTER", "INDEX", "VIEW",
+    "WITH", "COUNT", "SUM", "AVG", "MIN", "MAX", "CAST",
+];
+
+const SPEC_EXTRA_KEYWORDS: &[&str] = &[
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "CURRENT_USER",
+    "USER",
+];
+
+const PYTHON_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
+    "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if",
+    "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+    "while", "with", "yield",
+];
+
+fn is_sql_reserved(ident: &str) -> bool {
+    let upper = ident.to_ascii_uppercase();
+    SQL_RESERVED_WORDS.contains(&upper.as_str())
+}
+
+fn is_spec_keyword(ident: &str) -> bool {
+    let upper = ident.to_ascii_uppercase();
+    SQL_RESERVED_WORDS.contains(&upper.as_str()) || SPEC_EXTRA_KEYWORDS.contains(&upper.as_str())
+}
+
+fn is_formula_function(ident: &str) -> bool {
+    matches!(
+        ident.to_ascii_lowercase().as_str(),
+        "log" | "log1p" | "exp" | "sqrt" | "i"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transform {
+    None,
+    Log,
+    Log1p,
+    Exp,
+    Sqrt,
+}
+
+impl Transform {
+    fn as_str(self) -> &'static str {
+        match self {
+            Transform::None => "none",
+            Transform::Log => "log",
+            Transform::Log1p => "log1p",
+            Transform::Exp => "exp",
+            Transform::Sqrt => "sqrt",
+        }
+    }
+
+    fn from_upper(s: &str) -> Option<Self> {
+        match s {
+            "LOG" => Some(Transform::Log),
+            "LOG1P" => Some(Transform::Log1p),
+            "EXP" => Some(Transform::Exp),
+            "SQRT" => Some(Transform::Sqrt),
+            _ => None,
+        }
+    }
+
+    fn to_sql(self, expr: &str) -> String {
+        match self {
+            Transform::None => expr.to_string(),
+            Transform::Log => format!("LN({expr})"),
+            Transform::Log1p => format!("LN({expr} + 1)"),
+            Transform::Exp => format!("EXP({expr})"),
+            Transform::Sqrt => format!("SQRT({expr})"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct VariableRecord {
+    pub name: String,
+    pub display_name: String,
+    pub sql_name: String,
+    pub transform: Transform,
+    pub transform_shift: f64,
+    pub is_expression: bool,
+}
+
+impl VariableRecord {
+    fn is_intercept(&self) -> bool {
+        self.name == "_intercept"
+    }
+
+    fn is_expr(&self) -> bool {
+        self.is_expression || self.name.starts_with('(')
+    }
+
+    fn term_key(&self) -> (&str, Transform, u64, bool) {
+        let shift = if self.transform_shift == 0.0 {
+            0.0_f64.to_bits()
+        } else {
+            self.transform_shift.to_bits()
+        };
+        (&self.name, self.transform, shift, self.is_expr())
+    }
+
+    fn sql_expression(&self) -> Result<String> {
+        if self.is_intercept() {
+            return Ok("1".to_string());
+        }
+        if self.is_expr() {
+            return translate_formula_expression_to_sql(&self.name, 0);
+        }
+        let base_expr = quote_identifier(&self.name);
+        if self.transform == Transform::None {
+            return Ok(base_expr);
+        }
+        let inner = if self.transform_shift != 0.0 {
+            format!("({base_expr} + {})", py_float_str(self.transform_shift))
+        } else {
+            base_expr
+        };
+        Ok(self.transform.to_sql(&inner))
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InteractionRecord {
+    pub name: String,
+    pub sql_name: String,
+    pub var1: VariableRecord,
+    pub var2: VariableRecord,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MergedFeRecord {
+    pub name: String,
+    pub sql_name: String,
+    pub components: Vec<VariableRecord>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NestedFeRecord {
+    pub child_name: String,
+    pub child_sql_name: String,
+    pub parent_name: String,
+    pub parent_sql_name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FormulaRecord {
+    pub outcomes: Vec<VariableRecord>,
+    pub covariates: Vec<VariableRecord>,
+    pub interactions: Vec<InteractionRecord>,
+    pub fixed_effects: Vec<VariableRecord>,
+    pub merged_fes: Vec<MergedFeRecord>,
+    pub endogenous: Vec<VariableRecord>,
+    pub instruments: Vec<VariableRecord>,
+    pub mediators: Vec<VariableRecord>,
+    pub nested_fes: Vec<NestedFeRecord>,
+    pub has_intercept: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Python formatting & quoting helpers
+// ---------------------------------------------------------------------------
+
+/// Format a string with Python's `repr()` rules so error messages match byte-for-byte.
+fn py_repr(s: &str) -> String {
+    let has_single = s.contains('\'');
+    let has_double = s.contains('"');
+    let quote = if has_single && !has_double { '"' } else { '\'' };
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push(quote);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// Format an `f64` following Python's `str(float)` rules.
+fn py_float_str(v: f64) -> String {
+    if v == 0.0 {
+        return if v.is_sign_negative() {
+            "-0.0".to_string()
+        } else {
+            "0.0".to_string()
+        };
+    }
+    let sign = if v.is_sign_negative() { "-" } else { "" };
+    let abs_str = v.abs().to_string();
+    let (int_part, frac_part) = match abs_str.split_once('.') {
+        Some((i, f)) => (i, f),
+        None => (abs_str.as_str(), ""),
+    };
+
+    let (exp, digits_owned): (isize, String) = if int_part != "0" {
+        let exp = (int_part.len() as isize) - 1;
+        let combined = format!("{int_part}{frac_part}");
+        (exp, combined.trim_end_matches('0').to_string())
+    } else {
+        let zeros = frac_part.bytes().take_while(|&b| b == b'0').count();
+        let exp = -((zeros as isize) + 1);
+        (exp, frac_part[zeros..].trim_end_matches('0').to_string())
+    };
+
+    if !(-4..16).contains(&exp) {
+        let mantissa = if digits_owned.len() <= 1 {
+            digits_owned
+        } else {
+            format!("{}.{}", &digits_owned[..1], &digits_owned[1..])
+        };
+        let exp_sign = if exp >= 0 { '+' } else { '-' };
+        format!("{sign}{mantissa}e{exp_sign}{:02}", exp.unsigned_abs())
+    } else if abs_str.contains('.') {
+        format!("{sign}{abs_str}")
+    } else {
+        format!("{sign}{abs_str}.0")
+    }
+}
+
+fn needs_quoting(name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    if name.chars().all(|c| c.is_numeric()) || name.chars().next().is_some_and(|c| c.is_numeric()) {
+        return true;
+    }
+    for ch in name.chars() {
+        if !(ch.is_alphanumeric() || ch == '_') {
+            return true;
+        }
+    }
+    is_sql_reserved(name)
+}
+
+fn quote_identifier(name: &str) -> String {
+    if name.starts_with('"') && name.ends_with('"') && name.len() >= 2 {
+        return name.to_string();
+    }
+    if needs_quoting(name) {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    } else {
+        name.to_string()
+    }
+}
+
+fn make_sql_safe_name(name: &str) -> String {
+    if name == "_intercept" {
+        return "_intercept".to_string();
+    }
+    let mut safe = name.to_string();
+    for (pat, rep) in [
+        ("!=", "_ne_"),
+        (">=", "_gte_"),
+        ("<=", "_lte_"),
+        ("==", "_eq_"),
+        (">", "_gt_"),
+        ("<", "_lt_"),
+        ("=", "_eq_"),
+        ("!", "_not_"),
+        ("(", "_"),
+        (")", "_"),
+        ("+", "_"),
+        ("-", "_"),
+        ("*", "_"),
+        (":", "_"),
+        (".", "_"),
+        (" ", "_"),
+        ("^", "_pow_"),
+        ("/", "_"),
+        (",", "_"),
+        (";", "_"),
+        ("&", "_and_"),
+        ("|", "_or_"),
+    ] {
+        safe = safe.replace(pat, rep);
+    }
+    let mut collapsed = String::with_capacity(safe.len());
+    let mut prev_underscore = false;
+    for ch in safe.chars() {
+        if ch == '_' {
+            if !prev_underscore && !collapsed.is_empty() {
+                collapsed.push('_');
+            }
+            prev_underscore = true;
+        } else {
+            collapsed.push(ch);
+            prev_underscore = false;
+        }
+    }
+    let trimmed = collapsed.trim_matches('_');
+    if trimmed.chars().next().is_some_and(|c| c.is_numeric()) {
+        format!("x_{trimmed}")
+    } else {
+        trimmed.to_string()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Formula string scanners
+// ---------------------------------------------------------------------------
+
+fn contains_bare_i_call(formula: &str) -> bool {
+    let mut prev: Option<char> = None;
+    for (idx, ch) in formula.char_indices() {
+        if ch == 'i' {
+            let word_before = prev.is_some_and(|p| p.is_alphanumeric() || p == '_');
+            if !word_before {
+                let rest = formula[idx + 1..].trim_start();
+                if rest.starts_with('(') {
+                    return true;
+                }
+            }
+        }
+        prev = Some(ch);
+    }
+    false
+}
+
+fn split_terms(expr: &str) -> Vec<String> {
+    let mut terms = Vec::new();
+    let mut current = String::new();
+    let mut depth: isize = 0;
+    for ch in expr.chars() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+        }
+        if ch == '+' && depth == 0 {
+            if !current.is_empty() {
+                terms.push(current.trim().to_string());
+                current.clear();
+            }
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.is_empty() {
+        terms.push(current.trim().to_string());
+    }
+    terms
+}
+
+fn find_matching_paren(expr: &str, open_byte_idx: usize) -> Option<usize> {
+    let mut depth: isize = 0;
+    for (offset, ch) in expr[open_byte_idx..].char_indices() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(open_byte_idx + offset);
+            }
+        }
+    }
+    None
+}
+
+fn strip_trailing_minus_one(term: &str) -> (String, bool) {
+    let mut cleaned = term.trim().to_string();
+    let mut stripped_any = false;
+    while !cleaned.is_empty() {
+        let bytes = cleaned.as_bytes();
+        // Pattern: `(?<![0-9.][eE])-\s*1(?![A-Za-z0-9_.])\s*$`
+        if !bytes.ends_with(b"1") {
+            break;
+        }
+        let mut idx = bytes.len() - 1; // points to '1'
+        while idx > 0 && (bytes[idx - 1] as char).is_whitespace() {
+            // Note: multi-byte Unicode whitespace is checked via char iteration below if needed
+            idx -= 1;
+        }
+        // Handle potential multi-byte whitespace before '1'
+        let before_one = cleaned[..bytes.len() - 1].trim_end();
+        let minus_pos = match before_one.strip_suffix('-') {
+            Some(prefix) => prefix.len(),
+            None => break,
+        };
+        let prefix = &cleaned[..minus_pos];
+        let pb = prefix.as_bytes();
+        if pb.len() >= 2 && matches!(pb[pb.len() - 1], b'e' | b'E') && (pb[pb.len() - 2].is_ascii_digit() || pb[pb.len() - 2] == b'.') {
+            break;
+        }
+        let mut depth: isize = 0;
+        for ch in prefix.chars() {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+            }
+        }
+        if depth != 0 {
+            break;
+        }
+        cleaned = prefix.trim().to_string();
+        stripped_any = true;
+    }
+    (cleaned, stripped_any)
+}
+
+fn strip_no_intercept(cov_string: &str) -> (String, bool) {
+    let mut has_intercept = true;
+    let mut kept_terms: Vec<String> = Vec::new();
+    for raw_term in split_terms(cov_string) {
+        let term = raw_term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        let (stripped, stripped_minus_one) = strip_trailing_minus_one(term);
+        if stripped_minus_one {
+            has_intercept = false;
+            if !matches!(stripped.as_str(), "" | "0" | "1") {
+                kept_terms.push(stripped);
+            }
+        } else if term == "0" {
+            has_intercept = false;
+        } else if term == "1" {
+            has_intercept = true;
+            kept_terms.push("1".to_string());
+        } else {
+            kept_terms.push(term.to_string());
+        }
+    }
+    if !has_intercept {
+        kept_terms.retain(|t| t != "1");
+    }
+    (kept_terms.join(" + "), has_intercept)
+}
+
+fn is_lag_lead(term: &str) -> bool {
+    let mut chars = term.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first != 'L' && first != 'F' {
+        return false;
+    }
+    let mut saw_dot = false;
+    let mut after_dot = String::new();
+    for ch in chars {
+        if !saw_dot {
+            if ch == '.' {
+                saw_dot = true;
+            } else if !ch.is_numeric() {
+                return false;
+            }
+        } else {
+            if ch == '\n' {
+                return false;
+            }
+            after_dot.push(ch);
+        }
+    }
+    saw_dot && !after_dot.is_empty()
+}
+
+fn is_simple_identifier(term: &str) -> bool {
+    let mut chars = term.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return false;
+    }
+    chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
+}
+
+/// Match `^(\d+(?:\.\d*)?(?:[eE][+-]?\d+)?|\.\d+(?:[eE][+-]?\d+)?)$` (with Python's `\d`).
+fn is_shift_number(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    if bytes[i] == b'.' {
+        i += 1;
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    } else if bytes[i].is_ascii_digit() {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b'.' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+        }
+    } else {
+        return false;
+    }
+    if i < bytes.len() && (bytes[i] == b'e' || bytes[i] == b'E') {
+        i += 1;
+        if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
+            i += 1;
+        }
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+    }
+    i == bytes.len()
+}
+
+fn parse_inner_expression(expr: &str) -> (String, f64) {
+    // Replicates `^(.+?)\s*([+\-])\s*(\d+(?:\.\d*)?(?:[eE][+\-]?\d+)?|\.\d+(?:[eE][+\-]?\d+)?)$`
+    let mut prev_non_empty = false;
+    for (idx, ch) in expr.char_indices() {
+        if !prev_non_empty {
+            if ch == '\n' {
+                break;
+            }
+            prev_non_empty = true;
+            continue;
+        }
+        if ch == '\n' {
+            break;
+        }
+        if ch == '+' || ch == '-' {
+            let rest = expr[idx + 1..].trim_start();
+            if is_shift_number(rest) {
+                if let Ok(val) = rest.parse::<f64>() {
+                    let var = expr[..idx].trim().to_string();
+                    let shift = if ch == '+' { val } else { -val };
+                    return (var, shift);
+                }
+            }
+        }
+    }
+    (expr.to_string(), 0.0)
+}
+
+fn make_variable(
+    name: String,
+    transform: Transform,
+    transform_shift: f64,
+    display_name: Option<String>,
+    is_expression: bool,
+) -> VariableRecord {
+    let display = display_name.unwrap_or_else(|| {
+        if name.starts_with('(') {
+            make_sql_safe_name(&name)
+        } else if transform != Transform::None {
+            if transform_shift != 0.0 {
+                let sign = if transform_shift > 0.0 { "+" } else { "" };
+                format!("{}({name}{sign}{})", transform.as_str(), py_float_str(transform_shift))
+            } else {
+                format!("{}({name})", transform.as_str())
+            }
+        } else {
+            name.clone()
+        }
+    });
+    let sql_name = make_sql_safe_name(&display);
+    VariableRecord {
+        name,
+        display_name: display,
+        sql_name,
+        transform,
+        transform_shift,
+        is_expression,
+    }
+}
+
+fn make_expression_variable(expr: &str) -> VariableRecord {
+    let normalized = expr.trim().to_string();
+    make_variable(
+        normalized.clone(),
+        Transform::None,
+        0.0,
+        Some(normalized),
+        true,
+    )
+}
+
+fn match_transform_call(term: &str) -> Option<(&str, &str)> {
+    if !term.ends_with(')') || term.contains('\n') {
+        return None;
+    }
+    let mut func_end = 0;
+    for (idx, ch) in term.char_indices() {
+        if ch.is_alphanumeric() || ch == '_' {
+            func_end = idx + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if func_end == 0 {
+        return None;
+    }
+    if !term[func_end..].starts_with('(') {
+        return None;
+    }
+    if find_matching_paren(term, func_end) == Some(term.len() - 1) {
+        Some((&term[..func_end], &term[func_end + 1..term.len() - 1]))
+    } else {
+        None
+    }
+}
+
+fn parse_single_variable(term: &str) -> Result<VariableRecord> {
+    if is_lag_lead(term) {
+        return Err(Error::Unsupported(format!(
+            "Lag/lead syntax ({}) is not supported. Pre-compute lagged or lead columns in your dataset before calling omnireg.",
+            py_repr(term)
+        )));
+    }
+
+    if let Some((raw_func, raw_inner)) = match_transform_call(term) {
+        let func_upper = raw_func.to_ascii_uppercase();
+        let inner_expr = raw_inner.trim();
+        if func_upper == "I" {
+            return Ok(make_expression_variable(inner_expr));
+        }
+        let Some(transform) = Transform::from_upper(&func_upper) else {
+            return Err(Error::Message(format!(
+                "Unsupported transform function {} in formula term {}. Supported functions: log, log1p, exp, sqrt, I.",
+                py_repr(raw_func),
+                py_repr(term)
+            )));
+        };
+        let (raw_var, shift) = parse_inner_expression(inner_expr);
+        let var_name = if raw_var == "1" {
+            "_intercept".to_string()
+        } else {
+            raw_var
+        };
+        if var_name != "_intercept" && !is_simple_identifier(&var_name) {
+            return Ok(make_expression_variable(term));
+        }
+        return Ok(make_variable(var_name, transform, shift, None, false));
+    }
+
+    let normalized = if term == "1" { "_intercept" } else { term };
+    if normalized != "_intercept" && !is_simple_identifier(normalized) {
+        return Ok(make_expression_variable(normalized));
+    }
+    Ok(make_variable(normalized.to_string(), Transform::None, 0.0, None, false))
+}
+
+fn parse_variable_list(var_string: &str) -> Result<Vec<VariableRecord>> {
+    let mut out = Vec::new();
+    for term in split_terms(var_string) {
+        let t = term.trim();
+        if !t.is_empty() {
+            out.push(parse_single_variable(t)?);
+        }
+    }
+    Ok(out)
+}
+
+fn match_via_call(term: &str) -> Option<&str> {
+    if !term.ends_with(')') || term.contains('\n') || !term.is_char_boundary(3) {
+        return None;
+    }
+    if !term[..3].eq_ignore_ascii_case("via") {
+        return None;
+    }
+    let rest = term[3..].trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let inner = &rest[1..rest.len() - 1];
+    if inner.is_empty() {
+        return None;
+    }
+    Some(inner)
+}
+
+fn split_top_level(s: &str, sep: char) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut depth: isize = 0;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let ch = s[i..].chars().next().expect("valid char boundary");
+        let ch_len = ch.len_utf8();
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+        }
+        let is_double_colon = sep == ':'
+            && ch == ':'
+            && ((i + 1 < bytes.len() && bytes[i + 1] == b':') || (i > 0 && bytes[i - 1] == b':'));
+        if depth == 0 && ch == sep && !is_double_colon {
+            parts.push(current.trim().to_string());
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+        i += ch_len;
+    }
+    parts.push(current.trim().to_string());
+    parts
+}
+
+fn find_interaction_separator(term: &str) -> Option<(char, bool)> {
+    let mut depth: isize = 0;
+    let mut colon_found = false;
+    let bytes = term.as_bytes();
+    for (i, ch) in term.char_indices() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+        } else if depth == 0 {
+            if ch == '*' {
+                return Some(('*', true));
+            }
+            if ch == ':'
+                && !((i + 1 < bytes.len() && bytes[i + 1] == b':')
+                    || (i > 0 && bytes[i - 1] == b':'))
+            {
+                colon_found = true;
+            }
+        }
+    }
+    colon_found.then_some((':', false))
+}
+
+#[allow(clippy::type_complexity)]
+fn parse_covariates_with_interactions(
+    cov_string: &str,
+) -> Result<(Vec<VariableRecord>, Vec<InteractionRecord>, Vec<VariableRecord>)> {
+    let mut covariates = Vec::new();
+    let mut interactions = Vec::new();
+    let mut mediators = Vec::new();
+    let mut seen_terms: HashSet<(String, Transform, u64, bool)> = HashSet::new();
+    let mut seen_interactions: HashSet<((String, Transform, u64, bool), (String, Transform, u64, bool))> =
+        HashSet::new();
+
+    fn owned_key(v: &VariableRecord) -> (String, Transform, u64, bool) {
+        let (n, t, s, e) = v.term_key();
+        (n.to_string(), t, s, e)
+    }
+
+    fn add_var(
+        var: VariableRecord,
+        target: &mut Vec<VariableRecord>,
+        seen: &mut HashSet<(String, Transform, u64, bool)>,
+    ) {
+        let key = owned_key(&var);
+        if seen.insert(key) {
+            target.push(var);
+        }
+    }
+
+    for raw_term in split_terms(cov_string) {
+        let term = raw_term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        if let Some(inner) = match_via_call(term) {
+            for med_name in split_top_level(inner, ',') {
+                if !med_name.is_empty() {
+                    add_var(parse_single_variable(&med_name)?, &mut mediators, &mut seen_terms);
+                }
+            }
+            continue;
+        }
+        if let Some((sep, include_main)) = find_interaction_separator(term) {
+            let parts = split_top_level(term, sep);
+            if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+                return Err(Error::Message(format!(
+                    "Only 2-way interactions are supported; got {}",
+                    py_repr(term)
+                )));
+            }
+            let var1 = parse_single_variable(&parts[0])?;
+            let var2 = parse_single_variable(&parts[1])?;
+            if include_main {
+                add_var(var1.clone(), &mut covariates, &mut seen_terms);
+                add_var(var2.clone(), &mut covariates, &mut seen_terms);
+            }
+            let pair = (owned_key(&var1), owned_key(&var2));
+            if !seen_interactions.insert(pair) {
+                continue;
+            }
+            let name = format!("{}:{}", var1.display_name, var2.display_name);
+            let sql_name = format!("{}_x_{}", var1.sql_name, var2.sql_name);
+            interactions.push(InteractionRecord {
+                name,
+                sql_name,
+                var1,
+                var2,
+            });
+        } else {
+            add_var(parse_single_variable(term)?, &mut covariates, &mut seen_terms);
+        }
+    }
+
+    // Deduplicate interaction display names
+    let mut used: HashSet<String> = HashSet::new();
+    for inter in &mut interactions {
+        let base = inter.name.clone();
+        let mut candidate = base.clone();
+        let mut suffix = 2usize;
+        while used.contains(&candidate) {
+            candidate = format!("{base}_{suffix}");
+            suffix += 1;
+        }
+        used.insert(candidate.clone());
+        inter.name = candidate;
+    }
+
+    Ok((covariates, interactions, mediators))
+}
+
+fn parse_fixed_effects(
+    fe_string: &str,
+) -> Result<(Vec<VariableRecord>, Vec<MergedFeRecord>, Vec<NestedFeRecord>)> {
+    let mut fixed_effects = Vec::new();
+    let mut merged_fes = Vec::new();
+    let mut nested_fes = Vec::new();
+
+    for raw_term in split_terms(fe_string) {
+        let term = raw_term.trim();
+        if term.is_empty() {
+            continue;
+        }
+        if term.contains("%in%") {
+            let parts: Vec<&str> = term.split("%in%").map(str::trim).collect();
+            if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
+                return Err(Error::Message(format!(
+                    "Nested FE syntax must be exactly 'child %in% parent'. Got: {}",
+                    py_repr(term)
+                )));
+            }
+            let child = parse_single_variable(parts[0])?;
+            let parent = parse_single_variable(parts[1])?;
+            nested_fes.push(NestedFeRecord {
+                child_name: child.name.clone(),
+                child_sql_name: child.sql_name.clone(),
+                parent_name: parent.name.clone(),
+                parent_sql_name: parent.sql_name.clone(),
+            });
+            fixed_effects.push(child);
+            continue;
+        }
+        if term.contains('*') {
+            return Err(Error::Message(format!(
+                "Merged FE syntax in the FE segment now uses '^' instead of '*'. Replace {} with {}.",
+                py_repr(term),
+                py_repr(&term.replace('*', "^"))
+            )));
+        }
+        if term.contains('^') {
+            let parts: Vec<&str> = term.split('^').map(str::trim).collect();
+            let mut components = Vec::with_capacity(parts.len());
+            for p in parts {
+                components.push(parse_single_variable(p)?);
+            }
+            let merged_name = components
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+                .join("_");
+            let merged_sql_name = components
+                .iter()
+                .map(|c| c.sql_name.as_str())
+                .collect::<Vec<_>>()
+                .join("_");
+            merged_fes.push(MergedFeRecord {
+                name: merged_name,
+                sql_name: merged_sql_name,
+                components,
+            });
+        } else {
+            fixed_effects.push(parse_single_variable(term)?);
+        }
+    }
+
+    Ok((fixed_effects, merged_fes, nested_fes))
+}
+
+fn parse_instruments(iv_string: &str) -> Result<(Vec<VariableRecord>, Vec<VariableRecord>)> {
+    let s = iv_string.trim();
+    if s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+        let inner = s[1..s.len() - 1].trim();
+        if let Some((endog_raw, inst_raw)) = inner.split_once('~') {
+            let endog_part = endog_raw.trim();
+            let inst_part = inst_raw.trim();
+            if endog_part.is_empty() || inst_part.is_empty() {
+                return Err(Error::Message(format!(
+                    "IV specification requires both endogenous variables and instruments.  Got: {}",
+                    py_repr(s)
+                )));
+            }
+            let endogenous = parse_variable_list(endog_part)?;
+            let instruments = parse_variable_list(inst_part)?;
+            if instruments.len() < endogenous.len() {
+                return Err(Error::Message(format!(
+                    "Number of instruments ({}) must be at least equal to number of endogenous variables ({})",
+                    instruments.len(),
+                    endogenous.len()
+                )));
+            }
+            return Ok((endogenous, instruments));
+        }
+    }
+    Err(Error::Message(format!(
+        "IV specification must use fixest-style syntax '(endog ~ inst1 + inst2)' in the 3rd pipe segment. Got: {}",
+        py_repr(s)
+    )))
+}
+
+#[derive(Eq, PartialEq, Hash)]
+enum AllocKey {
+    Var(String, Transform, u64, bool),
+    Inter(String),
+    Mfe(String),
+}
+
+fn deduplicate_sql_names(formula: &mut FormulaRecord) {
+    let mut assigned_sql: HashMap<AllocKey, String> = HashMap::new();
+    let mut used_sql_names: HashSet<String> = HashSet::new();
+
+    let mut alloc = |key: AllocKey, base_sql_name: &str| -> String {
+        if let Some(existing) = assigned_sql.get(&key) {
+            return existing.clone();
+        }
+        let mut candidate = base_sql_name.to_string();
+        let mut suffix = 2usize;
+        while used_sql_names.contains(&candidate) {
+            candidate = format!("{base_sql_name}_{suffix}");
+            suffix += 1;
+        }
+        used_sql_names.insert(candidate.clone());
+        assigned_sql.insert(key, candidate.clone());
+        candidate
+    };
+
+    let dedup_var = |v: &mut VariableRecord, alloc: &mut dyn FnMut(AllocKey, &str) -> String| {
+        let (n, t, s, e) = v.term_key();
+        let new_sql = alloc(AllocKey::Var(n.to_string(), t, s, e), &v.sql_name);
+        v.sql_name = new_sql;
+    };
+
+    for v in &mut formula.outcomes {
+        dedup_var(v, &mut alloc);
+    }
+    for v in &mut formula.covariates {
+        dedup_var(v, &mut alloc);
+    }
+    for inter in &mut formula.interactions {
+        dedup_var(&mut inter.var1, &mut alloc);
+        dedup_var(&mut inter.var2, &mut alloc);
+        let base_sql = format!("{}_x_{}", inter.var1.sql_name, inter.var2.sql_name);
+        inter.sql_name = alloc(AllocKey::Inter(inter.name.clone()), &base_sql);
+    }
+    for v in &mut formula.fixed_effects {
+        dedup_var(v, &mut alloc);
+    }
+    for mfe in &mut formula.merged_fes {
+        for c in &mut mfe.components {
+            dedup_var(c, &mut alloc);
+        }
+        let base_sql = mfe
+            .components
+            .iter()
+            .map(|c| c.sql_name.as_str())
+            .collect::<Vec<_>>()
+            .join("_");
+        mfe.sql_name = alloc(AllocKey::Mfe(mfe.name.clone()), &base_sql);
+    }
+    for v in &mut formula.endogenous {
+        dedup_var(v, &mut alloc);
+    }
+    for v in &mut formula.instruments {
+        dedup_var(v, &mut alloc);
+    }
+    for v in &mut formula.mediators {
+        dedup_var(v, &mut alloc);
+    }
+    for n in &mut formula.nested_fes {
+        let zero_bits = 0.0_f64.to_bits();
+        n.child_sql_name = alloc(
+            AllocKey::Var(
+                n.child_name.clone(),
+                Transform::None,
+                zero_bits,
+                n.child_name.starts_with('('),
+            ),
+            &n.child_sql_name,
+        );
+        n.parent_sql_name = alloc(
+            AllocKey::Var(
+                n.parent_name.clone(),
+                Transform::None,
+                zero_bits,
+                n.parent_name.starts_with('('),
+            ),
+            &n.parent_sql_name,
+        );
+    }
+}
+
+pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
+    if !formula.contains('~') {
+        return Err(Error::Message(
+            "Formula must contain '~' separator".to_string(),
+        ));
+    }
+    if contains_bare_i_call(formula) {
+        return Err(Error::Unsupported(
+            "Factor variables with i() are not supported yet. Create one 0/1 column per level, \
+             or absorb the variable as a fixed effect: 'y ~ x | t'. \
+             For arithmetic expressions use a capital I(), e.g. I(t > 2)."
+                .to_string(),
+        ));
+    }
+
+    let (lhs, rhs) = formula.split_once('~').expect("checked '~'");
+    let outcomes = parse_variable_list(lhs.trim())?;
+
+    let parts: Vec<&str> = rhs.split('|').map(str::trim).collect();
+    if parts.len() > 4 {
+        return Err(Error::Message(
+            "Formula can have at most 4 parts separated by |".to_string(),
+        ));
+    }
+
+    let mut has_intercept = true;
+    let mut cov_string = parts[0].to_string();
+    if !cov_string.is_empty() {
+        (cov_string, has_intercept) = strip_no_intercept(&cov_string);
+    }
+
+    let (covariates, interactions, mediators) = if !cov_string.is_empty() {
+        parse_covariates_with_interactions(&cov_string)?
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let (fixed_effects, merged_fes, nested_fes) = if parts.len() > 1 && parts[1] != "0" {
+        parse_fixed_effects(parts[1])?
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
+
+    let (endogenous, instruments) = if parts.len() > 2 && !matches!(parts[2], "" | "0") {
+        parse_instruments(parts[2])?
+    } else {
+        (Vec::new(), Vec::new())
+    };
+
+    if !has_intercept
+        && covariates.is_empty()
+        && interactions.is_empty()
+        && endogenous.is_empty()
+        && fixed_effects.is_empty()
+        && merged_fes.is_empty()
+    {
+        return Err(Error::Message(
+            "Formula has no regressors and no intercept.".to_string(),
+        ));
+    }
+
+    if parts.len() > 3 && !matches!(parts[3], "" | "0") {
+        return Err(Error::Message(
+            "Cluster variables are no longer supported in the 4th pipe segment. \
+             Use se_method={'CRV1': 'cluster_var'} instead."
+                .to_string(),
+        ));
+    }
+
+    let mut record = FormulaRecord {
+        outcomes,
+        covariates,
+        interactions,
+        fixed_effects,
+        merged_fes,
+        endogenous,
+        instruments,
+        mediators,
+        nested_fes,
+        has_intercept,
+    };
+    deduplicate_sql_names(&mut record);
+    Ok(record)
+}
+
+pub fn parse_formula(formula: &str) -> Result<String> {
+    let record = parse_formula_record(formula)?;
+    serde_json::to_string(&record)
+        .map_err(|e| Error::Message(format!("failed to serialize formula: {e}")))
+}
+
+// ---------------------------------------------------------------------------
+// SQL translation & source column collection for raw SQL fallback
+// ---------------------------------------------------------------------------
+
+fn rfind_power(expr: &str) -> Option<usize> {
+    let bytes = expr.as_bytes();
+    let mut last = None;
+    let mut i = 0;
+    let mut in_quote = false;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            if in_quote && i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+                i += 2;
+                continue;
+            }
+            in_quote = !in_quote;
+        } else if bytes[i] == b'^' && !in_quote {
+            last = Some(i);
+        }
+        i += 1;
+    }
+    last
+}
+
+fn find_power_operand_start(expr: &str, mut pos: isize) -> usize {
+    let bytes = expr.as_bytes();
+    while pos >= 0 {
+        let idx = pos as usize;
+        // Walk back to start of UTF-8 char
+        let ch_start = floor_char_boundary(expr, idx);
+        let ch = expr[ch_start..].chars().next().expect("char");
+        if ch.is_whitespace() {
+            pos = ch_start as isize - 1;
+        } else {
+            break;
+        }
+    }
+    if pos < 0 {
+        return 0;
+    }
+    let pos_u = floor_char_boundary(expr, pos as usize);
+    if bytes[pos_u] == b')' {
+        let mut depth = 1isize;
+        let mut p = pos_u as isize - 1;
+        while p >= 0 && depth > 0 {
+            if bytes[p as usize] == b')' {
+                depth += 1;
+            } else if bytes[p as usize] == b'(' {
+                depth -= 1;
+            }
+            p -= 1;
+        }
+        let mut start = (p + 1) as usize;
+        while start > 0 {
+            let prev_start = floor_char_boundary(expr, start - 1);
+            let ch = expr[prev_start..start].chars().next().expect("char");
+            if ch.is_alphanumeric() || ch == '.' || ch == '_' {
+                start = prev_start;
+            } else {
+                break;
+            }
+        }
+        return start;
+    }
+
+    let mut start = pos_u + expr[pos_u..].chars().next().expect("char").len_utf8();
+    while start > 0 {
+        let prev_start = floor_char_boundary(expr, start - 1);
+        let ch = expr[prev_start..start].chars().next().expect("char");
+        if ch.is_alphanumeric() || ch == '.' || ch == '_' {
+            start = prev_start;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
+fn find_power_operand_end(expr: &str, mut pos: usize) -> usize {
+    let bytes = expr.as_bytes();
+    let n = bytes.len();
+    while pos < n {
+        let ch = expr[pos..].chars().next().expect("char");
+        if ch.is_whitespace() {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if pos >= n {
+        return n;
+    }
+    if bytes[pos] == b'-' {
+        pos += 1;
+        while pos < n {
+            let ch = expr[pos..].chars().next().expect("char");
+            if ch.is_whitespace() {
+                pos += ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if pos >= n {
+            return n;
+        }
+    }
+    if bytes[pos] == b'(' {
+        return find_matching_paren(expr, pos).map_or(n, |c| c + 1);
+    }
+    while pos < n {
+        let ch = expr[pos..].chars().next().expect("char");
+        if ch.is_alphanumeric() || ch == '.' || ch == '_' {
+            pos += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    let mut j = pos;
+    while j < n {
+        let ch = expr[j..].chars().next().expect("char");
+        if ch.is_whitespace() {
+            j += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if j < n && bytes[j] == b'(' {
+        return find_matching_paren(expr, j).map_or(n, |c| c + 1);
+    }
+    pos
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn translate_supported_functions(expr: &str, depth: usize) -> Result<String> {
+    if depth > MAX_EXPR_DEPTH {
+        return Err(Error::Message(
+            "Formula expression nesting exceeds maximum depth".to_string(),
+        ));
+    }
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0;
+    let bytes = expr.as_bytes();
+    while i < bytes.len() {
+        let ch = expr[i..].chars().next().expect("char");
+        if ch.is_alphabetic() || ch == '_' {
+            let start = i;
+            i += ch.len_utf8();
+            while i < bytes.len() {
+                let c = expr[i..].chars().next().expect("char");
+                if c.is_alphanumeric() || c == '_' {
+                    i += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let func_name = &expr[start..i];
+            let mut j = i;
+            while j < bytes.len() {
+                let c = expr[j..].chars().next().expect("char");
+                if c.is_whitespace() {
+                    j += c.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if j < bytes.len() && bytes[j] == b'(' {
+                if let Some(close_idx) = find_matching_paren(expr, j) {
+                    let lower = func_name.to_ascii_lowercase();
+                    if is_formula_function(&lower) {
+                        let inner = translate_formula_expression_to_sql(
+                            &expr[j + 1..close_idx],
+                            depth + 1,
+                        )?;
+                        let translated = if lower == "i" {
+                            format!("({inner})")
+                        } else {
+                            let tf = Transform::from_upper(&func_name.to_ascii_uppercase())
+                                .expect("formula func");
+                            tf.to_sql(&format!("({inner})"))
+                        };
+                        out.push_str(&translated);
+                        i = close_idx + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(func_name);
+        } else {
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    Ok(out)
+}
+
+fn replace_eq_eq(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'=' && bytes[i + 1] == b'=' {
+            let prev_ok = i == 0 || !matches!(bytes[i - 1], b'!' | b'<' | b'>' | b'=');
+            let next_ok = i + 2 >= bytes.len() || bytes[i + 2] != b'=';
+            if prev_ok && next_ok {
+                out.push('=');
+                i += 2;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().expect("char");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn translate_formula_expression_to_sql(expr: &str, depth: usize) -> Result<String> {
+    let mut sql = replace_eq_eq(&translate_supported_functions(expr, depth)?);
+    while let Some(idx) = rfind_power(&sql) {
+        let left_start = find_power_operand_start(&sql, idx as isize - 1);
+        let right_end = find_power_operand_end(&sql, idx + 1);
+        let left = sql[left_start..idx].trim();
+        let right = sql[idx + 1..right_end].trim();
+        if left.is_empty() || right.is_empty() {
+            return Err(Error::Message(format!(
+                "Invalid power expression: {}",
+                py_repr(&sql)
+            )));
+        }
+        sql = format!("{}POW({left}, {right}){}", &sql[..left_start], &sql[right_end..]);
+    }
+    Ok(sql)
+}
+
+fn collect_source_columns(expr: &str) -> Vec<String> {
+    // Strip single-quoted SQL string literals `'(?:''|[^'])*'`
+    let bytes = expr.as_bytes();
+    let mut stripped = String::with_capacity(expr.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == b'\'' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                        j += 2;
+                        continue;
+                    }
+                    j += 1;
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if closed {
+                stripped.push(' ');
+                i = j;
+                continue;
+            }
+        }
+        let ch = expr[i..].chars().next().expect("char");
+        stripped.push(ch);
+        i += ch.len_utf8();
+    }
+
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut cols: HashSet<String> = HashSet::new();
+    let sb = stripped.as_bytes();
+    let mut pos = 0;
+    while pos < sb.len() {
+        let ch = stripped[pos..].chars().next().expect("char");
+        let prev_is_word = if pos == 0 {
+            false
+        } else {
+            let ps = floor_char_boundary(&stripped, pos - 1);
+            stripped[ps..pos].chars().next().is_some_and(is_word)
+        };
+        if !prev_is_word && (ch.is_ascii_alphabetic() || ch == '_') {
+            let start = pos;
+            pos += 1;
+            while pos < sb.len() && (sb[pos].is_ascii_alphanumeric() || sb[pos] == b'_') {
+                pos += 1;
+            }
+            let next_is_word = if pos >= sb.len() {
+                false
+            } else {
+                stripped[pos..].chars().next().is_some_and(is_word)
+            };
+            if !next_is_word {
+                let ident = &stripped[start..pos];
+                if !is_sql_reserved(ident) && !is_formula_function(ident) {
+                    cols.insert(ident.to_string());
+                }
+            }
+        } else {
+            pos += ch.len_utf8();
+        }
+    }
+    let mut sorted: Vec<String> = cols.into_iter().collect();
+    sorted.sort();
+    sorted
+}
+
+// ---------------------------------------------------------------------------
+// Recursive-descent expression parser (matches Python `ast` + `spec._parse`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum SpecNum {
+    Int(u64),
+    Float(f64),
+}
+
+impl Serialize for SpecNum {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        match self {
+            SpecNum::Int(v) => serializer.serialize_u64(*v),
+            SpecNum::Float(v) => serializer.serialize_f64(*v),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum SpecExpr {
+    Col(String),
+    Str(String),
+    Num(SpecNum),
+    Sql(String, Vec<String>),
+    Cell(Vec<SpecExpr>),
+    Unary(&'static str, Box<SpecExpr>),
+    Binary(&'static str, Box<SpecExpr>, Box<SpecExpr>),
+}
+
+impl SpecExpr {
+    fn is_pow(&self) -> bool {
+        matches!(self, SpecExpr::Binary("^", _, _))
+    }
+}
+
+impl Serialize for SpecExpr {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        match self {
+            SpecExpr::Col(c) => {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element("col")?;
+                seq.serialize_element(c)?;
+                seq.end()
+            }
+            SpecExpr::Str(s) => {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element("str")?;
+                seq.serialize_element(s)?;
+                seq.end()
+            }
+            SpecExpr::Num(n) => {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element("num")?;
+                seq.serialize_element(n)?;
+                seq.end()
+            }
+            SpecExpr::Sql(text, cols) => {
+                let mut seq = serializer.serialize_seq(Some(2 + cols.len()))?;
+                seq.serialize_element("sql")?;
+                seq.serialize_element(text)?;
+                for c in cols {
+                    seq.serialize_element(c)?;
+                }
+                seq.end()
+            }
+            SpecExpr::Cell(args) => {
+                let mut seq = serializer.serialize_seq(Some(1 + args.len()))?;
+                seq.serialize_element("cell")?;
+                for a in args {
+                    seq.serialize_element(a)?;
+                }
+                seq.end()
+            }
+            SpecExpr::Unary(op, arg) => {
+                let mut seq = serializer.serialize_seq(Some(2))?;
+                seq.serialize_element(op)?;
+                seq.serialize_element(arg)?;
+                seq.end()
+            }
+            SpecExpr::Binary(op, left, right) => {
+                let mut seq = serializer.serialize_seq(Some(3))?;
+                seq.serialize_element(op)?;
+                seq.serialize_element(left)?;
+                seq.serialize_element(right)?;
+                seq.end()
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Tok {
+    Ident(String),
+    Str(String),
+    Int(u64),
+    Float(f64),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Pow,
+    EqEq,
+    NotEq,
+    Lt,
+    LtE,
+    Gt,
+    GtE,
+    LParen,
+    RParen,
+    Comma,
+    And,
+    Or,
+    Not,
+    Eof,
+}
+
+struct Unsupported;
+
+fn tokenize_expr(text: &str) -> std::result::Result<Vec<Tok>, Unsupported> {
+    let source = text.trim();
+    if source.is_empty() {
+        return Err(Unsupported);
+    }
+    let bytes = source.as_bytes();
+    let n = bytes.len();
+    let mut toks = Vec::new();
+    let mut i = 0;
+    let mut paren_depth: usize = 0;
+
+    while i < n {
+        let ch = source[i..].chars().next().expect("char");
+        if ch == '\n' || ch == '\r' {
+            if paren_depth == 0 {
+                return Err(Unsupported);
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch.is_whitespace() {
+            i += ch.len_utf8();
+            continue;
+        }
+
+        match bytes[i] {
+            b'(' => {
+                paren_depth += 1;
+                toks.push(Tok::LParen);
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.checked_sub(1).ok_or(Unsupported)?;
+                toks.push(Tok::RParen);
+                i += 1;
+            }
+            b',' => {
+                toks.push(Tok::Comma);
+                i += 1;
+            }
+            b'+' => {
+                toks.push(Tok::Plus);
+                i += 1;
+            }
+            b'-' => {
+                toks.push(Tok::Minus);
+                i += 1;
+            }
+            b'/' => {
+                if i + 1 < n && bytes[i + 1] == b'/' {
+                    return Err(Unsupported);
+                }
+                toks.push(Tok::Slash);
+                i += 1;
+            }
+            b'^' => {
+                toks.push(Tok::Pow);
+                i += 1;
+            }
+            b'*' => {
+                if i + 1 < n && bytes[i + 1] == b'*' {
+                    toks.push(Tok::Pow);
+                    i += 2;
+                } else {
+                    toks.push(Tok::Star);
+                    i += 1;
+                }
+            }
+            b'=' => {
+                if i + 1 < n && bytes[i + 1] == b'=' {
+                    toks.push(Tok::EqEq);
+                    i += 2;
+                } else {
+                    return Err(Unsupported);
+                }
+            }
+            b'!' => {
+                if i + 1 < n && bytes[i + 1] == b'=' {
+                    toks.push(Tok::NotEq);
+                    i += 2;
+                } else {
+                    return Err(Unsupported);
+                }
+            }
+            b'<' => {
+                if i + 1 < n && bytes[i + 1] == b'=' {
+                    toks.push(Tok::LtE);
+                    i += 2;
+                } else if i + 1 < n && bytes[i + 1] == b'<' {
+                    return Err(Unsupported);
+                } else {
+                    toks.push(Tok::Lt);
+                    i += 1;
+                }
+            }
+            b'>' => {
+                if i + 1 < n && bytes[i + 1] == b'=' {
+                    toks.push(Tok::GtE);
+                    i += 2;
+                } else if i + 1 < n && bytes[i + 1] == b'>' {
+                    return Err(Unsupported);
+                } else {
+                    toks.push(Tok::Gt);
+                    i += 1;
+                }
+            }
+            b'\'' => {
+                let start = i + 1;
+                let mut j = start;
+                let mut closed = false;
+                while j < n {
+                    match bytes[j] {
+                        b'\'' => {
+                            closed = true;
+                            break;
+                        }
+                        b'\\' | b'\n' | b'\r' => return Err(Unsupported),
+                        _ => j += 1,
+                    }
+                }
+                if !closed {
+                    return Err(Unsupported);
+                }
+                let val = source[start..j].to_string();
+                i = j + 1;
+                // Adjacent string literals (`'a' 'b'`, `'it''s'`) are rejected
+                let rest = source[i..].trim_start();
+                if rest.starts_with('\'') || rest.starts_with('"') {
+                    return Err(Unsupported);
+                }
+                toks.push(Tok::Str(val));
+            }
+            b'"' => return Err(Unsupported),
+            b'0'..=b'9' | b'.' => {
+                let start = i;
+                let mut has_dot = false;
+                let mut has_exp = false;
+                if bytes[i] == b'.' {
+                    has_dot = true;
+                    i += 1;
+                    let digit_start = i;
+                    while i < n && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == digit_start {
+                        return Err(Unsupported);
+                    }
+                } else {
+                    while i < n && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i < n && bytes[i] == b'.' {
+                        has_dot = true;
+                        i += 1;
+                        while i < n && bytes[i].is_ascii_digit() {
+                            i += 1;
+                        }
+                    }
+                }
+                if i < n && (bytes[i] == b'e' || bytes[i] == b'E') {
+                    has_exp = true;
+                    i += 1;
+                    if i < n && (bytes[i] == b'+' || bytes[i] == b'-') {
+                        i += 1;
+                    }
+                    let exp_digits = i;
+                    while i < n && bytes[i].is_ascii_digit() {
+                        i += 1;
+                    }
+                    if i == exp_digits {
+                        return Err(Unsupported);
+                    }
+                }
+                // Reject suffixes like `1_000`, `0x10`, `1j`, `2x`, while matching Python 3.12 allowing `1and x` / `1or x`
+                if i < n {
+                    let next = source[i..].chars().next().expect("char");
+                    let followed_by_kw = ["and", "or"].iter().any(|kw| {
+                        source[i..].starts_with(kw)
+                            && source[i + kw.len()..]
+                                .chars()
+                                .next()
+                                .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
+                    });
+                    if !followed_by_kw && (next.is_alphanumeric() || next == '_' || next == '.') {
+                        return Err(Unsupported);
+                    }
+                }
+                let seg = &source[start..i];
+                if has_dot || has_exp {
+                    let val = seg.parse::<f64>().map_err(|_| Unsupported)?;
+                    if !val.is_finite() {
+                        return Err(Unsupported);
+                    }
+                    toks.push(Tok::Float(val));
+                } else {
+                    // Python 3 forbids leading zeros on non-zero decimal ints (`01`, not `00`)
+                    if seg.len() > 1 && seg.starts_with('0') && seg.bytes().any(|b| b != b'0') {
+                        return Err(Unsupported);
+                    }
+                    let val = seg.parse::<u64>().map_err(|_| Unsupported)?;
+                    toks.push(Tok::Int(val));
+                }
+            }
+            _ => {
+                if !(ch.is_alphabetic() || ch == '_') {
+                    return Err(Unsupported);
+                }
+                let start = i;
+                i += ch.len_utf8();
+                while i < n {
+                    let c = source[i..].chars().next().expect("char");
+                    if c.is_alphanumeric() || c == '_' {
+                        i += c.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let ident = &source[start..i];
+                // Reject string prefixes like `r'a'`, `f'a'`, `b'a'`
+                if i < n && (bytes[i] == b'\'' || bytes[i] == b'"') {
+                    return Err(Unsupported);
+                }
+                match ident {
+                    "and" => toks.push(Tok::And),
+                    "or" => toks.push(Tok::Or),
+                    "not" => toks.push(Tok::Not),
+                    _ => {
+                        if PYTHON_KEYWORDS.contains(&ident) || is_spec_keyword(ident) {
+                            return Err(Unsupported);
+                        }
+                        toks.push(Tok::Ident(ident.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    toks.push(Tok::Eof);
+    Ok(toks)
+}
+
+struct ExprParser<'a> {
+    toks: &'a [Tok],
+    pos: usize,
+    is_subset: bool,
+}
+
+impl<'a> ExprParser<'a> {
+    fn peek(&self) -> &Tok {
+        self.toks.get(self.pos).unwrap_or(&Tok::Eof)
+    }
+
+    fn bump(&mut self) -> Tok {
+        let t = self.peek().clone();
+        if self.pos < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn parse_or(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(Unsupported);
+        }
+        let mut left = self.parse_and(depth)?;
+        while matches!(self.peek(), Tok::Or) {
+            self.bump();
+            let right = self.parse_and(depth)?;
+            left = SpecExpr::Binary("or", Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
+        let mut left = self.parse_not(depth)?;
+        while matches!(self.peek(), Tok::And) {
+            self.bump();
+            let right = self.parse_not(depth)?;
+            left = SpecExpr::Binary("and", Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_not(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(Unsupported);
+        }
+        if matches!(self.peek(), Tok::Not) {
+            self.bump();
+            let arg = self.parse_not(depth + 1)?;
+            Ok(SpecExpr::Unary("not", Box::new(arg)))
+        } else {
+            self.parse_cmp(depth)
+        }
+    }
+
+    fn cmp_op(tok: &Tok) -> Option<&'static str> {
+        match tok {
+            Tok::EqEq => Some("=="),
+            Tok::NotEq => Some("!="),
+            Tok::Lt => Some("<"),
+            Tok::LtE => Some("<="),
+            Tok::Gt => Some(">"),
+            Tok::GtE => Some(">="),
+            _ => None,
+        }
+    }
+
+    fn parse_cmp(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
+        let left = self.parse_add(depth)?;
+        if let Some(op) = Self::cmp_op(self.peek()) {
+            self.bump();
+            let right = self.parse_add(depth)?;
+            // Reject chained comparisons (`1 < x < 2`)
+            if Self::cmp_op(self.peek()).is_some() {
+                return Err(Unsupported);
+            }
+            return Ok(SpecExpr::Binary(op, Box::new(left), Box::new(right)));
+        }
+        Ok(left)
+    }
+
+    fn parse_add(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
+        let mut left = self.parse_mul(depth)?;
+        loop {
+            let op = match self.peek() {
+                Tok::Plus => "+",
+                Tok::Minus => "-",
+                _ => break,
+            };
+            self.bump();
+            let right = self.parse_mul(depth)?;
+            left = SpecExpr::Binary(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_mul(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
+        let mut left = self.parse_unary(depth)?;
+        loop {
+            let op = match self.peek() {
+                Tok::Star => "*",
+                Tok::Slash => "/",
+                _ => break,
+            };
+            self.bump();
+            let right = self.parse_unary(depth)?;
+            left = SpecExpr::Binary(op, Box::new(left), Box::new(right));
+        }
+        Ok(left)
+    }
+
+    fn parse_unary(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(Unsupported);
+        }
+        if matches!(self.peek(), Tok::Minus) {
+            self.bump();
+            let arg = self.parse_unary(depth + 1)?;
+            if self.is_subset && arg.is_pow() {
+                return Err(Unsupported);
+            }
+            return Ok(SpecExpr::Unary("neg", Box::new(arg)));
+        }
+        self.parse_pow(depth)
+    }
+
+    fn parse_pow(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(Unsupported);
+        }
+        let left = self.parse_primary(depth)?;
+        if matches!(self.peek(), Tok::Pow) {
+            self.bump();
+            let right = self.parse_unary(depth + 1)?;
+            if self.is_subset && (left.is_pow() || right.is_pow()) {
+                return Err(Unsupported);
+            }
+            return Ok(SpecExpr::Binary("^", Box::new(left), Box::new(right)));
+        }
+        Ok(left)
+    }
+
+    fn parse_primary(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
+        if depth > MAX_EXPR_DEPTH {
+            return Err(Unsupported);
+        }
+        match self.bump() {
+            Tok::Ident(name) => {
+                if matches!(self.peek(), Tok::LParen) {
+                    let lower = name.to_ascii_lowercase();
+                    let func_op: &'static str = match lower.as_str() {
+                        "log" => {
+                            if self.is_subset {
+                                return Err(Unsupported);
+                            }
+                            "log"
+                        }
+                        "log1p" => "log1p",
+                        "exp" => "exp",
+                        "sqrt" => "sqrt",
+                        _ => return Err(Unsupported),
+                    };
+                    self.bump(); // '('
+                    let arg = self.parse_or(depth + 1)?;
+                    if matches!(self.peek(), Tok::Comma) {
+                        self.bump();
+                    }
+                    if !matches!(self.bump(), Tok::RParen) {
+                        return Err(Unsupported);
+                    }
+                    return Ok(SpecExpr::Unary(func_op, Box::new(arg)));
+                }
+                Ok(SpecExpr::Col(name))
+            }
+            Tok::Str(s) => Ok(SpecExpr::Str(s)),
+            Tok::Int(v) => Ok(SpecExpr::Num(SpecNum::Int(v))),
+            Tok::Float(v) => Ok(SpecExpr::Num(SpecNum::Float(v))),
+            Tok::LParen => {
+                let inner = self.parse_or(depth + 1)?;
+                if !matches!(self.bump(), Tok::RParen) {
+                    return Err(Unsupported);
+                }
+                Ok(inner)
+            }
+            _ => Err(Unsupported),
+        }
+    }
+}
+
+fn parse_expr_text(text: &str, sql: &str, is_subset: bool) -> SpecExpr {
+    if text.contains('#') || text.contains("--") {
+        return SpecExpr::Sql(sql.to_string(), Vec::new());
+    }
+    let Ok(toks) = tokenize_expr(text) else {
+        return SpecExpr::Sql(sql.to_string(), Vec::new());
+    };
+    let mut parser = ExprParser {
+        toks: &toks,
+        pos: 0,
+        is_subset,
+    };
+    match parser.parse_or(0) {
+        Ok(expr) if matches!(parser.peek(), Tok::Eof) => expr,
+        _ => SpecExpr::Sql(sql.to_string(), Vec::new()),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// model_spec: FormulaRecord -> ModelSpec JSON
+// ---------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(default)]
+struct ModelSpecOptions {
+    vcov: String,
+    clusters: Vec<String>,
+    subset: Option<String>,
+    singletons: String,
+}
+
+impl Default for ModelSpecOptions {
+    fn default() -> Self {
+        Self {
+            vcov: "HC1".to_string(),
+            clusters: Vec::new(),
+            subset: None,
+            singletons: "iterative".to_string(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct SpecTerm {
+    name: String,
+    expr: SpecExpr,
+}
+
+#[derive(Serialize)]
+struct SpecSample {
+    #[serde(rename = "where")]
+    where_expr: Option<SpecExpr>,
+    singletons: String,
+}
+
+#[derive(Serialize)]
+struct ModelSpecJson {
+    outcomes: Vec<SpecTerm>,
+    exogenous: Vec<SpecTerm>,
+    endogenous: Vec<SpecTerm>,
+    instruments: Vec<SpecTerm>,
+    mediators: Vec<SpecTerm>,
+    effects: Vec<SpecTerm>,
+    clusters: Vec<SpecTerm>,
+    nested: Vec<(String, SpecTerm)>,
+    intercept: bool,
+    vcov: String,
+    sample: SpecSample,
+}
+
+fn variable_to_term(var: &VariableRecord) -> Result<SpecTerm> {
+    let expr = if var.is_expr() {
+        let sql = var.sql_expression()?;
+        let parsed = parse_expr_text(&var.name, &sql, false);
+        match parsed {
+            SpecExpr::Sql(sql_text, _) => SpecExpr::Sql(sql_text, collect_source_columns(&var.name)),
+            other => other,
+        }
+    } else {
+        let mut expr = SpecExpr::Col(var.name.clone());
+        if var.transform != Transform::None {
+            if var.transform_shift != 0.0 {
+                expr = SpecExpr::Binary(
+                    "+",
+                    Box::new(expr),
+                    Box::new(SpecExpr::Num(SpecNum::Float(var.transform_shift))),
+                );
+            }
+            expr = SpecExpr::Unary(var.transform.as_str(), Box::new(expr));
+        }
+        expr
+    };
+    Ok(SpecTerm {
+        name: var.display_name.clone(),
+        expr,
+    })
+}
+
+pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
+    let options: ModelSpecOptions = if options_json.trim().is_empty() {
+        ModelSpecOptions::default()
+    } else {
+        serde_json::from_str(options_json)
+            .map_err(|e| Error::Message(format!("invalid model_spec options: {e}")))?
+    };
+
+    let parsed = parse_formula_record(formula)?;
+
+    let mut merged_terms: Vec<SpecTerm> = Vec::with_capacity(parsed.merged_fes.len());
+    let mut merged_map: HashMap<&str, usize> = HashMap::new();
+    for mfe in &parsed.merged_fes {
+        let mut comps = Vec::with_capacity(mfe.components.len());
+        for c in &mfe.components {
+            comps.push(variable_to_term(c)?.expr);
+        }
+        let idx = merged_terms.len();
+        merged_map.insert(mfe.name.as_str(), idx);
+        merged_terms.push(SpecTerm {
+            name: mfe.name.clone(),
+            expr: SpecExpr::Cell(comps),
+        });
+    }
+
+    let mut clusters = Vec::with_capacity(options.clusters.len());
+    for c in &options.clusters {
+        if c.contains('^') {
+            let parts: Vec<&str> = c.split('^').map(str::trim).collect();
+            let name = parts.join("_");
+            let cols = parts
+                .into_iter()
+                .map(|p| SpecExpr::Col(p.to_string()))
+                .collect();
+            clusters.push(SpecTerm {
+                name,
+                expr: SpecExpr::Cell(cols),
+            });
+        } else if let Some(&idx) = merged_map.get(c.as_str()) {
+            let t = &merged_terms[idx];
+            clusters.push(SpecTerm {
+                name: t.name.clone(),
+                expr: t.expr.clone(),
+            });
+        } else {
+            clusters.push(SpecTerm {
+                name: c.clone(),
+                expr: SpecExpr::Col(c.clone()),
+            });
+        }
+    }
+
+    let endog_names: HashSet<&str> = parsed
+        .endogenous
+        .iter()
+        .map(|v| v.display_name.as_str())
+        .collect();
+    let mut exogenous = Vec::new();
+    for v in &parsed.covariates {
+        if !v.is_intercept() && !endog_names.contains(v.display_name.as_str()) {
+            exogenous.push(variable_to_term(v)?);
+        }
+    }
+    for inter in &parsed.interactions {
+        let e1 = variable_to_term(&inter.var1)?.expr;
+        let e2 = variable_to_term(&inter.var2)?.expr;
+        exogenous.push(SpecTerm {
+            name: inter.name.clone(),
+            expr: SpecExpr::Binary("*", Box::new(e1), Box::new(e2)),
+        });
+    }
+
+    let mut effects = Vec::with_capacity(parsed.fixed_effects.len() + merged_terms.len());
+    for v in &parsed.fixed_effects {
+        effects.push(variable_to_term(v)?);
+    }
+    effects.extend(merged_terms);
+
+    let fe_by_sql: HashMap<&str, &str> = parsed
+        .fixed_effects
+        .iter()
+        .map(|v| (v.sql_name.as_str(), v.display_name.as_str()))
+        .collect();
+    let nested = parsed
+        .nested_fes
+        .iter()
+        .map(|n| {
+            let child = fe_by_sql
+                .get(n.child_sql_name.as_str())
+                .copied()
+                .unwrap_or(n.child_name.as_str())
+                .to_string();
+            (
+                child,
+                SpecTerm {
+                    name: n.parent_name.clone(),
+                    expr: SpecExpr::Col(n.parent_name.clone()),
+                },
+            )
+        })
+        .collect();
+
+    let outcomes = parsed
+        .outcomes
+        .iter()
+        .map(variable_to_term)
+        .collect::<Result<Vec<_>>>()?;
+    let endogenous = parsed
+        .endogenous
+        .iter()
+        .map(variable_to_term)
+        .collect::<Result<Vec<_>>>()?;
+    let instruments = parsed
+        .instruments
+        .iter()
+        .map(variable_to_term)
+        .collect::<Result<Vec<_>>>()?;
+    let mediators = parsed
+        .mediators
+        .iter()
+        .map(variable_to_term)
+        .collect::<Result<Vec<_>>>()?;
+
+    if !matches!(options.singletons.as_str(), "iterative" | "one_pass" | "keep") {
+        return Err(Error::Message(format!(
+            "singletons must be iterative, one_pass or keep, got {}",
+            py_repr(&options.singletons)
+        )));
+    }
+
+    let where_expr = options
+        .subset
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| parse_expr_text(s, s, true));
+
+    let spec = ModelSpecJson {
+        outcomes,
+        exogenous,
+        endogenous,
+        instruments,
+        mediators,
+        effects,
+        clusters,
+        nested,
+        intercept: parsed.has_intercept,
+        vcov: options.vcov,
+        sample: SpecSample {
+            where_expr,
+            singletons: options.singletons,
+        },
+    };
+
+    serde_json::to_string(&spec)
+        .map_err(|e| Error::Message(format!("failed to serialize ModelSpec: {e}")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_nesting_does_not_overflow_stack() {
+        let deep = format!("y ~ I({}x{})", "(".repeat(400), ")".repeat(400));
+        let json = model_spec(&deep, "{}").expect("parses without stack overflow");
+        assert!(json.contains("\"sql\""));
+    }
+
+    #[test]
+    fn basic_formula_and_spec_roundtrip() {
+        let f = parse_formula("y ~ x + log(x + 1) + x:z + 0 | f + a^b | (d ~ z1 + z2)").unwrap();
+        assert!(f.contains("\"has_intercept\":false"));
+        let s = model_spec(
+            "y ~ x + log(x + 1) + x:z + 0 | f + a^b | (d ~ z1 + z2)",
+            r#"{"vcov":"CRV1","clusters":["g","a_b"]}"#,
+        )
+        .unwrap();
+        assert!(s.contains("\"log(x+1.0)\""));
+        assert!(s.contains("\"a_b\""));
+    }
+}

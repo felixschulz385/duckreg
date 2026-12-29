@@ -1,0 +1,31 @@
+[workspace]
+name = "omnireg-rust-trial"
+channels = ["conda-forge"]
+platforms = ["osx-64", "linux-64"]
+
+# Python: core, binding and the comparison with the Python package
+[feature.py.dependencies]
+rust = "1.101.*"
+c-compiler = "*"
+python = "3.12.*"
+numpy = "*"
+pandas = "*"
+scipy = "*"
+pyarrow = "*"
+python-duckdb = "*"
+pytest = "*"
+
+# R without Python: shows that R needs none
+[feature.r.dependencies]
+rust = "1.101.*"
+c-compiler = "*"
+r-base = "*"
+r-dbi = "*"
+r-duckdb = "*"
+r-jsonlite = "*"
+r-testthat = "*"
+r-rcmdcheck = "*"
+
+[environments]
+default = { features = ["py"], no-default-feature = true }
+r = { features = ["r"], no-default-feature = true }

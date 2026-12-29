@@ -2,10 +2,10 @@
 
 from typing import Any, Dict
 
-from .linear import _LinearEstimator
+from .compiled import CoreEstimator
 
 
-class DuckFE(_LinearEstimator):
+class DuckFE(CoreEstimator):
     """Fixed-effects OLS estimator supporting iterative demeaning and Mundlak."""
 
     def __init__(

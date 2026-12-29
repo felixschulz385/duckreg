@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=77", "setuptools-scm>=8"]
+requires = ["setuptools>=77", "setuptools-scm>=8", "setuptools-rust>=1.10"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -40,6 +40,37 @@ Upstream = "https://github.com/py-econometrics/duckreg"
 
 [tool.setuptools.packages.find]
 include = ["omnireg*"]
+
+[[tool.setuptools-rust.ext-modules]]
+target = "omnireg._core"
+path = "rust/python/Cargo.toml"
+binding = "PyO3"
+debug = false  # also for `pip install -e`, which would otherwise build slow code
+
+# one wheel per platform serves every Python from 3.10 on
+[tool.distutils.bdist_wheel]
+py-limited-api = "cp310"
+
+[tool.cibuildwheel]
+build = "cp310-*"
+skip = "*-musllinux*"
+test-command = "python -c \"import omnireg._core as c; c.fit\""
+
+[tool.cibuildwheel.linux]
+archs = ["x86_64"]
+manylinux-x86_64-image = "manylinux_2_28"
+before-all = "curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal"
+environment = { PATH = "$HOME/.cargo/bin:$PATH" }
+# the R package needs to know the name of the file
+repair-wheel-command = "auditwheel repair --plat manylinux_2_28_x86_64 --only-plat -w {dest_dir} {wheel}"
+
+[tool.cibuildwheel.macos]
+archs = ["x86_64", "arm64"]
+before-all = "rustup target add x86_64-apple-darwin aarch64-apple-darwin"
+environment = { MACOSX_DEPLOYMENT_TARGET = "11.0" }
+
+[tool.cibuildwheel.windows]
+archs = ["AMD64"]
 
 [tool.setuptools_scm]
 version_file = "omnireg/_scm_version.py"

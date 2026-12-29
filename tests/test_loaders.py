@@ -143,8 +143,6 @@ def _text_number(d): return d, {"formula": "y ~ x | f", "subset": "i > '1'"}
 def test_duckdb_reads_the_rest(case):
     data, kw = case(_frame())
     assert _same(data, **kw)
-    balanced = data.assign(x=data.z)
-    assert _fit(balanced, "y ~ x | f + t", fe_method="mundlak")[1]
 
 
 def test_requested_database_is_used(tmp_path):

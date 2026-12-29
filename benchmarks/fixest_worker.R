@@ -24,6 +24,7 @@ vcov <- if (req$vcov == "HC1") {
 fml <- stats::as.formula(req$formula)
 total <- req$warmups + req$repetitions
 measurements <- vector("list", total)
+read_seconds <- numeric(total)
 fit <- NULL
 
 for (i in seq_len(total)) {
@@ -31,6 +32,7 @@ for (i in seq_len(total)) {
   invisible(gc())
   started <- proc.time()
   df <- as.data.frame(arrow::read_parquet(req$parquet))
+  read_seconds[[i]] <- unname((proc.time() - started)[["elapsed"]])
   fit <- feols(fml, data = df, vcov = vcov)
   elapsed <- proc.time() - started
   rm(df)
@@ -57,6 +59,7 @@ jsonlite::write_json(list(
   standard_errors = standard_errors,
   nobs = nobs(fit),
   extra = list(
+    median_read_seconds = median(tail(read_seconds, req$repetitions)),
     r_version = R.version.string,
     fixest_version = as.character(packageVersion("fixest")),
     arrow_version = as.character(packageVersion("arrow"))

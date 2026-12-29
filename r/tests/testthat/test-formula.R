@@ -23,6 +23,10 @@ test_that("standard errors are translated", {
 })
 
 test_that("a release installs the core of the same version", {
-  expect_match(core_source(package_version("0.8.0")), "/v0.8.0/omnireg-0.8.0-py3", fixed = TRUE)
+  v <- package_version("0.8.0")
+  expect_match(core_source(v, wheel_platform("Darwin", "arm64")),
+    "/v0.8.0/omnireg-0.8.0-cp310-abi3-macosx_11_0_arm64.whl", fixed = TRUE)
+  expect_equal(wheel_platform("Windows", "x86-64"), "win_amd64")
+  expect_match(core_source(v, wheel_platform("Linux", "aarch64")), "git+.*@v0.8.0$")
   expect_match(core_source(package_version("0.8.0.9000")), "git+", fixed = TRUE)
 })

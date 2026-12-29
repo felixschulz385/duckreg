@@ -1,6 +1,6 @@
 # Would Rust help next to NumPy?
 
-Date: 2026-12-25. Status: **decided:** no own Rust code for now.
+Date: 2026-12-25. Status: **decided:** no own Rust code for speed. Rust is the language of the possible [compiled core](compiled-core.md), whose purpose is R and Julia without Python.
 
 ## Answer
 

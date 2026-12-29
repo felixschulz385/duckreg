@@ -1,0 +1,13 @@
+Bundled Rust crates in src/rust/vendor.tar.xz:
+
+- itoa 1.0.19 (MIT OR Apache-2.0): David Tolnay
+- memchr 2.8.4 (Unlicense OR MIT): Andrew Gallant, bluss
+- proc-macro2 1.0.113 (MIT OR Apache-2.0): David Tolnay, Alex Crichton
+- quote 1.0.47 (MIT OR Apache-2.0): David Tolnay
+- serde 1.0.230 (MIT OR Apache-2.0): Erick Tryzelaar, David Tolnay
+- serde_core 1.0.230 (MIT OR Apache-2.0): Erick Tryzelaar, David Tolnay
+- serde_derive 1.0.230 (MIT OR Apache-2.0): Erick Tryzelaar, David Tolnay
+- serde_json 1.0.157 (MIT OR Apache-2.0): Erick Tryzelaar, David Tolnay
+- syn 3.0.12 (MIT OR Apache-2.0): David Tolnay
+- unicode-ident 1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0): David Tolnay
+- zmij 1.0.23 (MIT): David Tolnay

@@ -1,0 +1,2 @@
+#!/bin/sh
+rm -rf src/rust/target src/rust/vendor src/rust/.cargo src/rust/libomnireg_r.a src/*.o src/*.so

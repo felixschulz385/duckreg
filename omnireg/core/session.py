@@ -11,8 +11,6 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_SCRATCH_OBJECTS = (
     "_omnireg_demeaned_data",
-    "_mundlak_design",
-    "_mundlak_filtered",
     "_resid_store",
     "_singleton_work",
     "_singleton_next",

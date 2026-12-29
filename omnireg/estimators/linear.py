@@ -11,10 +11,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from ..core.duckdb_engine import DuckDBEngine, _has_sql, _source_relation_sql
+from .. import _core
 from ..core.loaders import row_count
-from ..core.session import duckdb_memory_budget
-from ..core.spec import ModelSpec, Term, from_formula
+from ..core.spec import ModelSpec, Term, from_formula, has_sql, to_json
 from ..core.vcov import VcovSpec, VcovTypeNotSupportedError
 from ..utils.formula_parser import TransformType, quote_identifier
 from ..utils.resources import detect_memory_cap
@@ -36,6 +35,14 @@ class LinearFitResult:
     vcov_meta: Optional[Dict[str, Any]]
     se_type: str
     n_obs: int
+
+
+def _source_relation_sql(relation: str) -> str:
+    """The relation in SQL; a name with spaces needs quotes."""
+    stripped = relation.strip()
+    if "(" in stripped or stripped.startswith('"') or not any(char.isspace() for char in stripped):
+        return relation
+    return quote_identifier(stripped)
 
 
 def _dedupe_terms(terms: Sequence[Term]) -> List[Term]:
@@ -247,24 +254,22 @@ class _LinearEstimator(DuckEstimator):
         data[f"sum_{y_sql}_wss"] = wss_y
         return pd.DataFrame(data)
 
-    def _explicit_engine(self) -> Optional[str]:
-        return None if self.engine == "auto" else self.engine
-
     def _source_row_count(self) -> int:
         n_rows = getattr(self, "_source_n_rows", None)
         if n_rows is None:
             n_rows = row_count(self._source)
-        if n_rows is not None:
-            return int(n_rows)
-        src = _source_relation_sql(self.table_name)
-        return int(self.conn.execute(f"SELECT COUNT(*) FROM {src}").fetchone()[0])
+        if n_rows is None:
+            src = _source_relation_sql(self.table_name)
+            n_rows = self.conn.execute(f"SELECT COUNT(*) FROM {src}").fetchone()[0]
+        return int(n_rows)
 
-    def _memory_budget(self) -> int:
-        if self._conn is not None or not self._read_directly:
-            limit = self.conn
-        else:  # DuckDB's own default is 80% of memory
-            limit = (self.duckdb_kwargs or {}).get("memory_limit") or f"{int(0.8 * detect_memory_cap())}B"
-        return min(2 * 1024**3, duckdb_memory_budget(limit))
+    def _fits_in_memory(self, spec: ModelSpec) -> bool:
+        """Whether the unfiltered rows surely fit in memory, for data read without DuckDB."""
+        # DuckDB's own default is 80% of memory
+        limit = (self.duckdb_kwargs or {}).get("memory_limit") or f"{int(0.8 * detect_memory_cap())}B"
+        fits, estimate = _core.fits_in_memory(to_json(spec), self._source_row_count(), str(limit))
+        self.estimated_memory = int(estimate)
+        return fits
 
     def _can_read_directly(self, spec: ModelSpec, terms: Sequence[Term]) -> bool:
         """Whether NumPy may read the source without DuckDB, before looking at the columns."""
@@ -272,47 +277,7 @@ class _LinearEstimator(DuckEstimator):
         if not self._read_directly or not all(s is None or _SIZE.fullmatch(str(s)) for s in sizes):
             return False  # DuckDB reports a wrong setting
         exprs = [t.expr for t in terms] + ([spec.sample.where] if spec.sample.where is not None else [])
-        return not any(_has_sql(e) for e in exprs)
-
-    def _choose_pooled_engine(self, n_rows: int, k_cols: int, n_clusters: int) -> str:
-        self.estimated_memory = 3 * int(n_rows) * (8 * (k_cols + 2) + 8 * n_clusters)
-        budget = self._memory_budget()
-        return "numpy" if (n_rows < 50_000 and self.estimated_memory < budget) else "duckdb"
-
-    def _choose_fe_engine(self, db_frame, n_rows: int, fe_names: Sequence[str], n_var_cols: int) -> str:
-        if n_rows == 0:
-            return "duckdb"
-        fe_bytes = 8 * len(fe_names)
-        if fe_names:
-            try:
-                col_types = {
-                    row[0]: str(row[1]).upper()
-                    for row in self.conn.execute(f"DESCRIBE {db_frame.table}").fetchall()
-                }
-                fe_bytes = sum(
-                    64
-                    if any(
-                        t in col_types.get(db_frame.k_col[fe], "")
-                        for t in ("VARCHAR", "CHAR", "TEXT", "STRING", "JSON", "BLOB", "STRUCT")
-                    )
-                    else 8
-                    for fe in fe_names
-                )
-            except Exception:
-                fe_bytes = 64 * len(fe_names)
-        row_bytes = max(8, 8 * n_var_cols + fe_bytes)
-        self.estimated_memory = 3 * n_rows * row_bytes
-        budget = self._memory_budget()
-        return "numpy" if self.estimated_memory < budget else "duckdb"
-
-    def _fits_before_filtering(self, n_effects: int, n_var_cols: int) -> bool:
-        """Whether even the unfiltered rows fit in memory, with every effect counted as text.
-
-        If not, ``_choose_fe_engine`` decides on the filtered rows.
-        """
-        n_rows = self._source_row_count()
-        self.estimated_memory = 3 * n_rows * (8 * n_var_cols + 64 * n_effects)
-        return 0 < self.estimated_memory < self._memory_budget()
+        return not any(has_sql(e) for e in exprs)
 
     def _maybe_warn_low_compression(self, regressors: Sequence[str]) -> None:
         if self.compression is not None or self.round_strata is not None:
@@ -413,11 +378,9 @@ class _LinearEstimator(DuckEstimator):
         singleton_mode = "keep" if not self.remove_singletons else self.singleton_pruning
         spec = self._build_spec(vcov_label, clusters_arg, subset_clean, singleton_mode)
 
-        fe_names = tuple(t.name for t in spec.effects)
         clusters = tuple(t.name for t in spec.clusters)
         if vcov_spec is not None and vcov_spec.is_clustered and list(clusters) != list(vcov_spec.cluster_vars or ()):
             vcov_spec = self.vcov_spec = replace(vcov_spec, cluster_vars=list(clusters))
-        all_keys = tuple(dict.fromkeys([*fe_names, *clusters, *(p.name for _, p in spec.nested)]))
         all_terms = _dedupe_terms([
             *spec.outcomes,
             *spec.exogenous,
@@ -428,20 +391,11 @@ class _LinearEstimator(DuckEstimator):
             *spec.clusters,
             *(parent for _, parent in spec.nested),
         ])
-        # the numeric right-hand side: absorbed, fetched and kept together
-        cov_names = tuple(dict.fromkeys(
-            t.name for t in (*spec.exogenous, *spec.endogenous, *spec.instruments, *spec.mediators)
-        ))
-
-        explicit = self._explicit_engine()
-        was_auto = explicit is None
         initial_compression = self.compression
 
         succeeded = False
         try:
-            fit_res, engine_name = self._fit_ols_or_demean(
-                spec, all_terms, all_keys, cov_names, fe_names, clusters, explicit, was_auto, initial_compression,
-            )
+            fit_res = self._fit_in_core(spec, all_terms, initial_compression)
 
             self.point_estimate = fit_res.coefficients
             self.coef_names_ = fit_res.coef_names
@@ -449,7 +403,6 @@ class _LinearEstimator(DuckEstimator):
             self.vcov = fit_res.vcov
             self.vcov_meta = fit_res.vcov_meta
             self._se_type = fit_res.se_type
-            self.resolved_engine = engine_name
             if self.n_obs:
                 comp_rows = self.n_compressed_rows or self.n_obs
                 self.compression_ratio = comp_rows / self.n_obs
@@ -475,64 +428,23 @@ class _LinearEstimator(DuckEstimator):
 
         logger.debug("fit() END")
 
-    def _fit_ols_or_demean(
-        self,
-        spec: ModelSpec,
-        all_terms: List[Term],
-        all_keys: Tuple[str, ...],
-        cov_names: Tuple[str, ...],
-        fe_names: Tuple[str, ...],
-        clusters: Tuple[str, ...],
-        explicit: Optional[str],
-        was_auto: bool,
-        initial_compression: Any,
-    ) -> Tuple[LinearFitResult, str]:
-        is_fe = bool(fe_names)
-        pre_prepared_db_frame = None
-        direct = explicit != "duckdb" and self._can_read_directly(spec, all_terms)
-
-        if explicit is not None:
-            engine_name = explicit
-        elif is_fe and direct and self._fits_before_filtering(len(fe_names), len(cov_names) + 1):
-            engine_name = "numpy"
-        elif is_fe:
-            direct = False
-            db_engine = DuckDBEngine(self.conn)
-            pre_prepared_db_frame = db_engine.prepare(self.table_name, all_terms, spec.sample.where, all_keys)
-            self._live_cleanup.append(("frame", pre_prepared_db_frame, db_engine))
-            self._warn_nonfinite(pre_prepared_db_frame.n_nonfinite)
-            n_rows = db_engine.count(pre_prepared_db_frame)
-            if n_rows == 0:
-                self.n_obs = 0
-                self._raise_if_no_observations()
-            engine_name = self._choose_fe_engine(
-                pre_prepared_db_frame, n_rows, fe_names, len(cov_names) + 1
-            )
-            if engine_name == "duckdb":
-                db_engine.drop(pre_prepared_db_frame)
-        else:
-            n_rows = self._source_row_count()
-            engine_name = self._choose_pooled_engine(
-                n_rows, len(cov_names) + int(spec.intercept), len(clusters)
-            )
-
-        if engine_name == "numpy":
+    def _fit_in_core(self, spec: ModelSpec, all_terms: List[Term], initial_compression: Any) -> LinearFitResult:
+        """Hand over the data as arrays if they can be read exactly without DuckDB, else the connection."""
+        if self.engine != "duckdb":
             try:
-                return (
-                    self._run_in_memory(
-                        direct, spec, all_terms, all_keys, initial_compression, pre_prepared_db_frame
-                    ),
-                    "numpy",
-                )
+                if self._can_read_directly(spec, all_terms) and (self.engine == "numpy" or self._fits_in_memory(spec)):
+                    fit = self._fit_source_arrays(spec, all_terms, initial_compression)
+                    if fit is not None:
+                        return fit
+                return self._fit_on_connection(spec, initial_compression, self.engine)
             except MemoryError:
-                if not was_auto:
+                if self.engine == "numpy":
                     raise
                 self._cleanup_tracked(keep_retained=False)
                 self._integer_columns = None
                 self.metadata["numpy_memory_fallback"] = True
                 self.compression = initial_compression
-
-        return self._run_in_duckdb(spec, initial_compression), "duckdb"
+        return self._fit_on_connection(spec, initial_compression, "duckdb")
 
     def _finalize_retention(self, retained, outcome: str, regressors: Sequence[str], clusters: Sequence[str]) -> None:
         if self.retain_compressed:

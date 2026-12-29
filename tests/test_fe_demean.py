@@ -22,7 +22,6 @@ import pytest
 from unittest.mock import patch
 
 from omnireg import _core, ols
-from omnireg.core.duckdb_engine import DuckDBEngine
 from tests.helpers import (
     assert_coef_se_close,
     assert_coef_near_true,
@@ -521,9 +520,6 @@ class TestDuckDBMemoryBehavior:
 
     def test_fe_duckdb_fit_and_vcov_avoid_fetch_path(self, panel_data):
         with patch.object(
-            DuckDBEngine, "fetch",
-            side_effect=AssertionError("DuckDB FE path should stay out-of-core"),
-        ), patch.object(
             _core, "fit_arrays",
             side_effect=AssertionError("DuckDB FE path should not fit in memory"),
         ):

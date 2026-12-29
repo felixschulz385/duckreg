@@ -12,10 +12,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import numpy as np
 import pandas as pd
-
-from .duckdb_engine import DuckDBEngine
 
 VIEW_NAME = "_omnireg_data"  # an in-memory table inside DuckDB
 
@@ -230,14 +229,14 @@ def _parquet_to_arrays(source, engine, columns):
             for name in columns}
 
 
-@register_loader(FrameSource, DuckDBEngine)
-@register_loader(ArrowSource, DuckDBEngine)
-def _table_to_duckdb(source, engine, columns):
-    engine.conn.register(VIEW_NAME, source.data)
+@register_loader(FrameSource, duckdb.DuckDBPyConnection)
+@register_loader(ArrowSource, duckdb.DuckDBPyConnection)
+def _table_to_duckdb(source, conn, columns):
+    conn.register(VIEW_NAME, source.data)
     return VIEW_NAME
 
 
-@register_loader(ParquetSource, DuckDBEngine)
-@register_loader(ScanSource, DuckDBEngine)
-def _scan_to_duckdb(source, engine, columns):
+@register_loader(ParquetSource, duckdb.DuckDBPyConnection)
+@register_loader(ScanSource, duckdb.DuckDBPyConnection)
+def _scan_to_duckdb(source, conn, columns):
     return source.sql

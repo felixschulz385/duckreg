@@ -1,5 +1,6 @@
 """Tests for the engine-backed OLS/FE pipeline (linear.py)."""
 
+import json
 import re
 
 import duckdb
@@ -8,7 +9,6 @@ import pandas as pd
 import pytest
 
 from omnireg import _core, ols
-from omnireg.core.duckdb_engine import DuckDBEngine
 from omnireg.estimators import DuckFE, DuckRegression
 from omnireg.utils.formula_parser import FormulaParser
 
@@ -46,7 +46,6 @@ def test_auto_pooled_threshold_and_memory_budget():
     })
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(DuckDBEngine, "fetch", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not fetch")))
         mp.setattr(_core, "fit_arrays", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not fit in memory")))
         m_large_comp = ols("y ~ g", data=df_large, se_method="HC1", compression=None)
         m_large_auto = ols("y ~ g", data=df_large, se_method="HC1", compression="auto")
@@ -67,11 +66,13 @@ def test_auto_pooled_threshold_and_memory_budget():
     assert m_tight.resolved_engine == "duckdb"
 
 
-def test_auto_fe_falls_back_to_duckdb_under_tight_memory(monkeypatch):
-    df = _sample_df(240)
-    monkeypatch.setattr("omnireg.estimators.linear.duckdb_memory_budget", lambda conn: 1000)
-    m_tight = ols("y ~ x1 + x2 | f1 + f2", data=df, se_method="HC1")
-    assert m_tight.resolved_engine == "duckdb"
+def test_auto_fe_uses_duckdb_under_tight_memory():
+    df = pd.concat([_sample_df(30_000, seed) for seed in range(8)])
+    kw = dict(data=df, se_method="HC1", resources="off")
+    tight = ols("y ~ x1 + x2 | f1 + f2", memory_limit="64MB", **kw)
+    assert tight.resolved_engine == "duckdb" and tight.estimated_memory == 3 * len(df) * 8 * 5
+    # the filter decides, not the size of the source
+    assert ols("y ~ x1 + x2 | f1 + f2", memory_limit="64MB", subset="f1 < 5", **kw).resolved_engine == "numpy"
 
 
 # ---------------------------------------------------------------------------
@@ -85,12 +86,13 @@ def _oom(*args, **kwargs):
 @pytest.mark.parametrize("formula,fe_method", [
     ("y ~ x2", "auto"), ("y ~ x2 | f1 + f2", "demean"), ("y ~ x1 + x2 | f1 + f2", "mundlak"),
 ])
-@pytest.mark.parametrize("cls,method", [(DuckDBEngine, "fetch"), (_core, "fit_arrays")])
-def test_memory_error_fallback(monkeypatch, cls, method, formula, fe_method):
-    # NumPy fetches from DuckDB only when DuckDB has to read the source, as for this subset
-    kw = dict(data=_sample_df(240), se_method="HC1", fe_method=fe_method, subset="x2 BETWEEN -9 AND 9")
+@pytest.mark.parametrize("subset", [None, "x2 BETWEEN -9 AND 9"])  # with SQL text, DuckDB reads the source
+def test_memory_error_fallback(monkeypatch, subset, formula, fe_method):
+    kw = dict(data=_sample_df(240), se_method="HC1", fe_method=fe_method, subset=subset)
     ref = ols(formula, engine="duckdb", **kw)
-    monkeypatch.setattr(cls, method, _oom)
+    fit = _core.fit
+    monkeypatch.setattr(_core, "fit_arrays", _oom)
+    monkeypatch.setattr(_core, "fit", lambda *a: fit(*a) if json.loads(a[3])["engine"] == "duckdb" else _oom())
     got = ols(formula, engine="auto", **kw)
     assert got.resolved_engine == "duckdb"
     assert got.metadata["numpy_memory_fallback"] is True

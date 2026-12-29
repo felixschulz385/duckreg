@@ -5,15 +5,14 @@ import logging
 import uuid
 import warnings
 from dataclasses import replace
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
 
 from .. import _core
-from ..core.duckdb_engine import DuckDBEngine
 from ..core.loaders import ArrayEngine, load
-from ..core.spec import ModelSpec, SampleSpec, columns, to_json
+from ..core.spec import ModelSpec, columns, to_json
 from ..core.vcov import SSCConfig
 from ..utils.formula_parser import quote_identifier
 from .linear import LinearFitResult, _LinearEstimator
@@ -151,50 +150,27 @@ class CoreEstimator(_LinearEstimator):
             **extra,
         })
 
-    def _run_in_memory(
-        self, direct, spec, all_terms, all_keys, initial_compression, db_frame=None
-    ) -> LinearFitResult:
-        spec = self._core_spec(spec)
-        if direct:
-            needed = dict.fromkeys(c for t in all_terms for c in columns(t.expr))
-            if spec.sample.where is not None:
-                needed.update(dict.fromkeys(columns(spec.sample.where)))
-            try:
-                relation = load(self._source, ArrayEngine(), list(needed))
-                self._integer_columns = {c for c, v in relation.items() if getattr(v.dtype, "kind", "O") in "biu"}
-                return self._fit_arrays(relation, spec, initial_compression, direct=True)
-            except (ImportError, KeyError, NotImplementedError, TypeError) as exc:
-                logger.debug("DuckDB reads the source: %s", exc)
-                self._integer_columns = None
+    def _fit_source_arrays(self, spec, all_terms, initial_compression) -> Optional[LinearFitResult]:
+        """``None`` if only DuckDB reads the source exactly."""
+        needed = dict.fromkeys(c for t in all_terms for c in columns(t.expr))
+        if spec.sample.where is not None:
+            needed.update(dict.fromkeys(columns(spec.sample.where)))
+        try:
+            relation = load(self._source, ArrayEngine(), list(needed))
+            self._integer_columns = {c for c, v in relation.items() if getattr(v.dtype, "kind", "O") in "biu"}
+            return self._fit_arrays(relation, self._core_spec(spec), initial_compression)
+        except (ImportError, KeyError, NotImplementedError, TypeError) as exc:
+            logger.debug("DuckDB reads the source: %s", exc)
+            self._integer_columns = None
+            return None
 
-        db_engine = DuckDBEngine(self.conn)
-        if db_frame is None:
-            db_frame = db_engine.prepare(self.table_name, all_terms, spec.sample.where, all_keys)
-            self._live_cleanup.append(("frame", db_frame, db_engine))
-            self._warn_nonfinite(db_frame.n_nonfinite)
-        relation, plain = db_engine.fetch(db_frame)
-        db_engine.drop(db_frame)
-        plain = {t.name: t for t in plain}
-        spec = replace(
-            spec,
-            **{field: [plain[t.name] for t in getattr(spec, field)] for field in _TERMS},
-            nested=[(child, plain[parent.name]) for child, parent in spec.nested],
-            sample=SampleSpec(None, spec.sample.singletons),
-        )
-        return self._fit_arrays(relation, spec, initial_compression)
-
-    def _fit_arrays(self, relation, spec: ModelSpec, initial_compression, direct=False) -> LinearFitResult:
+    def _fit_arrays(self, relation, spec: ModelSpec, initial_compression) -> LinearFitResult:
         cols, levels = core_columns(relation, spec)
         del relation
         rows = [] if self.retain_compressed or self.keep_connection_open else None
         fit = json.loads(_core.fit_arrays(cols, to_json(spec), self._core_options(), rows))
-        if direct and spec.effects and self.estimated_memory is not None:  # now for the filtered rows
-            key_bytes = sum(
-                64 if t.expr[0] == "cell" or any(c in levels for c in columns(t.expr)) else 8 for t in spec.effects
-            )
-            self.estimated_memory = 3 * (fit["n_obs"] + fit["n_dropped_singletons"]) * (
-                8 * len({t.name for field in _NUMERIC for t in getattr(spec, field)}) + key_bytes
-            )
+        if spec.effects and self.engine == "auto":  # now for the filtered rows
+            self.estimated_memory = int(fit["estimated_memory"])
         if rows is not None:
             first = len(fit["regressors"])
             for i, term in enumerate(spec.clusters, first):
@@ -207,11 +183,15 @@ class CoreEstimator(_LinearEstimator):
                     rows[i] = rows[i].astype(bool)
         return self._read_fit(fit, spec, initial_compression, arrays=rows)
 
-    def _run_in_duckdb(self, spec, initial_compression) -> LinearFitResult:
+    def _fit_on_connection(self, spec, initial_compression, engine) -> LinearFitResult:
         spec = self._core_spec(spec)
         table = f"_omnireg_rows_{uuid.uuid4().hex}" if self.retain_compressed or self.keep_connection_open else None
-        options = self._core_options(retain=table, n_rows=getattr(self, "_source_n_rows", None))
+        options = self._core_options(
+            engine="memory" if engine == "numpy" else engine, retain=table, n_rows=getattr(self, "_source_n_rows", None),
+        )
         fit = json.loads(_core.fit(self.conn, self.table_name, to_json(spec), options))
+        if "estimated_memory" in fit:
+            self.estimated_memory = int(fit["estimated_memory"])
         if table is not None:
             self._live_cleanup.append(("table", table, None))
         return self._read_fit(fit, spec, initial_compression, conn=self.conn, table=table)
@@ -223,6 +203,7 @@ class CoreEstimator(_LinearEstimator):
             if "non-finite transformed values" not in text:
                 warnings.warn(text, UserWarning, stacklevel=2)
 
+        self.resolved_engine = "numpy" if fit["engine"] == "memory" else fit["engine"]
         self.n_obs = self.n_compression_base_rows = fit["n_obs"]
         self.n_compressed_rows = fit["n_patterns"]
         self.n_rows_dropped_singletons = fit["n_dropped_singletons"]

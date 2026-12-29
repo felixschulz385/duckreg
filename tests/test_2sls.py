@@ -982,9 +982,9 @@ def test_no_first_stage_f_with_too_few_clusters(engine):
     df["y"] = df.d1 + df.v + rng.normal(size=300)
     df["g"] = np.arange(300) % 3  # three clusters: the covariance matrix has rank 2
     kw = dict(data=df, se_method={"CRV1": "g"}, engine=engine)
-    model = ols("y ~ x | 0 | (d1 ~ z1 + z2 + z3)", **kw)
     with pytest.warns(UserWarning, match="first-stage F of 'd1'"):
-        assert model.first_stage["d1"].f_statistic is None
+        model = ols("y ~ x | 0 | (d1 ~ z1 + z2 + z3)", **kw)
+    assert model.first_stage["d1"].f_statistic is None
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         assert not model.has_weak_instruments()

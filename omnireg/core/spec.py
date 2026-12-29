@@ -46,6 +46,10 @@ def columns(expr):
             yield from columns(arg)
 
 
+def has_sql(expr) -> bool:
+    return expr[0] == "sql" or expr[0] not in _LEAVES and any(map(has_sql, expr[1:]))
+
+
 @dataclass(frozen=True)
 class Term:
     name: str  # coefficient or column label shown to the user

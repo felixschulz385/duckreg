@@ -96,6 +96,8 @@ impl ModelSpec {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Options {
+    /// For data that DuckDB reads.
+    pub engine: EngineChoice,
     pub compression: Compression,
     pub seed: i64,
     pub collin_tol: f64,
@@ -118,6 +120,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            engine: EngineChoice::Duckdb,
             compression: Compression::Auto,
             seed: 42,
             collin_tol: 1e-12,
@@ -129,6 +132,15 @@ impl Default for Options {
             n_rows: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EngineChoice {
+    /// In memory if the data are small enough.
+    Auto,
+    Memory,
+    Duckdb,
 }
 
 /// Whether rows with the same regressors become one row.

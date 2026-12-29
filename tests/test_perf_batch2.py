@@ -30,6 +30,7 @@ m = ols("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", engine="duckdb")
 assert "scipy.stats" not in sys.modules, f"scipy.stats imported: {sys.modules.get('scipy.stats')}"
 fstat = m.first_stage["d"].f_statistic
 assert fstat is not None and fstat > 10.0
+assert m.first_stage["d"].f_pvalue < 1e-3
 assert "scipy.stats" in sys.modules
 """
     proc = subprocess.run(

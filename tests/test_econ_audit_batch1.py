@@ -347,7 +347,7 @@ def test_results_degenerate_df_guards():
         ),
         instrument_names=["z"],
     )
-    assert fs_nan.compute_f_statistic() == (None, None)
+    assert (fs_nan.f_statistic, fs_nan.f_pvalue) == (None, None)
     assert fs_nan.is_weak_instrument is None
 
     # FirstStageResults with df_t <= 0 and finite vcov must return nan p-value
@@ -360,7 +360,6 @@ def test_results_degenerate_df_guards():
             df_t=0,
         ),
         instrument_names=["z"],
+        f_statistic=16.0,
     )
-    f_stat, f_pval = fs_zero_df.compute_f_statistic()
-    assert np.isfinite(f_stat)
-    assert np.isnan(f_pval)
+    assert np.isnan(fs_zero_df.f_pvalue)

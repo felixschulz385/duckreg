@@ -85,10 +85,14 @@ impl<'py> Connection for PyDuckConn<'py> {
         if names.len() == n_cols && kinds.iter().all(|k| matches!(k, ColKind::Number)) {
             if let Ok(np) = self.py.import("numpy") {
                 let dtype = np.getattr("float64").map_err(host_err)?;
-                let dict_obj = cursor.call_method0("fetchnumpy").map_err(host_err)?;
-                let dict = dict_obj.cast::<PyDict>().map_err(|e| host_err(e.into()))?;
+                let found = cursor.call_method0("fetchnumpy").map_err(host_err)?;
+                let dict = found.cast_into::<PyDict>().map_err(|e| host_err(e.into()))?;
                 let mut out = Vec::with_capacity(n_cols);
-                for val in dict.values() {
+                while !dict.is_empty() {
+                    // the first column, freed once it is copied
+                    let key = dict.keys().get_item(0).map_err(host_err)?;
+                    let val = dict.get_item(&key).map_err(host_err)?.expect("listed key");
+                    dict.del_item(&key).map_err(host_err)?;
                     let arr = if val.hasattr("filled").unwrap_or(false) {
                         val.call_method1("filled", (f64::NAN,)).map_err(host_err)?
                     } else {
@@ -96,18 +100,10 @@ impl<'py> Connection for PyDuckConn<'py> {
                     };
                     let contig = np
                         .call_method1("ascontiguousarray", (arr, &dtype))
-                        .map_err(host_err)?;
-                    let bytes_obj = contig.call_method0("tobytes").map_err(host_err)?;
-                    let bytes = bytes_obj
-                        .cast::<PyBytes>()
-                        .map_err(|e| host_err(e.into()))?
-                        .as_bytes();
-                    let (chunks, _) = bytes.as_chunks::<8>();
-                    let mut vec = Vec::with_capacity(chunks.len());
-                    for &chunk in chunks {
-                        vec.push(f64::from_ne_bytes(chunk));
-                    }
-                    out.push(Column::Number(vec));
+                        .map_err(host_err)?
+                        .cast_into::<PyArray1<f64>>()
+                        .map_err(|e| host_err(e.into()))?;
+                    out.push(Column::Number(contig.to_vec().map_err(|e| host_err(e.into()))?));
                 }
                 return Ok(out);
             }
@@ -273,9 +269,9 @@ impl<'py> PyExtracted<'py> {
     }
 }
 
-fn core_result_to_py(result: CoreResult<String>) -> PyResult<String> {
+fn core_result_to_py<T>(result: CoreResult<T>) -> PyResult<T> {
     match result {
-        Ok(json) => Ok(json),
+        Ok(value) => Ok(value),
         Err(CoreError::Message(msg)) => Err(PyValueError::new_err(msg)),
         Err(CoreError::NotConverged(msg)) => Err(PyRuntimeError::new_err(msg)),
         Err(CoreError::Unsupported(msg)) => Err(PyNotImplementedError::new_err(msg)),
@@ -407,9 +403,27 @@ fn fit_arrays(
     Ok(json)
 }
 
+#[pyfunction]
+fn fits_in_memory(spec_json: &str, n_rows: usize, memory_limit: &str) -> PyResult<(bool, f64)> {
+    core_result_to_py(core_rs::fits_in_memory(spec_json, n_rows, memory_limit))
+}
+
+#[pyfunction]
+fn plan_resources(request_json: &str) -> PyResult<String> {
+    core_result_to_py(core_rs::plan_resources(request_json))
+}
+
+#[pyfunction]
+fn machine_limits(machine_json: &str) -> PyResult<(u64, u64)> {
+    core_result_to_py(core_rs::machine_limits(machine_json))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fit, m)?)?;
     m.add_function(wrap_pyfunction!(fit_arrays, m)?)?;
+    m.add_function(wrap_pyfunction!(fits_in_memory, m)?)?;
+    m.add_function(wrap_pyfunction!(plan_resources, m)?)?;
+    m.add_function(wrap_pyfunction!(machine_limits, m)?)?;
     Ok(())
 }

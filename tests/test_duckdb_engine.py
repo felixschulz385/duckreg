@@ -6,62 +6,53 @@ import pandas as pd
 import pytest
 
 from omnireg import ols
-from omnireg.core.duckdb_engine import DuckDBEngine
-from omnireg.core.spec import Term
 
 
-def col(name):
-    return ("col", name)
+BIG = 2**53
+KEYS = {  # SQL for a key with nine levels, some of which a DOUBLE cannot tell apart
+    "bigint": f"{BIG} + i % 9",
+    "negative bigint": "-9223372036854775807 + i % 9",
+    "ubigint": "18446744073709551606::UBIGINT + (i % 9)::UBIGINT",
+    "decimal": "9007199254740993.01::DECIMAL(20, 2) + (i % 9)::DECIMAL(2, 0) * 0.01::DECIMAL(3, 2)",
+    "date": "DATE '2020-01-01' + (i % 9)::INTEGER",
+    "timestamp": "TIMESTAMP '2020-01-01 00:00:00.000001' + to_microseconds(i % 9)",
+    "text": "'s' || (i % 9)",
+    "enum": "(['a', 'b', 'c'][1 + i % 3])::ENUM ('c', 'b', 'a')",
+    "bool": "i % 2 = 0",
+    "float": "((i % 9) / 10)::FLOAT",
+    "struct": f"{{'p': {BIG} + i % 9, 'q': i % 2}}",
+}
 
 
-def read(conn, relation, terms, where=None, keys=()):
-    engine = DuckDBEngine(conn)
-    frame = engine.prepare(relation, [Term(n, e) for n, e in terms.items()], where, keys)
-    data, plain = engine.fetch(frame)
-    n = engine.count(frame)
-    engine.drop(frame)
-    engine.drop(frame)
-    assert conn.execute("SELECT count(*) FROM duckdb_views() WHERE NOT internal AND temporary "
-                        "AND view_name LIKE '_omnireg_%'").fetchone() == (0,)
-    return data, plain, n, frame.n_nonfinite
+@pytest.mark.parametrize("kind", KEYS)
+def test_every_type_of_key(tmp_path, kind):
+    path = tmp_path / "keys.parquet"
+    duckdb.execute(
+        f"COPY (SELECT sin(i) + (i % 9) AS y, cos(i * i) AS x, CASE WHEN i % 50 <> 7 THEN {KEYS[kind]} END AS k, "
+        f"i % 11 AS g FROM range(400) t(i)) TO '{path}'"
+    )
+    for formula, se in [("y ~ x", {"CRV1": "k"}), ("y ~ x | k", {"CRV1": "g"}), ("y ~ x | k^g", {"CRV1": "k + g"})]:
+        # BETWEEN is SQL text, so DuckDB reads the source
+        a, b = (ols(formula, path, engine=e, se_method=se, subset="x BETWEEN -1 AND 0.9", retain_compressed=True)
+                for e in ("numpy", "duckdb"))
+        assert (a.resolved_engine, b.resolved_engine) == ("numpy", "duckdb")
+        assert (a.n_obs, a.n_rows_dropped_singletons) == (b.n_obs, b.n_rows_dropped_singletons)
+        np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-9, atol=1e-12)
+        np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-8, atol=1e-14)
+        one, two = a.df_compressed, b.df_compressed
+        assert [t.kind for t in one.dtypes] == [t.kind for t in two.dtypes] and len(one) == len(two)
+        for c in one.columns.difference(["x"]):
+            if one[c].dtype == object or one[c].dtype.kind in "biuM":
+                assert sorted(map(str, one[c])) == sorted(map(str, two[c]))
 
 
-def test_nan_in_a_parquet_view_is_missing(tmp_path):
-    conn = duckdb.connect()
+def test_nan_in_a_parquet_file_is_missing(tmp_path):
     path = tmp_path / "nan.parquet"
-    conn.execute(f"COPY (SELECT * FROM (VALUES (1.0::DOUBLE), ('nan'::DOUBLE), (NULL)) t(x)) TO '{path}'")
-    conn.execute(f"CREATE VIEW v AS SELECT * FROM read_parquet('{path}')")
-    where = (">", col("x"), ("num", 0))  # DuckDB itself ranks NaN above every number
-    assert read(conn, "v", {"one": ("num", 1)}, where)[2] == 1
-
-
-def test_types_and_merged_keys_survive():
-    conn = duckdb.connect()
-    data = pd.DataFrame({"a": [2**53, 2**53 + 1, 2**53], "b": ["u", "v", "u"], "y": [1, 2, 4],
-                         "d": pd.to_datetime(["2020-01-01", "2020-01-02", "2020-01-01"])})
-    conn.register("t", data)
-    merged = ("cell", col("a"), col("b"))
-    got, plain, n, _ = read(conn, "t", {"a": col("a"), "d": col("d"), "y": col("y"), "ab": merged}, keys=["a", "d", "ab"])
-    assert n == 3 and got["a"].tolist() == data.a.tolist() and got["y"].dtype == np.float64
-    assert np.issubdtype(got["d"].dtype, np.datetime64)
-    op, *parts = plain[3].expr
-    assert op == "cell" and [list(got[c]) for _, c in parts] == [data.a.tolist(), data.b.tolist()]
-    # a STRUCT that the source already has
-    conn.execute("CREATE TABLE s AS SELECT struct_pack(p := a, q := b) AS ab FROM t")
-    got, plain, *_ = read(conn, "s", {"ab": col("ab")}, keys=["ab"])
-    assert [list(got[c]) for _, c in plain[0].expr[1:]] == [data.a.tolist(), data.b.tolist()]
-
-
-def test_undefined_values_and_awkward_names():
-    conn = duckdb.connect()
-    conn.register("t", pd.DataFrame({'x "1"': [1.0, 0.0, -1.0, np.inf, np.nan], "X": [1, 2, 3, 4, 5]}))
-    got, plain, n, nonfinite = read(conn, "t", {"l": ("log", col('x "1"')), 'x "1"': col('x "1"'), "x": col("X"), "X": col("X")})
-    assert (n, nonfinite) == (1, 2)
-    assert [got[t.expr[1]].tolist() for t in plain] == [[0.0], [1.0], [1.0], [1.0]]
-    for terms in ([Term("a", col("X")), Term("a", col('x "1"'))], [Term("t", ("sql", "no_such_function(X)"))]):
-        with pytest.raises(Exception):
-            DuckDBEngine(conn).prepare("t", terms, None)
-    assert conn.execute("SELECT count(*) FROM duckdb_views() WHERE view_name LIKE '_omnireg_%'").fetchone() == (0,)
+    duckdb.execute(f"COPY (SELECT i % 7 AS y, CASE WHEN i < 10 THEN 'nan'::DOUBLE WHEN i < 20 THEN NULL ELSE i % 5 END "
+                   f"AS x FROM range(100) t(i)) TO '{path}'")
+    # DuckDB itself ranks NaN above every number
+    for engine in ("numpy", "duckdb"):
+        assert ols("y ~ 1", path, engine=engine, subset="x > 0 AND x BETWEEN 0 AND 'inf'::DOUBLE").n_obs == 64
 
 
 @pytest.mark.parametrize("effects", ["", " | g", " | g^h"])

@@ -6,7 +6,6 @@ from typing import Optional, Dict, Any, List
 import duckdb
 import numpy as np
 
-from ..core.duckdb_engine import DuckDBEngine
 from ..core.loaders import load
 from ..core.session import (
     close_estimator_resources,
@@ -144,7 +143,7 @@ class DuckEstimator(ABC):
         if self._conn is None and not self._closed:
             self._conn = open_connection(self.db_name, self.duckdb_kwargs)
             if self._source is not None:
-                load(self._source, DuckDBEngine(self._conn))
+                load(self._source, self._conn)
         return self._conn
 
     @conn.setter

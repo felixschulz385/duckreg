@@ -11,10 +11,7 @@ import pytest
 import omnireg.core.session as session
 from omnireg import ols
 from omnireg.core import loaders
-from omnireg.core.engines.array import ArrayEngine
-from omnireg.core.engines.duckdb_engine import DuckDBEngine
-from omnireg.core.spec import SampleSpec, Term
-from omnireg.estimators.linear import _distinct_ratio, _LinearEstimator
+from omnireg.estimators.linear import _LinearEstimator
 
 pa = pytest.importorskip("pyarrow")
 N = 240
@@ -214,14 +211,5 @@ def test_route_through_arrow(monkeypatch):
 
 def test_big_integer_keys_stay_apart():
     d = _frame().assign(k=pd.array([None, *[BIG + k % 2 for k in range(N - 1)]], dtype="Int64"))
-    engine = ArrayEngine()
-    relation = loaders.load(loaders.ArrowSource(pa.Table.from_pandas(d)), engine, ["k"])
-    frame = engine.prepare(relation, [Term("k", ("col", "k"))], SampleSpec(), keys=["k"])
-    assert frame.n_obs == N - 1 and engine.count_groups(frame, ["k"]) == 2
-
-
-@pytest.mark.parametrize("n", [1000, 150_000, 400_000])
-def test_sampled_distinct_share(n):
-    few, many = np.arange(n) % 50, np.arange(n)
-    assert _distinct_ratio([few], 1) < 0.1
-    assert _distinct_ratio([few, many], 1) == 1.0
+    fit = ols("i ~ 1 + x | k", pa.Table.from_pandas(d), engine="numpy", remove_singletons=False)
+    assert fit.get_vcov_fe_params()[0] == 2

@@ -1,38 +1,21 @@
-"""Unified OLS and fixed-effects estimator built on the engine contract."""
+"""Everything around a fit that all estimators share: options, choice of the engine, retained rows."""
 
 from __future__ import annotations
 
 import logging
 import re
-import uuid
 import warnings
-from dataclasses import dataclass, field, replace
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
 
-from ..core.engines.array import ArrayEngine, _combine
-from ..core.engines.contract import INTERCEPT, Gram, Scores
-from ..core.engines.duckdb_engine import DuckDBEngine, _has_sql, _source_relation_sql, _sql
-from ..core.linalg import (
-    drop_collinear_columns,
-    safe_inv,
-    safe_solve,
-    solve_centered,
-)
-from ..core.loaders import load, row_count
-from ..core.session import duckdb_memory_budget, sample_distinct_ratio
-from ..core.spec import ModelSpec, SampleSpec, Term, columns, from_formula
-from ..core.vcov import (
-    VcovContext,
-    VcovSpec,
-    VcovTypeNotSupportedError,
-    compute_cluster_vcov,
-    compute_hetero_vcov,
-    compute_iid_vcov,
-    compute_twoway_cluster_vcov,
-)
+from ..core.duckdb_engine import DuckDBEngine, _has_sql, _source_relation_sql
+from ..core.loaders import row_count
+from ..core.session import duckdb_memory_budget
+from ..core.spec import ModelSpec, Term, from_formula
+from ..core.vcov import VcovSpec, VcovTypeNotSupportedError
 from ..utils.formula_parser import TransformType, quote_identifier
 from ..utils.resources import detect_memory_cap
 from .base import DuckEstimator, SEMethod
@@ -44,7 +27,7 @@ _SIZE = re.compile(r"\s*\d+(\.\d*)?\s*([KMGT]I?)?B\s*", re.IGNORECASE)
 
 @dataclass(frozen=True)
 class LinearFitResult:
-    """Numerical output of ``fit_linear``."""
+    """One fitted equation."""
 
     coefficients: np.ndarray
     coef_names: List[str]
@@ -53,171 +36,6 @@ class LinearFitResult:
     vcov_meta: Optional[Dict[str, Any]]
     se_type: str
     n_obs: int
-    _score_state: Optional[tuple] = field(default=None, repr=False)
-
-
-def fit_linear(
-    engine,
-    frame,
-    outcome: str,
-    regressors: Sequence[str],
-    *,
-    intercept: bool = True,
-    vcov_spec: Optional[VcovSpec] = None,
-    no_vcov: bool = False,
-    collin_tol: float = 1e-12,
-    pre_demean_ss: Optional[Mapping[str, float]] = None,
-    k_fe: int = 0,
-    n_fe: int = 0,
-    k_fe_nested: int = 0,
-    n_fe_fully_nested: int = 0,
-    gram: Optional[Gram] = None,
-) -> LinearFitResult:
-    """Estimate OLS and sandwich variance using only engine operations."""
-    regressors = list(regressors)
-    cols = [outcome, *regressors]
-    g = engine.gram(frame, cols) if gram is None else gram
-    n_obs = int(g.n)
-    if n_obs == 0:
-        return LinearFitResult(np.empty(0, dtype=np.float64), [], [], None, None, "none", 0)
-
-    y_mean = float(g.means[0])
-    x_means = np.asarray(g.means[1:], dtype=np.float64)
-    S_xy = np.asarray(g.cross[1:, 0], dtype=np.float64)
-    S_xx = np.asarray(g.cross[1:, 1:], dtype=np.float64)
-    full_names = (["Intercept"] if intercept else []) + regressors
-
-    def _drop(XtX, Xty, pre_ss=None):
-        return drop_collinear_columns(
-            XtX,
-            Xty,
-            full_names,
-            collin_tol,
-            allow_collinear_drop=True,
-            pre_demean_ss=pre_ss,
-        )
-
-    if intercept:
-        _, _, kept_names, kept_indices, dropped, theta_full, _, center_state = solve_centered(
-            S_xx, S_xy, x_means, y_mean, n_obs, _drop
-        )
-        kept_x_idx = [i - 1 for i in kept_indices if i > 0]
-        kept_x = [regressors[j] for j in kept_x_idx]
-        beta_slopes = np.asarray(center_state["beta_1"], dtype=np.float64).reshape(-1)
-        bread = center_state["B_c"]
-        T = center_state["T"]
-        centers = {outcome: y_mean}
-        for name, j in zip(kept_x, kept_x_idx):
-            centers[name] = float(x_means[j])
-        score_cols = (INTERCEPT, *kept_x)
-        resid: Dict[str, float] = {outcome: 1.0}
-        for name, b in zip(kept_x, beta_slopes):
-            resid[name] = resid.get(name, 0.0) - float(b)
-    else:
-        XtX = S_xx + float(n_obs) * np.outer(x_means, x_means)
-        Xty = S_xy + float(n_obs) * x_means * y_mean
-        pre_ss = [pre_demean_ss.get(r) for r in regressors] if pre_demean_ss is not None else None
-        XtX, Xty, kept_names, kept_indices, dropped = _drop(XtX, Xty, pre_ss=pre_ss)
-        theta_full = np.asarray(safe_solve(XtX, Xty), dtype=np.float64).reshape(-1)
-        bread = safe_inv(XtX)
-        kept_x = [regressors[i] for i in kept_indices]
-        T = None
-        centers = {}
-        score_cols = tuple(kept_x)
-        resid = {outcome: 1.0}
-        for name, b in zip(kept_x, theta_full):
-            resid[name] = resid.get(name, 0.0) - float(b)
-
-    if no_vcov or vcov_spec is None:
-        return LinearFitResult(
-            theta_full, kept_names, dropped, None, None, SEMethod.NONE, n_obs,
-            _score_state=(bread, score_cols, resid, centers),
-        )
-
-    context = VcovContext(
-        N=n_obs,
-        k=len(kept_names),
-        k_fe=k_fe,
-        n_fe=n_fe,
-        k_fe_nested=k_fe_nested,
-        n_fe_fully_nested=n_fe_fully_nested,
-    )
-    vcov, vcov_meta, se_type = _variance(
-        engine, frame, vcov_spec, context, bread, score_cols, resid, centers, T=T,
-    )
-    return LinearFitResult(
-        theta_full, kept_names, dropped, vcov, vcov_meta, se_type, n_obs,
-        _score_state=(bread, score_cols, resid, centers),
-    )
-
-
-def _variance(
-    engine,
-    frame,
-    vcov_spec: VcovSpec,
-    context: VcovContext,
-    bread: np.ndarray,
-    score_cols: Sequence[str],
-    resid: Mapping[str, float],
-    centers: Mapping[str, float],
-    *,
-    T: Optional[np.ndarray] = None,
-    L: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, Dict[str, Any], str]:
-    """Sandwich variance from engine meats.
-
-    With ``L`` the regressors are ``score_cols @ L`` (the second stage of 2SLS),
-    so every meat of the score columns becomes ``L' M L``.
-    """
-    ssc = vcov_spec.ssc
-
-    def meats(by=((),), **leverage):
-        parts = engine.meat(
-            frame, Scores(tuple(score_cols), dict(resid), centers=dict(centers), **leverage), by=by
-        )
-        return [(m.matrix if L is None else L.T @ m.matrix @ L, m.n_groups) for m in parts]
-
-    if vcov_spec.vcov_type == "iid":
-        rss = float(engine.meat(frame, Scores((INTERCEPT,), dict(resid), centers=dict(centers)))[0].matrix[0, 0])
-        vcov, vcov_meta = compute_iid_vcov(bread, rss, context, ssc)
-    elif vcov_spec.vcov_type == "hetero":
-        power = {"HC2": 0.5, "HC3": 1.0}.get(vcov_spec.vcov_detail, 0.0)
-        lev_kwargs = {"leverage": bread, "power": power} if power else {}
-        vcov, vcov_meta = compute_hetero_vcov(
-            bread,
-            meats(**lev_kwargs)[0][0],
-            context.N,
-            k=context.k,
-            vcov_type_detail=vcov_spec.vcov_detail,
-            ssc_config=ssc,
-            k_fe=context.k_fe,
-            n_fe=context.n_fe,
-            k_fe_nested=context.k_fe_nested,
-            n_fe_fully_nested=context.n_fe_fully_nested,
-        )
-    elif vcov_spec.vcov_type == "CRV":
-        clusters = tuple(vcov_spec.cluster_vars or ())
-        if len(clusters) == 1:
-            ((matrix, n_groups),) = meats(by=((clusters[0],),))
-            vcov, vcov_meta = compute_cluster_vcov(bread, matrix, context, n_groups, ssc)
-        else:
-            c1, c2 = clusters[0], clusters[1]
-            parts = meats(by=((c1,), (c2,), (c1, c2)))
-            vcov, vcov_meta = compute_twoway_cluster_vcov(
-                bread,
-                context,
-                *(value for part in parts for value in part),
-                ssc_config=ssc,
-            )
-    else:
-        raise VcovTypeNotSupportedError(f"Unsupported vcov_type {vcov_spec.vcov_type!r}.")
-
-    if T is not None:
-        vcov = T @ vcov @ T.T
-        vcov = 0.5 * (vcov + vcov.T)
-
-    vcov_meta["ssc_kfixef"] = ssc.kfixef
-    return vcov, vcov_meta, vcov_meta.get("vcov_type_detail", vcov_spec.vcov_detail)
 
 
 def _dedupe_terms(terms: Sequence[Term]) -> List[Term]:
@@ -233,22 +51,8 @@ def _dedupe_terms(terms: Sequence[Term]) -> List[Term]:
     return out
 
 
-def _distinct_ratio(arrays: Sequence[np.ndarray], seed: int) -> float:
-    """Share of distinct rows in a seeded sample, sized as in ``sample_distinct_ratio``."""
-    n = len(arrays[0])
-    if n > 200_000:  # blocks of neighbouring rows, as DuckDB samples large tables
-        starts = np.random.default_rng(seed).choice(n // 2048, min(24, n // 2048), replace=False) * 2048
-        rows = (starts[:, None] + np.arange(2048)).ravel()
-    elif n > 100_000:
-        rows = np.random.default_rng(seed).choice(n, 100_000, replace=False)
-    else:
-        rows = slice(None)
-    ids = _combine([pd.factorize(a[rows])[0] for a in arrays])
-    return len(np.unique(ids)) / len(ids) if len(ids) else 0.0
-
-
 class _LinearEstimator(DuckEstimator):
-    """Shared engine-backed pipeline for DuckRegression, DuckFE, Duck2SLS and DuckMediation."""
+    """Shared by DuckRegression, DuckFE, Duck2SLS and DuckMediation; ``CoreEstimator`` adds the fit."""
 
     _CLUSTER_ALIAS = "__cluster__"
     _is_iv = False
@@ -340,10 +144,7 @@ class _LinearEstimator(DuckEstimator):
                 "Refit with retain_compressed=True to preserve df_compressed."
             )
         if self._retained_state is not None:
-            engine, frame, outcome, regressors, clusters = self._retained_state
-            self._df_compressed = self._build_df_compressed(
-                engine, frame, outcome, regressors, clusters
-            )
+            self._df_compressed = self._build_df_compressed(*self._retained_state)
             self._data_fetched = True
         return self._df_compressed
 
@@ -365,14 +166,9 @@ class _LinearEstimator(DuckEstimator):
         raise NotImplementedError("Use fit()")
 
     def _cleanup_tracked(self, keep_retained: bool = False) -> None:
-        retained_state = self._retained_state if keep_retained else None
-        retained_frame = retained_state[1] if retained_state else None
-        retained_table = getattr(retained_state[0], "table", None) if retained_state else None
+        retained_table = self._retained_state[0].table if keep_retained and self._retained_state else None
         remaining = []
         for kind, obj, eng in reversed(self._live_cleanup):
-            if kind == "frame" and obj is retained_frame:
-                remaining.append((kind, obj, eng))
-                continue
             if kind == "table" and obj == retained_table:
                 remaining.append((kind, obj, eng))
                 continue
@@ -406,13 +202,12 @@ class _LinearEstimator(DuckEstimator):
 
     def _build_df_compressed(
         self,
-        engine,
-        frame,
+        retained,
         outcome: str,
         regressors: Sequence[str],
         clusters: Sequence[str],
     ) -> pd.DataFrame:
-        p = engine.patterns(frame)
+        p = retained.patterns()
         n = p["n"]
         term_to_sql: Dict[str, str] = {}
         if self.formula is not None:
@@ -479,29 +274,12 @@ class _LinearEstimator(DuckEstimator):
         exprs = [t.expr for t in terms] + ([spec.sample.where] if spec.sample.where is not None else [])
         return not any(_has_sql(e) for e in exprs)
 
-    def _read_into_arrays(self, engine, spec: ModelSpec, terms, effects, keys):
-        """A NumPy frame read without DuckDB, or None if DuckDB has to read the source."""
-        needed = dict.fromkeys(c for t in terms for c in columns(t.expr))
-        if spec.sample.where is not None:
-            needed.update(dict.fromkeys(columns(spec.sample.where)))
-        if not needed:
-            return None
-        try:
-            relation = load(self._source, engine, list(needed))
-            frame = engine.prepare(relation, terms, spec.sample, effects=effects, keys=keys)
-        except (ImportError, KeyError, NotImplementedError, TypeError) as exc:
-            logger.debug("DuckDB reads the source: %s", exc)
-            return None
-        self._integer_columns = {c for c, v in relation.items() if getattr(v.dtype, "kind", "O") in "biu"}
-        return frame
-
     def _choose_pooled_engine(self, n_rows: int, k_cols: int, n_clusters: int) -> str:
         self.estimated_memory = 3 * int(n_rows) * (8 * (k_cols + 2) + 8 * n_clusters)
         budget = self._memory_budget()
         return "numpy" if (n_rows < 50_000 and self.estimated_memory < budget) else "duckdb"
 
-    def _choose_fe_engine(self, db_frame, fe_names: Sequence[str], n_var_cols: int) -> str:
-        n_rows = int(db_frame.n_obs)
+    def _choose_fe_engine(self, db_frame, n_rows: int, fe_names: Sequence[str], n_var_cols: int) -> str:
         if n_rows == 0:
             return "duckdb"
         fe_bytes = 8 * len(fe_names)
@@ -514,7 +292,7 @@ class _LinearEstimator(DuckEstimator):
                 fe_bytes = sum(
                     64
                     if any(
-                        t in col_types.get(db_frame.k(fe), "")
+                        t in col_types.get(db_frame.k_col[fe], "")
                         for t in ("VARCHAR", "CHAR", "TEXT", "STRING", "JSON", "BLOB", "STRUCT")
                     )
                     else 8
@@ -535,113 +313,6 @@ class _LinearEstimator(DuckEstimator):
         n_rows = self._source_row_count()
         self.estimated_memory = 3 * n_rows * (8 * n_var_cols + 64 * n_effects)
         return 0 < self.estimated_memory < self._memory_budget()
-
-    def _sample_filter(self, spec: ModelSpec) -> str:
-        """WHERE clause of a pooled fit on the raw source, so that sampling reaches the scan."""
-        terms = (*spec.outcomes, *spec.exogenous, *spec.clusters)
-        floats = self._get_float_columns()
-        parts = [
-            f"isfinite({quote_identifier(c)})" if c in floats else f"{quote_identifier(c)} IS NOT NULL"
-            for c in dict.fromkeys(c for t in terms for c in columns(t.expr))
-        ]
-        parts += [
-            f"isfinite(CAST({_sql(t.expr)} AS DOUBLE))"
-            for t in (*spec.outcomes, *spec.exogenous)
-            if t.expr[0] != "col"
-        ]
-        if spec.sample.where is not None:
-            parts.append(_sql(spec.sample.where))
-        return f"WHERE {' AND '.join(parts)}" if parts else ""
-
-    def _resolve_compression_setting(
-        self,
-        spec: ModelSpec,
-        engine,
-        frame,
-        regressors: Sequence[str],
-        clusters: Sequence[str],
-    ) -> Optional[int]:
-        if self.compression != "auto":
-            self.resolved_compression = self.compression
-            return self.compression
-
-        if not spec.effects and isinstance(engine, ArrayEngine):
-            keys = [frame.raw[t.name] for t in (*spec.exogenous, *spec.clusters)]
-            ratio = _distinct_ratio(keys, int(self.seed)) if keys else 0.0
-            resolved = None if ratio <= 0.75 else -1
-        elif not spec.effects:
-            keys = [_sql(t.expr) for t in (*spec.exogenous, *spec.clusters)]
-            if not keys:
-                resolved, ratio = None, 0.0
-            else:
-                where = self._sample_filter(spec)
-                n_rows = getattr(self, "_source_n_rows", None)
-                ratio = sample_distinct_ratio(
-                    self.conn, self.table_name, keys, where, int(self.seed), n_rows=n_rows
-                )
-                resolved = None if ratio <= 0.75 else -1
-        else:
-            sample_keys = [*regressors, *clusters]
-            if not sample_keys:
-                resolved, ratio = None, 0.0
-            elif isinstance(engine, DuckDBEngine):
-                key_sqls = [frame.v(r) for r in regressors] + [frame.k(c) for c in clusters]
-                ratio = sample_distinct_ratio(
-                    self.conn, frame.table, key_sqls, "", int(self.seed), n_rows=frame.n_obs
-                )
-                resolved = None if ratio <= 0.75 else -1
-            else:
-                ratio = _distinct_ratio(
-                    [frame.x[r] for r in regressors] + [frame.raw[c] for c in clusters], int(self.seed)
-                )
-                resolved = None if ratio <= 0.75 else -1
-
-        self.compression = self.resolved_compression = resolved
-        self.round_strata = None
-        self.metadata["compression_sample_ratio"] = ratio
-        return resolved
-
-    def _validate_nested(self, engine, frame, spec: ModelSpec) -> None:
-        for child_name, parent_term in spec.nested:
-            if engine.count_groups(frame, [child_name, parent_term.name]) > engine.count_groups(
-                frame, [child_name]
-            ):
-                raise ValueError(
-                    f"{child_name} is not nested in {parent_term.name}. "
-                    f"Some {child_name} values map to multiple {parent_term.name} values."
-                )
-
-    def _fe_nesting_stats(
-        self,
-        engine,
-        frame,
-        fe_names: Sequence[str],
-        levels_map: Mapping[str, int],
-        redundant: frozenset,
-        clusters: Sequence[str],
-    ) -> Tuple[int, int]:
-        if not fe_names or self._no_vcov:
-            return 0, 0
-        already = set()
-        k_nested = 0
-        n_nested = 0
-        if len(fe_names) >= 2:
-            for fe in fe_names:
-                if fe in redundant:
-                    already.add(fe)
-                    n_nested += 1
-                    k_nested += int(levels_map[fe])
-        if clusters:
-            for fe in fe_names:
-                if fe in already:
-                    continue
-                for c in clusters:
-                    if fe == c or engine.count_groups(frame, [fe, c]) == levels_map[fe]:
-                        already.add(fe)
-                        n_nested += 1
-                        k_nested += int(levels_map[fe])
-                        break
-        return k_nested, n_nested
 
     def _maybe_warn_low_compression(self, regressors: Sequence[str]) -> None:
         if self.compression is not None or self.round_strata is not None:
@@ -757,7 +428,6 @@ class _LinearEstimator(DuckEstimator):
             *spec.clusters,
             *(parent for _, parent in spec.nested),
         ])
-        outcome_name = spec.outcomes[0].name
         # the numeric right-hand side: absorbed, fetched and kept together
         cov_names = tuple(dict.fromkeys(
             t.name for t in (*spec.exogenous, *spec.endogenous, *spec.instruments, *spec.mediators)
@@ -765,24 +435,12 @@ class _LinearEstimator(DuckEstimator):
 
         explicit = self._explicit_engine()
         was_auto = explicit is None
-        arr_engine = ArrayEngine()
         initial_compression = self.compression
 
         succeeded = False
         try:
             fit_res, engine_name = self._fit_ols_or_demean(
-                arr_engine,
-                spec,
-                all_terms,
-                all_keys,
-                outcome_name,
-                cov_names,
-                fe_names,
-                clusters,
-                explicit,
-                was_auto,
-                vcov_spec,
-                initial_compression,
+                spec, all_terms, all_keys, cov_names, fe_names, clusters, explicit, was_auto, initial_compression,
             )
 
             self.point_estimate = fit_res.coefficients
@@ -819,17 +477,14 @@ class _LinearEstimator(DuckEstimator):
 
     def _fit_ols_or_demean(
         self,
-        arr_engine: ArrayEngine,
         spec: ModelSpec,
         all_terms: List[Term],
         all_keys: Tuple[str, ...],
-        outcome_name: str,
         cov_names: Tuple[str, ...],
         fe_names: Tuple[str, ...],
         clusters: Tuple[str, ...],
         explicit: Optional[str],
         was_auto: bool,
-        vcov_spec: Optional[VcovSpec],
         initial_compression: Any,
     ) -> Tuple[LinearFitResult, str]:
         is_fe = bool(fe_names)
@@ -843,21 +498,18 @@ class _LinearEstimator(DuckEstimator):
         elif is_fe:
             direct = False
             db_engine = DuckDBEngine(self.conn)
-            keep_sample = SampleSpec(spec.sample.where, "keep")
-            pre_prepared_db_frame = db_engine.prepare(
-                self.table_name, all_terms, keep_sample, effects=fe_names, keys=all_keys
-            )
+            pre_prepared_db_frame = db_engine.prepare(self.table_name, all_terms, spec.sample.where, all_keys)
             self._live_cleanup.append(("frame", pre_prepared_db_frame, db_engine))
-            self._warn_nonfinite(pre_prepared_db_frame.dropped["nonfinite"])
-            if pre_prepared_db_frame.n_obs == 0:
+            self._warn_nonfinite(pre_prepared_db_frame.n_nonfinite)
+            n_rows = db_engine.count(pre_prepared_db_frame)
+            if n_rows == 0:
                 self.n_obs = 0
                 self._raise_if_no_observations()
             engine_name = self._choose_fe_engine(
-                pre_prepared_db_frame, fe_names, len(cov_names) + 1
+                pre_prepared_db_frame, n_rows, fe_names, len(cov_names) + 1
             )
-            if engine_name == "duckdb" and spec.sample.singletons != "keep":
+            if engine_name == "duckdb":
                 db_engine.drop(pre_prepared_db_frame)
-                pre_prepared_db_frame = None
         else:
             n_rows = self._source_row_count()
             engine_name = self._choose_pooled_engine(
@@ -867,304 +519,25 @@ class _LinearEstimator(DuckEstimator):
         if engine_name == "numpy":
             try:
                 return (
-                    self._run_numpy_ols_or_demean(
-                        direct,
-                        arr_engine,
-                        spec,
-                        all_terms,
-                        all_keys,
-                        outcome_name,
-                        cov_names,
-                        fe_names,
-                        clusters,
-                        vcov_spec,
-                        initial_compression,
-                        pre_prepared_db_frame,
+                    self._run_in_memory(
+                        direct, spec, all_terms, all_keys, initial_compression, pre_prepared_db_frame
                     ),
                     "numpy",
                 )
-            except MemoryError as exc:
-                stage = getattr(exc, "_omnireg_stage", "post")
+            except MemoryError:
                 if not was_auto:
                     raise
                 self._cleanup_tracked(keep_retained=False)
                 self._integer_columns = None
-                pre_prepared_db_frame = None
-                if stage == "absorb" and is_fe:
-                    self.metadata["numpy_demean_memory_fallback"] = True
-                else:
-                    self.metadata["numpy_memory_fallback"] = True
+                self.metadata["numpy_memory_fallback"] = True
                 self.compression = initial_compression
-                engine_name = "duckdb"
 
-        return (
-            self._run_duckdb_ols_or_demean(
-                DuckDBEngine(self.conn),
-                spec,
-                all_terms,
-                all_keys,
-                outcome_name,
-                cov_names,
-                fe_names,
-                clusters,
-                vcov_spec,
-                initial_compression,
-                pre_prepared_db_frame,
-            ),
-            "duckdb",
-        )
+        return self._run_in_duckdb(spec, initial_compression), "duckdb"
 
-    def _run_numpy_ols_or_demean(
-        self,
-        direct: bool,
-        arr_engine: ArrayEngine,
-        spec: ModelSpec,
-        all_terms: List[Term],
-        all_keys: Tuple[str, ...],
-        outcome_name: str,
-        cov_names: Tuple[str, ...],
-        fe_names: Tuple[str, ...],
-        clusters: Tuple[str, ...],
-        vcov_spec: Optional[VcovSpec],
-        initial_compression: Any,
-        pre_prepared_db_frame=None,
-    ) -> LinearFitResult:
-        is_fe = bool(fe_names)
-        try:
-            frame = self._read_into_arrays(arr_engine, spec, all_terms, fe_names, all_keys) if direct else None
-            if frame is not None:
-                self._warn_nonfinite(frame.dropped["nonfinite"])
-            else:
-                db_engine = DuckDBEngine(self.conn)
-                db_frame = pre_prepared_db_frame
-                if db_frame is None:
-                    db_frame = db_engine.prepare(
-                        self.table_name,
-                        all_terms,
-                        SampleSpec(spec.sample.where, "keep"),
-                        effects=fe_names,
-                        keys=all_keys,
-                    )
-                    self._live_cleanup.append(("frame", db_frame, db_engine))
-                    self._warn_nonfinite(db_frame.dropped["nonfinite"])
-
-                fetched_rel, plain_terms = db_engine.fetch(db_frame)
-                db_engine.drop(db_frame)
-                frame = arr_engine.prepare(
-                    fetched_rel,
-                    plain_terms,
-                    SampleSpec(where=None, singletons=spec.sample.singletons),
-                    effects=fe_names,
-                    keys=all_keys,
-                )
-                del fetched_rel
-            self._live_cleanup.append(("frame", frame, arr_engine))
-            self.n_rows_dropped_singletons = int(frame.dropped["singletons"])
-            if direct and is_fe and self.estimated_memory is not None:  # now for the filtered rows
-                key_bytes = sum(8 if frame.raw[fe].dtype.kind in "biuf" else 64 for fe in fe_names)
-                self.estimated_memory = 3 * (frame.n_obs + self.n_rows_dropped_singletons) * (
-                    8 * (len(cov_names) + 1) + key_bytes
-                )
-            if frame.n_obs == 0:
-                self.n_obs = 0
-                self._raise_if_no_observations()
-
-            levels_map: Dict[str, int] = {}
-            redundant = frozenset()
-            pre_demean_ss = None
-            k_fe = 0
-            if is_fe:
-                self._validate_nested(arr_engine, frame, spec)
-                absorbed = arr_engine.absorb(
-                    frame,
-                    fe_names,
-                    [outcome_name, *cov_names],
-                    max_iterations=self.max_iterations,
-                    tolerance=self.tolerance,
-                    order=self.fe_order,
-                    drop_constant=self.drop_constant_variables,
-                )
-                frame = absorbed.frame
-                self._live_cleanup.append(("frame", frame, arr_engine))
-                levels_map = absorbed.levels
-                redundant = absorbed.redundant
-                pre_demean_ss = absorbed.ss_before
-                self.map_iterations = absorbed.iterations
-                self.demean_method = absorbed.method
-                self._converged = absorbed.converged
-                k_fe = sum(levels_map.values())
-                self._k_fe = k_fe
-        except MemoryError as exc:
-            exc._omnireg_stage = "absorb"
-            raise
-
-        self.n_obs = int(frame.n_obs)
-        k_fe_nested, n_fe_fully_nested = self._fe_nesting_stats(
-            arr_engine, frame, fe_names, levels_map, redundant, clusters
-        )
-        self._fe_nesting_cache = (k_fe_nested, n_fe_fully_nested)
-
-        comp = self._resolve_compression_setting(spec, arr_engine, frame, cov_names, clusters)
-        if comp != -1:
-            digits = None if comp is None else int(comp)
-            compressed = arr_engine.compress(
-                frame, keys=cov_names, cols=[outcome_name], by=clusters, digits=digits
-            )
-            arr_engine.drop(frame)
-            frame = compressed
-            self._live_cleanup.append(("frame", frame, arr_engine))
-
-        self.n_compressed_rows = int(frame.n_patterns)
-        self.n_compression_base_rows = self.n_obs
-        if is_fe and initial_compression is None:
-            self._maybe_warn_low_compression(cov_names)
-
-        res = self._fit_frame(
-            arr_engine,
-            frame,
-            outcome_name,
-            cov_names,
-            intercept=(spec.intercept and not is_fe),
-            vcov_spec=vcov_spec,
-            no_vcov=self._no_vcov,
-            collin_tol=self.collin_tol,
-            pre_demean_ss=pre_demean_ss,
-            k_fe=k_fe,
-            n_fe=len(fe_names),
-            k_fe_nested=k_fe_nested,
-            n_fe_fully_nested=n_fe_fully_nested,
-        )
-        self._finalize_frame_retention(arr_engine, frame, outcome_name, cov_names, clusters)
-        return res
-
-    def _run_duckdb_ols_or_demean(
-        self,
-        db_engine: DuckDBEngine,
-        spec: ModelSpec,
-        all_terms: List[Term],
-        all_keys: Tuple[str, ...],
-        outcome_name: str,
-        cov_names: Tuple[str, ...],
-        fe_names: Tuple[str, ...],
-        clusters: Tuple[str, ...],
-        vcov_spec: Optional[VcovSpec],
-        initial_compression: Any,
-        pre_prepared_db_frame=None,
-    ) -> LinearFitResult:
-        is_fe = bool(fe_names)
-        if not is_fe and self.compression == "auto":
-            self._resolve_compression_setting(spec, db_engine, None, cov_names, clusters)
-
-        frame = pre_prepared_db_frame
-        if frame is None:
-            frame = db_engine.prepare(
-                self.table_name,
-                all_terms,
-                spec.sample,
-                effects=fe_names,
-                keys=all_keys,
-            )
-            self._live_cleanup.append(("frame", frame, db_engine))
-            self._warn_nonfinite(frame.dropped["nonfinite"])
-
-        self.n_rows_dropped_singletons = int(frame.dropped["singletons"])
-        if is_fe and spec.sample.singletons != "keep" and frame.n_obs == 0:
-            self.n_obs = 0
-            self._raise_if_no_observations()
-
-        levels_map: Dict[str, int] = {}
-        redundant = frozenset()
-        pre_demean_ss = None
-        k_fe = 0
-        if is_fe:
-            self._validate_nested(db_engine, frame, spec)
-            absorbed = db_engine.absorb(
-                frame,
-                fe_names,
-                [outcome_name, *cov_names],
-                max_iterations=self.max_iterations,
-                tolerance=self.tolerance,
-                order=self.fe_order,
-                drop_constant=self.drop_constant_variables,
-            )
-            frame = absorbed.frame
-            self._live_cleanup.append(("frame", frame, db_engine))
-            if frame.n_obs == 0:
-                self.n_obs = 0
-                self._raise_if_no_observations()
-            levels_map = absorbed.levels
-            redundant = absorbed.redundant
-            pre_demean_ss = absorbed.ss_before
-            self.map_iterations = absorbed.iterations
-            self.demean_method = absorbed.method
-            self._converged = absorbed.converged
-            k_fe = sum(levels_map.values())
-            self._k_fe = k_fe
-
-        k_fe_nested, n_fe_fully_nested = self._fe_nesting_stats(
-            db_engine, frame, fe_names, levels_map, redundant, clusters
-        )
-        self._fe_nesting_cache = (k_fe_nested, n_fe_fully_nested)
-
-        comp = self._resolve_compression_setting(spec, db_engine, frame, cov_names, clusters)
-        if comp != -1:
-            digits = None if comp is None else int(comp)
-            compressed = db_engine.compress(
-                frame, keys=cov_names, cols=[outcome_name], by=clusters, digits=digits
-            )
-            db_engine.drop(frame)
-            frame = compressed
-            self._live_cleanup.append(("frame", frame, db_engine))
-            if frame.n_obs == 0:
-                self.n_obs = 0
-                self._raise_if_no_observations()
-
-        res = self._fit_frame(
-            db_engine,
-            frame,
-            outcome_name,
-            cov_names,
-            intercept=(spec.intercept and not is_fe),
-            vcov_spec=vcov_spec,
-            no_vcov=self._no_vcov,
-            collin_tol=self.collin_tol,
-            pre_demean_ss=pre_demean_ss,
-            k_fe=k_fe,
-            n_fe=len(fe_names),
-            k_fe_nested=k_fe_nested,
-            n_fe_fully_nested=n_fe_fully_nested,
-        )
-        if res.n_obs == 0:
-            self.n_obs = 0
-            self._raise_if_no_observations()
-
-        self.n_obs = res.n_obs
-        self.n_compressed_rows = int(frame.n_patterns)
-        self.n_compression_base_rows = self.n_obs
-        if is_fe and initial_compression is None:
-            self._maybe_warn_low_compression(cov_names)
-        self._finalize_frame_retention(db_engine, frame, outcome_name, cov_names, clusters)
-        return res
-
-    def _fit_frame(self, engine, frame, outcome: str, regressors: Sequence[str], **kwargs) -> LinearFitResult:
-        """The estimation step on a prepared (and absorbed) frame."""
-        return fit_linear(engine, frame, outcome, regressors, **kwargs)
-
-    def _finalize_frame_retention(
-        self,
-        engine,
-        frame,
-        outcome: str,
-        regressors: Sequence[str],
-        clusters: Sequence[str],
-    ) -> None:
+    def _finalize_retention(self, retained, outcome: str, regressors: Sequence[str], clusters: Sequence[str]) -> None:
         if self.retain_compressed:
-            self._df_compressed = self._build_df_compressed(
-                engine, frame, outcome, regressors, clusters
-            )
+            self._df_compressed = self._build_df_compressed(retained, outcome, regressors, clusters)
             self._data_fetched = True
-            engine.drop(frame)
-        elif self.keep_connection_open:
-            self._retained_state = (engine, frame, outcome, tuple(regressors), tuple(clusters))
+            retained.drop()
         else:
-            engine.drop(frame)
+            self._retained_state = (retained, outcome, tuple(regressors), tuple(clusters))

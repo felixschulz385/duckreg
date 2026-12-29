@@ -8,8 +8,7 @@ import pandas as pd
 import pytest
 
 from omnireg import _core, ols
-from omnireg.core.engines.array import ArrayEngine, _combine, _round
-from omnireg.core.engines.duckdb_engine import DuckDBEngine
+from omnireg.core.duckdb_engine import DuckDBEngine
 from omnireg.estimators import DuckFE, DuckRegression
 from omnireg.utils.formula_parser import FormulaParser
 
@@ -325,19 +324,6 @@ def test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted(engine):
     np.testing.assert_allclose(m.se().to_numpy(), m_no_ind.se().to_numpy(), rtol=1e-10)
 
 
-def test_numpy_rounds_ties_like_duckdb():
-    rng = np.random.default_rng(1)
-    v = np.concatenate([
-        np.arange(-400, 401) / 8,  # ties that binary floats hold exactly
-        rng.normal(size=2000), [-0.004, 1e17, 1e300],
-    ])
-    con = duckdb.connect()
-    con.register("t", pd.DataFrame({"i": np.arange(len(v)), "v": v}))
-    for digits in range(4):
-        expected = con.execute(f"SELECT ROUND(v, {digits}) AS r FROM t ORDER BY i").fetchnumpy()["r"]
-        np.testing.assert_array_equal(_round(v, digits), expected)
-
-
 @pytest.mark.parametrize("fe", ["d^b", "d^b + t"])
 def test_mundlak_merged_effect_with_a_comma_in_its_type(tmp_path, fe):
     """DECIMAL(10,2) inside a merged effect must not be read as two fields."""
@@ -349,19 +335,6 @@ def test_mundlak_merged_effect_with_a_comma_in_its_type(tmp_path, fe):
             for f in ("numpy", "duckdb"))
     np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-9)
     np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-8)
-
-
-def test_array_combine_large_product_no_int32_overflow():
-    """Combining two int32 code arrays whose level product > 2^31 must not collide."""
-    a = np.array([0, 1, 50_000], dtype=np.int32)
-    b = np.array([0, 50_000, 1], dtype=np.int32)
-    # 50_000 * 50_001 + 1 = 2_500_050_001 > 2^31 - 1; must stay distinct from (1, 0) / (0, 50_000)
-    c = _combine([a, b])
-    assert len(set(c.tolist())) == 3
-    a2 = np.array([0, 50_000, 0, 50_000], dtype=np.int32)
-    b2 = np.array([0, 0, 50_000, 50_000], dtype=np.int32)
-    c2 = _combine([a2, b2])
-    assert len(set(c2.tolist())) == 4
 
 
 def test_omnireg_twoway_cluster_large_product_no_int32_overflow():
@@ -383,9 +356,7 @@ def test_omnireg_twoway_cluster_large_product_no_int32_overflow():
 
 
 def test_omnireg_fe_nesting_large_product_no_int32_overflow():
-    """Large-product int32 wraparound in _combine must not corrupt count_groups or omnireg FE/CRV1."""
-    from omnireg.core.spec import SampleSpec, Term
-
+    """Large-product int32 wraparound must not corrupt nested effects or clusters."""
     rng = np.random.default_rng(13)
     # 65536 levels of f1 (0..65535) and 65538 levels of f2 (0..65537).
     # (f1=65534, f2=4) -> 65534 * 65538 + 4 = 2^32, colliding with (0, 0) in int32.
@@ -397,43 +368,17 @@ def test_omnireg_fe_nesting_large_product_no_int32_overflow():
     y = 1.5 * x + 0.01 * (f1 % 10) + 0.01 * (f2 % 7) + rng.normal(0, 0.2, size=len(f1))
     df = pd.DataFrame({"y": y, "x": x, "f1": f1, "f2": f2})
 
-    arr_eng = ArrayEngine()
-    af = arr_eng.prepare(
-        df, [Term("y", ("col", "y")), Term("f1", ("col", "f1")), Term("f2", ("col", "f2"))],
-        SampleSpec(), effects=["f1", "f2"],
-    )
-    assert arr_eng.count_groups(af, ["f1", "f2"]) == 65_539
-
     m_np = ols("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, engine="numpy")
     m_db = ols("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, engine="duckdb")
     assert m_np.get_vcov_fe_params() == m_db.get_vcov_fe_params()
     np.testing.assert_allclose(m_np.vcov, m_db.vcov, rtol=1e-7, atol=1e-9)
 
 
-def test_array_count_groups_matches_duckdb_in_both_branches():
-    """ArrayEngine.count_groups matches DuckDBEngine for both small-product (bool) and large-product (factorize)."""
-    from omnireg.core.spec import SampleSpec, Term
-
-    # Case 1: product <= 4 * rows (20 * 10 = 200 <= 4 * 120) -> boolean array path (with gaps after filter)
-    # Case 2: product > 4 * rows (60 * 60 = 3600 > 4 * 120) -> _combine + factorize fallback
-    rng = np.random.default_rng(9)
-    n = 150
-    df = pd.DataFrame({
-        "y": rng.normal(size=n),
-        "small_a": np.repeat(np.arange(20), 8)[:n],
-        "small_b": np.tile(np.arange(10), 15),
-        "big_a": rng.integers(0, 60, size=n),
-        "big_b": rng.integers(0, 60, size=n),
-        "flag": np.where(np.arange(n) < 120, 1, 0),
-    })
-    arr_eng, db_eng = ArrayEngine(), DuckDBEngine(duckdb.connect(":memory:"))
-    try:
-        db_eng.conn.register("t", df)
-        t_list = [Term(c, ("col", c)) for c in ("y", "small_a", "small_b", "big_a", "big_b", "flag")]
-        sample = SampleSpec(where=("==", ("col", "flag"), ("num", 1)))
-        af = arr_eng.prepare(df, t_list, sample, keys=["small_a", "small_b", "big_a", "big_b"])
-        df_f = db_eng.prepare("t", t_list, sample, keys=["small_a", "small_b", "big_a", "big_b"])
-        for keys in [("small_a",), ("small_a", "small_b"), ("big_a",), ("big_a", "big_b")]:
-            assert arr_eng.count_groups(af, keys) == db_eng.count_groups(df_f, keys)
-    finally:
-        db_eng.conn.close()
+def test_rounding_of_ties_is_the_same_in_both_engines():
+    rng = np.random.default_rng(1)
+    x = np.concatenate([np.arange(-400, 401) / 8, rng.normal(size=2000), [-0.004, 1e5]])  # exact ties at .125
+    df = pd.DataFrame({"y": x + rng.normal(size=len(x)), "x": x})
+    for digits in range(4):
+        a, b = (ols("y ~ x", df, engine=e, compression=digits) for e in ("numpy", "duckdb"))
+        assert a.n_compressed_rows == b.n_compressed_rows
+        np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-10)

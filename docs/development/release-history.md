@@ -8,7 +8,7 @@ What each release did and why. Current plans are in the [roadmap](roadmap.md). W
 
 **One core for all models** (PRs #21, #22, #29, #30, #31, #33 to #35)
 
-- OLS, fixed effects, 2SLS and mediation run on the same core, with NumPy or DuckDB. The [architecture](design/architecture.md) document describes it.
+- OLS, fixed effects, 2SLS and mediation run on the same core, with NumPy or DuckDB. The [plan](archive/exchangeable-engines.md) describes it.
 - One option, `engine`, replaces `fitter` and `demean_backend`.
 - NumPy fits read tables in memory and Parquet files without DuckDB.
 - The old fitting functions, such as `wls` and `ridge_closed_form`, are gone.

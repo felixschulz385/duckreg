@@ -20,14 +20,6 @@ import pytest
 
 from omnireg import ols
 
-from omnireg.core.vcov import (
-    SSCConfig,
-    VcovContext,
-    compute_iid_vcov,
-    compute_hetero_vcov,
-    compute_cluster_vcov,
-)
-from omnireg.core.linalg import safe_solve, safe_inv
 from tests.helpers import (
     assert_coef_se_close,
     assert_coef_near_true,
@@ -44,22 +36,6 @@ ENGINES = ["numpy", "duckdb"]
 # ============================================================================
 # A. Helpers
 # ============================================================================
-
-def reference_ols(X, y, weights=None):
-    """Return theta, XtXinv, residuals, rss for WLS."""
-    if weights is None:
-        weights = np.ones(len(y))
-    w = weights.flatten()
-    sqw = np.sqrt(w).reshape(-1, 1)
-    Xw = X * sqw
-    yw = (y * sqw.flatten())
-    XtX = Xw.T @ Xw
-    Xty = Xw.T @ yw
-    theta = safe_solve(XtX, Xty)
-    XtXinv = safe_inv(XtX)
-    residuals = y.flatten() - X @ theta
-    rss = float((residuals ** 2 * w).sum())
-    return theta, XtXinv, residuals, rss
 
 
 def scores(X, residuals, weights=None):
@@ -268,63 +244,12 @@ class TestVcovVsPyfixest:
 
     # ── IID ────────────────────────────────────────────────────────────────
 
-    def test_iid_parity(self, simple, rng):
-        X, y, n, k = simple['X'], simple['y'], simple['n'], simple['k']
-        df = pd.DataFrame(X[:, 1:], columns=['x1', 'x2', 'x3'])
-        df['y'] = y
-        theta, XtXinv, resid, rss = reference_ols(X, y)
-
-        ctx = VcovContext(N=n, k=k)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'none', 'Gadj': True, 'Gdf': 'conventional'})
-        vcov, _ = compute_iid_vcov(XtXinv, rss, ctx, cfg)
-        our_se = np.sqrt(np.diag(vcov))[1:]   # drop intercept
-
-        ref_se = self._pyfixest_se(df, 'y ~ x1 + x2 + x3', vcov='iid').values[1:]
-        np.testing.assert_allclose(our_se, ref_se, rtol=1e-4,
-                                   err_msg="IID SE mismatch vs pyfixest")
 
     # ── HC1 ────────────────────────────────────────────────────────────────
 
-    def test_hc1_parity(self, heteroskedastic, rng):
-        X, y, n, k = heteroskedastic['X'], heteroskedastic['y'], heteroskedastic['n'], heteroskedastic['k']
-        df = pd.DataFrame(X[:, 1:], columns=['x1', 'x2', 'x3'])
-        df['y'] = y
-        theta, XtXinv, resid, _ = reference_ols(X, y)
-        sc = X * resid.reshape(-1, 1)
-
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'})
-        vcov, _ = compute_hetero_vcov(
-            bread=XtXinv, meat=sc.T @ sc, vcov_type_detail='HC1',
-            ssc_config=cfg, N=n, k=k)
-        our_se = np.sqrt(np.diag(vcov))[1:]
-
-        ref_se = self._pyfixest_se(df, 'y ~ x1 + x2 + x3', vcov='HC1').values[1:]
-        np.testing.assert_allclose(our_se, ref_se, rtol=1e-4,
-                                   err_msg="HC1 SE mismatch vs pyfixest")
 
     # ── CRV1 ───────────────────────────────────────────────────────────────
 
-    def test_crv1_parity(self, clustered, rng):
-        X, y, n, k = clustered['X'], clustered['y'], clustered['n'], clustered['k']
-        cids = clustered['cluster_ids']
-        df = pd.DataFrame(X[:, 1:], columns=['x1', 'x2', 'x3'])
-        df['y'] = y
-        df['cluster'] = cids.astype(str)
-
-        theta, XtXinv, resid, _ = reference_ols(X, y)
-        sc = X * resid.reshape(-1, 1)
-        G = len(np.unique(cids))
-        cs = np.zeros((G, k))
-        np.add.at(cs, np.unique(cids, return_inverse=True)[1], sc)
-        ctx = VcovContext(N=n, k=k)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'})
-        vcov, _ = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G, cfg)
-        our_se = np.sqrt(np.diag(vcov))[1:]
-
-        ref_se = self._pyfixest_se(df, 'y ~ x1 + x2 + x3',
-                                   vcov={'CRV1': 'cluster'}).values[1:]
-        np.testing.assert_allclose(our_se, ref_se, rtol=1e-3,
-                                   err_msg="CRV1 SE mismatch vs pyfixest")
 
     # ── HC2 ────────────────────────────────────────────────────────────────
 

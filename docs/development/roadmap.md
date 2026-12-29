@@ -17,11 +17,11 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 
 | Question | Decision | Reasons |
 |---|---|---|
-| When to rebuild the core? | Right after v0.7.0, before new features. Otherwise each feature is written once per backend and then moved | [architecture](design/architecture.md) |
+| When to rebuild the core? | Right after v0.7.0, before new features. Otherwise each feature is written once per backend and then moved | [plan](archive/exchangeable-engines.md) |
 | New name? | `omnireg`, outside the `duckreg` fork (decided 2026-12-28) | The code shares little with the original, which owns the name on PyPI |
 | Which functions? | One per numerical class: `ols()` now, `ppml()` with v0.8.6. The formula decides between OLS, 2SLS and mediation (decided 2026-12-28) | Matches how the core is built. A function called `poisson()` would break `glm(family = poisson)` in R |
-| How do R and Julia connect? | Thin packages around the Python core. A [compiled core](design/compiled-core.md) in Rust may replace it later. The trial runs now; we decide on the port after v0.8.1 | [architecture](design/architecture.md#languages) |
-| Which further backend? | None yet. SQLite runs in the tests only, to keep the SQL portable | [architecture](design/architecture.md) |
+| How do R and Julia connect? | Thin packages around the Python core. A [compiled core](design/compiled-core.md) in Rust may replace it later. The trial runs now; we decide on the port after v0.8.1 | [plan](archive/exchangeable-engines.md#languages) |
+| Which further backend? | None yet. SQLite ran in the tests until the Rust core replaced the Python engines | [plan](archive/exchangeable-engines.md) |
 | Own Rust code for speed? | No. Faster SciPy solver first | [Rust note](design/rust-backend.md) |
 | Library of algorithm definitions? | Yes, about eight short pages, each written when its algorithm next changes | [algorithm definitions](design/algorithm-specs.md) |
 | Poisson with fixed effects? | Yes, in v0.8.6, once weights exist. It is the most important missing estimator, in our judgment | [survey](surveys/fixest-feature-survey.md) |
@@ -34,7 +34,7 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 
 ## v0.8.0: exchangeable engines
 
-The [architecture](design/architecture.md) document describes the target. Each step is a separate pull request. The main function and its results stay the same, and the existing tests must pass each time.
+The [plan](archive/exchangeable-engines.md) document describes the target. Each step is a separate pull request. The main function and its results stay the same, and the existing tests must pass each time.
 
 - [x] 1. Define the model description, the engine contract and one set of tests that every engine must pass.
 - [x] 2. Move OLS and fixed effects to the new core, with NumPy and DuckDB.

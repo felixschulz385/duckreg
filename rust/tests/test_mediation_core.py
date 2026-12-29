@@ -1,13 +1,13 @@
-"""Mediation in the Rust core against the reference in Python."""
+"""Mediation in the Rust core against saved results of the former core in Python."""
 
 import json
-import warnings
 
 import duckdb
 import numpy as np
 import pandas as pd
 import pytest
-from test_trial import build_spec_json, python_core, temp_objects
+from reference import reference, run, same
+from test_trial import build_spec_json, temp_objects
 
 import omnireg._core as omnireg_core
 from omnireg import DuckMediation, ols
@@ -41,51 +41,13 @@ def fit_class(formula, df, *, se_method, engine, **kw):
     return med
 
 
-def run(fit, *args, **kw):
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        try:
-            model = fit(*args, **kw)
-        except (ValueError, RuntimeError) as exc:
-            return str(exc), None
-    return model, {str(w.message) for w in caught}
-
-
 def assert_same(df, formula, fit=ols, rtol=1e-7, atol=1e-10, **kw):
-    """Both cores agree on everything that mediation reports; returns the fit of the Rust core."""
-    new, warned = run(fit, formula, df, **kw)
-    with python_core():
-        ref, ref_warned = run(fit, formula, df, **kw)
-    if isinstance(ref, str):
-        assert new == ref
-        return new
-    assert not isinstance(new, str), new
-    assert warned == ref_warned
-
-    def close(a, b, what):
-        assert (a is None) == (b is None), what
-        if a is not None:
-            np.testing.assert_allclose(a, b, rtol=rtol, atol=atol, equal_nan=True, err_msg=what)
-
-    assert (new.n_obs, new.n_rows_dropped_singletons) == (ref.n_obs, ref.n_rows_dropped_singletons)
-    assert new.dropped_collinear == ref.dropped_collinear
-    assert new.get_vcov_fe_params() == ref.get_vcov_fe_params()
-    a, b = new.mediation_results, ref.mediation_results
-    assert list(a.mediator_results) == list(b.mediator_results)
-    pairs = [("outcome", a.outcome_result, b.outcome_result)]
-    pairs += [(m, r, b.mediator_results[m]) for m, r in a.mediator_results.items()]
-    for name, p, q in pairs:
-        assert list(p.coef_names) == list(q.coef_names)
-        assert (p.n_obs, p.df_t, p.se_type, p.dropped_collinear) == (q.n_obs, q.df_t, q.se_type, q.dropped_collinear)
-        close(p.coefficients, q.coefficients, name)
-        close(p.vcov, q.vcov, name)
-    for key in vars(b.effects):
-        if key.endswith("names"):
-            assert getattr(a.effects, key) == getattr(b.effects, key)
-        else:
-            close(getattr(a.effects, key), getattr(b.effects, key), key)
-            assert np.shape(getattr(a.effects, key)) == np.shape(getattr(b.effects, key)), key
-    return new
+    """The fit reports what the reference does; returns the fit, or the text of its error."""
+    ref = reference(df, formula, **kw)
+    fits = []
+    new = run(lambda *a, **k: fits.append(fit(*a, **k)) or fits[0], formula, df, **kw)
+    same(new, ref, rtol, atol)
+    return ref["error"] if "error" in ref else fits[0]
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -153,6 +115,26 @@ def test_negative_variance_of_an_effect():
         fit = assert_same(df, "y ~ x + via(m)", se_method={"CRV1": "c1 + c2"}, engine=ENGINES[seed % 2], atol=1e-9)
         seen += np.isnan(fit.mediation_results.effects.indirect_se).any()
     assert seen
+
+
+def test_100_random_models():
+    rng = np.random.default_rng(2028)
+    fitted = 0
+    for i in range(100):
+        df = mediation_data(n=int(rng.integers(40, 250)), seed=1000 + i)
+        if rng.random() < 0.3:
+            df["f2"] = df.f1 // 3
+        if rng.random() < 0.2:
+            df.loc[::9, "m1"] = np.nan
+        k = int(rng.integers(0, 4))
+        effects = "".join([" | f1", " + f2", " + f3"][:k])
+        rhs = ["x", "x + w", "x*w", "w + x"][rng.integers(0, 4)]
+        mediators = ["m1", "m2", "m1, m2", "m1, m2, m3"][rng.integers(0, 4)]
+        se = [*SE, {"CRV1": "f1"}][rng.integers(0, len(SE) + 1)]
+        fit = assert_same(df, f"y ~ {rhs} + via({mediators}){effects}", rtol=1e-5, atol=1e-7, se_method=se,
+                          engine=ENGINES[rng.integers(0, 2)], remove_singletons=bool(rng.integers(0, 2)))
+        fitted += not isinstance(fit, str)
+    assert fitted > 80
 
 
 def test_rejected_models():

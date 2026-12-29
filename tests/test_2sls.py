@@ -10,7 +10,6 @@ are deliberately NOT re-tested here because they are covered by other suites:
   - test_unbalanced_panel.py  FE classification / Wooldridge correction
 """
 
-import logging
 import warnings
 import os
 import tempfile
@@ -825,39 +824,6 @@ class TestSSCAutoSelection2SLS:
         """ssc_config must be consistent with vcov_spec.ssc for introspection."""
         m = self._fit(iv_parquet, "HC1")
         assert m.ssc_config == m.vcov_spec.ssc.to_dict()
-
-    def test_ssc_kfixef_affects_se_numerically(self):
-        """kfixef='full' must give strictly larger SE than kfixef='none' when kfe > 0.
-
-        This is a pure-math test using the vcov building-blocks directly,
-        independent of the 2SLS estimator.
-        """
-        from omnireg.core.vcov import SSCConfig, VcovContext, compute_iid_vcov
-        from omnireg.core.linalg import safe_inv, safe_solve
-
-        rng = np.random.default_rng(2)
-        n, k, kfe, nfe = 640, 3, 80, 1
-        X = np.column_stack([np.ones(n), rng.standard_normal((n, k - 1))])
-        y = X @ np.array([1.0, 0.5, 2.0]) + rng.standard_normal(n)
-        XtX    = X.T @ X
-        theta  = safe_solve(XtX, X.T @ y)
-        XtXinv = safe_inv(XtX)
-        rss    = float(((y - X @ theta) ** 2).sum())
-
-        ctx      = VcovContext(N=n, k=k, k_fe=kfe, n_fe=nfe)
-        cfg_none = SSCConfig.from_dict(
-            {'kadj': True, 'kfixef': 'none', 'Gadj': False, 'Gdf': 'conventional'})
-        cfg_full = SSCConfig.from_dict(
-            {'kadj': True, 'kfixef': 'full', 'Gadj': False, 'Gdf': 'conventional'})
-
-        vcov_none, _ = compute_iid_vcov(XtXinv, rss, ctx, cfg_none)
-        vcov_full, _ = compute_iid_vcov(XtXinv, rss, ctx, cfg_full)
-        se_none = np.sqrt(np.diag(vcov_none))
-        se_full = np.sqrt(np.diag(vcov_full))
-
-        assert np.all(se_full > se_none), (
-            "kfixef='full' must inflate SE relative to kfixef='none' when kfe > 0"
-        )
 
 
 # ===========================================================================

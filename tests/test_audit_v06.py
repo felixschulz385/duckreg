@@ -1,12 +1,8 @@
 """Regression tests for the v0.6 econometrics/SQL audit (numerics, collinearity, NaN)."""
-import duckdb
 import numpy as np
 import pandas as pd
 import pytest
 
-from omnireg.core.engines.contract import Scores
-from omnireg.core.engines.duckdb_engine import DuckDBEngine
-from omnireg.core.spec import SampleSpec, Term
 from omnireg import ols
 
 
@@ -137,32 +133,6 @@ def test_fe_nesting_detected_in_either_fe_order(order):
 
 
 # ----------------------------------------------------------------- finding 4
-def test_hc3_meat_sql_grows_quadratically_in_k():
-    def size(k):
-        names = ["y", *(f"x{i}" for i in range(k))]
-        queries = []
-
-        class Recorder:
-            def __init__(self, conn):
-                self.conn = conn
-
-            def execute(self, query, *args):
-                queries.append(query)
-                return self.conn.execute(query, *args)
-
-            def __getattr__(self, name):
-                return getattr(self.conn, name)
-
-        with duckdb.connect() as conn:
-            conn.register("d", pd.DataFrame(np.random.default_rng(0).normal(size=(100, k + 1)), columns=names))
-            engine = DuckDBEngine(Recorder(conn))
-            frame = engine.prepare("d", [Term(c, ("col", c)) for c in names], SampleSpec(None, "keep"))
-            queries.clear()
-            engine.meat(frame, Scores(tuple(names[1:]), {"y": 1.0}, leverage=np.eye(k), power=1.0))
-        return max(map(len, queries))
-
-    # 4x the regressors: O(k^2) grows ~16x; the old O(k^4) form grew ~256x
-    assert size(40) / size(10) < 40
 
 
 @pytest.mark.parametrize("se_method", ["HC2", "HC3"])

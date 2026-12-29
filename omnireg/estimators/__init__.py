@@ -3,8 +3,8 @@
 Architecture follows OOP best practices:
 - base.py: Abstract base class for all estimators
 - core/results.py: Data containers (Single Responsibility)
-- core/vcov.py: Bootstrap and variance-covariance computation (DRY)
-- core/engines: array and DuckDB engines
+- core/vcov.py: which standard errors to compute
+- rust/core: the fits themselves
 - utils/summary.py: Unified formatting for regression and 2SLS results
 - linear.py: Pipeline shared by all estimators
 - compiled.py: Every estimator in the Rust core

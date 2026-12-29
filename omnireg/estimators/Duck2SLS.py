@@ -122,10 +122,10 @@ class Duck2SLS(CoreEstimator):
             )
         return super()._read_fit(fit, spec, initial_compression, **rows)
 
-    def _build_df_compressed(self, engine, frame, outcome, regressors, clusters) -> pd.DataFrame:
+    def _build_df_compressed(self, retained, outcome, regressors, clusters) -> pd.DataFrame:
         """One row per observation, with the first-stage fitted values."""
-        df = super()._build_df_compressed(engine, frame, outcome, regressors, clusters)
-        values = engine.patterns(frame)["values"]
+        df = super()._build_df_compressed(retained, outcome, regressors, clusters)
+        values = retained.patterns()["values"]
         for endog, (const, slopes) in self._first_stage_fit.items():
             fitted = np.full(len(df), const)
             for name, b in slopes.items():

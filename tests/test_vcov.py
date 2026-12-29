@@ -24,51 +24,19 @@ import warnings
 import numpy as np
 import pandas as pd
 import pytest
-from typing import Tuple
 
 # ── project imports ──────────────────────────────────────────────────────────
 from omnireg.core.vcov import (
     SSCConfig,
-    VcovContext,
     VcovSpec,
     parse_vcov_specification,
-    compute_ssc,
-    compute_iid_vcov,
-    compute_hetero_vcov,
-    compute_cluster_vcov,
-    compute_twoway_cluster_vcov,
     VcovTypeNotSupportedError,
 )
-from omnireg.core.linalg import safe_solve, safe_inv
 
 
 # ============================================================================
 # HELPERS
 # ============================================================================
-
-def reference_ols(X, y, weights=None):
-    """Return theta, XtXinv, residuals, rss for WLS."""
-    if weights is None:
-        weights = np.ones(len(y))
-    w = weights.flatten()
-    sqw = np.sqrt(w).reshape(-1, 1)
-    Xw = X * sqw
-    yw = (y * sqw.flatten())
-    XtX = Xw.T @ Xw
-    Xty = Xw.T @ yw
-    theta = safe_solve(XtX, Xty)
-    XtXinv = safe_inv(XtX)
-    residuals = y.flatten() - X @ theta
-    rss = float((residuals ** 2 * w).sum())
-    return theta, XtXinv, residuals, rss
-
-
-def _cluster_sums(sc, ids):
-    """Scores summed by cluster, and the number of clusters."""
-    levels, codes = np.unique(ids, return_inverse=True)
-    out = np.zeros((len(levels), sc.shape[1]))
-    np.add.at(out, codes, sc)
-    return out, len(levels)
 
 
 def scores(X, residuals, weights=None):
@@ -199,18 +167,6 @@ class TestSSCConfig:
         cfg = SSCConfig(kadj=False, kfixef='none', Gadj=False, Gdf='min')
         assert SSCConfig.from_dict(cfg.to_dict()) == cfg
 
-    def test_invalid_kfixef_raises(self):
-        cfg = SSCConfig(kfixef='bad')
-        ctx = VcovContext(N=100, k=3)
-        with pytest.raises(ValueError, match='kfixef'):
-            compute_ssc(cfg, ctx, G=1, vcov_type='iid')
-
-    def test_invalid_Gdf_raises(self):
-        cfg = SSCConfig(Gdf='bad')
-        ctx = VcovContext(N=100, k=3)
-        with pytest.raises(ValueError, match='Gdf'):
-            compute_ssc(cfg, ctx, G=5, vcov_type='CRV')
-
 
 # ============================================================================
 # 2b. TestSSCConfigForFormula
@@ -295,24 +251,6 @@ class TestVcovSpecBuild:
 # ============================================================================
 # 3. TestVcovContext
 # ============================================================================
-
-class TestVcovContext:
-
-    def test_basic_fields(self):
-        ctx = VcovContext(N=500, k=4, k_fe=50, n_fe=2, k_fe_nested=20, n_fe_fully_nested=1)
-        assert ctx.N == 500
-        assert ctx.k == 4
-        assert ctx.k_fe == 50
-        assert ctx.n_fe == 2
-        assert ctx.k_fe_nested == 20
-        assert ctx.n_fe_fully_nested == 1
-
-    def test_defaults(self):
-        ctx = VcovContext(N=200, k=3)
-        assert ctx.k_fe == 0
-        assert ctx.n_fe == 0
-        assert ctx.k_fe_nested == 0
-        assert ctx.n_fe_fully_nested == 0
 
 
 # ============================================================================
@@ -404,278 +342,19 @@ def _pyfixest_ssc(ssc_dict, N, k, kfe, kfenested, nfe, nfefullynested, G, vcov_s
     )
 
 
-class TestComputeSSC:
-
-    # ── k_fixef × vcov_type matrix ───────────────────────────────────────────
-
-    @pytest.mark.parametrize("kfixef", ["none", "nonnested", "full"])
-    @pytest.mark.parametrize("vcov_type", ["iid", "hetero", "CRV"])
-    def test_parity_no_fe(self, kfixef, vcov_type):
-        N, k, G = 500, 4, 20
-        d = {'kadj': True, 'kfixef': kfixef, 'Gadj': True, 'Gdf': 'conventional'}
-        cfg = SSCConfig.from_dict(d)
-        ctx = VcovContext(N=N, k=k)
-        G_ = N if vcov_type == 'hetero' else G
-        ssc, dfk, dft = compute_ssc(cfg, ctx, G=G_, vcov_type=vcov_type)
-        ref_ssc, ref_dfk, ref_dft = _pyfixest_ssc(d, N, k, 0, 0, 0, 0, G_, 1, vcov_type)
-        assert np.isclose(ssc, ref_ssc), f"{kfixef}/{vcov_type}: ssc {ssc} != {ref_ssc}"
-        assert dfk == ref_dfk, f"{kfixef}/{vcov_type}: dfk {dfk} != {ref_dfk}"
-        assert dft == ref_dft, f"{kfixef}/{vcov_type}: dft {dft} != {ref_dft}"
-
-    @pytest.mark.parametrize("kfixef", ["none", "nonnested", "full"])
-    def test_parity_with_fe(self, kfixef):
-        """Two-way FE panel: unit (n=30) + time (n=20), time is nested in nothing."""
-        N, k, kfe, nfe, G = 600, 3, 49, 2, 25
-        kfenested, nfefullynested = 0, 0   # no nesting (crossed FE)
-        d = {'kadj': True, 'kfixef': kfixef, 'Gadj': True, 'Gdf': 'conventional'}
-        cfg = SSCConfig.from_dict(d)
-        ctx = VcovContext(
-            N=N,
-            k=k,
-            k_fe=kfe,
-            n_fe=nfe,
-            k_fe_nested=kfenested,
-            n_fe_fully_nested=nfefullynested,
-        )
-        ssc, dfk, dft = compute_ssc(cfg, ctx, G=G, vcov_type="CRV")
-        ref_ssc, ref_dfk, ref_dft = _pyfixest_ssc(
-            d, N, k, kfe, kfenested, nfe, nfefullynested, G, 1, "CRV")
-        assert np.isclose(ssc, ref_ssc)
-        assert dfk == ref_dfk
-
-    def test_nonnested_with_actual_nesting(self):
-        """Nested FE: time fully nested within unit (balanced panel)."""
-        N, k, kfe, nfe = 600, 3, 49, 2
-        kfenested, nfefullynested = 20, 1   # time (20 levels) nested in unit
-        d = {'kadj': True, 'kfixef': 'nonnested', 'Gadj': True, 'Gdf': 'conventional'}
-        cfg = SSCConfig.from_dict(d)
-        ctx = VcovContext(
-            N=N,
-            k=k,
-            k_fe=kfe,
-            n_fe=nfe,
-            k_fe_nested=kfenested,
-            n_fe_fully_nested=nfefullynested,
-        )
-        ssc, dfk, dft = compute_ssc(cfg, ctx, G=25, vcov_type="CRV")
-        ref_ssc, ref_dfk, ref_dft = _pyfixest_ssc(
-            d, N, k, kfe, kfenested, nfe, nfefullynested, 25, 1, "CRV")
-        assert np.isclose(ssc, ref_ssc)
-        assert dfk == ref_dfk
-
-    @pytest.mark.parametrize("Gdf", ["conventional", "min"])
-    def test_Gdf_variants(self, Gdf):
-        N, k, G = 500, 4, 20
-        d = {'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': Gdf}
-        cfg = SSCConfig.from_dict(d)
-        ctx = VcovContext(N=N, k=k)
-        ssc, _, _ = compute_ssc(cfg, ctx, G=G, vcov_type="CRV")
-        ref_ssc, _, _ = _pyfixest_ssc(d, N, k, 0, 0, 0, 0, G, 1, "CRV")
-        assert np.isclose(ssc, ref_ssc), f"Gdf={Gdf}: {ssc} vs {ref_ssc}"
-
-    def test_vcov_sign_minus_one(self):
-        """vcov_sign=-1 is used for the subtracted cross term in two-way clustering."""
-        N, k, G = 500, 4, 20
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'})
-        ctx = VcovContext(N=N, k=k)
-        ssc_pos, _, _ = compute_ssc(cfg, ctx, G=G, vcov_type="CRV", vcov_sign=1)
-        ssc_neg, _, _ = compute_ssc(cfg, ctx, G=G, vcov_type="CRV", vcov_sign=-1)
-        assert ssc_neg < 0
-        assert np.isclose(abs(ssc_neg), ssc_pos)
-
-    def test_kadj_false(self):
-        cfg = SSCConfig(kadj=False, kfixef='none', Gadj=False, Gdf='conventional')
-        ctx = VcovContext(N=500, k=4)
-        ssc, _, _ = compute_ssc(cfg, ctx, G=1, vcov_type="iid")
-        assert np.isclose(ssc, 1.0)
-
-
 # ============================================================================
 # 8. TestIIDVcov
 # ============================================================================
-
-class TestIIDVcov:
-
-    def test_compute_iid_vcov_no_fe(self, simple):
-        X, y, n, k = simple['X'], simple['y'], simple['n'], simple['k']
-        theta, XtXinv, resid, rss = reference_ols(X, y)
-        ctx = VcovContext(N=n, k=k)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'none'})
-        vcov, meta = compute_iid_vcov(XtXinv, rss, ctx, cfg)
-        assert vcov.shape == (k, k)
-        assert meta['vcov_type'] == 'iid'
-        assert meta['dft'] == n - k
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-
-    def test_compute_iid_vcov_with_fe(self, with_fe):
-        X, y, n, k = with_fe['X'], with_fe['y'], with_fe['n'], with_fe['k']
-        kfe, nfe = with_fe['kfe'], with_fe['nfe']
-        theta, XtXinv, resid, rss = reference_ols(X, y)
-        ctx = VcovContext(N=n, k=k, k_fe=kfe, n_fe=nfe)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full'})
-        vcov, meta = compute_iid_vcov(XtXinv, rss, ctx, cfg)
-
-        assert vcov.shape == (k, k)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-
-        # dfk must be strictly larger than k alone (FE levels absorbed into df)
-        assert meta['dfk'] > k
-
-        # Cross-check: compute_ssc must agree with what compute_iid_vcov used
-        ref_ssc, ref_dfk, ref_dft = compute_ssc(cfg, ctx, G=1, vcov_type='iid')
-        assert meta['dfk'] == ref_dfk
-        assert meta['dft'] == ref_dft
-
-        # dft = N - dfk (IID convention)
-        assert meta['dft'] == n - meta['dfk']
-
-
-    def test_compute_iid_vcov_weighted(self, weighted):
-        X, y, w = weighted['X'], weighted['y'], weighted['w']
-        n, k, nobs = weighted['n'], weighted['k'], weighted['nobs']
-        theta, XtXinv, resid, rss = reference_ols(X, y, w)
-        ctx = VcovContext(N=nobs, k=k)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'none'})
-        vcov, meta = compute_iid_vcov(XtXinv, rss, ctx, cfg)
-        assert vcov.shape == (k, k)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-
-    @pytest.mark.parametrize("kfixef", ["none", "nonnested", "full"])
-    def test_kfixef_affects_ssc(self, simple, kfixef):
-        X, y, n, k = simple['X'], simple['y'], simple['n'], simple['k']
-        theta, XtXinv, _, rss = reference_ols(X, y)
-        ctx = VcovContext(N=n, k=k, k_fe=40, n_fe=2)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': kfixef})
-        vcov, meta = compute_iid_vcov(XtXinv, rss, ctx, cfg)
-        assert vcov.shape == (k, k)
 
 
 # ============================================================================
 # 9. TestHeteroVcov
 # ============================================================================
 
-class TestHeteroVcov:
-
-    def _setup(self, data):
-        X, y, w = data['X'], data['y'], data['w']
-        theta, XtXinv, resid, rss = reference_ols(X, y)
-        sc = scores(X, resid, w)
-        return X, y, w, theta, XtXinv, resid, sc
-
-    @pytest.mark.parametrize("hc_type", ["hetero", "HC1"])
-    def test_compute_hetero_hc1_and_hetero(self, heteroskedastic, hc_type):
-        X, y, w, theta, XtXinv, resid, sc = self._setup(heteroskedastic)
-        n, k = heteroskedastic['n'], heteroskedastic['k']
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full'})
-        ctx = VcovContext(N=n, k=k)
-        ssc, dfk, dft = compute_ssc(cfg, ctx, G=n, vcov_type='hetero')
-        vcov, meta = compute_hetero_vcov(
-            bread=XtXinv, meat=sc.T @ sc, vcov_type_detail=hc_type,
-            ssc_config=cfg, N=n, k=k)
-        assert vcov.shape == (k, k)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-        assert meta['vcov_type'] == 'hetero'
-        assert meta['vcov_type_detail'] == hc_type
-
-    def test_compute_hetero_with_fe(self, with_fe):
-        X, y, n, k = with_fe['X'], with_fe['y'], with_fe['n'], with_fe['k']
-        kfe, nfe = with_fe['kfe'], with_fe['nfe']
-        theta, XtXinv, resid, _ = reference_ols(X, y)
-        sc = scores(X, resid)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'nonnested'})
-        vcov, meta = compute_hetero_vcov(
-            bread=XtXinv, meat=sc.T @ sc, vcov_type_detail='HC1',
-            ssc_config=cfg, N=n, k=k, k_fe=kfe, n_fe=nfe)
-        assert vcov.shape == (k, k)
-
-    def test_hetero_ssc_uses_k_fe_nested(self, with_fe):
-        """k_fe_nested reduces dfk for HC1 (fixes structural bug where it was always ignored)."""
-        X, y, n, k = with_fe['X'], with_fe['y'], with_fe['n'], with_fe['k']
-        kfe, nfe = with_fe['kfe'], with_fe['nfe']
-        kfenested = 10  # simulate some FE nesting
-        theta, XtXinv, resid, _ = reference_ols(X, y)
-        sc = scores(X, resid)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'nonnested'})
-
-        _, meta_no_nest = compute_hetero_vcov(
-            bread=XtXinv, meat=sc.T @ sc, vcov_type_detail='HC1',
-            ssc_config=cfg, N=n, k=k, k_fe=kfe, n_fe=nfe,
-            k_fe_nested=0)
-        _, meta_nested = compute_hetero_vcov(
-            bread=XtXinv, meat=sc.T @ sc, vcov_type_detail='HC1',
-            ssc_config=cfg, N=n, k=k, k_fe=kfe, n_fe=nfe,
-            k_fe_nested=kfenested)
-
-        # k_fe_nested reduces dfk → larger (N-dfk) → smaller N/(N-dfk) → smaller SSC
-        assert meta_nested['dfk'] == meta_no_nest['dfk'] - kfenested
-        assert meta_nested['ssc'] < meta_no_nest['ssc']
-
 
 # ============================================================================
 # 10. TestClusterVcov
 # ============================================================================
-
-class TestClusterVcov:
-
-    def _setup(self, data):
-        X, y, w = data['X'], data['y'], data['w']
-        theta, XtXinv, resid, rss = reference_ols(X, y)
-        sc = X * resid.reshape(-1, 1)   # unit weight scores
-        return X, y, w, theta, XtXinv, resid, sc
-
-    def test_compute_cluster_vcov_conventional(self, clustered):
-        X, y, w, theta, XtXinv, resid, sc = self._setup(clustered)
-        cids, G, n, k = clustered['cluster_ids'], clustered['G'], clustered['n'], clustered['k']
-        cs, G_out = _cluster_sums(sc, cids)
-        ctx = VcovContext(N=n, k=k)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'})
-        vcov, meta = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg)
-        assert vcov.shape == (k, k)
-        np.testing.assert_allclose(vcov, vcov.T, atol=1e-12)
-        assert meta['vcov_type'] == 'cluster'
-        assert meta['n_clusters'] == G
-        assert meta['dft'] == G - 1
-
-    def test_compute_cluster_vcov_Gdf_min(self, clustered):
-        X, y, w, theta, XtXinv, resid, sc = self._setup(clustered)
-        cids, G, n, k = clustered['cluster_ids'], clustered['G'], clustered['n'], clustered['k']
-        cs, G_out = _cluster_sums(sc, cids)
-        ctx = VcovContext(N=n, k=k)
-        cfg_conv = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'conventional'})
-        cfg_min  = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': 'min'})
-        vcov_conv, _ = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg_conv)
-        vcov_min, _  = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg_min)
-        # With single cluster dim, min == conventional
-        np.testing.assert_allclose(vcov_conv, vcov_min, rtol=1e-8)
-
-    def test_compute_cluster_vcov_Gadj_false(self, clustered):
-        X, y, w, theta, XtXinv, resid, sc = self._setup(clustered)
-        cids, G, n, k = clustered['cluster_ids'], clustered['G'], clustered['n'], clustered['k']
-        cs, G_out = _cluster_sums(sc, cids)
-        ctx = VcovContext(N=n, k=k)
-        cfg_on  = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True,  'Gdf': 'conventional'})
-        cfg_off = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': False, 'Gdf': 'conventional'})
-        vcov_on, _  = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg_on)
-        vcov_off, _ = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg_off)
-        # G_adj=True applies G/(G-1) multiplier → larger SEs
-        se_on  = np.sqrt(np.diag(vcov_on))
-        se_off = np.sqrt(np.diag(vcov_off))
-        assert np.all(se_on >= se_off - 1e-10)
-
-    def test_compute_cluster_vcov_with_fe(self, clustered, with_fe):
-        X, y, n, k = with_fe['X'], with_fe['y'], with_fe['n'], with_fe['k']
-        kfe, nfe = with_fe['kfe'], with_fe['nfe']
-        # reuse cluster structure from clustered (match sizes crudely)
-        rng_ = np.random.default_rng(7)
-        cids = (np.arange(n) % 20)
-        G = 20
-        theta, XtXinv, resid, _ = reference_ols(X, y)
-        sc = X * resid.reshape(-1, 1)
-        cs, G_out = _cluster_sums(sc, cids)
-        ctx = VcovContext(N=n, k=k, k_fe=kfe, n_fe=nfe)
-        cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'nonnested', 'Gadj': True, 'Gdf': 'conventional'})
-        vcov, meta = compute_cluster_vcov(XtXinv, cs.T @ cs, ctx, G_out, cfg)
-        assert vcov.shape == (k, k)
 
 
 # ============================================================================
@@ -727,48 +406,6 @@ def _oracle_twoway_crv1(X, resid, c1, c2, dfk=None, Gdf="min"):
 
 class TestTwoWayCluster:
 
-    def test_compute_twoway_cluster_vcov_min_and_conventional(self, two_way):
-        X, y = two_way['X'], two_way['y']
-        c1, c2 = two_way['cluster_df'][:, 0], two_way['cluster_df'][:, 1]
-        n, k = two_way['n'], two_way['k']
-        theta, XtXinv, resid, _ = reference_ols(X, y)
-        sc = X * resid.reshape(-1, 1)
-        cs1, g1 = _cluster_sums(sc, c1)
-        cs2, g2 = _cluster_sums(sc, c2)
-        _, code1 = np.unique(c1, return_inverse=True)
-        _, code2 = np.unique(c2, return_inverse=True)
-        cs12, g12 = _cluster_sums(sc, code1 * g2 + code2)
-        ctx = VcovContext(N=n, k=k)
-
-        for Gdf in ("min", "conventional"):
-            cfg = SSCConfig.from_dict({'kadj': True, 'kfixef': 'full', 'Gadj': True, 'Gdf': Gdf})
-            vcov, meta = compute_twoway_cluster_vcov(
-                bread=XtXinv, context=ctx,
-                meat_1=cs1.T @ cs1, G1=g1,
-                meat_2=cs2.T @ cs2, G2=g2,
-                meat_12=cs12.T @ cs12, G12=g12,
-                ssc_config=cfg,
-            )
-            oracle, dft_oracle = _oracle_twoway_crv1(X, resid, c1, c2, dfk=k, Gdf=Gdf)
-            np.testing.assert_allclose(vcov, oracle, rtol=1e-10)
-            assert meta['dft'] == dft_oracle
-            assert meta['n_clusters'] == min(g1, g2)
-
-    def test_non_psd_warns_and_clamps(self):
-        bread = np.eye(2)
-        ctx = VcovContext(N=100, k=2)
-        cfg = SSCConfig(kadj=False, Gadj=False, Gdf="min")
-        m1 = np.diag([1.0, 1.0])
-        m2 = np.diag([1.0, 1.0])
-        m12 = np.diag([1.0, 5.0])  # V[1,1] = -3 < 0
-        with pytest.warns(UserWarning, match="not positive semi-definite"):
-            vcov, _ = compute_twoway_cluster_vcov(
-                bread=bread, context=ctx,
-                meat_1=m1, G1=10, meat_2=m2, G2=10, meat_12=m12, G12=20,
-                ssc_config=cfg,
-            )
-        # the negative variance is missing, not zero
-        np.testing.assert_allclose(vcov, [[1.0, np.nan], [np.nan, np.nan]], atol=1e-12)
 
     @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
     def test_negative_variance_gives_nan_not_zero(self, engine):
@@ -818,7 +455,8 @@ class TestTwoWayCluster:
             engine=engine, compression=compression,
         )
         X = np.column_stack([np.ones(n), x1, x2])
-        theta, _, resid, _ = reference_ols(X, y)
+        theta = np.linalg.lstsq(X, y, rcond=None)[0]
+        resid = y - X @ theta
         oracle_v, oracle_dft = _oracle_twoway_crv1(X, resid, c1, c2, dfk=3, Gdf="min")
         np.testing.assert_allclose(fit.coef().to_numpy(), theta, rtol=1e-10)
         np.testing.assert_allclose(fit.vcov, oracle_v, rtol=1e-9)

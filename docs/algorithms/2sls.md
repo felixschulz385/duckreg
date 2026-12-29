@@ -69,6 +69,6 @@ Cluster and sample cases are those of [variance](variance.md#6-special-cases).
 - Two endogenous variables against the closed form: `test_2sls_pyfixest.py`
 - Large offset, collinear and absorbed instruments: `test_2sls_pyfixest.py`
 - First stages, errors, dropped columns: `test_2sls.py`
-- The earlier Python version, `rust/tests/python_iv.py`, with random models: `rust/tests/test_iv.py`
+- Saved results of the earlier Python version, with random models: `rust/tests/test_iv.py`
 
 Code: `fit_iv` in `rust/core/src/vcov.rs`; `Duck2SLS` in `omnireg/estimators/Duck2SLS.py` adds the first-stage results.

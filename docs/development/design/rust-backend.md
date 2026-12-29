@@ -27,7 +27,7 @@ I timed that solver on three difficult panels: 1M rows, 200,000 units, 7 columns
 
 The prototype uses the method now [built in memory](../../algorithms/absorption.md#4-algorithm): an exact solution for three or more effects, and small sparse products in place of passes over all rows.
 
-This note is about speed only. Sharing one core between Python, R and Julia is a separate argument for Rust, see [architecture.md](architecture.md#languages).
+This note is about speed only. Sharing one core between Python, R and Julia is a separate argument for Rust, see [the plan for v0.8.0](../archive/exchangeable-engines.md#languages).
 
 ## Options
 

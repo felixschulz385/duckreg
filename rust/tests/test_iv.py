@@ -1,13 +1,13 @@
-"""2SLS in the Rust core against the reference in Python."""
+"""2SLS in the Rust core against saved results of the former core in Python."""
 
 import json
-import warnings
 
 import duckdb
 import numpy as np
 import pandas as pd
 import pytest
-from test_trial import build_spec_json, python_core, temp_objects
+from reference import reference, run, same
+from test_trial import build_spec_json, temp_objects
 
 import omnireg._core as omnireg_core
 from omnireg import ols
@@ -30,65 +30,28 @@ def iv_data(n=600, seed=0):
     return df
 
 
-def run(df, formula, kw):
-    """The fit and its warnings, or the text of the error."""
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-        try:
-            fit = ols(formula, df, **kw)
-        except (ValueError, RuntimeError) as exc:
-            return str(exc), None
-    return fit, {str(w.message) for w in caught}
-
-
 def assert_same(df, formula, rtol=1e-7, atol=1e-10, **kw):
-    """Both cores agree on everything that 2SLS reports; returns the fit of the Rust core."""
-    fit, warned = run(df, formula, kw)
-    with python_core():
-        ref, ref_warned = run(df, formula, kw)
-    if isinstance(ref, str):
-        assert fit == ref
-        return fit
-    assert not isinstance(fit, str), fit
-    assert warned == ref_warned
-
-    def close(a, b):
-        np.testing.assert_allclose(
-            np.asarray(a, dtype=float), np.asarray(b, dtype=float), rtol=rtol, atol=atol, equal_nan=True
-        )
-
-    def same_equation(a, b):
-        assert list(a.coef_names) == list(b.coef_names)
-        assert (a.n_obs, a.df_t, a.se_type, a.dropped_collinear) == (b.n_obs, b.df_t, b.se_type, b.dropped_collinear)
-        close(a.coefficients, b.coefficients)
-        assert (a.vcov is None) == (b.vcov is None)
-        if a.vcov is not None:
-            close(a.vcov, b.vcov)
-
-    same_equation(fit.results, ref.results)
-    assert fit.n_rows_dropped_singletons == ref.n_rows_dropped_singletons
-    assert fit.n_compressed_rows == ref.n_compressed_rows == fit.n_obs
-    assert fit.get_vcov_fe_params() == ref.get_vcov_fe_params()
-    assert (fit.vcov_meta is None) == (ref.vcov_meta is None)
-    for key, value in (ref.vcov_meta or {}).items():
-        if isinstance(value, float):
-            close(fit.vcov_meta[key], value)
-        elif key in fit.vcov_meta:
-            assert np.array_equal(fit.vcov_meta[key], value), key
-    assert list(fit.first_stage) == list(ref.first_stage)
-    for name, stage in fit.first_stage.items():
-        other = ref.first_stage[name]
-        same_equation(stage.results, other.results)
-        assert stage.instrument_names == other.instrument_names
-        if other.results.vcov is not None:
-            at = [other.results.coef_names.index(z) for z in other.instrument_names]
-            block = other.results.vcov[np.ix_(at, at)]
+    """The fit reports what the reference does; returns the fit, or the text of its error."""
+    ref = reference(df, formula, **kw)
+    fits = []
+    new = run(lambda *a, **k: fits.append(ols(*a, **k)) or fits[0], formula, df, **kw)
+    if "error" in ref:
+        assert new == ref
+        return ref["error"]
+    assert "error" not in new, new
+    for name, stage in ref["first_stage"].items():
+        f, expected = new["first_stage"][name].pop("f"), stage.pop("f")
+        if stage["vcov"] is not None:
+            at = [stage["coef_names"].index(z) for z in stage["instruments"]]
+            block = np.array(stage["vcov"])[np.ix_(at, at)]
             if not np.isfinite(block).all() or np.linalg.cond(block) > 1e10:
                 continue  # clamped or with few clusters: F is rounding error in both cores
-        assert (stage.f_statistic is None) == (other.f_statistic is None)
-        if stage.f_statistic is not None:
-            np.testing.assert_allclose(stage.f_statistic, other.f_statistic, rtol=1e-6)
-    return fit
+        assert (f is None) == (expected is None)
+        if f is not None:
+            np.testing.assert_allclose(f, expected, rtol=1e-6)
+    same(new, ref, rtol, atol)
+    assert fits[0].n_compressed_rows == fits[0].n_obs
+    return fits[0]
 
 
 SE = ["iid", "HC1", "hetero", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}, "none"]
@@ -147,10 +110,9 @@ def test_sample_of_both_stages(engine):
 @pytest.mark.parametrize("effects", ["0", "f1"])
 def test_retained_rows(effects, engine):
     df, kw = iv_data(n=200, seed=4), dict(se_method={"CRV1": "c1"}, engine=engine, retain_compressed=True)
-    fit = ols(f"y ~ x | {effects} | (d1 ~ z1)", df, **kw)
-    with python_core():
-        ref = ols(f"y ~ x | {effects} | (d1 ~ z1)", df, **kw)
-    a, b = fit.df_compressed, ref.df_compressed
+    formula = f"y ~ x | {effects} | (d1 ~ z1)"
+    a = ols(formula, df, **kw).df_compressed
+    b = pd.DataFrame(reference(df, formula, **kw)["retained"])
     assert list(a) == list(b) and "fitted_d1" in a
     by = ["x", "z1"]  # DuckDB does not promise an order of the rows
     a, b = (t.sort_values(by, ignore_index=True) for t in (a, b))

@@ -3,7 +3,6 @@ import pandas as pd
 import pytest
 
 from omnireg import _core, ols
-from omnireg.core.engines.array import ArrayEngine
 
 
 @pytest.fixture
@@ -18,21 +17,6 @@ def upgrade_data():
     y = 1.5 * x + 2.0 * endog + group / 20 + period / 10 + rng.normal(size=n)
     return pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog,
                          "group": group, "period": period})
-
-
-def test_none_is_strict_and_iv_diagnostics_are_unset(upgrade_data, monkeypatch):
-    def forbidden(*args, **kwargs):
-        raise AssertionError("VCOV work must not run")
-
-    monkeypatch.setattr(ArrayEngine, "meat", forbidden)
-    model = ols(
-        "y ~ x | | (endog ~ z)", upgrade_data,
-        se_method="none", engine="numpy", compression=-1,
-    )
-    assert model.vcov is None
-    assert model.results.vcov is None
-    assert model.get_first_stage_f_stats() == {"endog": None}
-    assert model.first_stage["endog"].f_pvalue is None
 
 
 def test_resources_close_retention_and_thread_one(upgrade_data):
@@ -87,3 +71,14 @@ def test_numpy_map_matches_duckdb(upgrade_data):
     np.testing.assert_allclose(numpy_model.point_estimate, duckdb_model.point_estimate, rtol=1e-8)
     np.testing.assert_allclose(numpy_model.vcov, duckdb_model.vcov, rtol=1e-7)
     assert numpy_model.map_iterations is not None
+
+
+def test_none_is_strict_and_iv_diagnostics_are_unset(upgrade_data):
+    model = ols(
+        "y ~ x | | (endog ~ z)", upgrade_data,
+        se_method="none", engine="numpy", compression=-1,
+    )
+    assert model.vcov is None
+    assert model.results.vcov is None
+    assert model.get_first_stage_f_stats() == {"endog": None}
+    assert model.first_stage["endog"].f_pvalue is None

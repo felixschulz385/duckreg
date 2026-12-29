@@ -73,9 +73,9 @@ The estimation sample. With fixed effects, compression comes after [absorption](
 
 ## 8. Checks
 
-- Same answers with and without grouping, both engines: `test_engine_contract.py::test_compressed_gives_the_same_answers`, `::test_meat`, `::test_gram_and_meat_under_a_large_offset`
+- Same answers with and without grouping, both engines: `rust/tests/test_arrays.py::test_compression_options`, `rust/tests/test_trial.py::test_compression_options`, `test_vcov.py::test_e2e_pooled_ols_twoway_matches_oracle`
 - HC2 and HC3: `test_audit_v06.py::test_hc23_compressed_equals_raw_without_warning`
-- Rounding: `test_engine_contract.py::test_compress_digits_and_by_identity`, `test_linear_engines.py::test_numpy_rounds_ties_like_duckdb`
+- Rounding: the same two tests, and `test_linear_engines.py::test_rounding_of_ties_is_the_same_in_both_engines`
 - Automatic choice: `test_audit_v07.py::test_discrete_transforms_are_compressed`, `::test_continuous_transforms_are_not_compressed`
 
-Code: `compress`, `gram` and `meat` in `omnireg/core/engines/`; the automatic choice is in `_resolve_compression_setting` in `omnireg/estimators/linear.py` and `sample_distinct_ratio` in `omnireg/core/session.py`.
+Code: `compress`, `gram`, `meat` and the automatic choice are in `engine.rs` and `arrays.rs` in `rust/core/src/`.

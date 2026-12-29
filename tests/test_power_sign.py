@@ -6,8 +6,6 @@ import pandas as pd
 import pytest
 
 from omnireg import ols
-from omnireg.core.engines.array import ArrayEngine
-from omnireg.core.spec import SampleSpec, from_formula
 from omnireg.utils.formula_parser import FormulaParser
 
 
@@ -23,33 +21,6 @@ def _panel_data(n=120, seed=42):
     d = 0.7 * z + 0.5 * u + rng.normal(0, 0.3, n)
     y = 1.0 + 2.0 * (-(x ** 2)) + 3.0 * (x * (2.0 ** -1)) + 0.5 * (a ** (b ** c)) + 1.5 * d + f / 5.0 + u
     return pd.DataFrame({"y": y, "x": x, "a": a, "b": b, "c": c, "f": f, "d": d, "z": z})
-
-
-@pytest.mark.parametrize("expr, fn", [
-    ("-x^2", lambda d: -(d["x"] ** 2)),
-    ("(-x)^2", lambda d: (-d["x"]) ** 2),
-    ("2^-1", lambda d: np.full(len(d), 2.0 ** -1)),
-    ("a^b^c", lambda d: d["a"] ** (d["b"] ** d["c"])),
-    ("2^3^2", lambda d: np.full(len(d), 2.0 ** (3.0 ** 2))),
-    ("2^-b^2", lambda d: 2.0 ** (-(d["b"] ** 2))),
-])
-def test_parser_sql_and_spec_agree_with_pandas(expr, fn):
-    df = _panel_data(30)
-    parsed = FormulaParser().parse(f"y ~ I({expr})")
-    sql_expr = parsed.covariates[0].get_sql_expression()
-    conn = duckdb.connect()
-    conn.register("tbl", df)
-    sql_vals = conn.execute(f"SELECT {sql_expr} FROM tbl").fetchnumpy()
-    sql_arr = next(iter(sql_vals.values())).astype(float)
-    conn.close()
-
-    spec = from_formula(parsed, vcov="HC1")
-    arr_engine = ArrayEngine()
-    frame = arr_engine.prepare(df, [*spec.outcomes, *spec.exogenous], SampleSpec())
-    # gram means + centred cross matches pandas values
-    expected = np.asarray(fn(df), dtype=float)
-    np.testing.assert_allclose(sql_arr, expected, rtol=1e-12)
-    np.testing.assert_allclose(frame.x[spec.exogenous[0].name], expected, rtol=1e-12)
 
 
 @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
@@ -115,3 +86,29 @@ def test_power_sign_2sls():
     }
     for k, v in expected.items():
         np.testing.assert_allclose(got[k], v, rtol=1e-10)
+
+
+@pytest.mark.parametrize("expr, fn", [
+    ("-x^2", lambda d: -(d["x"] ** 2)),
+    ("(-x)^2", lambda d: (-d["x"]) ** 2),
+    ("2^-1", lambda d: np.full(len(d), 2.0 ** -1)),
+    ("a^b^c", lambda d: d["a"] ** (d["b"] ** d["c"])),
+    ("2^3^2", lambda d: np.full(len(d), 2.0 ** (3.0 ** 2))),
+    ("2^-b^2", lambda d: 2.0 ** (-(d["b"] ** 2))),
+])
+def test_parser_sql_and_spec_agree_with_pandas(expr, fn):
+    df = _panel_data(30)
+    parsed = FormulaParser().parse(f"y ~ I({expr})")
+    sql_expr = parsed.covariates[0].get_sql_expression()
+    conn = duckdb.connect()
+    conn.register("tbl", df)
+    sql_vals = conn.execute(f"SELECT {sql_expr} FROM tbl").fetchnumpy()
+    sql_arr = next(iter(sql_vals.values())).astype(float)
+    conn.close()
+
+    expected = np.asarray(fn(df), dtype=float)
+    np.testing.assert_allclose(sql_arr, expected, rtol=1e-12)
+    slope = expected @ df["y"] / (expected @ expected)
+    for engine in ("numpy", "duckdb"):
+        fit = ols(f"y ~ 0 + I({expr})", df, engine=engine)
+        np.testing.assert_allclose(fit.point_estimate, [slope], rtol=1e-10)

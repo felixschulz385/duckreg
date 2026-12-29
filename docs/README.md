@@ -34,7 +34,7 @@ docs/
 
 Design documents:
 
-- [design/architecture.md](development/design/architecture.md): exchangeable languages, engines and data sources
+- [design/architecture.md](development/design/architecture.md): the parts of the package and how they fit together
 - [design/rust-backend.md](development/design/rust-backend.md): why Rust would not make fits faster
 - [design/r-package.md](development/design/r-package.md): how the R package calls the core
 - [design/algorithm-specs.md](development/design/algorithm-specs.md): which algorithm definitions we will write, and the template
@@ -42,6 +42,7 @@ Design documents:
 
 Archive:
 
+- [archive/exchangeable-engines.md](development/archive/exchangeable-engines.md): the plan behind v0.8.0, with engines in Python
 - [archive/faster-solver.md](development/archive/faster-solver.md): the plan behind the v0.8.0 solver for fixed effects
 - [archive/demeaning-plan.md](development/archive/demeaning-plan.md): the plan and experiments behind the v0.6 solvers
 - [archive/demean-benchmark-plan.md](development/archive/demean-benchmark-plan.md): the benchmark that decided the removal of the old solver

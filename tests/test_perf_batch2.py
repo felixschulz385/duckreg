@@ -3,14 +3,11 @@
 import subprocess
 import sys
 
-import duckdb
 import numpy as np
 import pandas as pd
 import pytest
 
 from omnireg import ols
-from omnireg.core.session import sample_distinct_ratio
-from omnireg.core.transformers.two_way_solve import MAX_DENSE_LEVELS
 
 
 # --------------------------------------------------------------------------- S1
@@ -45,33 +42,6 @@ assert "scipy.stats" in sys.modules
 
 
 # --------------------------------------------------------------------------- S2
-def test_max_dense_levels_and_pcg_routing():
-    assert MAX_DENSE_LEVELS == 2_000
-
-    # Staggered 2-way panel with R = 2_050 > MAX_DENSE_LEVELS routes to PCG.
-    rng = np.random.default_rng(11)
-    n_u, n_t = 2_200, 2_050
-    rows = []
-    for u in range(n_u):
-        start = u % (n_t - 3)
-        for dt in range(3):
-            rows.append((u, start + dt))
-    df = pd.DataFrame(rows, columns=["u", "t"])
-    df["x"] = rng.normal(size=len(df))
-    df["y"] = 1.5 * df["x"] + 0.01 * df["u"] + 0.02 * df["t"] + rng.normal(0, 0.2, size=len(df))
-
-    m_duck = ols(
-        "y ~ x | u + t", data=df, se_method="HC1",
-        engine="duckdb",
-    )
-    m_np = ols(
-        "y ~ x | u + t", data=df, se_method="HC1",
-        engine="numpy",
-    )
-    assert m_duck.demean_method == "pcg-memory"
-    assert m_np.demean_method == "pcg-memory"
-    np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-7)
-    np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-6)
 
 
 def test_iterative_demean_memory_guard_accounts_for_dense_matrix():
@@ -174,27 +144,3 @@ def test_auto_fitter_routes_large_uncompressed_to_duckdb():
 
 
 # --------------------------------------------------------------------------- S5
-def test_sample_distinct_ratio_large_table_and_selective_where_fallback():
-    conn = duckdb.connect(":memory:")
-    conn.execute(
-        "CREATE TABLE big AS "
-        "SELECT range AS id, (range % 50)::INTEGER AS disc, sin(range) AS cont "
-        "FROM range(250000)"
-    )
-
-    ratio_disc = sample_distinct_ratio(conn, "big", ["disc"], "", seed=42, n_rows=250_000)
-    ratio_cont = sample_distinct_ratio(conn, "big", ["cont"], "", seed=42, n_rows=250_000)
-    assert ratio_disc < 0.05
-    assert ratio_cont > 0.9
-
-    # Selective WHERE hits < 1000 rows (or 0 in system blocks) -> falls back to reservoir(20000 ROWS)
-    ratio_sel_disc = sample_distinct_ratio(
-        conn, "big", ["disc"], "WHERE id >= 249800", seed=42, n_rows=250_000
-    )
-    ratio_sel_cont = sample_distinct_ratio(
-        conn, "big", ["cont"], "WHERE id >= 249800", seed=42, n_rows=250_000
-    )
-    assert ratio_sel_disc <= 0.25
-    assert ratio_sel_cont == pytest.approx(1.0)
-    assert sample_distinct_ratio(conn, "big", ["disc"], "", seed=42, n_rows=0) == 0.0
-    conn.close()

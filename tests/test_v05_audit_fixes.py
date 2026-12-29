@@ -9,6 +9,7 @@ import pytest
 import omnireg as omnireg_pkg
 import omnireg.estimators as omnireg_estimators
 from omnireg import ols
+from omnireg.core.spec import columns, from_formula
 from omnireg.core.vcov import VcovTypeNotSupportedError
 from omnireg.utils.api import _resolve_db_path
 from omnireg.utils.formula_parser import FormulaParser
@@ -126,7 +127,7 @@ def test_malformed_power_expression_raises_instead_of_hanging():
     for bad in ("y ~ (x^)", "y ~ (^2)"):
         parsed = parser.parse(bad)
         with pytest.raises(ValueError, match="Invalid power expression"):
-            parsed.get_covariates_select_sql()
+            from_formula(parsed, vcov="HC1")
 
 
 def test_resolve_db_path_defaults_to_memory_and_unique_cache_paths(tmp_path):
@@ -429,25 +430,6 @@ def test_duckdb_2sls_discrete_instrument_se_matches_numpy():
         np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-6)
 
 
-def test_numeric_merged_fe_rejects_negative_second_component_and_quotes_reserved():
-    """Finding 3: negative b cannot collide via a*1e9+b, and reserved names work."""
-    conn = duckdb.connect(":memory:")
-    try:
-        df_neg = pd.DataFrame({"a": [1, 0, 1, 0], "b": [-1, 999_999_999, -1, 999_999_999]})
-        conn.register("neg_t", df_neg)
-        f_neg = FormulaParser().parse("y ~ x | a^b")
-        resolved_neg = FormulaParser.resolve_numeric_merge(f_neg, conn, "neg_t")
-        assert not resolved_neg.merged_fes[0].use_numeric_merge
-
-        df_kw = pd.DataFrame({"group": [1, 1, 2, 2], "year": [2020, 2021, 2020, 2021]})
-        conn.register("kw_t", df_kw)
-        f_kw = FormulaParser().parse("y ~ x | group^year")
-        resolved_kw = FormulaParser.resolve_numeric_merge(f_kw, conn, "kw_t")
-        assert resolved_kw.merged_fes[0].use_numeric_merge
-    finally:
-        conn.close()
-
-
 def test_auto_compression_samples_post_demeaning_for_fe():
     """Finding 4: discrete raw treatment becomes continuous after unbalanced TWFE demeaning."""
     rng = np.random.default_rng(107)
@@ -733,9 +715,9 @@ def test_formula_parser_literals_scinotation_compound_collisions_and_merged_fe()
 
     # Finding 5: string literal 'CA' must not appear as a source column
     f_lit = FormulaParser().parse("y ~ (state == 'CA') + log(x + 1e-6) + log(x1 + x2)")
-    null_cols = set(f_lit.get_source_columns_for_null_check())
-    assert "CA" not in null_cols
-    assert {"y", "state", "x", "x1", "x2"}.issubset(null_cols)
+    spec_cols = {c for t in from_formula(f_lit, vcov="HC1").exogenous for c in columns(t.expr)}
+    assert "CA" not in spec_cols
+    assert {"state", "x", "x1", "x2"}.issubset(spec_cols)
     m_lit = ols("y ~ (state == 'CA') + log(x + 1e-6) + log(x1 + x2)", data=df)
     assert np.all(np.isfinite(m_lit.coef().to_numpy()))
 

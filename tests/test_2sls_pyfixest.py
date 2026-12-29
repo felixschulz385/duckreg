@@ -38,7 +38,7 @@ def _check(df, fe, iv, se, engine, endog):
     return model
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se", ["iid", "HC1", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}])
 @pytest.mark.parametrize("fe", ["", "f1", "f1 + f2", "f1 + f2 + f3"])
 @pytest.mark.parametrize("iv", ["d1 ~ z1", "d1 ~ z1 + z2 + z3"])
@@ -46,7 +46,7 @@ def test_one_endogenous_matches_pyfixest(engine, se, fe, iv):
     _check(_frame(), fe, iv, se, engine, ["d1"])
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("fe", ["", "f1", "f1 + f2", "f1 + f2 + f3"])
 def test_two_endogenous_matches_closed_form(engine, fe):
     df = _frame()
@@ -75,7 +75,7 @@ def test_two_endogenous_matches_closed_form(engine, fe):
     np.testing.assert_allclose(model.se(), np.sqrt(ssc * np.diag(bread @ scores.T @ scores @ bread)), rtol=1e-6)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("fe", ["", "f1 + f2"])
 def test_large_mean_regressor(engine, fe):
     df = _frame()
@@ -86,7 +86,7 @@ def test_large_mean_regressor(engine, fe):
     np.testing.assert_allclose(b.se()[["x", "d1"]], a.se()[["x", "d1"]], rtol=1e-5)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_collinear_and_absorbed_instruments_are_dropped(engine):
     df = _frame()
     df["copy"] = 2 * df.z1

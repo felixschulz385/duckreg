@@ -30,8 +30,8 @@ variables, such as \code{~unit} or \code{~unit + year}.}
 
 \item{subset}{Condition that selects rows, as SQL text: \code{"year >= 2000"}.}
 
-\item{engine}{\code{"numpy"} works in memory, \code{"duckdb"} also with data larger
-than memory. \code{"auto"} chooses by the size of the data.}
+\item{engine}{\code{"memory"} keeps the prepared data in memory, \code{"duckdb"} also
+works with data larger than memory. \code{"auto"} chooses by the size of the data.}
 
 \item{threads}{Number of threads for DuckDB.}
 
@@ -46,8 +46,8 @@ of the outcome equation, and \code{effects} has the direct, indirect and total
 effects.
 }
 \description{
-The formula decides which model is fitted. The estimation runs in Python;
-the result is an ordinary R list, which can be saved with \code{\link[=saveRDS]{saveRDS()}}.
+The formula decides which model is fitted. The result is an
+ordinary R list, which can be saved with \code{\link[=saveRDS]{saveRDS()}}.
 }
 \examples{
 \dontrun{

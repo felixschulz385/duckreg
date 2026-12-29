@@ -1,5 +1,6 @@
 """Tests for the engine-backed OLS/FE pipeline (linear.py)."""
 
+import json
 import re
 
 import duckdb
@@ -8,7 +9,6 @@ import pandas as pd
 import pytest
 
 from omnireg import _core, ols
-from omnireg.core.duckdb_engine import DuckDBEngine
 from omnireg.estimators import DuckFE, DuckRegression
 from omnireg.utils.formula_parser import FormulaParser
 
@@ -28,11 +28,11 @@ def _sample_df(n: int = 300, seed: int = 7) -> pd.DataFrame:
 # 1. Engine choice
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("engine", ["auto", "numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["auto", "memory", "duckdb"])
 @pytest.mark.parametrize("formula", ["y ~ x1 + x2", "y ~ x1 + x2 | f1 + f2"])
 def test_engine_choice(engine, formula):
     model = ols(formula, data=_sample_df(240), se_method="HC1", engine=engine)
-    expected = "numpy" if engine == "auto" else engine
+    expected = "memory" if engine == "auto" else engine
     assert model.resolved_engine == model.metadata["resolved_engine"] == expected
 
 
@@ -46,7 +46,6 @@ def test_auto_pooled_threshold_and_memory_budget():
     })
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(DuckDBEngine, "fetch", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not fetch")))
         mp.setattr(_core, "fit_arrays", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not fit in memory")))
         m_large_comp = ols("y ~ g", data=df_large, se_method="HC1", compression=None)
         m_large_auto = ols("y ~ g", data=df_large, se_method="HC1", compression="auto")
@@ -58,7 +57,7 @@ def test_auto_pooled_threshold_and_memory_budget():
     # Below 50k rows fits in memory -> numpy; if memory_limit is tiny -> duckdb
     df_small = df_large.iloc[:49_999].copy()
     m_small = ols("y ~ x", data=df_small, se_method="none", compression=-1)
-    assert m_small.resolved_engine == "numpy"
+    assert m_small.resolved_engine == "memory"
 
     m_tight = ols(
         "y ~ x", data=df_small, se_method="none", compression=-1,
@@ -67,11 +66,13 @@ def test_auto_pooled_threshold_and_memory_budget():
     assert m_tight.resolved_engine == "duckdb"
 
 
-def test_auto_fe_falls_back_to_duckdb_under_tight_memory(monkeypatch):
-    df = _sample_df(240)
-    monkeypatch.setattr("omnireg.estimators.linear.duckdb_memory_budget", lambda conn: 1000)
-    m_tight = ols("y ~ x1 + x2 | f1 + f2", data=df, se_method="HC1")
-    assert m_tight.resolved_engine == "duckdb"
+def test_auto_fe_uses_duckdb_under_tight_memory():
+    df = pd.concat([_sample_df(30_000, seed) for seed in range(8)])
+    kw = dict(data=df, se_method="HC1", resources="off")
+    tight = ols("y ~ x1 + x2 | f1 + f2", memory_limit="64MB", **kw)
+    assert tight.resolved_engine == "duckdb" and tight.estimated_memory == 3 * len(df) * 8 * 5
+    # the filter decides, not the size of the source
+    assert ols("y ~ x1 + x2 | f1 + f2", memory_limit="64MB", subset="f1 < 5", **kw).resolved_engine == "memory"
 
 
 # ---------------------------------------------------------------------------
@@ -85,15 +86,16 @@ def _oom(*args, **kwargs):
 @pytest.mark.parametrize("formula,fe_method", [
     ("y ~ x2", "auto"), ("y ~ x2 | f1 + f2", "demean"), ("y ~ x1 + x2 | f1 + f2", "mundlak"),
 ])
-@pytest.mark.parametrize("cls,method", [(DuckDBEngine, "fetch"), (_core, "fit_arrays")])
-def test_memory_error_fallback(monkeypatch, cls, method, formula, fe_method):
-    # NumPy fetches from DuckDB only when DuckDB has to read the source, as for this subset
-    kw = dict(data=_sample_df(240), se_method="HC1", fe_method=fe_method, subset="x2 BETWEEN -9 AND 9")
+@pytest.mark.parametrize("subset", [None, "x2 BETWEEN -9 AND 9"])  # with SQL text, DuckDB reads the source
+def test_memory_error_fallback(monkeypatch, subset, formula, fe_method):
+    kw = dict(data=_sample_df(240), se_method="HC1", fe_method=fe_method, subset=subset)
     ref = ols(formula, engine="duckdb", **kw)
-    monkeypatch.setattr(cls, method, _oom)
+    fit = _core.fit
+    monkeypatch.setattr(_core, "fit_arrays", _oom)
+    monkeypatch.setattr(_core, "fit", lambda *a: fit(*a) if json.loads(a[3])["engine"] == "duckdb" else _oom())
     got = ols(formula, engine="auto", **kw)
     assert got.resolved_engine == "duckdb"
-    assert got.metadata["numpy_memory_fallback"] is True
+    assert got.metadata["memory_fallback"] is True
     np.testing.assert_allclose(got.point_estimate, ref.point_estimate, rtol=1e-10)
     np.testing.assert_allclose(got.vcov, ref.vcov, rtol=1e-10)
 
@@ -102,7 +104,7 @@ def test_explicit_numpy_does_not_fall_back(monkeypatch):
     df = _sample_df(120)
     monkeypatch.setattr(_core, "fit_arrays", _oom)
     with pytest.raises(MemoryError):
-        ols("y ~ x1 | f1", data=df, se_method="HC1", engine="numpy")
+        ols("y ~ x1 | f1", data=df, se_method="HC1", engine="memory")
 
 
 # ---------------------------------------------------------------------------
@@ -287,7 +289,7 @@ def test_parquet_source_scans_per_fit(tmp_path):
 # 5. Survivors from deliberate mistakes
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("formula", ["y ~ x + z", "y ~ x + z | f"])
 def test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters(engine, formula):
     rng = np.random.default_rng(88)
@@ -305,7 +307,7 @@ def test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters(e
     assert m_raw.vcov_meta["n_clusters"] == n
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted(engine):
     rng = np.random.default_rng(99)
     n_firms, n_t = 40, 6
@@ -332,13 +334,13 @@ def test_mundlak_merged_effect_with_a_comma_in_its_type(tmp_path, fe):
         sin(u * 7.1 + t * 3.3) AS x, 2 * x + 0.3 * u + cos(u * t * 1.7) AS y
         FROM range(16) a(u), range(10) c(t)) TO '{path}' (FORMAT PARQUET)""")
     a, b = (ols(f"y ~ x | {fe}", path, se_method="HC1", fe_method="mundlak", engine=f)
-            for f in ("numpy", "duckdb"))
+            for f in ("memory", "duckdb"))
     np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-9)
     np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-8)
 
 
 def test_omnireg_twoway_cluster_large_product_no_int32_overflow():
-    """Public ols(engine='numpy', CRV1='a + b') with level product > 2^32 matches duckdb."""
+    """Public ols(engine='memory', CRV1='a + b') with level product > 2^32 matches duckdb."""
     rng = np.random.default_rng(12)
     n = 65_537
     # Factorize preserves first-seen order -> code 0 and code 65536 on `a`, stride 65536 on `b`.
@@ -349,7 +351,7 @@ def test_omnireg_twoway_cluster_large_product_no_int32_overflow():
     y = 1.0 + 2.0 * x + rng.normal(size=n)
     df = pd.DataFrame({"y": y, "x": x, "a": a, "b": b})
 
-    m_np = ols("y ~ x", data=df, se_method={"CRV1": "a + b"}, engine="numpy", compression=-1)
+    m_np = ols("y ~ x", data=df, se_method={"CRV1": "a + b"}, engine="memory", compression=-1)
     m_db = ols("y ~ x", data=df, se_method={"CRV1": "a + b"}, engine="duckdb", compression=-1)
     np.testing.assert_allclose(m_np.vcov, m_db.vcov, rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-10, atol=1e-12)
@@ -368,7 +370,7 @@ def test_omnireg_fe_nesting_large_product_no_int32_overflow():
     y = 1.5 * x + 0.01 * (f1 % 10) + 0.01 * (f2 % 7) + rng.normal(0, 0.2, size=len(f1))
     df = pd.DataFrame({"y": y, "x": x, "f1": f1, "f2": f2})
 
-    m_np = ols("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, engine="numpy")
+    m_np = ols("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, engine="memory")
     m_db = ols("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, engine="duckdb")
     assert m_np.get_vcov_fe_params() == m_db.get_vcov_fe_params()
     np.testing.assert_allclose(m_np.vcov, m_db.vcov, rtol=1e-7, atol=1e-9)
@@ -379,6 +381,6 @@ def test_rounding_of_ties_is_the_same_in_both_engines():
     x = np.concatenate([np.arange(-400, 401) / 8, rng.normal(size=2000), [-0.004, 1e5]])  # exact ties at .125
     df = pd.DataFrame({"y": x + rng.normal(size=len(x)), "x": x})
     for digits in range(4):
-        a, b = (ols("y ~ x", df, engine=e, compression=digits) for e in ("numpy", "duckdb"))
+        a, b = (ols("y ~ x", df, engine=e, compression=digits) for e in ("memory", "duckdb"))
         assert a.n_compressed_rows == b.n_compressed_rows
         np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-10)

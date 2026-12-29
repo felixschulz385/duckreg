@@ -1,12 +1,10 @@
 # Plan: a compiled core for Python, R and Julia
 
-Date: 2026-12-28. Status: **the language is decided (Rust) and the trial is running. The port is not decided.** The order of work is in the [roadmap](../roadmap.md).
+Date: 2026-12-28, updated 2026-12-29. Status: **decided.** The core is written in Rust and becomes v0.9.0. The [progress](#progress-of-step-1) is recorded below, the order of work is in the [roadmap](../roadmap.md).
 
 ## Purpose
 
 R and Julia users could fit models without Python in the background, and all three languages would run the same code. This is way B in the [plan for v0.8.0](../archive/exchangeable-engines.md#languages). Speed is not the reason, see the [Rust note](rust-backend.md).
-
-Until then, R and Julia use thin packages around the Python core. They keep their user interface if the core is replaced later.
 
 ## Size
 
@@ -78,6 +76,8 @@ The core has to respect two differences:
 
 ## Conditions for the port
 
+These were the conditions of 2026-12-28. On the same day we decided to port at once, and on 2026-12-29 to finish the port before factor variables and weights, so that these are written only in Rust.
+
 1. The thin R package has been released, and Python is a real obstacle for its users: they cannot install it, or they need a CRAN package that works without it.
 2. Factor variables and weights are finished. Weights change the solvers and every variance, so porting earlier means porting twice.
 3. The trial below passes.
@@ -129,7 +129,7 @@ What the trial leaves open:
 
 ## Port
 
-One pull request per step. Each deletes the Python version it replaces, as in the last rebuild, so no estimator has two versions for long.
+Steps 1 to 3 were one pull request each. Steps 4 and 5 go into one pull request. Each step deletes the Python version it replaces.
 
 1. OLS and fixed effects, on both engines, with all standard errors.
 2. 2SLS.
@@ -201,11 +201,26 @@ Time of `ols()` against the Python core, 1M rows, one exposure and two mediators
 
 `fe_order` and `drop_constant_variables` now have no effect in any model. `DuckMediation` accepts only the default small-sample correction, as the other estimators do.
 
-## What we do until then
+### Progress of steps 4 and 5
 
-- Only formula text, plain data and Arrow cross the border to R and Julia.
-- New tests call public functions.
-- Shared estimator code gets no new special cases for one engine.
+29 December 2026, in one pull request.
+
+- [x] Choice of the engine, plan for memory and disk, first-stage F.
+- [x] Fits in memory of data that DuckDB reads. The core fetches the columns itself; DuckDB numbers the levels of keys that a floating-point number cannot hold.
+- [x] Formula parser.
+- [x] The [R package](r-package.md) calls the core without Python. Its tests compare it with `fixest`.
+- [ ] Julia.
+
+Time of `ols()` in memory for data that DuckDB reads, against the version before, 1M rows (laptop, median of 3):
+
+| Model | Time ratio | Peak memory ratio |
+| --- | ---: | ---: |
+| Text and integer fixed effects | 0.53 | 0.72 |
+| Two integer fixed effects | 1.22 | 1.00 |
+| Text and integer merged into one effect | 0.60 | 0.74 |
+| Pooled, `HC1` | 1.18 | 1.01 |
+
+A column name that differs from another only in case, such as `X` next to `x`, gave the slope of the wrong column. It is now an error.
 
 ## Risks
 

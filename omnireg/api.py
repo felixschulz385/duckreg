@@ -106,9 +106,9 @@ def ols(
         db_name: Path to a DuckDB database file.  A missing file is created and
             kept.  An existing file is never opened or changed: the fit uses a
             temporary database next to it, deleted afterwards.
-        engine: Engine for the whole fit – ``'auto'`` (default; selects ``'numpy'``
+        engine: Engine for the whole fit – ``'auto'`` (default; selects ``'memory'``
             when it fits the memory budget and falls back to ``'duckdb'``),
-            ``'numpy'`` (in-memory), or ``'duckdb'`` (out-of-core).
+            ``'memory'``, or ``'duckdb'`` (out-of-core).
         compression: Compression setting for grouping duplicate strata:
             ``'auto'`` (default; samples up to 100k rows and chooses exact
             grouping vs no grouping without rounding), ``None`` (exact
@@ -162,10 +162,12 @@ def ols(
     if "fitter" in kwargs or "demean_backend" in kwargs:
         raise TypeError(
             "ols() no longer accepts 'fitter' and 'demean_backend'. "
-            "Use engine='auto', 'numpy' or 'duckdb' for the whole fit."
+            "Use engine='auto', 'memory' or 'duckdb' for the whole fit."
         )
-    if engine not in {"auto", "numpy", "duckdb"}:
-        raise ValueError("engine must be 'auto', 'numpy', or 'duckdb'")
+    if engine == "numpy":
+        raise ValueError("engine='numpy' is now called engine='memory'")
+    if engine not in {"auto", "memory", "duckdb"}:
+        raise ValueError("engine must be 'auto', 'memory', or 'duckdb'")
 
     if isinstance(se_method, str) and se_method == "BS":
         raise ValueError(

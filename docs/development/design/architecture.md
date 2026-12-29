@@ -1,21 +1,20 @@
 # Architecture
 
-Updated 2026-12-29. The core in Rust does all estimation. Python reads the formula and the data, chooses the engine and shows the results.
+Updated 2026-12-29. The core in Rust reads the formula, chooses the engine and does all estimation. Python and R open the data and show the results.
 
 ```
- formula, options                  omnireg/api.py, utils/formula_parser.py
-        |
- model description                 omnireg/core/spec.py (plain data, sent as JSON)
-        |
- choice of the engine, loaders     omnireg/estimators/linear.py, compiled.py, core/loaders.py
+ formula, options, data            omnireg/api.py, core/loaders.py; r/R/ols.R
         |
  Rust core                         rust/core/src
+   formula.rs, spec.rs             formula and model description (plain data, sent as JSON)
+   resources.rs                    memory and disk that DuckDB may use
+   memory.rs                       choice of the engine, columns fetched from DuckDB
    vcov.rs                         estimators and standard errors, written once
    engine.rs                       operations on rows, SQL on the caller's DuckDB connection
    arrays.rs                       the same operations on arrays in memory
    absorb.rs, linalg.rs            solvers for fixed effects
         |
- results                           omnireg/core/results.py, utils/summary.py
+ results                           omnireg/core/results.py, utils/summary.py; r/R/methods.R
 ```
 
 ## Rules
@@ -36,13 +35,13 @@ A loader brings one type of source to one engine. Without a direct loader, `load
 | pandas, Polars or Arrow table | uses the columns | registers the table |
 | CSV, JSON, other relations | DuckDB reads them first | scans in place |
 
-A loader refuses data that it cannot reproduce exactly as DuckDB reads them, for example dates, decimals, or a column name in the wrong case. It also cannot evaluate SQL text in `subset`. DuckDB then evaluates the terms (`omnireg/core/duckdb_engine.py`), and the core gets the resulting columns. So the route never changes a result.
+A loader refuses data that it cannot reproduce exactly as DuckDB reads them, for example dates, decimals, or a column name in the wrong case. It also cannot evaluate SQL text in `subset`. DuckDB then evaluates the terms, and the core fetches the resulting columns (`memory.rs`). So the route never changes a result.
 
-`engine="numpy"` tries to load any source, however large. `"auto"` takes DuckDB if the estimated memory exceeds the budget.
+`engine="memory"` tries to load any source, however large. `"auto"` takes DuckDB if the estimated memory exceeds the budget.
 
 ## Languages
 
-R has a thin package around the Python package. The [plan for the compiled core](compiled-core.md) describes how R and Julia can call the Rust core without Python.
+Python and R each connect the core to their own DuckDB connection, see the [R package](r-package.md). Julia can follow the same way, see the [plan for the compiled core](compiled-core.md).
 
 ## What we do not abstract
 

@@ -12,7 +12,7 @@ from test_trial import build_spec_json, temp_objects
 import omnireg._core as omnireg_core
 from omnireg import DuckMediation, ols
 
-ENGINES = ("numpy", "duckdb")
+ENGINES = ("memory", "duckdb")
 SE = ["iid", "HC1", "hetero", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}, "none"]
 
 

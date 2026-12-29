@@ -51,7 +51,7 @@ def _as(kind, d, tmp_path):
 def _fit(data, formula, direct=True, **kw):
     """(model, whether DuckDB was opened, warnings)"""
     opened = []
-    kw = {"engine": "numpy", "retain_compressed": True, **kw}
+    kw = {"engine": "memory", "retain_compressed": True, **kw}
     with pytest.MonkeyPatch.context() as mp, warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         real = session.duckdb.connect
@@ -80,7 +80,7 @@ def _same(data, formula, **kw):
 
 @pytest.mark.parametrize("kind", SOURCES)
 @pytest.mark.parametrize("formula", MODELS)
-@pytest.mark.parametrize("engine", ["numpy", "auto"])
+@pytest.mark.parametrize("engine", ["memory", "auto"])
 def test_fits_without_duckdb(tmp_path, kind, formula, engine):
     data = _as(kind, _frame(), tmp_path)
     assert not _same(data, formula, engine=engine, se_method={"CRV1": "f"})
@@ -142,6 +142,14 @@ def test_duckdb_reads_the_rest(case):
     assert _same(data, **kw)
 
 
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
+def test_columns_that_differ_in_case_are_not_mixed_up(engine):
+    data = _frame().assign(X=0.0)
+    ols("y ~ x", data, engine=engine)
+    with pytest.raises(ValueError, match="upper and lower case"):
+        ols("y ~ X", data, engine=engine)
+
+
 def test_requested_database_is_used(tmp_path):
     assert _fit(_frame(), "y ~ x", db_name=str(tmp_path / "keep.db"))[1]
     assert (tmp_path / "keep.db").exists()
@@ -187,7 +195,7 @@ def test_error_messages_stay(tmp_path):
 @pytest.mark.parametrize("setting", ["memory_limit", "max_temp_directory_size"])
 def test_wrong_duckdb_setting_is_reported(setting):
     with pytest.raises(session.duckdb.Error):
-        ols("y ~ x", _frame(), engine="numpy", resources="off", **{setting: "much"})
+        ols("y ~ x", _frame(), engine="memory", resources="off", **{setting: "much"})
     assert not _fit(_frame(), "y ~ x", **{setting: "2GB"})[1]
 
 
@@ -211,5 +219,5 @@ def test_route_through_arrow(monkeypatch):
 
 def test_big_integer_keys_stay_apart():
     d = _frame().assign(k=pd.array([None, *[BIG + k % 2 for k in range(N - 1)]], dtype="Int64"))
-    fit = ols("i ~ 1 + x | k", pa.Table.from_pandas(d), engine="numpy", remove_singletons=False)
+    fit = ols("i ~ 1 + x | k", pa.Table.from_pandas(d), engine="memory", remove_singletons=False)
     assert fit.get_vcov_fe_params()[0] == 2

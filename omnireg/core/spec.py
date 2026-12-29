@@ -1,12 +1,10 @@
 """Model description: plain data that says what to estimate. Internal."""
 
-import ast
 import json
 import math
-import re
 from dataclasses import asdict, dataclass
 
-from ..utils.formula_parser import _SQL_RESERVED_WORDS
+from .. import _core
 
 Expr = tuple  # nested, e.g. ("log", ("+", ("col", "x"), ("num", 1.0)))
 
@@ -44,6 +42,10 @@ def columns(expr):
     elif expr[0] not in _LEAVES:
         for arg in expr[1:]:
             yield from columns(arg)
+
+
+def has_sql(expr) -> bool:
+    return expr[0] == "sql" or expr[0] not in _LEAVES and any(map(has_sql, expr[1:]))
 
 
 @dataclass(frozen=True)
@@ -112,117 +114,13 @@ def from_json(text: str) -> ModelSpec:
     return ModelSpec(**data)
 
 
-# -- expression text -----------------------------------------------------------
-
-_BINARY = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/", ast.Pow: "^",
-           ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.LtE: "<=", ast.Gt: ">", ast.GtE: ">="}
-# names SQL reads as keywords or values rather than columns
-_KEYWORDS = _SQL_RESERVED_WORDS | {"CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP",
-                                   "LOCALTIME", "LOCALTIMESTAMP", "CURRENT_USER", "USER"}
-_NUMBER = re.compile(r"(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?")
-
-
-class _Unsupported(Exception):
-    pass
-
-
-def _parse(text: str, sql: str, is_subset: bool = False) -> Expr:
-    """Whitelisted Python syntax becomes nodes; anything else stays SQL text."""
-    if "#" in text or "--" in text:  # a comment in one language, an operator in the other
-        return ("sql", sql)
-    source = re.sub(r"'[^']*'|\^", lambda m: "**" if m[0] == "^" else m[0], text).strip()
-
-    def walk(node):
-        segment = ast.get_source_segment(source, node)
-        match node:
-            # the segment test rejects identifiers Python normalises (NFKC)
-            case ast.Name(id=name) if segment == name and name.upper() not in _KEYWORDS:
-                return ("col", name)
-            # rejects double quotes, escapes and '' (all mean something else in SQL)
-            case ast.Constant(value=str(value)) if segment == f"'{value}'" and not {"'", "\\"} & set(value):
-                return ("str", value)
-            case ast.Constant(value=int() | float() as value) if _NUMBER.fullmatch(segment) and math.isfinite(value):
-                return ("num", value)
-            case ast.BinOp(left=left, op=op, right=right) if type(op) in _BINARY:
-                if is_subset and isinstance(op, ast.Pow) and any(
-                        isinstance(a, ast.BinOp) and isinstance(a.op, ast.Pow) for a in (left, right)):
-                    raise _Unsupported
-                return (_BINARY[type(op)], walk(left), walk(right))
-            case ast.Compare(left=left, ops=[op], comparators=[right]) if type(op) in _BINARY:
-                return (_BINARY[type(op)], walk(left), walk(right))
-            case ast.UnaryOp(op=ast.USub(), operand=arg):
-                if is_subset and isinstance(arg, ast.BinOp) and isinstance(arg.op, ast.Pow):
-                    raise _Unsupported
-                return ("neg", walk(arg))
-            case ast.UnaryOp(op=ast.Not(), operand=arg):
-                return ("not", walk(arg))
-            case ast.BoolOp(op=op, values=values):
-                out = walk(values[0])
-                for value in values[1:]:
-                    out = ("and" if isinstance(op, ast.And) else "or", out, walk(value))
-                return out
-            case ast.Call(func=ast.Name(id=func), args=[arg], keywords=[]) \
-                    if func.lower() in ("log", "log1p", "exp", "sqrt"):
-                # subset is raw DuckDB SQL, where log() is base 10
-                if is_subset and func.lower() == "log":
-                    raise _Unsupported
-                return (func.lower(), walk(arg))
-        raise _Unsupported
-
-    try:
-        return walk(ast.parse(source, mode="eval").body)
-    except (SyntaxError, ValueError, RecursionError, _Unsupported):
-        return ("sql", sql)
-
-
-def _variable(var, formula=None) -> Term:
-    if var.is_expr():
-        expr = _parse(var.name, var.get_sql_expression())
-        if expr[0] == "sql" and formula is not None:
-            cols = set()
-            formula._collect_source_columns(var, cols)
-            expr = ("sql", expr[1], *sorted(cols))
-        return Term(var.display_name, expr)
-    expr = ("col", var.name)
-    if var.transform.value != "none":
-        if var.transform_shift:
-            expr = ("+", expr, ("num", var.transform_shift))
-        expr = (var.transform.value, expr)
-    return Term(var.display_name, expr)
-
-
 def from_formula(formula, *, vcov: str, clusters=(), subset: str | None = None,
                  singletons: str = "iterative") -> ModelSpec:
     """Build a ModelSpec from a parsed ``Formula``; ``clusters`` are column or merged-effect names."""
-    merged = {m.name: Term(m.name, ("cell", *(_variable(c, formula).expr for c in m.components)))
-              for m in formula.merged_fes}
-
-    def cluster(name):
-        if "^" in name:
-            parts = [p.strip() for p in name.split("^")]
-            return Term("_".join(parts), ("cell", *(("col", p) for p in parts)))
-        return merged.get(name) or Term(name, ("col", name))
-
-    endogenous = {v.display_name for v in formula.endogenous}  # ``name`` is shared by x and log(x)
-    exogenous = [_variable(v, formula) for v in formula.covariates
-                 if not v.is_intercept() and v.display_name not in endogenous]
-    exogenous += [Term(i.name, ("*", _variable(i.var1, formula).expr, _variable(i.var2, formula).expr))
-                  for i in formula.interactions]
-    fe_by_sql = {v.sql_name: v.display_name for v in formula.fixed_effects}
-    nested = tuple(
-        (fe_by_sql.get(n.child_sql_name, n.child_name), Term(n.parent_name, ("col", n.parent_name)))
-        for n in formula.nested_fes
-    )
-    return ModelSpec(
-        outcomes=[_variable(v, formula) for v in formula.outcomes],
-        exogenous=exogenous,
-        endogenous=[_variable(v, formula) for v in formula.endogenous],
-        instruments=[_variable(v, formula) for v in formula.instruments],
-        mediators=[_variable(v, formula) for v in formula.mediators],
-        effects=[*(_variable(v, formula) for v in formula.fixed_effects), *merged.values()],
-        clusters=[cluster(c) for c in clusters],
-        nested=nested,
-        intercept=formula.has_intercept,
-        vcov=vcov,
-        sample=SampleSpec(_parse(subset, subset, is_subset=True) if subset else None, singletons),
-    )
+    options = json.dumps({
+        "vcov": vcov,
+        "clusters": list(clusters),
+        "subset": subset,
+        "singletons": singletons,
+    })
+    return from_json(_core.model_spec(formula.raw_formula, options))

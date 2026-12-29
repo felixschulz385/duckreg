@@ -12,7 +12,7 @@ from omnireg.utils.formula_parser import FormulaParser
 
 
 # --------------------------------------------------------------------------- E1
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_near_balanced_2fe_drops_absorbed_sum(engine):
     rng = np.random.default_rng(101)
     n_u, n_t = 40, 20
@@ -46,7 +46,7 @@ def test_near_balanced_2fe_drops_absorbed_sum(engine):
     np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-8)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_3fe_pcg_drops_absorbed_sum(engine):
     rng = np.random.default_rng(102)
     n_u, n_t, n_s = 120, 30, 25
@@ -86,7 +86,7 @@ def test_3fe_pcg_drops_absorbed_sum(engine):
     np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-7)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("fe_formula", ["u + t", "t + u"])
 def test_staggered_2fe_a_only_pre_probe_sd_does_not_trip_guard(engine, fe_formula):
     rng = np.random.default_rng(103)
@@ -123,7 +123,7 @@ def test_staggered_2fe_a_only_pre_probe_sd_does_not_trip_guard(engine, fe_formul
     np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-8)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("with_fe", [False, True])
 def test_mixed_scale_and_tiny_sole_regressor_kept(engine, with_fe):
     rng = np.random.default_rng(104)
@@ -148,7 +148,7 @@ def test_mixed_scale_and_tiny_sole_regressor_kept(engine, with_fe):
     np.testing.assert_allclose(m_tiny.coef()["x_tiny"], 3e13, rtol=1e-3)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_2sls_and_mediation_2fe_absorbed_variables(engine):
     rng = np.random.default_rng(105)
     rows = [(u, t) for u in range(40) for t in range(15) if not (u < 4 and t == 0)]
@@ -237,7 +237,7 @@ def test_allowed_zero_and_minus_one_inside_parens_or_fe():
 # --------------------------------------------------------------------------- E5
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "g1 + g2"}])
 def test_saturated_n_le_dfk_warns_and_returns_nan_inference(engine, se_method):
     df = pd.DataFrame({
@@ -255,7 +255,7 @@ def test_saturated_n_le_dfk_warns_and_returns_nan_inference(engine, se_method):
     assert np.all(np.isnan(m.confint().to_numpy()))
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("with_fe", [False, True])
 def test_2sls_rss_uses_actual_x(engine, with_fe):
     rng = np.random.default_rng(107)
@@ -289,7 +289,7 @@ def test_2sls_rss_uses_actual_x(engine, with_fe):
     np.testing.assert_allclose(rss, expected_rss, rtol=1e-10)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_single_cluster_raises_value_error(engine):
     df = pd.DataFrame({
         "y": [1.0, 2.0, 3.0, 4.0],
@@ -347,7 +347,7 @@ def test_results_degenerate_df_guards():
         ),
         instrument_names=["z"],
     )
-    assert fs_nan.compute_f_statistic() == (None, None)
+    assert (fs_nan.f_statistic, fs_nan.f_pvalue) == (None, None)
     assert fs_nan.is_weak_instrument is None
 
     # FirstStageResults with df_t <= 0 and finite vcov must return nan p-value
@@ -360,7 +360,6 @@ def test_results_degenerate_df_guards():
             df_t=0,
         ),
         instrument_names=["z"],
+        f_statistic=16.0,
     )
-    f_stat, f_pval = fs_zero_df.compute_f_statistic()
-    assert np.isfinite(f_stat)
-    assert np.isnan(f_pval)
+    assert np.isnan(fs_zero_df.f_pvalue)

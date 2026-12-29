@@ -23,6 +23,15 @@ pub struct FitResultJson {
     /// Regressors of the regression, with the group means of Mundlak.
     pub regressors: Vec<String>,
     pub warnings: Vec<String>,
+    /// Where the fit ran: `memory` or `duckdb`. Empty for the equations inside a system.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub engine: &'static str,
+    /// Bytes that a fit in memory needs, if they were estimated.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub estimated_memory: Option<f64>,
+    /// F statistic of the instruments, in a first stage; `None` without a usable covariance matrix.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub f_statistic: Option<f64>,
     /// 2SLS: each endogenous variable with its first stage.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub first_stages: Vec<(String, FitResultJson)>,
@@ -530,6 +539,7 @@ pub fn fit_iv(
             engine, spec, d, &z, Some(gram), None, sizes, collin_tol, pre_demean_ss, method, warnings,
         )?;
         fit.warnings.clear(); // reported once, with the second stage
+        fit.f_statistic = first_stage_f(&fit, d, &kept_inst, warnings);
         first_stages.push((d.clone(), fit));
     }
 
@@ -628,6 +638,30 @@ pub fn fit_iv(
         instruments: kept_inst,
         ..FitResultJson::default()
     })
+}
+
+/// F statistic for the joint significance of the instruments.
+fn first_stage_f(fit: &FitResultJson, name: &str, instruments: &[String], warnings: &mut Vec<String>) -> Option<f64> {
+    let at: Vec<usize> = (0..fit.coef_names.len()).filter(|&i| instruments.contains(&fit.coef_names[i])).collect();
+    let (vcov, q) = (fit.vcov.as_ref()?, at.len());
+    let v = at.iter().flat_map(|&i| at.iter().map(move |&j| vcov[i][j])).collect::<Option<Vec<f64>>>()?;
+    let b = at.iter().map(|&i| fit.coefficients[i]).collect::<Option<Vec<f64>>>()?;
+    if q == 0 {
+        return None;
+    }
+    // judge singularity after scaling out the units of the instruments
+    let scale: Vec<f64> = (0..q).map(|i| v[i * q + i].max(0.0).sqrt()).collect();
+    let scaled: Vec<f64> = (0..q * q).map(|k| v[k] / (scale[k / q] * scale[k % q])).collect();
+    if scale.contains(&0.0) || eigh(&scaled, q).0.iter().any(|&e| e <= 1e-12) {
+        warnings.push(format!(
+            "The first-stage F of '{name}' is not available: the covariance matrix of the instruments' \
+             coefficients is singular, for example because there are too few clusters."
+        ));
+        return None;
+    }
+    let b: Vec<f64> = b.iter().zip(&scale).map(|(b, s)| b / s).collect();
+    let solved = matmul(&safe_inv(&scaled, q).ok()?, &b, q, q, 1);
+    opt_f64(b.iter().zip(solved).map(|(b, s)| b * s).sum::<f64>() / q as f64)
 }
 
 /// Means and cross-products of the outcome and the right-hand side, from which the equations of a

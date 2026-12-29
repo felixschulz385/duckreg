@@ -22,7 +22,6 @@ import pytest
 from unittest.mock import patch
 
 from omnireg import _core, ols
-from omnireg.core.duckdb_engine import DuckDBEngine
 from tests.helpers import (
     assert_coef_se_close,
     assert_coef_near_true,
@@ -105,7 +104,7 @@ def _fe_cols(depth: int):
     return {1: ["year"], 2: ["country", "year"], 3: ["country", "year", "soil_type"]}[depth]
 
 
-def _ols(formula, path, vcov, engine="numpy", fe_method=_FE_METHOD):
+def _ols(formula, path, vcov, engine="memory", fe_method=_FE_METHOD):
     return ols(formula=formula, data=path, seed=42, compression=5,
                    se_method=vcov, engine=engine, fe_method=fe_method)
 
@@ -200,7 +199,7 @@ def _max_abs_group_mean(df, fe_cols, variables):
 @pytest.mark.parametrize("panel_balance", ["balanced", "unbalanced"])
 @pytest.mark.parametrize("has_iv", [False, True])
 @pytest.mark.parametrize("vcov", ["HC1", "CRV1"])
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_fe_deep(
     balanced_df, balanced_path, unbalanced_df, unbalanced_path,
     engine, has_iv, vcov, panel_balance,
@@ -216,7 +215,7 @@ def test_fe_deep(
 @pytest.mark.parametrize("fe_depth", [1, 2])
 def test_fe_shallow_smoke(balanced_df, balanced_path, fe_depth):
     """Shallow FE smoke: ensures depth-1/2 demean paths aren't broken."""
-    check_fe(balanced_df, balanced_path, engine="numpy", has_iv=False,
+    check_fe(balanced_df, balanced_path, engine="memory", has_iv=False,
              fe_depth=fe_depth, vcov="HC1", panel_balance="balanced")
 
 
@@ -231,7 +230,7 @@ def test_fe_shallow_smoke(balanced_df, balanced_path, fe_depth):
 )
 def test_merged_fe(balanced_df, balanced_path, dr_fe_part, pf_fe_part):
     """Merged FE (demean): pure interaction vs. additive TWFE."""
-    check_merged_fe(balanced_df, balanced_path, engine="numpy",
+    check_merged_fe(balanced_df, balanced_path, engine="memory",
                     dr_fe_part=dr_fe_part, pf_fe_part=pf_fe_part)
 
 
@@ -242,14 +241,14 @@ def test_nested_formula_matches_plain_absorption(balanced_df, balanced_path):
         data=balanced_path,
         se_method="HC1",
         fe_method="demean",
-        engine="numpy",
+        engine="memory",
     )
     plain = ols(
         "modis_median ~ ntl_harm + exog_control | pixel_id + country^year",
         data=balanced_path,
         se_method="HC1",
         fe_method="demean",
-        engine="numpy",
+        engine="memory",
     )
 
     nested_summary = nested.tidy().set_index("variable").sort_index()
@@ -269,7 +268,7 @@ def test_nested_formula_matches_plain_absorption(balanced_df, balanced_path):
     )
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("has_iv", [False, True])
 def test_crv1_cluster_not_a_fe_col_with_nested_formula(balanced_path, has_iv, engine):
     """CRV1 on a column that is neither an FE nor a nesting/merged-FE component
@@ -501,7 +500,7 @@ class TestCompressionCorrectness:
     def test_df_compressed_structure(self, panel_data):
         """After fitting, df_compressed must contain the standard aggregation columns."""
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="iid", fe_method="demean", engine="numpy",
+                    se_method="iid", fe_method="demean", engine="memory",
                     retain_compressed=True)
         for col in ("count", "sum_y", "sum_y_sq"):
             assert col in m.df_compressed.columns, f"Missing column: {col!r}"
@@ -521,9 +520,6 @@ class TestDuckDBMemoryBehavior:
 
     def test_fe_duckdb_fit_and_vcov_avoid_fetch_path(self, panel_data):
         with patch.object(
-            DuckDBEngine, "fetch",
-            side_effect=AssertionError("DuckDB FE path should stay out-of-core"),
-        ), patch.object(
             _core, "fit_arrays",
             side_effect=AssertionError("DuckDB FE path should not fit in memory"),
         ):
@@ -625,26 +621,26 @@ class TestSingletonRemovalDemean:
     def test_removes_singleton_by_default(self, singleton_path):
         path, total = singleton_path
         m = ols("y ~ x | unit", data=path, fe_method="demean",
-                    engine="numpy", se_method="none")
+                    engine="memory", se_method="none")
         assert m.n_obs == total - 1
 
     def test_keeps_singletons_when_disabled(self, singleton_path):
         path, total = singleton_path
         m = ols("y ~ x | unit", data=path, fe_method="demean",
-                    engine="numpy", se_method="none", remove_singletons=False)
+                    engine="memory", se_method="none", remove_singletons=False)
         assert m.n_obs == total
 
     def test_nrows_dropped_attribute_is_one(self, singleton_path):
         path, _ = singleton_path
         m = ols("y ~ x | unit", data=path, fe_method="demean",
-                    engine="numpy", se_method="none")
+                    engine="memory", se_method="none")
         assert m.n_rows_dropped_singletons == 1
 
 
     def test_estimation_succeeds_after_removal(self, singleton_path):
         path, _ = singleton_path
         m = ols("y ~ x | unit", data=path, fe_method="demean",
-                    engine="numpy", se_method="HC1")
+                    engine="memory", se_method="HC1")
         assert m.point_estimate is not None
         assert m.vcov is not None
 

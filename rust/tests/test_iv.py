@@ -12,7 +12,7 @@ from test_trial import build_spec_json, temp_objects
 import omnireg._core as omnireg_core
 from omnireg import ols
 
-ENGINES = ("numpy", "duckdb")
+ENGINES = ("memory", "duckdb")
 
 
 def iv_data(n=600, seed=0):

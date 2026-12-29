@@ -77,25 +77,3 @@ def close_estimator_resources(
         remove_db_files(db_name)
     if cleanup_temp_dir and not keep_connection_open:
         shutil.rmtree(cleanup_temp_dir, ignore_errors=True)
-
-
-def duckdb_memory_budget(limit) -> int:
-    """Forty percent of DuckDB's memory limit in bytes; *limit* is a connection or a text like ``"8GB"``."""
-    import re
-
-    try:
-        raw = limit if isinstance(limit, str) else limit.execute(
-            "SELECT current_setting('memory_limit')"
-        ).fetchone()[0]
-        units = {
-            "B": 1, "KB": 1000, "MB": 1000**2, "GB": 1000**3, "TB": 1000**4,
-            "KIB": 1024, "MIB": 1024**2, "GIB": 1024**3, "TIB": 1024**4,
-        }
-        parts = str(raw).upper().replace(" ", "").rstrip("B")
-        match = re.fullmatch(r"([0-9.]+)([KMGT]?I?)", parts)
-        if match:
-            suffix = (match.group(2) + "B") if match.group(2) else "B"
-            return int(float(match.group(1)) * units[suffix] * 0.4)
-    except Exception:
-        pass
-    return 2 * 1024**3

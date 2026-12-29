@@ -7,6 +7,7 @@ file ("Save the results of the Python core as the reference") shows how it was m
 import gzip
 import json
 import os
+import re
 import warnings
 from collections import Counter
 from pathlib import Path
@@ -72,6 +73,7 @@ def reference(df, formula, **kw) -> dict:
     """The saved result for this model in the running test."""
     test = os.environ["PYTEST_CURRENT_TEST"].split("::", 1)[1].rsplit(" (", 1)[0]
     call = f"{test} {formula} {json.dumps(kw, sort_keys=True)}"
+    call = re.sub(r"\bmemory\b", "numpy", call)  # the name of the engine when the results were saved
     _calls[call] += 1
     key = f"{call} #{_calls[call]}"
     out = dict(_saved[key])

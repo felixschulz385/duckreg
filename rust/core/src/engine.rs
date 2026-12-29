@@ -285,6 +285,19 @@ pub fn describe_query(conn: &mut dyn Connection, sql: &str) -> Result<Vec<(Strin
     Ok(out)
 }
 
+/// DuckDB reads columns `x` and `X` as `x` and `X_1`, and then takes `X` for `x`.
+fn reject_case_twin(name: &str, types: &HashMap<String, String>) -> Result<()> {
+    let renamed = |c: &String| {
+        c.strip_prefix(name).and_then(|r| r.strip_prefix('_')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
+    };
+    match types.keys().find(|c| c.eq_ignore_ascii_case(name)) {
+        Some(other) if !types.contains_key(name) && types.keys().any(renamed) => Err(Error::Message(format!(
+            "the columns '{other}' and '{name}' differ only in upper and lower case; rename one of them"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 fn is_numeric_type(dtype: &str) -> bool {
     let upper = dtype.trim().to_ascii_uppercase();
     matches!(
@@ -386,6 +399,9 @@ pub fn prepare_frame(
         for c in cols {
             where_cols.insert(c.to_string());
         }
+    }
+    for c in term_cols_set.iter().chain(&where_cols) {
+        reject_case_twin(c, &source_types)?;
     }
 
     let has_sql = spec

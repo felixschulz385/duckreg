@@ -4,11 +4,15 @@ What to check when you update. The full list of changes is in the [release histo
 
 ## Next release
 
+- `engine="numpy"` is now `engine="memory"`, and `model.resolved_engine` says `"memory"`. The old name raises an error.
 - The core in Rust computes all fits. Results stay the same up to rounding.
 - `fe_order` and `drop_constant_variables` are still accepted, but have no effect.
 - These internal modules and functions are gone: `omnireg.core.engines`, `omnireg.core.transformers`, `omnireg.core.linalg`, `compute_ssc` and the `compute_*_vcov` functions in `omnireg.core.vcov`, and `VcovContext`.
 - `DuckMediation` accepts only the default small-sample correction, as the other estimators do.
-- After running out of memory in NumPy, `model.metadata` has `numpy_memory_fallback` in every case. `numpy_demean_memory_fallback` is gone.
+- `ols("y ~ X")` on data with the columns `x` and `X` raises an error. Before, it could use `x`. Run such models again.
+- `omnireg.bridge`, `omnireg.core.duckdb_engine` and `FirstStageResults.compute_f_statistic()` are gone. `first_stage[...].f_statistic` stays.
+- **R:** the package no longer uses Python, `reticulate` or, except for Arrow tables and Feather files, `arrow`. `engine = "numpy"` is now `"memory"`. See the [installation](../../r/README.md#installation).
+- If a fit in memory runs out of memory and is repeated with DuckDB, `model.metadata` has `memory_fallback`. `numpy_memory_fallback` and `numpy_demean_memory_fallback` are gone.
 
 ## 0.8.0
 

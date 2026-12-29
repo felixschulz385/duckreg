@@ -1,6 +1,6 @@
-# Plan: first R package
+# The R package
 
-Date: 2026-12-28. Status: **built, first released with v0.8.0.** The R package is in [`r/`](../../../r/README.md). The recommended options below were accepted on 2026-12-28. This is step 10 of the [roadmap](../roadmap.md#v080-exchangeable-engines). That R wraps the Python core is [already decided](architecture.md#languages). This plan settles how.
+Date: 2026-12-28, updated 2026-12-29. Status: **from v0.9.0 on, the R package calls the Rust core directly and needs no Python.** The package is in [`r/`](../../../r/README.md). In v0.8.0 it called the Python package through `reticulate`; the interface for users is the same. As in Python, `engine = "numpy"` is now `"memory"`.
 
 ## What the user gets
 
@@ -14,73 +14,35 @@ modelsummary::modelsummary(m)
 - Formulas as in `fixest`, for what the core supports: covariates, fixed effects, instruments, `via()` for mediation.
 - Data: a file path, a data frame or an Arrow table.
 - `coef`, `vcov`, `confint`, `nobs`, `print`, `summary`, and `tidy` and `glance` for `broom`. These are what `modelsummary` needs.
-- The result is a plain R list. It can be saved with `saveRDS` and needs no Python afterwards.
-
-## What a trial showed
-
-R 4.4.3 called today's Python core through `reticulate`, with 1M rows, and compared with `fixest` 0.12.1:
-
-- **Correct through Arrow and Parquet.** Two-way fixed effects, clustered errors, factor, text and date effects, and missing values agree with `fixest`. The largest relative difference is 2e-11.
-- **Wrong through pandas.** `reticulate` turns a missing integer into the number -2147483648. The core then keeps the row, and the slope of that column was wrong, without any warning. Data frames must therefore go through Arrow.
-- **Fast enough.** Handing over 1M rows takes 4 ms with Arrow and 1.3 s with pandas. A fit with 1,000 rows takes 3 ms. Starting Python takes 3 to 6 s, once per session.
-- **Not faster than `fixest` in memory.** Two-way effects with 1M rows took 0.5 s against 0.3 s. The gain for R users is data that do not fit in memory.
-- **pandas tables do not come back.** `reticulate` 1.44.1 could not convert a table of the installed pandas. Results must cross as plain lists.
-- **`pip install duckreg` installs another package.** That name on PyPI belongs to the original project, now at 0.4.3, which has a different interface. This is one reason for the new name `omnireg`, which was free on PyPI and CRAN on 2026-12-28.
-
-## Decisions
-
-### 1. How does R describe the model?
-
-| Option | Gain | Cost |
-|---|---|---|
-| **A. Pass the formula as text to the Python parser (recommended)** | One parser. New formula features reach R without R code | R functions inside a formula, such as `poly()`, do not work |
-| B. Parse in R and send the model description | No formula text crosses the border | A second parser that must be kept equal to the first |
-
-The architecture document describes B. A keeps its rule that only plain data and Arrow cross the border, since text is plain data. B stays possible.
-
-### 2. How does Python get installed?
-
-`reticulate` can create the environment itself (`py_require()`), so the user installs nothing by hand. It needs to know where the core is:
-
-| Option | Gain | Cost |
-|---|---|---|
-| **A. The wheel attached to each GitHub release (recommended)** | No new name, nothing to register. The R version fixes the core version | Not enough for CRAN |
-| B. Publish the core on PyPI under a new name | `pip install` works for Python users too, and CRAN becomes possible | A public name that is hard to change later |
-
-A can be replaced by B later without changes for R users.
-
-### 3. Where does the code live?
-
-| Option | Gain | Cost |
-|---|---|---|
-| **A. Folder `r/` in this repository (recommended)** | One pull request changes the core and R together, and CI tests both | Installation needs `subdir = "r"` |
-| B. Its own repository | Usual layout for R | Two repositories to keep in step |
+- The result is a plain R list. It can be saved with `saveRDS`.
 
 ## Design
 
-- **One Python function as the border**, `omnireg.bridge.fit()`. It takes text, numbers and an Arrow table or a path, and returns a dictionary of lists: coefficients, variance matrix, sample sizes, dropped terms, first stage, warnings. Julia can use the same function.
-- **Warnings and errors** become R warnings and errors. Dropped collinear terms must not go unnoticed.
-- **`vcov`** takes `"iid"`, `"hetero"`, `"HC1"` to `"HC3"`, `~g` or `~g1 + g2`, and is translated to `se_method`.
-- **Instruments** work with and without parentheses, `w ~ z` or `(w ~ z)`. The R side adds them.
+```
+ r/R/ols.R              formula as text, data source, result
+ r/R/connection.R       functions that the core calls: run SQL, fetch, register a table
+ r/src/omnireg.c        C layer, protects R objects and catches R errors
+ r/src/rust/src/lib.rs  the connection of the core in terms of these functions
+ rust/core              the core, copied into the package by r/tools/bundle.sh
+```
+
+- **R's own DuckDB connection.** Each fit opens a connection of the R package `duckdb`, and the core sends its SQL there. Data frames are registered without a copy.
+- **One parser.** R passes the formula as text to the core. R functions inside a formula, such as `poly()`, therefore do not work.
+- **The core decides** which engine runs, how much memory DuckDB gets and whether its database is a file. R only reports the installed memory, the Slurm variables and the folders for temporary files. R cannot tell how much space is free on a disk, so the core does not check it there.
+- **Errors, warnings and Ctrl-C** pass through the core as R errors, warnings and interrupts. The connection is closed in every case.
+- **`x` and `X`.** DuckDB does not distinguish them. The core refuses a model that would take one for the other.
 - **`subset`** is SQL text, as in Python.
 
-## Not in the first version
+## Installation
 
-CRAN, `predict` and `residuals`, `etable` from `fixest`, `i()` (comes to the core in v0.8.1), weights, and the options for the solver.
+The core lies outside `r/`, so a package needs `r/tools/bundle.sh` first. It copies the core and its dependencies into the package, which then builds without internet access. `remotes::install_github()` does not run this script.
 
-## Steps
+Each release has the source package with the core bundled, which needs [Rust](https://rustup.rs) to install, and binaries for the current version of R on Windows and macOS, which do not.
 
-1. Done: [`omnireg.bridge.fit()`](../../../omnireg/bridge.py) with Python tests. It returns nothing but plain data.
-2. Done: the R package with `ols()`, the methods above and its help pages.
-3. Done: tests in R against `fixest`: OLS, fixed effects, instruments, clustering, missing values in each column type.
-4. Done: CI job for R on Linux, macOS and Windows.
-5. Done: a [release workflow](../../../.github/workflows/release.yml) that builds the wheel and attaches it.
+## Not yet
 
-A released R package installs the wheel of its own version. A development version installs the core from the repository.
+CRAN, `predict` and `residuals`, `etable` from `fixest`, factor variables, weights, and the options for the solver.
 
-**Done when** a user with R and no Python can install the package, fit a model on a Parquet file and print it with `modelsummary`.
+## Why not Python
 
-## Risks
-
-- **Two copies of the Arrow library**, one from R and one from Python, run in one process. This works on Linux, macOS and Windows in CI. If it ever fails, `nanoarrow` is the lighter way to hand over a table.
-- **First use downloads Python and its packages.** On a cluster without internet access, users must point `RETICULATE_PYTHON` to an environment that has the core.
+The first version showed three costs: starting Python took 3 to 6 s per session, the first use downloaded Python and its packages, and two copies of the Arrow library ran in one process. Clusters without internet access needed a Python environment made by hand.

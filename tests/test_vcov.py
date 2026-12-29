@@ -407,7 +407,7 @@ def _oracle_twoway_crv1(X, resid, c1, c2, dfk=None, Gdf="min"):
 class TestTwoWayCluster:
 
 
-    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    @pytest.mark.parametrize("engine", ["memory", "duckdb"])
     def test_negative_variance_gives_nan_not_zero(self, engine):
         from omnireg import ols
 
@@ -436,7 +436,7 @@ class TestTwoWayCluster:
         messages = " ".join(str(w.message) for w in caught)
         assert "not positive semi-definite" in messages and "mediation effect is negative" in messages
 
-    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    @pytest.mark.parametrize("engine", ["memory", "duckdb"])
     @pytest.mark.parametrize("compression", [None, -1])
     def test_e2e_pooled_ols_twoway_matches_oracle(self, engine, compression):
         from omnireg import ols
@@ -462,7 +462,7 @@ class TestTwoWayCluster:
         np.testing.assert_allclose(fit.vcov, oracle_v, rtol=1e-9)
         assert fit.results.df_t == oracle_dft
 
-    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    @pytest.mark.parametrize("engine", ["memory", "duckdb"])
     def test_e2e_twoway_fe_matches_oracle(self, engine):
         from omnireg import ols
 
@@ -495,7 +495,7 @@ class TestTwoWayCluster:
         np.testing.assert_allclose(fit.vcov, oracle_v, rtol=1e-8)
         assert fit.results.df_t == oracle_dft
 
-    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    @pytest.mark.parametrize("engine", ["memory", "duckdb"])
     def test_e2e_2sls_twoway_cluster(self, engine):
         from omnireg import ols
 
@@ -547,7 +547,7 @@ class TestTwoWayCluster:
         np.testing.assert_allclose(fit.vcov, V_oracle, rtol=1e-8)
         assert fit.results.df_t == g_eff - 1
 
-    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    @pytest.mark.parametrize("engine", ["memory", "duckdb"])
     def test_e2e_2sls_no_fe_twoway_cluster(self, engine):
         from omnireg import ols
 
@@ -592,7 +592,7 @@ class TestTwoWayCluster:
         np.testing.assert_allclose(fit.vcov, V_oracle, rtol=1e-8)
         assert fit.results.df_t == g_eff - 1
 
-    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    @pytest.mark.parametrize("engine", ["memory", "duckdb"])
     def test_e2e_twoway_matches_pyfixest(self, engine):
         pf = pytest.importorskip("pyfixest")
         from omnireg import ols
@@ -648,7 +648,7 @@ class TestTwoWayCluster:
         y = 0.5 * x + 0.9 * m1 + 0.7 * m2 + rng.normal(0, 0.5, size=n)
         df = pd.DataFrame({"y": y, "x": x, "m1": m1, "m2": m2, "c1": c1, "c2": c2})
 
-        med_np = ols("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
+        med_np = ols("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, engine="memory")
         med_db = ols("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb")
         assert med_np.as_dict()["model_spec"]["cluster_col"] == "c1 + c2"
         assert "Cluster  : c1 + c2" in med_np.summary()
@@ -660,7 +660,7 @@ class TestTwoWayCluster:
             )
 
         # Outcome equation matches OLS on the same regressors
-        ols_m = ols("y ~ x + m1 + m2", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
+        ols_m = ols("y ~ x + m1 + m2", data=df, se_method={"CRV1": "c1 + c2"}, engine="memory")
         np.testing.assert_allclose(med_np.results.vcov, ols_m.vcov, rtol=1e-12)
 
         # Stacked CGM oracle for TIE SE (centered coordinates match fit_linear's PSD repair)
@@ -715,7 +715,7 @@ class TestTwoWayCluster:
         oracle_tie_se = float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A + 2 * B @ covAb @ A))
         np.testing.assert_allclose(float(np.ravel(med_np.mediation_results.effects.total_indirect_se)[0]), oracle_tie_se, rtol=1e-8)
 
-        med_fe_np = ols("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy")
+        med_fe_np = ols("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, engine="memory")
         med_fe_db = ols("y ~ x + via(m1, m2) | c1", data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb")
         np.testing.assert_allclose(
             med_fe_np.mediation_results.effects.total_indirect_se,
@@ -724,7 +724,7 @@ class TestTwoWayCluster:
         )
         assert med_fe_np.results.df_t == 11
 
-    @pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+    @pytest.mark.parametrize("engine", ["memory", "duckdb"])
     def test_twoway_cluster_with_merged_fe(self, engine):
         from omnireg import ols
 

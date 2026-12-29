@@ -54,7 +54,7 @@ def compare_arrays(
     # on a balanced panel Mundlak gives the numbers of demeaning
     ref = reference(
         df, formula, se_method=se_method, subset=subset, remove_singletons=remove_singletons,
-        engine="numpy", compression=py_comp, demean_kwargs={"singleton_pruning": singletons},
+        engine="memory", compression=py_comp, demean_kwargs={"singleton_pruning": singletons},
     )
 
     cols = df_to_arrays(df)

@@ -1,3 +1,4 @@
+# How the compiled core calls back into R. Everything it reads or writes goes through DBI.
 .host_try <- function(expr) {
   tryCatch(
     list(0L, expr),
@@ -40,7 +41,7 @@
   if (status == 3L) {
     .Call(C_raise_interrupt)
   }
-  stop("Unexpected status from omniregcore.", call. = FALSE)
+  stop("Unexpected status from omnireg.", call. = FALSE)
 }
 
 .check_con <- function(con) {
@@ -55,12 +56,20 @@
   }
 }
 
-fit_spec <- function(con, relation, spec_json) {
+to_json <- function(x) {
+  as.character(jsonlite::toJSON(x, auto_unbox = TRUE, null = "null", digits = NA, json_verbatim = TRUE))
+}
+
+# jsonlite writes 100000 as 1e+05, which is no whole number for the core
+whole <- function(x) structure(format(round(x), scientific = FALSE, trim = TRUE), class = "json")
+
+from_core <- function(res, ...) jsonlite::fromJSON(.unwrap_result(res), ...)
+
+# `spec` stays JSON text: the core reads its own description again
+fit_spec <- function(con, relation, spec, options = list()) {
   .check_con(con)
-  .check_scalar_string(relation, "relation")
-  .check_scalar_string(spec_json, "spec_json")
-  json_str <- .unwrap_result(.Call(C_fit_spec, con, relation, spec_json, .host_callbacks))
-  jsonlite::fromJSON(json_str)
+  options <- if (length(options)) to_json(options) else "{}"
+  from_core(.Call(C_fit_spec, con, relation, spec, options, .host_callbacks))
 }
 
 .test_execute <- function(con, sql) {

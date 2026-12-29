@@ -12,7 +12,7 @@
 - `subset`: SQL `WHERE` filter applied before estimation.
 - `cache_dir`: location for DuckDB cache files for file-backed inputs.
 - `db_name`: DuckDB database path. A missing file is created and kept; an existing file is never opened or changed (the fit uses a temporary database next to it, deleted afterwards).
-- `engine`: `"auto"` (default), `"numpy"`, or `"duckdb"`. See [engines](#engines).
+- `engine`: `"auto"` (default), `"memory"`, or `"duckdb"`. See [engines](#engines).
 - `compression`: `"auto"` (default), `None`, rounding digits `int >= 0`, or `-1`.
 - `retain_compressed`: keep compressed intermediate DataFrame on `model.df_compressed` (default `False`).
 - `resources`: `"auto"` (default, sizes DuckDB memory and scratch spill limits from dataset size and available RAM) or `"off"`.
@@ -33,20 +33,20 @@ Rounding can materially reduce the number of unique strata in continuous-data se
 
 ## Engines
 
-Every fit (OLS, fixed effects, 2SLS and mediation) runs on one engine from start to end, NumPy (in memory) or DuckDB (out of core). `model.resolved_engine` tells which one was used.
+Every fit (OLS, fixed effects, 2SLS and mediation) runs on one engine from start to end, in memory or on DuckDB (out of core). `model.resolved_engine` tells which one was used.
 
 | `engine` | What happens |
 |---|---|
 | `"duckdb"` | DuckDB |
-| `"numpy"` | NumPy, for all rows. A `MemoryError` is not caught |
+| `"memory"` | in memory, for all rows. A `MemoryError` is not caught |
 | `"auto"` (default) | chosen as below |
 
-The automatic choice is NumPy if its estimated memory fits the budget, which is at most 2 GB. Without fixed effects, NumPy also needs a source with fewer than 50,000 rows. If NumPy runs out of memory, the fit is repeated with DuckDB.
+The automatic choice is `"memory"` if the estimated memory fits the budget, which is at most 2 GB. Without fixed effects, the source must also have fewer than 50,000 rows.
 
-**Reading the data.** NumPy reads pandas, Polars and Arrow tables and Parquet files itself, without opening DuckDB. For Parquet and Polars this needs `pyarrow`. DuckDB still reads the data for a NumPy fit, with the same results, if
+**Reading the data.** With `"memory"`, the package reads pandas, Polars and Arrow tables and Parquet files itself, without opening DuckDB. For Parquet and Polars this needs `pyarrow`. DuckDB still reads the data for a fit in memory, with the same results, if
 
 - the source is a CSV or JSON file, or a Parquet folder with partitions (`year=2020/`) or files with different columns,
-- `subset` or a formula term is SQL that NumPy cannot evaluate, such as `i = 3`, `IN` or an upper-case `AND`. `i == 3` and a lower-case `and` work without DuckDB,
+- `subset` or a formula term is SQL that the core cannot evaluate, such as `i = 3`, `IN` or an upper-case `AND`. `i == 3` and a lower-case `and` work without DuckDB,
 - a needed column holds dates, times, decimals or other less common types, or its name differs from the formula in case,
 - `db_name` or `cache_dir` is given, or `fe_method="mundlak"`.
 

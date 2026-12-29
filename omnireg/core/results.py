@@ -8,7 +8,6 @@ All result containers include omnireg version information for reproducibility.
 When bugs are discovered, results from affected versions can be identified.
 """
 
-import warnings
 import numpy as np
 import pandas as pd
 from dataclasses import dataclass, field
@@ -254,9 +253,8 @@ class FirstStageResults:
     results: RegressionResults
     instrument_names: List[str]
     
-    # Computed on demand
-    _f_stat: Optional[float] = field(default=None, repr=False)
-    _f_pvalue: Optional[float] = field(default=None, repr=False)
+    # joint significance of the instruments; None if their covariance matrix is not usable
+    f_statistic: Optional[float] = None
     
     @property
     def omnireg_version(self) -> str:
@@ -284,70 +282,16 @@ class FirstStageResults:
     def n_obs(self) -> Optional[int]:
         return self.results.n_obs
     
-    def compute_f_statistic(self) -> Tuple[Optional[float], Optional[float]]:
-        """Compute F-statistic for joint significance of instruments"""
-        if self.vcov is None:
-            return None, None
-        
-        # Find instrument indices
-        inst_indices = [i for i, name in enumerate(self.coef_names) if name in self.instrument_names]
-        if not inst_indices:
-            return None, None
-        
-        coefs = self.coefficients.flatten()
-        inst_coefs = coefs[inst_indices]
-        inst_vcov = self.vcov[np.ix_(inst_indices, inst_indices)]
-        if not np.all(np.isfinite(inst_vcov)):
-            return None, None
-        # judge singularity after scaling out the units of the instruments
-        scale = np.sqrt(np.maximum(np.diag(inst_vcov), 0.0))
-        if not scale.all() or np.linalg.eigvalsh(inst_vcov / np.outer(scale, scale))[0] <= 1e-12:
-            warnings.warn(
-                f"The first-stage F of {self.endog_var!r} is not available: the covariance matrix of the "
-                "instruments' coefficients is singular, for example because there are too few clusters.",
-                UserWarning,
-                stacklevel=2,
-            )
-            return None, None
-
-        try:
-            inst_vcov_inv = np.linalg.inv(inst_vcov)
-            wald_stat = inst_coefs @ inst_vcov_inv @ inst_coefs
-            if not np.isfinite(wald_stat):
-                return None, None
-            n_inst = len(inst_indices)
-            f_stat = wald_stat / n_inst
-            
-            # P-value
-            from scipy import stats
-            df1 = n_inst
-            if self.results.df_t is not None:
-                if self.results.df_t <= 0:
-                    self._f_stat = float(f_stat)
-                    self._f_pvalue = float("nan")
-                    return self._f_stat, self._f_pvalue
-                df2 = self.results.df_t
-            else:
-                df2 = max(1, (self.n_obs or 1000) - len(coefs))
-            f_pvalue = 1 - stats.f.cdf(f_stat, df1, df2)
-            
-            self._f_stat = float(f_stat)
-            self._f_pvalue = float(f_pvalue)
-            return self._f_stat, self._f_pvalue
-        except np.linalg.LinAlgError:
-            return None, None
-    
-    @property
-    def f_statistic(self) -> Optional[float]:
-        if self._f_stat is None:
-            self.compute_f_statistic()
-        return self._f_stat
-    
     @property
     def f_pvalue(self) -> Optional[float]:
-        if self._f_pvalue is None:
-            self.compute_f_statistic()
-        return self._f_pvalue
+        if self.f_statistic is None:
+            return None
+        df2 = self.results.df_t
+        if df2 is None or df2 <= 0:
+            return float("nan")
+        from scipy import stats
+        n_inst = sum(name in self.instrument_names for name in self.coef_names)
+        return float(stats.f.sf(self.f_statistic, n_inst, df2))
     
     @property
     def is_weak_instrument(self) -> Optional[bool]:

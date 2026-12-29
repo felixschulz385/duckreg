@@ -22,7 +22,7 @@ class Duck2SLS(CoreEstimator):
         FE absorption strategy.  Only ``'demean'`` is supported.
     max_iterations, tolerance
         Forwarded to the fixed-effect solver.
-    engine : {'numpy', 'duckdb', 'auto'}
+    engine : {'memory', 'duckdb', 'auto'}
         Engine for the whole fit.
     """
 
@@ -38,7 +38,7 @@ class Duck2SLS(CoreEstimator):
         compression: int = None,
         duckdb_kwargs: dict = None,
         subset: str = None,
-        engine: str = "numpy",
+        engine: str = "memory",
         method: str = "demean",
         vcov_spec: Optional[VcovSpec] = None,
         remove_singletons: bool = True,
@@ -119,6 +119,7 @@ class Duck2SLS(CoreEstimator):
                     dropped_collinear=list(fit["dropped_collinear"]),
                 ),
                 instrument_names=fit["instruments"],
+                f_statistic=first.get("f_statistic"),
             )
         return super()._read_fit(fit, spec, initial_compression, **rows)
 

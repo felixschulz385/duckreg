@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated 2026-12-28. This is the only active plan. Finished work is in the [release history](release-history.md).
+Updated 2026-12-29. This is the only active plan. Finished work is in the [release history](release-history.md).
 
 **Goal:** the regressions economists run every day, on data larger than memory, with results that match `fixest`.
 
@@ -19,12 +19,12 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 |---|---|---|
 | When to rebuild the core? | Right after v0.7.0, before new features. Otherwise each feature is written once per backend and then moved | [plan](archive/exchangeable-engines.md) |
 | New name? | `omnireg`, outside the `duckreg` fork (decided 2026-12-28) | The code shares little with the original, which owns the name on PyPI |
-| Which functions? | One per numerical class: `ols()` now, `ppml()` with v0.8.6. The formula decides between OLS, 2SLS and mediation (decided 2026-12-28) | Matches how the core is built. A function called `poisson()` would break `glm(family = poisson)` in R |
-| How do R and Julia connect? | Thin packages around the Python core. A [compiled core](design/compiled-core.md) in Rust may replace it later. The trial runs now; we decide on the port after v0.8.1 | [plan](archive/exchangeable-engines.md#languages) |
+| Which functions? | One per numerical class: `ols()` now, `ppml()` with v0.9.6. The formula decides between OLS, 2SLS and mediation (decided 2026-12-28) | Matches how the core is built. A function called `poisson()` would break `glm(family = poisson)` in R |
+| How do R and Julia connect? | Thin packages around the [Rust core](design/compiled-core.md) from v0.9.0 on (decided 2026-12-29). In v0.8.0, R calls the Python package | [plan](design/compiled-core.md) |
 | Which further backend? | None yet. SQLite ran in the tests until the Rust core replaced the Python engines | [plan](archive/exchangeable-engines.md) |
-| Own Rust code for speed? | No. Faster SciPy solver first | [Rust note](design/rust-backend.md) |
+| Own Rust code for speed? | No. The Rust core exists so that all languages share one implementation | [Rust note](design/rust-backend.md) |
 | Library of algorithm definitions? | Yes, about eight short pages, each written when its algorithm next changes | [algorithm definitions](design/algorithm-specs.md) |
-| Poisson with fixed effects? | Yes, in v0.8.6, once weights exist. It is the most important missing estimator, in our judgment | [survey](surveys/fixest-feature-survey.md) |
+| Poisson with fixed effects? | Yes, in v0.9.6, once weights exist. It is the most important missing estimator, in our judgment | [survey](surveys/fixest-feature-survey.md) |
 
 ## v0.7.0: release what is built
 
@@ -59,14 +59,20 @@ Steps 2, 4 and 5 also write the [algorithm definitions](design/algorithm-specs.m
 
 **Stop rule:** after step 2, compare speed and memory with v0.7 on the sciCORE suites. If the 100M-row runs need more than 10% more time or no longer fit in 2 GB, revise the contract before going on.
 
-## Now: trial of the compiled core
+## v0.9.0: Rust core
 
-Moved ahead of v0.8.1 on 2026-12-28, because it needs neither factor variables nor weights. It stays on the branch `feature/rust-trial`. The [plan](design/compiled-core.md#trial) lists what it must pass.
+Decided on 2026-12-29: v0.9.0 is the first release with the [Rust core](design/compiled-core.md), and it contains no new features. All extensions follow as v0.9.x and are written in Rust once.
 
-- [x] Test that R can run our SQL on its own DuckDB connection.
-- [ ] Trial in Rust: OLS and two-way fixed effects on DuckDB, called from Python and R. (L)
+- [x] Trial in Rust, called from Python and R.
+- [x] Port OLS, fixed effects, 2SLS and mediation. Delete the Python versions.
+- [x] Port the formula parser. (M)
+- [x] Port the preparation of the data in DuckDB, the choice of the engine and the first-stage F. (M)
+- [x] R package that calls the core on R's own DuckDB connection, without Python. (L)
+- [ ] Repeat the 10M-row and 100M-row benchmarks before the release.
 
-## v0.8.1: everyday regression
+Julia follows later in the same way as R.
+
+## v0.9.1: everyday regression
 
 - [ ] Factor variables: `i(f)`, `i(f, x)`, `C(f)`, text columns, reference level. Gives simple event studies. (M)
 - [ ] Interactions of three or more variables; IV part without parentheses. (S)
@@ -76,15 +82,7 @@ Moved ahead of v0.8.1 on 2026-12-28, because it needs neither factor variables n
 
 **Done when** a standard results table (controls, factors, weights, clustered errors, fit statistics) needs no other package for estimation.
 
-## v0.9.0: compiled core, if needed
-
-If the trial passes, the port is decided after v0.8.1, when the R package has users and weights have settled the engine contract. The [plan](design/compiled-core.md) lists the conditions. If they hold, this comes before v0.8.2, whose features and all later ones are then written in the new core and renumbered. If not, v0.8.2 is next.
-
-- [ ] Check whether Python is a real obstacle for R users. If not, stop here.
-- [ ] Port the estimators, then the formula parser. (several L)
-- [ ] R package without Python, then Julia. (M each)
-
-## v0.8.2: panels, event studies and spatial errors
+## v0.9.2: panels, event studies and spatial errors
 
 - [ ] Lags, leads and differences, with a check for gaps in time. (M)
 - [ ] Clustering on interactions and on three or more variables. (S)
@@ -92,7 +90,7 @@ If the trial passes, the port is decided after v0.8.1, when the R package has us
 - [ ] Sun-Abraham, then local projections. (M each)
 - [ ] Conley (spatial) standard errors. Sum the scores per location first, then pair nearby locations. (L)
 
-## v0.8.3: many models, tables and plots
+## v0.9.3: many models, tables and plots
 
 - [ ] Several outcomes and stepwise regressors from one set of cross-products. Decide first how missing values are treated, since models with different samples cannot share a scan. (M)
 - [ ] Split samples and stepwise fixed effects. (M)
@@ -102,18 +100,18 @@ If the trial passes, the port is decided after v0.8.1, when the R package has us
 
 **Done when** ten models on the same sample take less than twice the time of one, without fixed effects.
 
-## v0.8.4: few clusters and weak instruments
+## v0.9.4: few clusters and weak instruments
 
 - [ ] Jackknife (CRV3) and wild cluster bootstrap from sums per cluster. (M each)
 - [ ] Effective F, Cragg-Donald, Kleibergen-Paap, Wu-Hausman, Sargan. (M)
 - [ ] Anderson-Rubin confidence intervals, valid with weak instruments. (M)
 
-## v0.8.5: after estimation
+## v0.9.5: after estimation
 
 - [ ] Estimated fixed effects, with unidentified ones marked. (M)
 - [ ] Residuals, fitted values and predictions, written to a table or Parquet file. (M)
 
-## v0.8.6: Poisson
+## v0.9.6: Poisson
 
 - [ ] Test the running time out of core on 100M rows with a prototype. Each fit repeats a weighted fixed-effects fit about 10 to 25 times.
 - [ ] `ppml()`: Poisson with fixed effects, including a check for observations that are predicted perfectly (separation). (L)

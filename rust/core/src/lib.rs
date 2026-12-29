@@ -6,27 +6,31 @@
 mod absorb;
 mod arrays;
 mod engine;
+mod formula;
 mod host;
 mod linalg;
+mod memory;
+mod resources;
 mod spec;
 mod vcov;
 
 use std::collections::{HashMap, HashSet};
 
 pub use arrays::{ArrayColumn, OwnedColumn};
+pub use formula::{model_spec, parse_formula};
 pub use host::{Column, Connection, Error, Interrupt, Result};
 
 use engine::{
     compress_frame, describe_query, prepare_frame, query_scalar_usize, retain_rows, sample_distinct_ratio,
     sample_filter_for_source, Engine, SqlEngine, TempCleanup,
 };
-use spec::{parse_and_validate_spec, source_relation_sql, ModelSpec, Term};
-pub use spec::{Compression, Options};
-use vcov::{check_nested, compute_fe_nesting_stats, fit_iv, fit_linear, fit_mediation, Sizes};
+use spec::{parse_and_validate_spec, source_relation_sql, Expr, ModelSpec, Term};
+pub use spec::{Compression, EngineChoice, Options};
+use vcov::{check_nested, compute_fe_nesting_stats, fit_iv, fit_linear, fit_mediation, FitResultJson, Sizes};
 
 const COMPRESSION_RATIO_THRESHOLD: f64 = 0.75;
 
-struct SpecLayout {
+pub(crate) struct SpecLayout {
     outcome_name: String,
     cov_names: Vec<String>,
     fe_names: Vec<String>,
@@ -87,14 +91,14 @@ fn finish_fit(
     pre_demean_ss: Option<&HashMap<String, f64>>,
     method: &str,
     warnings: &mut Vec<String>,
-) -> Result<String> {
-    let res = if spec.is_iv() {
-        fit_iv(engine, spec, regressors, sizes, options.collin_tol, pre_demean_ss, method, warnings)?
+) -> Result<FitResultJson> {
+    if spec.is_iv() {
+        fit_iv(engine, spec, regressors, sizes, options.collin_tol, pre_demean_ss, method, warnings)
     } else if spec.is_mediation() {
-        fit_mediation(engine, spec, regressors, sizes, options.collin_tol, pre_demean_ss, method, warnings)?
+        fit_mediation(engine, spec, regressors, sizes, options.collin_tol, pre_demean_ss, method, warnings)
     } else {
         let outcome = &spec.outcomes[0].name;
-        fit_linear(
+        Ok(fit_linear(
             engine,
             spec,
             outcome,
@@ -107,10 +111,12 @@ fn finish_fit(
             method,
             warnings,
         )?
-        .0
-    };
-    serde_json::to_string(&res)
-        .map_err(|e| Error::Message(format!("failed to serialize fit result: {e}")))
+        .0)
+    }
+}
+
+fn to_json(fit: &FitResultJson) -> Result<String> {
+    serde_json::to_string(fit).map_err(|e| Error::Message(format!("failed to serialize fit result: {e}")))
 }
 
 fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
@@ -156,12 +162,83 @@ pub fn fit(
 ) -> Result<String> {
     let spec = read_spec(spec_json, options)?;
     let mut cleanup = TempCleanup::new();
-    let res = fit_inner(conn, &mut cleanup, relation, &spec, options);
+    let res = match options.engine {
+        EngineChoice::Duckdb => fit_in_duckdb(conn, &mut cleanup, relation, &spec, options),
+        _ => fit_chosen(conn, &mut cleanup, relation, &spec, options),
+    }
+    .and_then(|fit| to_json(&fit));
     if let (Ok(_), Some(table)) = (&res, &options.retain) {
         cleanup.release(table);
     }
     cleanup.cleanup_all(conn);
     res
+}
+
+/// Whether a fit on `n_rows` rows, before any filter, surely fits in memory next to DuckDB with this
+/// memory limit, and the estimated bytes. For a caller that can read the data without DuckDB.
+pub fn fits_in_memory(spec_json: &str, n_rows: usize, memory_limit: &str) -> Result<(bool, f64)> {
+    let spec = parse_and_validate_spec(spec_json)?;
+    Ok(memory::fits(&spec, &spec_layout(&spec), n_rows, memory_limit))
+}
+
+/// Memory and disk plan for a fit, see `resources::PlanRequest` and `resources::Plan`.
+pub fn plan_resources(request_json: &str) -> Result<String> {
+    let request = serde_json::from_str(request_json).map_err(|e| Error::Message(format!("invalid request: {e}")))?;
+    let plan = resources::plan(&request)?;
+    serde_json::to_string(&plan).map_err(|e| Error::Message(format!("failed to serialize the plan: {e}")))
+}
+
+/// Memory in bytes and CPUs this process may use, from the `resources::Machine` in `machine_json`.
+pub fn machine_limits(machine_json: &str) -> Result<(u64, u64)> {
+    let machine: resources::Machine =
+        serde_json::from_str(machine_json).map_err(|e| Error::Message(format!("invalid machine: {e}")))?;
+    Ok((machine.memory_cap(), machine.threads()))
+}
+
+/// Fit in memory if asked to or if the data are small enough, else in DuckDB.
+fn fit_chosen(
+    conn: &mut dyn Connection,
+    cleanup: &mut TempCleanup,
+    relation: &str,
+    spec: &ModelSpec,
+    options: &Options,
+) -> Result<FitResultJson> {
+    let layout = spec_layout(spec);
+    let auto = options.engine == EngineChoice::Auto;
+    let mut choice = None;
+    if auto && !layout.is_fe {
+        choice = Some(memory::choose_pooled(conn, relation, spec, &layout, options)?);
+    }
+    if choice.is_none_or(|(fits, _)| fits) {
+        // the fit itself drops singletons
+        let mut all_rows = spec.clone();
+        all_rows.sample.singletons = "keep".into();
+        let mut warnings = Vec::new();
+        let terms = layout.all_terms.clone();
+        let mut frame =
+            prepare_frame(conn, cleanup, relation, terms, &all_rows, &[], &layout.all_keys, &mut warnings)?;
+        if auto && layout.is_fe {
+            choice = Some(memory::choose_effects(conn, &mut frame, &layout)?);
+        }
+        if choice.is_none_or(|(fits, _)| fits) {
+            let data = memory::fetch(conn, cleanup, &frame, spec, options.retain.is_some())?;
+            cleanup.drop_now(conn, frame.temp_kind(), &frame.table);
+            let mut rows = Vec::new();
+            let retained = options.retain.as_ref().map(|_| &mut rows);
+            let mut fit =
+                fit_in_memory(conn, &data.columns(), &memory::plain_spec(spec), options, retained, warnings)?;
+            fit.sizes.n_dropped_nonfinite += frame.dropped_nonfinite;
+            if let Some(table) = &options.retain {
+                data.retain(conn, cleanup, table, rows, &layout.clusters)?;
+            }
+            fit.estimated_memory = choice.map(|(_, bytes)| bytes);
+            return Ok(fit);
+        }
+        cleanup.drop_now(conn, frame.temp_kind(), &frame.table);
+    }
+    let mut fit = fit_in_duckdb(conn, cleanup, relation, spec, options)?;
+    fit.estimated_memory = choice.map(|(_, bytes)| bytes);
+    Ok(fit)
 }
 
 /// Fit the model in `spec_json` on columns already held in memory. `retained` receives the rows of
@@ -174,14 +251,25 @@ pub fn fit_arrays(
     retained: Option<&mut Vec<OwnedColumn>>,
 ) -> Result<String> {
     let spec = read_spec(spec_json, options)?;
-    let mut warnings: Vec<String> = Vec::new();
-    let layout = spec_layout(&spec);
+    to_json(&fit_in_memory(host, columns, &spec, options, retained, Vec::new())?)
+}
+
+fn fit_in_memory(
+    host: &mut dyn Interrupt,
+    columns: &HashMap<String, ArrayColumn<'_>>,
+    spec: &ModelSpec,
+    options: &Options,
+    retained: Option<&mut Vec<OwnedColumn>>,
+    mut warnings: Vec<String>,
+) -> Result<FitResultJson> {
+    let layout = spec_layout(spec);
+    let key_bytes = spec.effects.iter().map(|t| if is_text_key(&t.expr, columns) { 64 } else { 8 }).sum();
 
     let mut frame = arrays::prepare(
         host,
         columns,
-        layout.all_terms,
-        &spec,
+        layout.all_terms.clone(),
+        spec,
         &layout.fe_names,
         &layout.all_keys,
         &mut warnings,
@@ -192,6 +280,10 @@ pub fn fit_arrays(
             "No observations remain for estimation after filtering/compression: singleton pruning dropped them all.".into(),
         ));
     }
+
+    let estimate = layout
+        .is_fe
+        .then(|| memory::effects_estimate(&layout, frame.n_obs + frame.dropped_singletons, key_bytes));
 
     let mut levels_map: HashMap<String, usize> = HashMap::new();
     let mut redundant: HashSet<String> = HashSet::new();
@@ -205,7 +297,7 @@ pub fn fit_arrays(
         absorb_cols.push(layout.outcome_name.clone());
         absorb_cols.extend(layout.cov_names.iter().cloned());
 
-        check_nested(&mut frame, &spec)?;
+        check_nested(&mut frame, spec)?;
         if options.mundlak {
             let (levels, names) =
                 arrays::add_group_means(&mut frame, &layout.fe_names, &layout.outcome_name, &regressors)?;
@@ -225,10 +317,10 @@ pub fn fit_arrays(
         method = "ols".to_string();
     }
 
-    let nesting = compute_fe_nesting_stats(&mut frame, &spec, &levels_map, &redundant)?;
+    let nesting = compute_fe_nesting_stats(&mut frame, spec, &levels_map, &redundant)?;
 
     let mut sampled_ratio = None;
-    let should_compress = match compression(&spec, options) {
+    let should_compress = match compression(spec, options) {
         Compression::Auto => {
             let ratio = arrays::distinct_ratio(&mut frame, &regressors, &layout.clusters, options.seed)?;
             sampled_ratio = Some(ratio);
@@ -265,9 +357,9 @@ pub fn fit_arrays(
         distinct_ratio: sampled_ratio,
     };
 
-    let out = finish_fit(
+    let mut out = finish_fit(
         &mut frame,
-        &spec,
+        spec,
         &regressors,
         n_group_means,
         sizes,
@@ -276,19 +368,28 @@ pub fn fit_arrays(
         &method,
         &mut warnings,
     )?;
+    out.engine = "memory";
+    out.estimated_memory = estimate;
     if let Some(columns) = retained {
         *columns = frame.retain_rows(&regressors, &layout.outcome_name, &layout.clusters);
     }
     Ok(out)
 }
 
-fn fit_inner(
+/// Whether an effect is text or merged, for the estimate of the memory.
+fn is_text_key(expr: &Expr, columns: &HashMap<String, ArrayColumn<'_>>) -> bool {
+    let mut names = Vec::new();
+    expr.collect_columns(&mut names);
+    matches!(expr, Expr::Cell(_)) || names.iter().any(|c| matches!(columns.get(*c), Some(ArrayColumn::Factor { .. })))
+}
+
+fn fit_in_duckdb(
     conn: &mut dyn Connection,
     cleanup: &mut TempCleanup,
     relation: &str,
     spec: &ModelSpec,
     options: &Options,
-) -> Result<String> {
+) -> Result<FitResultJson> {
     let mut warnings: Vec<String> = Vec::new();
     let layout = spec_layout(spec);
 
@@ -451,7 +552,7 @@ fn fit_inner(
         distinct_ratio: sampled_ratio,
     };
 
-    finish_fit(
+    let mut out = finish_fit(
         &mut SqlEngine { conn, frame },
         spec,
         &regressors,
@@ -461,5 +562,7 @@ fn fit_inner(
         pre_demean_ss.as_ref(),
         &method,
         &mut warnings,
-    )
+    )?;
+    out.engine = "duckdb";
+    Ok(out)
 }

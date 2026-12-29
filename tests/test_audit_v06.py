@@ -11,7 +11,7 @@ def _se(df, formula="y ~ x", **kw):
 
 
 # ---------------------------------------------------------------- finding 1
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1"])
 def test_large_mean_outcome_ses_match_raw_ols(engine, se_method):
     rng = np.random.default_rng(201)
@@ -33,7 +33,7 @@ def test_large_mean_outcome_ses_match_raw_ols(engine, se_method):
 
 
 # ---------------------------------------------------------------- finding 2
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1"])
 def test_dummy_trap_drops_with_warning(engine, se_method):
     rng = np.random.default_rng(2)
@@ -52,7 +52,7 @@ def test_dummy_trap_drops_with_warning(engine, se_method):
     assert m.results.df_t == ref.results.df_t
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_time_invariant_regressor_with_unit_fe_drops_with_warning(engine):
     rng = np.random.default_rng(3)
     ids = np.repeat(np.arange(200), 10)
@@ -71,7 +71,7 @@ def test_time_invariant_regressor_with_unit_fe_drops_with_warning(engine):
     assert m.results.df_t == ref.results.df_t
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_all_regressors_absorbed_by_fe_raises(engine):
     rng = np.random.default_rng(3)
     ids = np.repeat(np.arange(200), 10)
@@ -82,7 +82,7 @@ def test_all_regressors_absorbed_by_fe_raises(engine):
 
 
 # ---------------------------------------------------------------- finding 5
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["HC2", "HC3"])
 def test_hc23_compressed_equals_raw_without_warning(engine, se_method, caplog):
     rng = np.random.default_rng(5)
@@ -110,7 +110,7 @@ def test_float_nan_rows_dropped_identically_by_both_fitters(tmp_path):
     pq.write_table(pa.table({"y": pa.array(y, from_pandas=False), "x": x}), path)
     keep = ~np.isnan(y)
     ref = np.polyfit(x[keep], y[keep], 1)[::-1]  # [intercept, slope]
-    for engine in ("numpy", "duckdb"):
+    for engine in ("memory", "duckdb"):
         m = ols("y ~ x", data=str(path), se_method="iid", engine=engine)
         np.testing.assert_allclose(m.coef().to_numpy(), ref, rtol=1e-8)
         assert m.n_obs == keep.sum()
@@ -140,7 +140,7 @@ def test_leverage_with_many_regressors_on_duckdb(se_method):
     k = 60  # 40 already exceeded DuckDB's expression depth limit
     df = pd.DataFrame(np.random.default_rng(3).normal(size=(400, k + 1)), columns=["y", *(f"x{i}" for i in range(k))])
     formula = "y ~ " + " + ".join(df.columns[1:])
-    a, b = (ols(formula, data=df, se_method=se_method, engine=f) for f in ("numpy", "duckdb"))
+    a, b = (ols(formula, data=df, se_method=se_method, engine=f) for f in ("memory", "duckdb"))
     np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-9, atol=1e-14)
 
 
@@ -201,7 +201,7 @@ def _oracle_tie_se(df, se_method):
     return float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A))
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
 def test_total_indirect_se_includes_cross_mediator_covariance(engine, se_method):
     from omnireg import DuckMediation
@@ -218,7 +218,7 @@ def test_total_indirect_se_includes_cross_mediator_covariance(engine, se_method)
     np.testing.assert_allclose(got, _oracle_tie_se(df, se_method), rtol=1e-6)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
 def test_single_mediator_total_indirect_se_matches_indirect_se(engine, se_method):
     """With one mediator, total indirect SE must equal the specific indirect SE."""
@@ -236,7 +236,7 @@ def test_single_mediator_total_indirect_se_matches_indirect_se(engine, se_method
     np.testing.assert_allclose(eff.total_indirect_se, np.ravel(eff.indirect_se), rtol=1e-12)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_time_invariant_regressor_with_two_way_fe_on_unbalanced_panel_drops(engine):
     rng = np.random.default_rng(7)
     rows = [(i, t) for i in range(300)
@@ -256,7 +256,7 @@ def test_time_invariant_regressor_with_two_way_fe_on_unbalanced_panel_drops(engi
     np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_single_absorbed_regressor_with_two_way_fe_raises(engine):
     rng = np.random.default_rng(7)
     rows = [(i, t) for i in range(150)
@@ -269,7 +269,7 @@ def test_single_absorbed_regressor_with_two_way_fe_raises(engine):
                 engine=engine)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_redundant_instrument_drops_with_warning_in_2sls(engine):
     rng = np.random.default_rng(1)
     n = 2000
@@ -285,7 +285,7 @@ def test_redundant_instrument_drops_with_warning_in_2sls(engine):
     np.testing.assert_allclose(m.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_2sls_custom_collin_tol_consistent_across_stages(engine):
     rng = np.random.default_rng(19)
     n = 1000
@@ -302,7 +302,7 @@ def test_2sls_custom_collin_tol_consistent_across_stages(engine):
     assert m_drop.results.dropped_collinear == ["z_near"]
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_2sls_underidentified_or_absorbed_endog_raises(engine):
     rng = np.random.default_rng(11)
     n = 1000
@@ -319,7 +319,7 @@ def test_2sls_underidentified_or_absorbed_endog_raises(engine):
         ols("y ~ w | g | (x_abs ~ z_ok)", data=df, engine=engine)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_mediation_drops_collinear_control_and_rejects_collinear_exposure(engine):
     from omnireg import DuckMediation
 
@@ -368,7 +368,7 @@ def test_mediation_drops_collinear_control_and_rejects_collinear_exposure(engine
     assert [w for w in caught if issubclass(w.category, UserWarning)] == []
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "fe1"}])
 def test_collinearity_crv1_and_fe_parity(engine, se_method):
     rng = np.random.default_rng(42)
@@ -398,7 +398,7 @@ def test_collinearity_crv1_and_fe_parity(engine, se_method):
         assert fit.results.df_t == ref.results.df_t
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "fe1"}])
 def test_collinearity_matches_pyfixest(engine, se_method):
     pf = pytest.importorskip("pyfixest")
@@ -431,7 +431,7 @@ def test_collinearity_matches_pyfixest(engine, se_method):
             assert fit.results.df_t == g - 1
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_large_mean_outcome_r_squared_matches_raw_ols(engine):
     rng = np.random.default_rng(201)
     n = 3000

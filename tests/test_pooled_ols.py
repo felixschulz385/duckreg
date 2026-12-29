@@ -30,7 +30,7 @@ from tests.helpers import (
     pyfixest_vcov,
 )
 
-ENGINES = ["numpy", "duckdb"]
+ENGINES = ["memory", "duckdb"]
 
 
 # ============================================================================
@@ -161,7 +161,7 @@ def test_pooled(balanced_df, balanced_path, engine, has_iv, vcov):
 
 # 1 pooled iid sanity test
 def test_pooled_iid_sanity(balanced_df, balanced_path):
-    check_pooled(balanced_df, balanced_path, engine="numpy", has_iv=False, vcov="iid")
+    check_pooled(balanced_df, balanced_path, engine="memory", has_iv=False, vcov="iid")
 
 
 def test_pooled_simple_dgp_matches_pyfixest_and_truth(parquet_path_factory):

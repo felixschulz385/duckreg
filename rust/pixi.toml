@@ -15,7 +15,7 @@ pyarrow = "*"
 python-duckdb = "*"
 pytest = "*"
 
-# R without Python: shows that R needs none
+# R package and the comparison with fixest
 [feature.r.dependencies]
 rust = "1.101.*"
 c-compiler = "*"
@@ -25,6 +25,12 @@ r-duckdb = "*"
 r-jsonlite = "*"
 r-testthat = "*"
 r-rcmdcheck = "*"
+r-generics = "*"
+r-arrow = "*"
+r-broom = "*"
+r-fixest = "*"
+r-modelsummary = "*"
+r-roxygen2 = "*"
 
 [environments]
 default = { features = ["py"], no-default-feature = true }

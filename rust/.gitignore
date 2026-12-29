@@ -5,6 +5,3 @@ target/
 *.a
 *.Rcheck/
 *.tar.gz
-/r/src/rust/core/
-/r/src/rust/vendor*
-/r/src/rust/.cargo/

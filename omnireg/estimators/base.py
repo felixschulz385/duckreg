@@ -6,7 +6,6 @@ from typing import Optional, Dict, Any, List
 import duckdb
 import numpy as np
 
-from ..core.duckdb_engine import DuckDBEngine
 from ..core.loaders import load
 from ..core.session import (
     close_estimator_resources,
@@ -83,8 +82,8 @@ class DuckEstimator(ABC):
         self.db_name = db_name
         self.table_name = table_name
         self.seed = seed
-        if engine not in ("auto", "numpy", "duckdb"):
-            raise ValueError("engine must be 'auto', 'numpy', or 'duckdb'")
+        if engine not in ("auto", "memory", "duckdb"):
+            raise ValueError("engine must be 'auto', 'memory', or 'duckdb'")
         self.engine = engine
         self.keep_connection_open = keep_connection_open
         if compression is not None and round_strata is not None and compression != round_strata:
@@ -144,7 +143,7 @@ class DuckEstimator(ABC):
         if self._conn is None and not self._closed:
             self._conn = open_connection(self.db_name, self.duckdb_kwargs)
             if self._source is not None:
-                load(self._source, DuckDBEngine(self._conn))
+                load(self._source, self._conn)
         return self._conn
 
     @conn.setter

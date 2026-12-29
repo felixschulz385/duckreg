@@ -24,7 +24,7 @@ def _balanced_panel(n_u: int = 20, n_t: int = 8, seed: int = 17) -> pd.DataFrame
     })
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "u"}, {"CRV1": "cl"}])
 def test_oneway_mundlak_matches_demean_and_pyfixest(engine, se_method):
     pf = pytest.importorskip("pyfixest")
@@ -34,7 +34,7 @@ def test_oneway_mundlak_matches_demean_and_pyfixest(engine, se_method):
     m_dm = ols(formula, data=df, se_method=se_method, fe_method="demean", engine=engine)
     ref = pf.feols(formula, data=df, vcov=se_method)
 
-    assert m_mk.n_compressed_rows < m_mk.n_obs or engine in ("numpy", "duckdb")
+    assert m_mk.n_compressed_rows < m_mk.n_obs or engine in ("memory", "duckdb")
     np.testing.assert_allclose(m_mk.coef().to_numpy(), m_dm.coef().to_numpy(), rtol=1e-10)
     np.testing.assert_allclose(m_mk.se().to_numpy(), m_dm.se().to_numpy(), rtol=1e-10)
     np.testing.assert_allclose(m_mk.coef().to_numpy(), np.asarray(ref.coef()), rtol=1e-10)
@@ -42,7 +42,7 @@ def test_oneway_mundlak_matches_demean_and_pyfixest(engine, se_method):
     assert m_mk.results.df_t == m_dm.results.df_t
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "u"}, {"CRV1": "u + t"}])
 def test_twoway_mundlak_matches_demean_and_pyfixest(engine, se_method):
     pf = pytest.importorskip("pyfixest")
@@ -59,7 +59,7 @@ def test_twoway_mundlak_matches_demean_and_pyfixest(engine, se_method):
     assert m_mk.results.df_t == m_dm.results.df_t
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_discrete_mundlak_compresses_and_matches_exact(engine):
     pf = pytest.importorskip("pyfixest")
     rng = np.random.default_rng(23)

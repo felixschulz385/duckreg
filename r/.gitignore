@@ -1,0 +1,8 @@
+*.o
+*.so
+*.dll
+/src/rust/core/
+/src/rust/vendor*
+/src/rust/.cargo/
+/src/rust/target/
+/src/rust/*.a

@@ -178,7 +178,7 @@ Time of `ols()` against the Python core, 1M rows, one endogenous variable and tw
 
 `fe_order` and `drop_constant_variables` no longer affect 2SLS, as for OLS.
 
-Both cores report a meaningless first-stage F, often above 1e15, when the covariance matrix of the instruments' coefficients is singular. This happens when there are no more clusters than instruments, or when negative eigenvalues of a two-way clustered matrix are set to zero. The comparison above leaves out F in these cases.
+The comparison leaves out the first-stage F when the covariance matrix of the instruments' coefficients is singular. Both cores then reported a meaningless number. Now they report none, see [2SLS](../../algorithms/2sls.md#2-definition).
 
 ## What we do until then
 

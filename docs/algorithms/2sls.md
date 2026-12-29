@@ -23,7 +23,7 @@ The [variance](variance.md) is the OLS formula with `Xhat` as regressors and `e`
 
 Each first stage is the OLS fit of one endogenous variable on `Z`, with the same variance type.
 
-**First-stage F.** The Wald statistic that the coefficients on the instruments are zero, divided by their number `q`. It uses the chosen variance, so it is robust or clustered when `V` is. The p-value comes from `F(q, df)`. An instrument is called weak below `F = 10`.
+**First-stage F.** The Wald statistic that the coefficients on the instruments are zero, divided by their number `q`. It uses the chosen variance, so it is robust or clustered when `V` is. The p-value comes from `F(q, df)`. An instrument is called weak below `F = 10`. If the covariance matrix of these coefficients is singular, there is no F and a warning says so. This happens when there are no more clusters than instruments, and in some models with two-way clustering.
 
 ## 3. Sample
 

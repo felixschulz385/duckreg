@@ -8,6 +8,7 @@ All result containers include omnireg version information for reproducibility.
 When bugs are discovered, results from affected versions can be identified.
 """
 
+import warnings
 import numpy as np
 import pandas as pd
 from dataclasses import dataclass, field
@@ -298,7 +299,17 @@ class FirstStageResults:
         inst_vcov = self.vcov[np.ix_(inst_indices, inst_indices)]
         if not np.all(np.isfinite(inst_vcov)):
             return None, None
-        
+        # judge singularity after scaling out the units of the instruments
+        scale = np.sqrt(np.maximum(np.diag(inst_vcov), 0.0))
+        if not scale.all() or np.linalg.eigvalsh(inst_vcov / np.outer(scale, scale))[0] <= 1e-12:
+            warnings.warn(
+                f"The first-stage F of {self.endog_var!r} is not available: the covariance matrix of the "
+                "instruments' coefficients is singular, for example because there are too few clusters.",
+                UserWarning,
+                stacklevel=2,
+            )
+            return None, None
+
         try:
             inst_vcov_inv = np.linalg.inv(inst_vcov)
             wald_stat = inst_coefs @ inst_vcov_inv @ inst_coefs

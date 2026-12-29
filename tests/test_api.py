@@ -406,6 +406,8 @@ class TestOlsBadInputs:
             ols("y ~ x1", data=small_df, **{kwarg: "numpy"})
 
     def test_unknown_engine_raises(self, small_df):
+        with pytest.raises(ValueError, match="engine='memory'"):
+            ols("y ~ x1", data=small_df, engine="numpy")
         with pytest.raises(ValueError, match="engine must be"):
             ols("y ~ x1", data=small_df, engine="polars")
         with pytest.raises(ValueError, match="engine must be"):

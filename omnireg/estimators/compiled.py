@@ -187,7 +187,7 @@ class CoreEstimator(_LinearEstimator):
         spec = self._core_spec(spec)
         table = f"_omnireg_rows_{uuid.uuid4().hex}" if self.retain_compressed or self.keep_connection_open else None
         options = self._core_options(
-            engine="memory" if engine == "numpy" else engine, retain=table, n_rows=getattr(self, "_source_n_rows", None),
+            engine=engine, retain=table, n_rows=getattr(self, "_source_n_rows", None),
         )
         fit = json.loads(_core.fit(self.conn, self.table_name, to_json(spec), options))
         if "estimated_memory" in fit:
@@ -203,7 +203,7 @@ class CoreEstimator(_LinearEstimator):
             if "non-finite transformed values" not in text:
                 warnings.warn(text, UserWarning, stacklevel=2)
 
-        self.resolved_engine = "numpy" if fit["engine"] == "memory" else fit["engine"]
+        self.resolved_engine = fit["engine"]
         self.n_obs = self.n_compression_base_rows = fit["n_obs"]
         self.n_compressed_rows = fit["n_patterns"]
         self.n_rows_dropped_singletons = fit["n_dropped_singletons"]

@@ -65,7 +65,7 @@ class DuckMediation(CoreEstimator):
         fe_method: str = "demean",
         cluster_col: Optional[str] = None,
         vcov_spec: Optional[VcovSpec] = None,
-        engine: str = "numpy",
+        engine: str = "memory",
         subset: Optional[str] = None,
         seed: int = 42,
         remove_singletons: bool = True,

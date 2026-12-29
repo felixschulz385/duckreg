@@ -82,7 +82,7 @@ def test_errors_match_between_engines():
     for formula in ("y ~ x", "y ~ x | fe"):
         for se in ("iid", "HC1", {"CRV1": "fe"}):
             m_duck = ols(formula, data=df, se_method=se, engine="duckdb", compression=-1)
-            m_np = ols(formula, data=df, se_method=se, engine="numpy", compression=-1)
+            m_np = ols(formula, data=df, se_method=se, engine="memory", compression=-1)
             np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-10)
             np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-10)
 
@@ -98,7 +98,7 @@ def test_retained_rows_match_between_engines(formula, cluster):
         "number": k, "text": np.array(["a", "b", "c", "d"])[k], "flag": k > 1,
     })
     rows = []
-    for engine in ("numpy", "duckdb"):
+    for engine in ("memory", "duckdb"):
         fit = ols(formula, df, se_method={"CRV1": cluster}, engine=engine, compression=8, retain_compressed=True)
         rows.append(fit.df_compressed.round(8).sort_values(["x", cluster], ignore_index=True))
     assert set(rows[0][cluster]) == set(df[cluster])
@@ -141,7 +141,7 @@ def test_auto_fitter_routes_large_uncompressed_to_duckdb():
     assert m_comp.resolved_engine == "duckdb"
 
     m_small = ols("y ~ x", data=df.iloc[:1_000], se_method="HC1", engine="auto", compression=-1)
-    assert m_small.resolved_engine == "numpy"
+    assert m_small.resolved_engine == "memory"
 
 
 # --------------------------------------------------------------------------- S5

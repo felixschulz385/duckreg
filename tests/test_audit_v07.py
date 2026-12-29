@@ -11,7 +11,7 @@ from omnireg import DuckMediation, ols
 from omnireg.core.vcov import parse_vcov_specification
 from omnireg.utils.resources import available_cpus, detect_memory_cap
 
-ENGINES = ["numpy", "duckdb"]
+ENGINES = ["memory", "duckdb"]
 
 
 def _frame(n=600, seed=0):
@@ -531,7 +531,7 @@ def _fe_frame():
     return df.assign(lg=np.log(g), big=(g > 3).astype(int), mod=g % 3)
 
 
-@pytest.mark.parametrize("backend", ["numpy", "duckdb"])
+@pytest.mark.parametrize("backend", ["memory", "duckdb"])
 @pytest.mark.parametrize("formula, by_hand", [
     ("y ~ x | log(g)", "y ~ x | lg"),
     ("y ~ x | I(g > 3) + t", "y ~ x | big + t"),

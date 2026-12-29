@@ -939,6 +939,7 @@ def prepare_fit(package: str, case: dict[str, Any]):
             se_method = {"CRV1": "fe1 + fe2"}
         # two scenario fields, one option: renaming them would change every scenario id
         engine = case.get("fitter") or case.get("demean_backend") or "duckdb"
+        engine = "memory" if engine == "numpy" else engine  # the suites keep the names of v0.7
         job_gb = int(case["resources"]["memory_gb"])
         # DuckDB gets 60% of the job cap; the rest covers Python, numpy and pyarrow.
         memory_mb = int(job_gb * 0.6 * 1024)

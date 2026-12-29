@@ -115,7 +115,7 @@ def _manual_2sls_no_intercept(
 # 1. E2-followup: Centered-X large-offset invariance
 # ===========================================================================
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("compression", [None, -1])
 @pytest.mark.parametrize(
     "se_method",
@@ -152,7 +152,7 @@ def test_e2_large_offset_ols_parity_all_se_and_compressions(
     np.testing.assert_allclose(m_sh.se()["x"], m_ref.se()["x"], rtol=1e-6)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("compression", [None, -1])
 def test_e2_mixed_shifted_and_unit_scale_plus_constant_dropping(engine, compression):
     rng = np.random.default_rng(402)
@@ -185,7 +185,7 @@ def test_e2_mixed_shifted_and_unit_scale_plus_constant_dropping(engine, compress
     np.testing.assert_allclose(m_mix.se()[["x1", "x2"]], m_ref.se()[["x1", "x2"]], rtol=1e-6)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_e2_all_slopes_constant_keeps_only_intercept(engine):
     rng = np.random.default_rng(403)
     n = 120
@@ -201,7 +201,7 @@ def test_e2_all_slopes_constant_keeps_only_intercept(engine):
     np.testing.assert_allclose(m.coef()["Intercept"], float(np.mean(y)), rtol=1e-12)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "c1"}])
 def test_e2_2sls_shifted_exog_and_instrument(engine, se_method):
     rng = np.random.default_rng(405)
@@ -229,7 +229,7 @@ def test_e2_2sls_shifted_exog_and_instrument(engine, se_method):
     np.testing.assert_allclose(m_sh.se()[["w", "d"]], m_ref.se()[["w", "d"]], rtol=1e-5)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "c1"}])
 def test_e2_2sls_only_instrument_shifted(engine, se_method):
     rng = np.random.default_rng(415)
@@ -251,7 +251,7 @@ def test_e2_2sls_only_instrument_shifted(engine, se_method):
     np.testing.assert_allclose(m_z.se()[["w", "d"]], m_ref.se()[["w", "d"]], rtol=1e-5)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "c1"}])
 def test_e2_mundlak_shifted_regressor(engine, se_method):
     rng = np.random.default_rng(416)
@@ -271,7 +271,7 @@ def test_e2_mundlak_shifted_regressor(engine, se_method):
     np.testing.assert_allclose(m_sh.se()["x"], m_ref.se()["x"], rtol=1e-5)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize(
     "se_method",
     ["iid", "HC1", "HC2", "HC3", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}],
@@ -344,7 +344,7 @@ def test_e4_empty_no_intercept_formulas_raise(empty_formula):
         FormulaParser().parse(empty_formula)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("compression", [None, -1])
 @pytest.mark.parametrize(
     "se_method",
@@ -374,7 +374,7 @@ def test_e4_pooled_ols_no_intercept_matches_closed_form(engine, compression, se_
     np.testing.assert_allclose(m.se().to_numpy(), ref_se, rtol=1e-8)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_e4_pooled_ols_no_intercept_interactions_and_expressions(engine):
     rng = np.random.default_rng(408)
     n = 250
@@ -393,7 +393,7 @@ def test_e4_pooled_ols_no_intercept_interactions_and_expressions(engine):
 
 
 @pytest.mark.parametrize("fe_method", ["demean", "mundlak"])
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("no_int_formula", ["y ~ 0 + x | fe", "y ~ x - 1 | fe"])
 def test_e4_fe_no_intercept_matches_fe_with_intercept(fe_method, engine, no_int_formula):
     rng = np.random.default_rng(409)
@@ -412,14 +412,14 @@ def test_e4_fe_no_intercept_matches_fe_with_intercept(fe_method, engine, no_int_
 
 
 @pytest.mark.parametrize("fe_method", ["demean", "mundlak"])
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_e4_fe_zero_covariates_raises(fe_method, engine):
     df = pd.DataFrame({"y": [1.0, 2.0, 3.0, 4.0], "fe": [0, 0, 1, 1]})
     with pytest.raises(ValueError):
         ols("y ~ 0 | fe", data=df, fe_method=fe_method, engine=engine)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}])
 @pytest.mark.parametrize(
     ("formula", "has_exog"),
@@ -457,7 +457,7 @@ def test_e4_2sls_no_intercept_matches_closed_form(engine, se_method, formula, ha
     np.testing.assert_allclose(m.se().to_numpy(), ref_se, rtol=1e-8)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_e4_2sls_fe_no_intercept_matches_fe_iv(engine):
     rng = np.random.default_rng(411)
     n = 300
@@ -487,7 +487,7 @@ def test_e4_mediation_no_intercept_numpy_and_duckdb_parity(se_method, formula):
     y = 0.4 * x + 1.1 * m1 + 0.7 * m2 + rng.normal(0.0, 0.3, size=n)
     df = pd.DataFrame({"y": y, "x": x, "m1": m1, "m2": m2, "c1": c1})
 
-    m_np = ols(formula, data=df, se_method=se_method, engine="numpy")
+    m_np = ols(formula, data=df, se_method=se_method, engine="memory")
     m_db = ols(formula, data=df, se_method=se_method, engine="duckdb")
 
     assert "Intercept" not in m_np.mediation_results.outcome_result.coef_names
@@ -610,7 +610,7 @@ def test_e6_mediation_cross_meat_sql_matches_numpy_without_fetchdf(cluster_spec)
         med.fit(se_method="CRV1")
         return med
 
-    med_np = _fit_med("numpy")
+    med_np = _fit_med("memory")
     med_db = _fit_med("duckdb", guard_fetchdf=True)
 
     eff_np = med_np.mediation_results.effects

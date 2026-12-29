@@ -74,7 +74,7 @@ class _LinearEstimator(DuckEstimator):
         compression: Any = "auto",
         duckdb_kwargs: dict = None,
         subset: str = None,
-        engine: str = "numpy",
+        engine: str = "memory",
         remove_singletons: bool = True,
         vcov_spec: Optional[VcovSpec] = None,
         **kwargs,
@@ -432,17 +432,17 @@ class _LinearEstimator(DuckEstimator):
         """Hand over the data as arrays if they can be read exactly without DuckDB, else the connection."""
         if self.engine != "duckdb":
             try:
-                if self._can_read_directly(spec, all_terms) and (self.engine == "numpy" or self._fits_in_memory(spec)):
+                if self._can_read_directly(spec, all_terms) and (self.engine == "memory" or self._fits_in_memory(spec)):
                     fit = self._fit_source_arrays(spec, all_terms, initial_compression)
                     if fit is not None:
                         return fit
                 return self._fit_on_connection(spec, initial_compression, self.engine)
             except MemoryError:
-                if self.engine == "numpy":
+                if self.engine == "memory":
                     raise
                 self._cleanup_tracked(keep_retained=False)
                 self._integer_columns = None
-                self.metadata["numpy_memory_fallback"] = True
+                self.metadata["memory_fallback"] = True
                 self.compression = initial_compression
         return self._fit_on_connection(spec, initial_compression, "duckdb")
 

@@ -41,7 +41,7 @@ def test_automatic_compression_decisions(upgrade_data):
     assert continuous.resolved_compression == -1
 
 
-def test_automatic_numpy_memory_fallback(upgrade_data, monkeypatch):
+def test_automatic_memory_fallback(upgrade_data, monkeypatch):
     expected = ols(
         "y ~ x", upgrade_data, se_method="none", engine="duckdb", compression=-1
     ).point_estimate
@@ -55,14 +55,14 @@ def test_automatic_numpy_memory_fallback(upgrade_data, monkeypatch):
     )
     np.testing.assert_allclose(actual.point_estimate, expected)
     assert actual.resolved_engine == "duckdb"
-    assert actual.metadata["numpy_memory_fallback"] is True
+    assert actual.metadata["memory_fallback"] is True
 
 
 def test_numpy_map_matches_duckdb(upgrade_data):
     kwargs = dict(se_method="HC1", compression=-1)
     numpy_model = ols(
         "y ~ x | group + period", upgrade_data,
-        engine="numpy", **kwargs,
+        engine="memory", **kwargs,
     )
     duckdb_model = ols(
         "y ~ x | group + period", upgrade_data,
@@ -76,7 +76,7 @@ def test_numpy_map_matches_duckdb(upgrade_data):
 def test_none_is_strict_and_iv_diagnostics_are_unset(upgrade_data):
     model = ols(
         "y ~ x | | (endog ~ z)", upgrade_data,
-        se_method="none", engine="numpy", compression=-1,
+        se_method="none", engine="memory", compression=-1,
     )
     assert model.vcov is None
     assert model.results.vcov is None

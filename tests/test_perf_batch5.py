@@ -92,7 +92,7 @@ def _make_iv_df(n: int = 400, seed: int = 501) -> pd.DataFrame:
 # 1. No scratch table or view is left behind
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("engine", ["duckdb", "numpy"])
+@pytest.mark.parametrize("engine", ["duckdb", "memory"])
 @pytest.mark.parametrize("fe", ["0", "fe1"])
 def test_no_scratch_objects_after_fit(tmp_path, fe, engine):
     df = _make_iv_df(n=240, seed=502)
@@ -131,7 +131,7 @@ def test_no_scratch_objects_after_fit(tmp_path, fe, engine):
 def test_nofe_parity_all_specs_and_vcov(formula, has_intercept, exog_cols, endog_cols, inst_cols, se_method):
     df = _make_iv_df(n=300, seed=503)
     m_duck = ols(formula, data=df, se_method=se_method, engine="duckdb")
-    m_np = ols(formula, data=df, se_method=se_method, engine="numpy")
+    m_np = ols(formula, data=df, se_method=se_method, engine="memory")
 
     n = len(df)
     ones = [np.ones(n)] if has_intercept else []
@@ -184,7 +184,7 @@ def test_fe_parity_duckdb_vs_numpy(fe_formula, remove_singletons, se_method):
         remove_singletons=remove_singletons,
     )
     m_np = ols(
-        formula, data=df, se_method=se_method, engine="numpy",
+        formula, data=df, se_method=se_method, engine="memory",
         remove_singletons=remove_singletons,
     )
 
@@ -205,7 +205,7 @@ def test_fe_parity_duckdb_vs_numpy(fe_formula, remove_singletons, se_method):
 # 4. Large-offset shifted x, z, d, y and near-noiseless rss cancellation fallback
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("engine", ["duckdb", "numpy"])
+@pytest.mark.parametrize("engine", ["duckdb", "memory"])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "c1"}])
 def test_large_offset_all_variables_shifted(engine, se_method):
     df_ref = _make_iv_df(n=300, seed=505)
@@ -213,7 +213,7 @@ def test_large_offset_all_variables_shifted(engine, se_method):
     for col in ("y", "x", "d1", "z1", "z2"):
         df_sh[col] = 1e8 + df_ref[col]
 
-    m_ref = ols("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_ref, se_method=se_method, engine="numpy")
+    m_ref = ols("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_ref, se_method=se_method, engine="memory")
     m_sh = ols("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_sh, se_method=se_method, engine=engine)
 
     np.testing.assert_allclose(m_sh.coef()[["x", "d1"]], m_ref.coef()[["x", "d1"]], rtol=1e-6)
@@ -236,7 +236,7 @@ def test_noiseless_and_shifted_no_intercept_rss_cancellation_fallback():
     df_exact = pd.DataFrame({"y": y_exact, "x": x, "d": d, "z": z})
 
     m_exact_duck = ols("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", engine="duckdb")
-    m_exact_np = ols("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", engine="numpy")
+    m_exact_np = ols("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", engine="memory")
     assert _rss(m_exact_duck) == pytest.approx(0.0, abs=1e-12)
     assert _rss(m_exact_np) == pytest.approx(0.0, abs=1e-12)
 
@@ -249,7 +249,7 @@ def test_noiseless_and_shifted_no_intercept_rss_cancellation_fallback():
         "z": z,
     })
     m_sh_duck = ols("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", engine="duckdb")
-    m_sh_np = ols("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", engine="numpy")
+    m_sh_np = ols("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", engine="memory")
     np.testing.assert_allclose(_rss(m_sh_duck), _rss(m_sh_np), rtol=1e-7)
     np.testing.assert_allclose(m_sh_duck.point_estimate.flatten(), m_sh_np.point_estimate.flatten(), rtol=1e-6)
 
@@ -258,7 +258,7 @@ def test_noiseless_and_shifted_no_intercept_rss_cancellation_fallback():
 # 5. Collinearity, overlapping exog/inst, underidentified, absorbed, singular SS
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("engine", ["duckdb", "numpy"])
+@pytest.mark.parametrize("engine", ["duckdb", "memory"])
 def test_overlapping_and_collinear_exog_inst_and_error_cases(engine):
     df = _make_iv_df(n=200, seed=507)
     df["x_dup"] = 2.0 * df["x"]
@@ -302,7 +302,7 @@ def test_iid_first_stage_matches_across_engines():
     assert np.all(np.isfinite(m_iid.se().to_numpy()))
 
     # Compare against numpy engine
-    m_np = ols("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, se_method="iid", engine="numpy")
+    m_np = ols("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, se_method="iid", engine="memory")
     np.testing.assert_allclose(m_iid.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-10)
     for e in ("d1", "d2"):
         np.testing.assert_allclose(
@@ -363,7 +363,7 @@ def test_memory_error_fallback_numpy_to_duckdb(monkeypatch):
         with patch.object(_core, "fit_arrays", side_effect=MemoryError("oom")):
             m = ols(formula, data=df, se_method="HC1", engine="auto")
         assert m.resolved_engine == "duckdb"
-        assert m.metadata.get("numpy_memory_fallback") is True
+        assert m.metadata.get("memory_fallback") is True
         np.testing.assert_allclose(m.point_estimate, expected.point_estimate, rtol=1e-10)
         np.testing.assert_allclose(m.vcov, expected.vcov, rtol=1e-10)
 
@@ -398,7 +398,7 @@ def test_auto_fitter_routes_large_2sls_to_duckdb(tmp_path):
     assert m_direct.resolved_engine == "duckdb"
 
     m_small = ols("y ~ x | 0 | (d ~ z)", data=df.iloc[:1_000], se_method="HC1", engine="auto")
-    assert m_small.resolved_engine == "numpy"
+    assert m_small.resolved_engine == "memory"
 
 
 def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
@@ -409,7 +409,7 @@ def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
 
     # File-backed DuckDB with registered DataFrame (no-FE)
     m_df = ols("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine="duckdb", db_name=db_file)
-    m_df_ref = ols("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine="numpy")
+    m_df_ref = ols("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine="memory")
     np.testing.assert_allclose(m_df.point_estimate, m_df_ref.point_estimate, rtol=1e-10)
     np.testing.assert_allclose(m_df.vcov, m_df_ref.vcov, rtol=1e-10)
 
@@ -426,7 +426,7 @@ def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
         v_hc1 = m_fe.vcov.copy()
         with pytest.raises(NotImplementedError, match="Use fit"):
             m_fe.fit_vcov("iid")
-        m_fe_np = ols("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="iid", engine="numpy")
+        m_fe_np = ols("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="iid", engine="memory")
         assert not np.allclose(v_hc1, m_fe_np.vcov)
     finally:
         m_fe.close()

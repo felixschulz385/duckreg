@@ -47,7 +47,7 @@ def _staggered_df(seed=0, n_units=400, T=30, W=5):
     return pd.DataFrame({"y": y, "x1": x1 + 0.01 * unit, "x2": x2, "unit": unit, "year": year})
 
 
-@pytest.mark.parametrize("backend", ["duckdb", "numpy"])
+@pytest.mark.parametrize("backend", ["duckdb", "memory"])
 @pytest.mark.parametrize("vcov", ["iid", "HC1", {"CRV1": "unit"}])
 def test_staggered_panel_matches_pyfixest(backend, vcov):
     pf = pytest.importorskip("pyfixest")
@@ -61,7 +61,7 @@ def test_staggered_panel_matches_pyfixest(backend, vcov):
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-8)
 
 
-@pytest.mark.parametrize("backend", ["duckdb", "numpy"])
+@pytest.mark.parametrize("backend", ["duckdb", "memory"])
 def test_regressor_absorbed_by_two_way_fe_drops_with_warning(backend):
     from omnireg import ols
 
@@ -83,7 +83,7 @@ def test_three_fe_numpy_matches_pyfixest():
     df = _staggered_df(n_units=300)
     df["crop"] = np.random.default_rng(4).integers(0, 8, len(df))
     ref = pf.feols("y ~ x1 + x2 | unit + year + crop", data=df, vcov="HC1")
-    fit = ols("y ~ x1 + x2 | unit + year + crop", data=df, se_method="HC1", engine="numpy")
+    fit = ols("y ~ x1 + x2 | unit + year + crop", data=df, se_method="HC1", engine="memory")
     assert fit.demean_method == "direct"
     np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-7)
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-7)
@@ -105,12 +105,12 @@ def test_weakly_connected_graph_exact_at_any_scale(scale):
     D = np.column_stack([(w == i) for i in range(600)] + [(f == j) for j in range(1, 60)]).astype(float)
     Z = np.column_stack([x, y]) - D @ np.linalg.lstsq(D, np.column_stack([x, y]), rcond=None)[0]
     beta = (Z[:, 0] @ Z[:, 1]) / (Z[:, 0] @ Z[:, 0])
-    for backend in ("numpy", "duckdb"):
+    for backend in ("memory", "duckdb"):
         fit = ols("y ~ x | w + f", data=df, engine=backend, remove_singletons=False)
         np.testing.assert_allclose(float(fit.point_estimate[0]), beta, rtol=1e-8)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize(
     "shape", ["staggered", "separate_blocks", "three_movers", "three_fe", "repeated_fe", "level_nested"]
 )

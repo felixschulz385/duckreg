@@ -84,7 +84,7 @@ def test_s6_twoway_crv1_sql_single_scan_matches_numpy():
         ("y ~ x1 | fe1 + fe2 | (endog ~ z)", -1),
     ):
         m_sql = ols(formula, data=df, se_method={"CRV1": "c1 + c2"}, engine="duckdb", compression=compression)
-        m_np = ols(formula, data=df, se_method={"CRV1": "c1 + c2"}, engine="numpy", compression=compression)
+        m_np = ols(formula, data=df, se_method={"CRV1": "c1 + c2"}, engine="memory", compression=compression)
         np.testing.assert_allclose(m_sql.point_estimate, m_np.point_estimate, rtol=1e-10, atol=1e-10)
         np.testing.assert_allclose(m_sql.vcov, m_np.vcov, rtol=1e-10, atol=1e-10)
 
@@ -114,12 +114,12 @@ def test_s7_fe_nesting_reused_across_backends_and_estimators():
     for fe_formula in ("firm + industry + year", "year + industry + firm"):
         for se in ("HC1", {"CRV1": "cluster"}):
             m_duck = ols(f"y ~ x | {fe_formula}", data=df, se_method=se, engine="duckdb")
-            m_np = ols(f"y ~ x | {fe_formula}", data=df, se_method=se, engine="numpy")
+            m_np = ols(f"y ~ x | {fe_formula}", data=df, se_method=se, engine="memory")
             assert m_np.get_vcov_fe_params() == m_duck.get_vcov_fe_params()
             np.testing.assert_allclose(m_np.vcov, m_duck.vcov, rtol=1e-10, atol=1e-10)
 
     # Duck2SLS and DuckMediation count nesting as OLS does
-    iv_m = ols("y ~ x | firm + industry + year | (endog ~ z)", data=df, se_method="HC1", engine="numpy")
+    iv_m = ols("y ~ x | firm + industry + year | (endog ~ z)", data=df, se_method="HC1", engine="memory")
     med_m = DuckMediation(
         db_name=":memory:",
         table_name="med_tbl",
@@ -127,13 +127,13 @@ def test_s7_fe_nesting_reused_across_backends_and_estimators():
         exposures=["x"],
         mediators=["med"],
         fe_cols=["firm", "industry", "year"],
-        engine="numpy",
+        engine="memory",
         seed=42,
     )
     med_m.conn.register("med_tbl", df)
     med_m.fit(se_method="HC1")
     assert iv_m.point_estimate is not None and med_m.point_estimate is not None
-    ols_m = ols("y ~ x | firm + industry + year", data=df, se_method="HC1", engine="numpy")
+    ols_m = ols("y ~ x | firm + industry + year", data=df, se_method="HC1", engine="memory")
     assert iv_m.get_vcov_fe_params()[1:] == ols_m.get_vcov_fe_params()[1:]
     assert med_m.get_vcov_fe_params()[1:] == ols_m.get_vcov_fe_params()[1:]
 
@@ -150,7 +150,7 @@ def test_s7_bijective_and_3fe_chain():
         "x": rng.standard_normal(n),
         "y": rng.standard_normal(n) + 0.2 * firm,
     })
-    for backend in ("duckdb", "numpy"):
+    for backend in ("duckdb", "memory"):
         m_bij = ols("y ~ x | firm + firm_bij", data=df, se_method="HC1", engine=backend)
         assert m_bij.get_vcov_fe_params() == (60, 2, 30, 1)
 
@@ -174,7 +174,7 @@ def test_s8_uncompressed_fits_agree_and_keep_no_rows(se_method):
     y = 1.4 * x1 - 0.7 * x2 + 0.2 * unit + 0.3 * year + rng.standard_normal(len(unit))
     df = pd.DataFrame({"unit": unit, "year": year, "x1": x1, "x2": x2, "y": y})
 
-    m_np = ols("y ~ x1 + x2 | unit + year", data=df, se_method=se_method, engine="numpy", compression=-1)
+    m_np = ols("y ~ x1 + x2 | unit + year", data=df, se_method=se_method, engine="memory", compression=-1)
     m_duck = ols(
         "y ~ x1 + x2 | unit + year",
         data=df,
@@ -206,7 +206,7 @@ def test_s8_edge_cases_agree():
         ("y ~ x | unit + year", "iid", "auto"),
         ("y ~ x + x_dup | unit", "HC1", -1),
     ):
-        m_np = ols(formula, data=df, se_method=se, engine="numpy", compression=comp)
+        m_np = ols(formula, data=df, se_method=se, engine="memory", compression=comp)
         m_duck = ols(
             formula, data=df, se_method=se,
             engine="duckdb", compression=comp,
@@ -217,7 +217,7 @@ def test_s8_edge_cases_agree():
     # retain_compressed=True must NOT bypass df_compressed
     m_ret = ols(
         "y ~ x | unit", data=df, se_method="HC1",
-        engine="numpy", compression=-1, retain_compressed=True,
+        engine="memory", compression=-1, retain_compressed=True,
     )
     assert m_ret.df_compressed is not None
     assert len(m_ret.df_compressed) == n

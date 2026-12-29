@@ -103,7 +103,7 @@ def fit_mediation(
     fe_method: str = "demean",
     cluster_col: str = None,
     se_method: str = "HC1",
-    engine: str = "numpy",
+    engine: str = "memory",
 ) -> DuckMediation:
     med = DuckMediation(
         db_name=":memory:",
@@ -706,7 +706,7 @@ def _stacked_influence_ses(df, mediators, se_method, fe_cols, model):
     return se[:-2], float(se[-2]), float(se[-1])
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("fe_cols", [[], ["f1"], ["f1", "f2"]])
 @pytest.mark.parametrize("mediators", [["m1"], ["m1", "m2", "m3"]])
 @pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "g1"}, {"CRV1": "g1 + g2"}])
@@ -736,7 +736,7 @@ def test_mediation_equations_and_stacked_ses(engine, fe_cols, mediators, se_meth
     np.testing.assert_allclose(eff.total_se, [te_se], rtol=1e-6)
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("fe_part", ["", " | f1"])
 @pytest.mark.parametrize("se_method", ["HC1", {"CRV1": "g1"}])
 def test_mediation_mean_1e8_exposure(engine, fe_part, se_method):
@@ -754,7 +754,7 @@ def test_mediation_mean_1e8_exposure(engine, fe_part, se_method):
         )
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_mediation_direct_class_expression_and_step_errors(engine):
     df = _engine_core_panel(n=200, seed=11)
     df["col"] = np.where(df["x"] > 0, 190, 100)
@@ -770,13 +770,13 @@ def test_mediation_direct_class_expression_and_step_errors(engine):
             getattr(med, method_name)()
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("se_method", ["HC2", "HC3"])
 def test_mediation_multi_mediator_hc2_hc3(engine, se_method):
     from omnireg import ols
 
     df = _engine_core_panel(n=300, seed=19)
-    m_np = ols("y ~ x + via(m1, m2, m3)", data=df, se_method=se_method, engine="numpy")
+    m_np = ols("y ~ x + via(m1, m2, m3)", data=df, se_method=se_method, engine="memory")
     m_fit = ols("y ~ x + via(m1, m2, m3)", data=df, se_method=se_method, engine=engine)
     for attr in ("direct_se", "indirect_se", "total_indirect_se", "total_se"):
         np.testing.assert_allclose(
@@ -786,7 +786,7 @@ def test_mediation_multi_mediator_hc2_hc3(engine, se_method):
         )
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_mediation_case_insensitive_cluster_and_cell_cluster_col(engine):
     from omnireg import ols
 
@@ -815,7 +815,7 @@ def test_mediation_case_insensitive_cluster_and_cell_cluster_col(engine):
     )
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_mediation_control_dropped_only_in_outcome_eq(engine):
     df = _engine_core_panel(n=300, seed=29)
     df["c_med_only"] = df["m1"]  # collinear with m1 in outcome eq, non-collinear in mediator eq

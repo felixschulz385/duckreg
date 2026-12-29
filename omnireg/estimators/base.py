@@ -82,8 +82,8 @@ class DuckEstimator(ABC):
         self.db_name = db_name
         self.table_name = table_name
         self.seed = seed
-        if engine not in ("auto", "numpy", "duckdb"):
-            raise ValueError("engine must be 'auto', 'numpy', or 'duckdb'")
+        if engine not in ("auto", "memory", "duckdb"):
+            raise ValueError("engine must be 'auto', 'memory', or 'duckdb'")
         self.engine = engine
         self.keep_connection_open = keep_connection_open
         if compression is not None and round_strata is not None and compression != round_strata:

@@ -23,7 +23,7 @@ def _panel_data(n=120, seed=42):
     return pd.DataFrame({"y": y, "x": x, "a": a, "b": b, "c": c, "f": f, "d": d, "z": z})
 
 
-@pytest.mark.parametrize("engine", ["numpy", "duckdb"])
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_power_sign_ols(engine):
     df = _panel_data()
     formula = "y ~ I(-x^2) + I(x * 2^-1) + I(a^b^c)"
@@ -109,6 +109,6 @@ def test_parser_sql_and_spec_agree_with_pandas(expr, fn):
     expected = np.asarray(fn(df), dtype=float)
     np.testing.assert_allclose(sql_arr, expected, rtol=1e-12)
     slope = expected @ df["y"] / (expected @ expected)
-    for engine in ("numpy", "duckdb"):
+    for engine in ("memory", "duckdb"):
         fit = ols(f"y ~ 0 + I({expr})", df, engine=engine)
         np.testing.assert_allclose(fit.point_estimate, [slope], rtol=1e-10)

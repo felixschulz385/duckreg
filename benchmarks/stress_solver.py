@@ -32,7 +32,7 @@ def main() -> int:
     reference, failures, start = None, 0, time.perf_counter()
     for i in range(args.repeats):
         try:
-            out = ols(f"y ~ D + x1 + x2 + x3 + x4 + x5 | {effects}", frame, engine="numpy").point_estimate
+            out = ols(f"y ~ D + x1 + x2 + x3 + x4 + x5 | {effects}", frame, engine="memory").point_estimate
             if reference is None:
                 reference = out
             gap = np.abs(out - reference).max()

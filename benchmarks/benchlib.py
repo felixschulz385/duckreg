@@ -979,7 +979,7 @@ def _run_diagnostic(case: dict[str, Any], frame: pd.DataFrame) -> dict[str, Any]
         from omnireg import ols
         model = ols(
             formulas(dict(case, model="fe"))[0], frame, se_method="none",
-            engine=name.removeprefix("map_"), compression=-1, threads=case["threads"],
+            engine="memory" if name == "map_numpy" else "duckdb", compression=-1, threads=case["threads"],
         )
         extra = {"map_iterations": getattr(model, "map_iterations", None)}
     elif name == "automatic_compression":

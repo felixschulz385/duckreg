@@ -1,5 +1,7 @@
 import json
+import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -312,3 +314,24 @@ def test_timeout_keeps_finished_fits(tmp_path, monkeypatch):
     saved = benchlib.load_json(path)
     assert saved["status"] == "timeout"
     assert [m["wall_seconds"] for m in saved["measurements"]] == [2.0, 3.0]
+
+
+@pytest.mark.parametrize("name", ["map_numpy", "map_duckdb", "automatic_compression"])
+def test_diagnostics_run(name):
+    case = _case(model="diagnostic", diagnostic=name, vcov="none")
+    assert benchlib._run_diagnostic(case, benchlib.generate_data(case)[0])["wall_seconds"] > 0
+
+
+def test_compare_versions(tmp_path):
+    root = Path(benchlib.__file__).resolve().parents[1]
+
+    def call(*args):
+        return subprocess.run([sys.executable, str(root / "benchmarks/compare_versions.py"), *map(str, args)],
+                              check=True, capture_output=True, text=True).stdout
+
+    call("gen", "threeway", 8000, tmp_path)
+    out = tmp_path / "out.jsonl"
+    call("run", out, 4, 1, tmp_path, f"a={root}:duckdb,b={root}:memory", *(f"threeway:8000:{m}" for m in ("pooled", "hc3", "fe", "iv", "med")))
+    records = [json.loads(line) for line in out.read_text().splitlines()]
+    assert [r["engine"] for r in records] == ["duckdb", "memory"] * 5
+    assert len(call("report", out).splitlines()) == 12

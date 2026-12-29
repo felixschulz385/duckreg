@@ -28,7 +28,7 @@ Following the DuckDB-only precedent upstream already set in `bitpacking.py`, our
 ## 3. Reproducible Benchmark Evidence
 
 ### Table 1 — Direct Comparison vs Upstream `v0.4.1` (`19f8ef6`) and `pyfixest`
-Reproduced locally via `python benchmarks/upstream_comparison.py` (artifact: `benchmarks/runs/upstream-v041/results.csv`, 1 thread, median of 3 runs after 1 warmup — 1 run for upstream 100-rep bootstrap arms; all errors relative to `pyfixest.feols` exact oracle):
+Reproduced locally via `python benchmarks/upstream_comparison.py` (deleted in December 2026, still in the Git history; artifact: `benchmarks/runs/upstream-v041/results.csv`, 1 thread, median of 3 runs after 1 warmup — 1 run for upstream 100-rep bootstrap arms; all errors relative to `pyfixest.feols` exact oracle):
 
 | Scenario | Fork (`v0.6`) | Upstream (`v0.4.1`) | `pyfixest` | Key takeaway |
 |---|---|---|---|---|

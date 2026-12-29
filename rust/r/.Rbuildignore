@@ -1,4 +1,0 @@
-^tools$
-^src/rust/target$
-^src/rust/vendor$
-^src/rust/\.cargo$

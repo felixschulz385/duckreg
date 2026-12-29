@@ -1,7 +1,0 @@
-useDynLib(omniregcore, .registration = TRUE)
-export(fit_spec)
-importFrom(DBI,dbExecute)
-importFrom(DBI,dbGetQuery)
-importFrom(duckdb,duckdb_register)
-importFrom(duckdb,duckdb_unregister)
-importFrom(jsonlite,fromJSON)

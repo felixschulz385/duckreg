@@ -81,7 +81,11 @@ extern void omnireg_r_free_bytes(uint8_t *ptr, size_t len);
 extern void omnireg_r_free_query_result(OmniQueryResult q);
 extern OmniResult omnireg_r_fit_spec(void *host, const HostOps *ops,
                                      const uint8_t *relation, size_t relation_len,
-                                     const uint8_t *spec_json, size_t spec_json_len);
+                                     const uint8_t *spec_json, size_t spec_json_len,
+                                     const uint8_t *options, size_t options_len);
+extern OmniResult omnireg_r_model_spec(const uint8_t *formula, size_t formula_len,
+                                       const uint8_t *options, size_t options_len);
+extern OmniResult omnireg_r_plan(const uint8_t *request, size_t request_len);
 extern OmniResult omnireg_r_test_execute(void *host, const HostOps *ops,
                                          const uint8_t *sql, size_t sql_len);
 extern OmniQueryResult omnireg_r_test_query(void *host, const HostOps *ops,
@@ -395,12 +399,26 @@ static HostCtx make_host_ctx(SEXP con, SEXP callbacks) {
     return ctx;
 }
 
-SEXP C_fit_spec(SEXP con, SEXP relation, SEXP spec_json, SEXP callbacks) {
+SEXP C_model_spec(SEXP formula, SEXP options) {
+    size_t formula_len = 0, options_len = 0;
+    const uint8_t *text = sexp_utf8(formula, &formula_len);
+    const uint8_t *opts = sexp_utf8(options, &options_len);
+    return wrap_omni_result(omnireg_r_model_spec(text, formula_len, opts, options_len), R_NilValue);
+}
+
+SEXP C_plan(SEXP request) {
+    size_t len = 0;
+    const uint8_t *text = sexp_utf8(request, &len);
+    return wrap_omni_result(omnireg_r_plan(text, len), R_NilValue);
+}
+
+SEXP C_fit_spec(SEXP con, SEXP relation, SEXP spec_json, SEXP options, SEXP callbacks) {
     HostCtx ctx = make_host_ctx(con, callbacks);
-    size_t rel_len = 0, spec_len = 0;
+    size_t rel_len = 0, spec_len = 0, opts_len = 0;
     const uint8_t *rel = sexp_utf8(relation, &rel_len);
     const uint8_t *spec = sexp_utf8(spec_json, &spec_len);
-    OmniResult res = omnireg_r_fit_spec(&ctx, &HOST_OPS, rel, rel_len, spec, spec_len);
+    const uint8_t *opts = sexp_utf8(options, &opts_len);
+    OmniResult res = omnireg_r_fit_spec(&ctx, &HOST_OPS, rel, rel_len, spec, spec_len, opts, opts_len);
     return wrap_omni_result(res, R_NilValue);
 }
 
@@ -537,7 +555,9 @@ SEXP C_test_callback_error(SEXP con, SEXP callbacks) {
 }
 
 static const R_CallMethodDef CallEntries[] = {
-    {"C_fit_spec", (DL_FUNC)&C_fit_spec, 4},
+    {"C_model_spec", (DL_FUNC)&C_model_spec, 2},
+    {"C_plan", (DL_FUNC)&C_plan, 1},
+    {"C_fit_spec", (DL_FUNC)&C_fit_spec, 5},
     {"C_raise_interrupt", (DL_FUNC)&C_raise_interrupt, 0},
     {"C_check_user_interrupt", (DL_FUNC)&C_check_user_interrupt, 0},
     {"C_test_execute", (DL_FUNC)&C_test_execute, 3},
@@ -551,7 +571,7 @@ static const R_CallMethodDef CallEntries[] = {
     {NULL, NULL, 0}
 };
 
-void R_init_omniregcore(DllInfo *dll) {
+void R_init_omnireg(DllInfo *dll) {
     R_registerRoutines(dll, NULL, CallEntries, NULL, NULL);
     R_useDynamicSymbols(dll, FALSE);
     R_forceSymbols(dll, TRUE);

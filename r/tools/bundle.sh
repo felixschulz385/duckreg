@@ -2,7 +2,7 @@
 set -eu
 
 R_PKG_DIR=$(cd "$(dirname "$0")/.." && pwd)
-RUST_DIR=$(cd "$R_PKG_DIR/.." && pwd)
+RUST_DIR=$(cd "$R_PKG_DIR/../rust" && pwd)
 CRATE_DIR="$R_PKG_DIR/src/rust"
 
 rm -rf "$CRATE_DIR/core" "$CRATE_DIR/vendor" "$CRATE_DIR/vendor.tar.xz" "$CRATE_DIR/.cargo"

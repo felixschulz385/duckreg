@@ -7,7 +7,7 @@ test_that("query handles doubles, text, NULL, and empty results; register round-
   con <- new_test_con()
   on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
 
-  cols <- omniregcore:::.test_query(
+  cols <- omnireg:::.test_query(
     con,
     paste(
       "SELECT",
@@ -27,35 +27,35 @@ test_that("query handles doubles, text, NULL, and empty results; register round-
   expect_identical(cols[[5L]], "café")
   expect_identical(cols[[6L]], "")
 
-  empty <- omniregcore:::.test_query(
+  empty <- omnireg:::.test_query(
     con,
     "SELECT 1.0::DOUBLE AS a, 'x'::VARCHAR AS b WHERE 1 = 0"
   )
   expect_identical(empty, list(numeric(0), character(0)))
 
   expect_error(
-    omniregcore:::.test_query(con, "SELECT 1::INTEGER AS a"),
+    omnireg:::.test_query(con, "SELECT 1::INTEGER AS a"),
     "unsupported column type"
   )
 
-  omniregcore:::.test_execute(con, "CREATE TEMP TABLE t_exec (x DOUBLE)")
-  omniregcore:::.test_execute(con, "INSERT INTO t_exec VALUES (10.0), (20.0)")
+  omnireg:::.test_execute(con, "CREATE TEMP TABLE t_exec (x DOUBLE)")
+  omnireg:::.test_execute(con, "INSERT INTO t_exec VALUES (10.0), (20.0)")
   expect_identical(
-    omniregcore:::.test_query(con, "SELECT sum(x)::DOUBLE AS s FROM t_exec")[[1L]],
+    omnireg:::.test_query(con, "SELECT sum(x)::DOUBLE AS s FROM t_exec")[[1L]],
     30.0
   )
 
-  omniregcore:::.test_register(
+  omnireg:::.test_register(
     con,
     "reg_tbl",
     list(x = c(1.0, 2.5, NA_real_), y = c(4.0, 5.0, 6.0))
   )
-  got <- omniregcore:::.test_query(con, "SELECT x, y FROM reg_tbl ORDER BY y")
+  got <- omnireg:::.test_query(con, "SELECT x, y FROM reg_tbl ORDER BY y")
   expect_identical(got[[1L]], c(1.0, 2.5, NA_real_))
   expect_identical(got[[2L]], c(4.0, 5.0, 6.0))
 
-  omniregcore:::.test_unregister(con, "reg_tbl")
-  expect_error(omniregcore:::.test_query(con, "SELECT * FROM reg_tbl"))
+  omnireg:::.test_unregister(con, "reg_tbl")
+  expect_error(omnireg:::.test_query(con, "SELECT * FROM reg_tbl"))
 })
 
 test_that("failing query matches DBI error message and leaves connection usable", {
@@ -64,15 +64,15 @@ test_that("failing query matches DBI error message and leaves connection usable"
 
   sql <- "SELECT * FROM table_that_does_not_exist"
   err_dbi <- tryCatch(DBI::dbGetQuery(con, sql), error = function(e) e)
-  err_rust <- tryCatch(omniregcore:::.test_query(con, sql), error = function(e) e)
+  err_rust <- tryCatch(omnireg:::.test_query(con, sql), error = function(e) e)
 
   expect_s3_class(err_rust, "error")
   expect_identical(conditionMessage(err_rust), conditionMessage(err_dbi))
   expect_identical(class(err_rust), class(err_dbi))
 
-  expect_error(omniregcore:::.test_execute(con, "NOT VALID SQL"))
+  expect_error(omnireg:::.test_execute(con, "NOT VALID SQL"))
   expect_identical(
-    omniregcore:::.test_query(con, "SELECT 42::DOUBLE AS ok")[[1L]],
+    omnireg:::.test_query(con, "SELECT 42::DOUBLE AS ok")[[1L]],
     42.0
   )
 })
@@ -85,9 +85,9 @@ run_sigint_child <- function(mode) {
 
   lib_expr <- paste(sprintf("'%s'", gsub("'", "\\\\'", .libPaths(), fixed = TRUE)), collapse = ", ")
   body <- if (mode == "query") {
-    "omniregcore:::.test_query(con, 'SELECT count(*)::DOUBLE FROM range(1000000000) a, range(1000) b')"
+    "omnireg:::.test_query(con, 'SELECT count(*)::DOUBLE FROM range(1000000000) a, range(1000) b')"
   } else {
-    "omniregcore:::.test_interrupt_loop(con, 500L)"
+    "omnireg:::.test_interrupt_loop(con, 500L)"
   }
 
   pid_file <- tempfile("pid_")
@@ -95,14 +95,14 @@ run_sigint_child <- function(mode) {
 
   lines <- c(
     sprintf(".libPaths(c(%s))", lib_expr),
-    "suppressPackageStartupMessages(library(omniregcore))",
+    "suppressPackageStartupMessages(library(omnireg))",
     "con <- suppressMessages(DBI::dbConnect(duckdb::duckdb()))",
     "on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)",
     sprintf("writeLines(as.character(Sys.getpid()), '%s')", gsub("'", "\\\\'", pid_file, fixed = TRUE)),
     sprintf("writeLines('ready', '%s')", gsub("'", "\\\\'", ready_file, fixed = TRUE)),
     sprintf("caught <- tryCatch({ %s; FALSE }, interrupt = function(e) TRUE)", body),
     "if (!isTRUE(caught)) stop('interrupt was not caught')",
-    "val <- omniregcore:::.test_query(con, 'SELECT 99::DOUBLE AS x')[[1L]]",
+    "val <- omnireg:::.test_query(con, 'SELECT 99::DOUBLE AS x')[[1L]]",
     "if (!identical(val, 99.0)) stop('connection unusable after interrupt')",
     "cat('PASS\\n')"
   )
@@ -124,7 +124,7 @@ test_that("SIGINT interrupts both a long query and a non-query Rust loop cleanly
 })
 
 test_that("a Rust panic becomes an R error", {
-  expect_error(omniregcore:::.test_panic("boom from rust"), "boom from rust")
+  expect_error(omnireg:::.test_panic("boom from rust"), "boom from rust")
 })
 
 test_that("an R longjmp inside callback outside tryCatch becomes a normal R error and leaves connection usable", {
@@ -133,12 +133,12 @@ test_that("an R longjmp inside callback outside tryCatch becomes a normal R erro
 
   for (i in seq_len(10L)) {
     expect_error(
-      omniregcore:::.test_callback_error(con),
+      omnireg:::.test_callback_error(con),
       "unexpected R error"
     )
   }
   expect_identical(
-    omniregcore:::.test_query(con, "SELECT 77::DOUBLE AS ok")[[1L]],
+    omnireg:::.test_query(con, "SELECT 77::DOUBLE AS ok")[[1L]],
     77.0
   )
 })
@@ -147,79 +147,20 @@ test_that("1,000 calls survive gctorture2", {
   con <- new_test_con()
   on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
 
-  omniregcore:::.test_execute(con, "CREATE TEMP TABLE t_gc (x DOUBLE, s VARCHAR)")
-  omniregcore:::.test_execute(con, "INSERT INTO t_gc VALUES (1.0, 'a'), (2.0, NULL)")
+  omnireg:::.test_execute(con, "CREATE TEMP TABLE t_gc (x DOUBLE, s VARCHAR)")
+  omnireg:::.test_execute(con, "INSERT INTO t_gc VALUES (1.0, 'a'), (2.0, NULL)")
 
   old <- gctorture2(step = 200L)
   on.exit(gctorture2(step = old), add = TRUE)
 
   for (i in seq_len(250L)) {
-    res <- omniregcore:::.test_query(con, "SELECT x, s FROM t_gc ORDER BY x")
+    res <- omnireg:::.test_query(con, "SELECT x, s FROM t_gc ORDER BY x")
     if (!identical(res[[1L]], c(1.0, 2.0)) || !identical(res[[2L]], c("a", NA_character_))) {
       stop("unexpected query result under gctorture2")
     }
-    omniregcore:::.test_register(con, "gc_reg", list(v = c(1.0, 2.0)))
-    omniregcore:::.test_unregister(con, "gc_reg")
-    omniregcore:::.test_check_interrupt(con)
+    omnireg:::.test_register(con, "gc_reg", list(v = c(1.0, 2.0)))
+    omnireg:::.test_unregister(con, "gc_reg")
+    omnireg:::.test_check_interrupt(con)
   }
   succeed()
-})
-
-test_that("fit_spec matches lm() on a Parquet file when omnireg-core fit() is built", {
-  con <- new_test_con()
-  on.exit(DBI::dbDisconnect(con, shutdown = TRUE), add = TRUE)
-
-  set.seed(123)
-  n <- 200L
-  df <- data.frame(x1 = rnorm(n), x2 = rnorm(n))
-  df$y <- 1.5 + 2.0 * df$x1 - 0.75 * df$x2 + rnorm(n, sd = 0.5)
-
-  pq <- tempfile(fileext = ".parquet")
-  on.exit(unlink(pq), add = TRUE)
-  duckdb::duckdb_register(con, "ols_df", df)
-  DBI::dbExecute(con, sprintf("COPY ols_df TO '%s' (FORMAT PARQUET)", pq))
-
-  spec <- jsonlite::toJSON(
-    list(
-      outcomes = list(list(name = "y", expr = list("col", "y"))),
-      exogenous = list(
-        list(name = "x1", expr = list("col", "x1")),
-        list(name = "x2", expr = list("col", "x2"))
-      ),
-      endogenous = list(),
-      instruments = list(),
-      mediators = list(),
-      effects = list(),
-      clusters = list(),
-      nested = list(),
-      intercept = TRUE,
-      vcov = "iid",
-      sample = list(where = NULL, singletons = "iterative")
-    ),
-    auto_unbox = TRUE,
-    null = "null"
-  )
-
-  res <- tryCatch(
-    fit_spec(con, sprintf("read_parquet('%s')", pq), as.character(spec)),
-    error = function(e) e
-  )
-  if (inherits(res, "error")) {
-    if (identical(conditionMessage(res), "not built yet")) {
-      skip("omnireg-core fit() is not built yet")
-    }
-    stop(res)
-  }
-
-  ref <- lm(y ~ x1 + x2, data = df)
-  ref_coef <- coef(ref)
-  ref_se <- sqrt(diag(vcov(ref)))
-  names(ref_coef)[1L] <- "Intercept"
-  names(ref_se)[1L] <- "Intercept"
-
-  est_coef <- stats::setNames(res$coefficients, sub("^\\(Intercept\\)$", "Intercept", res$coef_names))
-  est_se <- stats::setNames(sqrt(diag(res$vcov)), names(est_coef))
-
-  expect_equal(est_coef[names(ref_coef)], ref_coef, tolerance = 1e-10)
-  expect_equal(est_se[names(ref_se)], ref_se, tolerance = 1e-10)
 })

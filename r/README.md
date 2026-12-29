@@ -1,20 +1,26 @@
 # omnireg for R
 
-Linear regression with fixed effects, clustered standard errors, instruments and mediation, on data that can be larger than memory. The estimation runs in the Python package [`omnireg`](../README.md).
+Linear regression with fixed effects, clustered standard errors, instruments and mediation, on data that can be larger than memory. The package runs the same compiled core as the [Python package](../README.md) and does not need Python.
 
 ## Installation
 
+Each [release](https://github.com/felixschulz385/omnireg/releases) from v0.9.0 on has these files:
+
+- **Windows and macOS:** a binary for the current version of R, `.zip` or `.tgz`. On a Mac, take `ARM64` for Apple chips and `X64` for Intel.
+- **Linux and older versions of R:** the source package `omnireg_<version>.tar.gz`. It needs [Rust](https://rustup.rs), but no internet access for the build.
+
+Download the file and install it together with the packages it needs:
+
 ```r
-# install.packages("remotes")
-remotes::install_github("felixschulz385/omnireg", subdir = "r", ref = "v0.8.0")
+install.packages(c("DBI", "duckdb", "generics", "jsonlite"))
+install.packages("path/to/the/file", repos = NULL)
 ```
 
-You do not need to install Python. On first use, `reticulate` downloads it together with the core, which needs an internet connection. The development version (without `ref`) also needs `git` and [Rust](https://rustup.rs).
+The development version needs Rust and a clone of the repository:
 
-On a cluster without internet access, install the Python package `omnireg` and `pyarrow` into an environment first, and point `reticulate` to it before you load the package:
-
-```r
-Sys.setenv(RETICULATE_PYTHON = "/path/to/env/bin/python")
+```bash
+sh r/tools/bundle.sh
+R CMD INSTALL r
 ```
 
 ## Use
@@ -27,7 +33,7 @@ m
 modelsummary::modelsummary(m)
 ```
 
-The data can be a data frame, an Arrow table, a file or a folder of Parquet files. Files are not loaded into R.
+The data can be a data frame, an Arrow table, a file or a folder of Parquet files. Files are not loaded into R. Arrow tables and Feather files need the package `arrow`.
 
 | Model | Formula |
 |---|---|
@@ -36,13 +42,13 @@ The data can be a data frame, an Arrow table, a file or a folder of Parquet file
 | 2SLS | `y ~ x \| unit \| d ~ z` |
 | Mediation | `y ~ x + via(m) \| unit` |
 
-`coef()`, `vcov()`, `confint()`, `nobs()`, `tidy()` and `glance()` work on the result. `modelsummary` also needs the package `broom`. You can save the result with `saveRDS()` and open it without Python.
+`coef()`, `vcov()`, `confint()`, `nobs()`, `tidy()` and `glance()` work on the result. `modelsummary` also needs the package `broom`. You can save the result with `saveRDS()`.
 
 ## Differences from `fixest`
 
 - Standard errors are robust to heteroskedasticity (`HC1`) unless you set `vcov`.
 - `subset` is SQL text: `subset = "year >= 2000"`.
 - R functions such as `poly()` and factor variables (`i()`, text columns as regressors) do not work in formulas. Create the columns first.
-- Column names with spaces do not work.
+- Column names with spaces do not work, and neither do two columns whose names differ only in case, such as `x` and `X`.
 - There is no `predict()` or `residuals()` yet.
 - For data that fit in memory, `fixest` can be faster.

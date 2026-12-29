@@ -7,7 +7,7 @@ use std::str;
 use std::thread;
 use std::time::Duration;
 
-use omnireg_core::{fit, Column, Connection, Error, Interrupt, Options, Result};
+use omnireg_core::{fit, model_spec, plan_resources, Column, Connection, Error, Interrupt, Options, Result};
 
 const STATUS_OK: c_int = 0;
 const STATUS_ERR_MESSAGE: c_int = 1;
@@ -388,14 +388,37 @@ pub unsafe extern "C" fn omnireg_r_fit_spec(
     relation_len: usize,
     spec_json: *const u8,
     spec_json_len: usize,
+    options: *const u8,
+    options_len: usize,
 ) -> OmniResult {
     let rel = str_from_raw(relation, relation_len);
     let spec = str_from_raw(spec_json, spec_json_len);
+    let options = str_from_raw(options, options_len);
     let res = catch_unwind(AssertUnwindSafe(|| {
+        let options: Options =
+            serde_json::from_str(options).map_err(|e| Error::Message(format!("invalid options: {e}")))?;
         let mut conn = RConnection { host, ops };
-        fit(&mut conn, rel, spec, &Options::default())
+        fit(&mut conn, rel, spec, &options)
     }));
     into_omni_result(res)
+}
+
+/// The formula and the options of the model, as the model description that `omnireg_r_fit_spec` reads.
+#[no_mangle]
+pub unsafe extern "C" fn omnireg_r_model_spec(
+    formula: *const u8,
+    formula_len: usize,
+    options: *const u8,
+    options_len: usize,
+) -> OmniResult {
+    let (formula, options) = (str_from_raw(formula, formula_len), str_from_raw(options, options_len));
+    into_omni_result(catch_unwind(AssertUnwindSafe(|| model_spec(formula, options))))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn omnireg_r_plan(request: *const u8, request_len: usize) -> OmniResult {
+    let request = str_from_raw(request, request_len);
+    into_omni_result(catch_unwind(AssertUnwindSafe(|| plan_resources(request))))
 }
 
 #[no_mangle]

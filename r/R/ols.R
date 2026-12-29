@@ -1,7 +1,7 @@
 #' Least squares with fixed effects, instruments and mediation
 #'
-#' The formula decides which model is fitted. The estimation runs in Python;
-#' the result is an ordinary R list, which can be saved with [saveRDS()].
+#' The formula decides which model is fitted. The result is an
+#' ordinary R list, which can be saved with [saveRDS()].
 #'
 #' @param fml A formula with up to three parts, as in `fixest`:
 #'   `outcome ~ regressors | fixed effects | endogenous ~ instruments`.
@@ -14,8 +14,8 @@
 #'   `"HC2"`, `"HC3"`, `"none"`, or a formula with one or two cluster
 #'   variables, such as `~unit` or `~unit + year`.
 #' @param subset Condition that selects rows, as SQL text: `"year >= 2000"`.
-#' @param engine `"numpy"` works in memory, `"duckdb"` also with data larger
-#'   than memory. `"auto"` chooses by the size of the data.
+#' @param engine `"memory"` keeps the prepared data in memory, `"duckdb"` also
+#'   works with data larger than memory. `"auto"` chooses by the size of the data.
 #' @param threads Number of threads for DuckDB.
 #' @param memory_limit Memory limit for DuckDB, such as `"8GB"`.
 #'
@@ -31,19 +31,82 @@
 #' summary(m)
 #' ols(y ~ x | unit | d ~ z, panel, vcov = ~unit)
 #' }
+#' @useDynLib omnireg, .registration = TRUE
 #' @export
 ols <- function(fml, data, vcov = "HC1", subset = NULL, engine = "auto",
                 threads = NULL, memory_limit = NULL) {
   text <- formula_text(fml)
-  out <- bridge()$fit(
-    text, as_source(data), se_method = se_method(vcov), subset = subset, engine = engine,
-    threads = if (!is.null(threads)) as.integer(threads), memory_limit = memory_limit
+  if (!is.character(engine) || length(engine) != 1 || !engine %in% c("auto", "memory", "duckdb")) {
+    stop("`engine` must be \"auto\", \"memory\" or \"duckdb\"", call. = FALSE)
+  }
+  if (!is.null(threads) && !(is.numeric(threads) && length(threads) == 1 && threads >= 1)) {
+    stop("`threads` must be a positive number", call. = FALSE)
+  }
+  json <- .unwrap_result(.Call(C_model_spec, enc2utf8(text), to_json(c(se_options(vcov), list(subset = subset)))))
+  spec <- jsonlite::fromJSON(json, simplifyVector = FALSE)
+
+  source <- as_source(data)
+  db <- open_database()
+  on.exit(close_database(db))
+  source$register(db$con)
+  rows <- source$nrow
+  if (is.null(rows)) rows <- DBI::dbGetQuery(db$con, sprintf("SELECT count(*)::DOUBLE FROM %s", source$relation))[[1]]
+  plan <- plan_resources(db$con, rows, spec, threads, memory_limit)
+  if (!is.null(plan$db_name)) { # too large for a database in memory
+    close_database(db)
+    db <- open_database(plan$db_name)
+    source$register(db$con)
+  }
+  settings <- list(
+    threads = if (is.null(threads)) plan$threads else as.integer(threads),
+    memory_limit = if (is.null(memory_limit)) plan$memory_limit else memory_limit,
+    temp_directory = plan$temp_directory
   )
-  for (w in out$warnings) warning(w, call. = FALSE)
-  new_omnireg(out, text)
+  for (name in names(settings)) {
+    if (!is.null(settings[[name]])) {
+      DBI::dbExecute(db$con, sprintf("SET %s = %s", name, DBI::dbQuoteString(db$con, as.character(settings[[name]]))))
+    }
+  }
+  fit <- fit_spec(db$con, source$relation, json, list(engine = engine, n_rows = whole(rows)))
+  for (w in fit$warnings) warning(w, call. = FALSE)
+  new_omnireg(fit, spec, text)
 }
 
-bridge <- function() reticulate::import("omnireg.bridge")
+open_database <- function(path = ":memory:") {
+  con <- suppressMessages(DBI::dbConnect(duckdb::duckdb(dbdir = path)))
+  DBI::dbExecute(con, "SET preserve_insertion_order = false")
+  list(con = con, path = path)
+}
+
+close_database <- function(db) {
+  DBI::dbDisconnect(db$con, shutdown = TRUE)
+  if (db$path != ":memory:") unlink(paste0(db$path, c("", ".wal", ".tmp")), recursive = TRUE)
+}
+
+# How much memory DuckDB gets, and whether its database is a file.
+plan_resources <- function(con, rows, spec, threads, memory_limit) {
+  env <- Sys.getenv()
+  scratch <- c(env[names(env) %in% c("OMNIREG_SCRATCH", "SLURM_TMPDIR")], tempdir())
+  columns <- c("outcomes", "exogenous", "endogenous", "instruments", "mediators")
+  request <- list(
+    machine = list(physical = whole(physical_memory(con)), env = as.list(env[startsWith(names(env), "SLURM_")])),
+    n_rows = whole(rows), n_effects = length(spec$effects), n_columns = sum(lengths(spec[columns])),
+    memory_limit = memory_limit, threads = if (!is.null(threads)) as.integer(threads),
+    max_temp_directory_size = NULL,
+    scratch = lapply(unname(scratch[dir.exists(scratch)]), function(d) list(d, NULL)) # free space: unknown to R
+  )
+  if (!length(request$machine$env)) request$machine$env <- NULL
+  from_core(.Call(C_plan, enc2utf8(to_json(request))))
+}
+
+physical_memory <- function(con) {
+  if (file.exists("/proc/meminfo")) {
+    return(1024 * as.numeric(gsub("\\D", "", readLines("/proc/meminfo", 1))))
+  }
+  # DuckDB takes 80 percent of the installed memory, and shows it as "12.7 GiB"
+  limit <- strsplit(DBI::dbGetQuery(con, "SELECT current_setting('memory_limit')")[[1]], " ")[[1]]
+  round(as.numeric(limit[1]) * 1024^match(limit[2], c("KiB", "MiB", "GiB", "TiB")) / 0.8)
+}
 
 is_call_to <- function(e, op) is.call(e) && identical(e[[1]], as.name(op))
 
@@ -72,54 +135,139 @@ formula_text <- function(fml) {
   paste0(to_text(y), " ~ ", to_text(rhs), if (!is.null(iv)) paste0(" | (", to_text(iv), ")"))
 }
 
-se_method <- function(vcov) {
+se_options <- function(vcov) {
   if (inherits(vcov, "formula")) {
     if (length(vcov) != 2) stop("`vcov` must be one-sided, such as ~unit", call. = FALSE)
-    return(list(CRV1 = to_text(vcov[[2]])))
+    clusters <- trimws(strsplit(to_text(vcov[[2]]), "+", fixed = TRUE)[[1]])
+    return(list(vcov = "CRV1", clusters = as.list(unique(clusters))))
   }
   choices <- c("HC1", "hetero", "iid", "HC2", "HC3", "none")
   if (!is.character(vcov) || length(vcov) != 1 || !vcov %in% choices) {
     stop("`vcov` must be a formula such as ~unit, or one of ", toString(dQuote(choices, FALSE)), call. = FALSE)
   }
-  if (vcov == "hetero") "HC1" else vcov
+  list(vcov = if (vcov == "hetero") "HC1" else vcov)
 }
 
+# The table expression that DuckDB reads, and how to make it known to a connection.
 as_source <- function(data) {
-  if (is.character(data)) return(path.expand(data))
-  # Never through pandas: it turns a missing integer into an ordinary number
-  arrow::as_arrow_table(data)
+  if (is.data.frame(data)) {
+    # DuckDB refuses the whole data frame if it cannot read one column
+    readable <- vapply(data, function(v) is.atomic(v) && is.null(dim(v)) && !is.complex(v), logical(1))
+    data <- as.data.frame(data)[readable]
+    # DuckDB takes x and X for the same column; the core refuses X if there is an X_1
+    unique <- make.unique(tolower(names(data)), sep = "_")
+    names(data) <- paste0(names(data), substring(unique, nchar(names(data)) + 1))
+    return(list(
+      relation = "omnireg_data", nrow = nrow(data),
+      register = function(con) duckdb::duckdb_register(con, "omnireg_data", data)
+    ))
+  }
+  if (is.character(data) && length(data) == 1 && !is.na(data)) {
+    path <- path.expand(data)
+    if (!file.exists(path)) stop("`data` not found: ", path, call. = FALSE)
+    if (!grepl("\\.(feather|arrow)$", path, ignore.case = TRUE) || dir.exists(path)) {
+      return(list(relation = file_relation(path), register = function(con) NULL))
+    }
+    need_arrow("read Feather files")
+    data <- arrow::read_ipc_file(path, as_data_frame = FALSE)
+  }
+  if (!inherits(data, c("ArrowTabular", "Dataset", "arrow_dplyr_query"))) {
+    stop("`data` must be a data frame, an Arrow table or a path", call. = FALSE)
+  }
+  need_arrow("read Arrow tables")
+  list(
+    relation = "omnireg_data",
+    register = function(con) duckdb::duckdb_register_arrow(con, "omnireg_data", data)
+  )
+}
+
+need_arrow <- function(what) {
+  if (!requireNamespace("arrow", quietly = TRUE)) stop("Install the package arrow to ", what, call. = FALSE)
+}
+
+file_relation <- function(path) {
+  quoted <- gsub("'", "''", enc2utf8(normalizePath(path, "/", mustWork = FALSE)), fixed = TRUE)
+  if (dir.exists(path)) return(sprintf("read_parquet('%s/**/*.parquet')", quoted))
+  readers <- c(
+    "parquet(\\.gz)?" = "read_parquet", "[ct]sv(\\.gz)?" = "read_csv_auto", "json|ndjson|jsonl" = "read_json_auto"
+  )
+  found <- vapply(names(readers), function(p) grepl(sprintf("\\.(%s)$", p), path, ignore.case = TRUE), logical(1))
+  if (!any(found)) stop("`data` has an unsupported file type: ", basename(path), call. = FALSE)
+  sprintf("%s('%s')", readers[found][1], quoted)
 }
 
 rename_intercept <- function(x) replace(x, x == "Intercept", "(Intercept)")
 
-equation <- function(res) {
-  names <- rename_intercept(as.character(res$coef_names))
+equation <- function(fit) {
+  names <- rename_intercept(as.character(fit$coef_names))
   list(
-    coefficients = stats::setNames(as.numeric(res$coefficients), names),
-    vcov = if (!is.null(res$vcov)) {
-      matrix(as.numeric(unlist(res$vcov)), length(names), byrow = TRUE, dimnames = list(names, names))
+    coefficients = stats::setNames(as.numeric(fit$coefficients), names),
+    vcov = if (!is.null(fit$vcov)) {
+      matrix(as.numeric(fit$vcov), length(names), dimnames = list(names, names))
     },
-    nobs = res$n_obs,
-    df.residual = res$df_t,
-    se_type = res$se_type
+    nobs = fit$n_obs,
+    df.residual = fit$df_t,
+    se_type = if (!is.null(fit$vcov)) fit$se_type
   )
 }
 
-new_omnireg <- function(out, text) {
-  spec <- out$model_spec
-  structure(c(equation(out$coefficients), list(
-    estimator = spec$estimator_type,
+first_stage <- function(fit, instruments) {
+  f <- fit$f_statistic
+  k <- sum(fit$coef_names %in% instruments)
+  c(equation(fit), list(
+    instruments = instruments, f_statistic = f,
+    f_pvalue = if (!is.null(f)) if (fit$df_t > 0) stats::pf(f, k, fit$df_t, lower.tail = FALSE) else NaN
+  ))
+}
+
+effects_table <- function(effects, exposures, mediators) {
+  row <- function(type, exposure, mediator, key, at) {
+    se <- effects[[paste0(key, "_se")]]
+    data.frame(
+      effect_type = type, exposure = exposure, mediator = mediator,
+      estimate = as.numeric(effects[[key]][at]), std_error = if (is.null(se)) NA_real_ else as.numeric(se[at])
+    )
+  }
+  rows <- lapply(seq_along(exposures), function(j) {
+    x <- exposures[j]
+    indirect <- lapply(seq_along(mediators), function(k) row("indirect", x, mediators[k], "indirect", cbind(j, k)))
+    do.call(rbind, c(
+      list(row("direct", x, "", "direct", j)), indirect,
+      list(row("total_indirect", x, "", "total_indirect", j), row("total", x, "", "total", j))
+    ))
+  })
+  out <- do.call(rbind, rows)
+  se <- replace(out$std_error, !(out$std_error > 0), NA)
+  out$z_stat <- out$estimate / se
+  out$p_value <- 2 * stats::pnorm(-abs(out$z_stat))
+  out$ci_lower <- out$estimate - stats::qnorm(0.975) * se
+  out$ci_upper <- out$estimate + stats::qnorm(0.975) * se
+  out
+}
+
+new_omnireg <- function(fit, spec, text) {
+  labels <- function(terms) vapply(terms, function(t) t$name, "")
+  # the core reports equations as pairs of a name and a fit
+  pairs <- function(x, f, ...) {
+    if (!length(x)) return(list())
+    stats::setNames(lapply(x, function(p) f(p[[2]], ...)), vapply(x, function(p) p[[1]], ""))
+  }
+  main <- equation(fit)
+  mediators <- pairs(fit$mediators, equation)
+  dropped <- c(unlist(pairs(fit$mediators, function(eq) eq$dropped_collinear)), fit$dropped_collinear)
+  structure(c(main, list(
+    estimator = if (length(spec$endogenous)) "2SLS" else if (length(spec$mediators)) "mediation" else "OLS",
     formula = text,
-    fixef_vars = as.character(spec$fe_cols),
-    cluster = spec$cluster_col,
-    dropped = as.character(spec$dropped_collinear),
-    first_stage = lapply(out$first_stage, function(s) {
-      c(equation(s), list(instruments = s$instrument_names, f_statistic = s$f_statistic, f_pvalue = s$f_pvalue))
-    }),
-    equations = lapply(out$equations, equation),
-    effects = if (!is.null(out$effects)) {
-      do.call(rbind, lapply(out$effects, as.data.frame))
+    fixef_vars = as.character(labels(spec$effects)),
+    cluster = if (length(spec$clusters)) paste(labels(spec$clusters), collapse = " + "),
+    dropped = unique(as.character(unname(dropped))),
+    first_stage = pairs(fit$first_stages, first_stage, fit$instruments),
+    equations = if (length(mediators)) {
+      c(stats::setNames(mediators, paste0("mediator:", names(mediators))), list(outcome = main))
     },
-    core_version = out$version_info$omnireg_version
+    effects = if (!is.null(fit$effects)) {
+      effects_table(fit$effects, labels(spec$exogenous), labels(spec$mediators))
+    },
+    core_version = as.character(utils::packageVersion("omnireg"))
   )), class = "omnireg")
 }

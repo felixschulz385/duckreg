@@ -1,11 +1,10 @@
 name: release
 
-# One wheel per system. The R package installs the core from the files attached here
-# and builds their names itself (r/R/zzz.R).
+# One Python wheel per system, and the R package: its source with the core bundled, and
+# binaries for the current version of R on Windows and macOS.
 on:
   push:
     tags: [ 'v*' ]
-    branches: [ 'feature/rust-port-*' ]
   workflow_dispatch:
 
 permissions:
@@ -31,9 +30,50 @@ jobs:
         name: wheels-${{ matrix.os }}
         path: dist
 
+  r-package:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, macos-15-intel, windows-latest]
+    steps:
+    - uses: actions/checkout@v4
+    - run: rustup toolchain install stable --profile minimal
+    - if: runner.os == 'Windows' # see r.yml
+      run: |
+        rustup toolchain install 1.100.0 --profile minimal --target x86_64-pc-windows-gnu
+        rustup default 1.100.0
+    - uses: r-lib/actions/setup-r@v2
+      with:
+        use-public-rspm: true
+    - uses: r-lib/actions/setup-r-dependencies@v2
+      with:
+        working-directory: r
+    - name: Build
+      shell: bash
+      run: |
+        sh r/tools/bundle.sh
+        R CMD build r
+        mkdir dist
+        if [ "$RUNNER_OS" = Linux ]; then
+          mv omnireg_*.tar.gz dist/
+        else
+          mkdir lib
+          R CMD INSTALL --build --library=lib omnireg_*.tar.gz
+          rm omnireg_*.tar.gz
+          for file in omnireg_*.zip omnireg_*.tgz; do
+            if [ -f "$file" ]; then mv "$file" "dist/${file%.*}-$RUNNER_ARCH.${file##*.}"; fi
+          done
+        fi
+        ls -l dist
+    - uses: actions/upload-artifact@v4
+      with:
+        name: r-${{ matrix.os }}
+        path: dist
+
   attach:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: wheels
+    needs: [ wheels, r-package ]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -48,7 +88,7 @@ jobs:
         GH_TOKEN: ${{ github.token }}
         TAG: ${{ github.ref_name }}
       run: |
-        files=()
+        files=(dist/omnireg_*)
         for platform in manylinux_2_28_x86_64 macosx_11_0_x86_64 macosx_11_0_arm64 win_amd64; do
           files+=("dist/omnireg-${TAG#v}-cp310-abi3-$platform.whl")
         done

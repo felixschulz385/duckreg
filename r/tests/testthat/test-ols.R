@@ -34,7 +34,7 @@ expect_same <- function(m, ref) {
 feols <- function(...) fixest::feols(..., notes = FALSE)
 
 test_that("OLS, fixed effects and clustering match fixest", {
-  for (engine in c("numpy", "duckdb")) {
+  for (engine in c("memory", "duckdb")) {
     expect_same(ols(y ~ x + d, panel, engine = engine), feols(y ~ x + d, panel, vcov = "hetero"))
     expect_same(ols(y ~ x + d, panel, vcov = "iid", engine = engine), feols(y ~ x + d, panel, vcov = "iid"))
     expect_same(ols(y ~ x * d + d:exp(z), panel, engine = engine), feols(y ~ x * d + d:exp(z), panel, vcov = "hetero"))
@@ -53,7 +53,7 @@ test_that("instruments match fixest, with and without fixed effects", {
 })
 
 test_that("missing values are dropped in every column type", {
-  for (engine in c("numpy", "duckdb")) {
+  for (engine in c("memory", "duckdb")) {
     for (v in c("int", "num", "flag")) {
       fml <- stats::reformulate(c("x", v), "y")
       expect_same(ols(fml, panel, engine = engine), feols(fml, panel, vcov = "hetero"))
@@ -68,8 +68,10 @@ test_that("missing values are dropped in every column type", {
 test_that("files, Arrow tables and subset work", {
   path <- tempfile(fileext = ".parquet")
   arrow::write_parquet(panel, path)
+  feather <- tempfile(fileext = ".feather")
+  arrow::write_ipc_file(panel, feather)
   ref <- feols(y ~ x | f, panel[panel$t > 3 & panel$text == "g1", ], vcov = "hetero")
-  for (data in list(path, arrow::as_arrow_table(panel), panel)) {
+  for (data in list(path, feather, arrow::as_arrow_table(panel), panel)) {
     expect_same(ols(y ~ x | f, data, subset = "t > 3 AND text = 'g1'"), ref)
   }
   panel$g1 <- +(panel$text == "g1")
@@ -99,7 +101,7 @@ test_that("core warnings and errors become R warnings and errors", {
   expect_error(ols(y ~ nope, panel), "nope")
 })
 
-test_that("the result needs no Python and works with the usual functions", {
+test_that("the result can be saved and works with the usual functions", {
   m <- ols(y ~ x + d | f, panel, vcov = ~f)
   ref <- feols(y ~ x + d | f, panel, vcov = ~f)
   path <- tempfile()
@@ -117,4 +119,30 @@ test_that("the result needs no Python and works with the usual functions", {
   skip_if_not_installed("broom")
   table <- modelsummary::modelsummary(list(m, ols(y ~ x, panel)), output = "data.frame")
   expect_true(all(c("x", "d", "(Intercept)", "Num.Obs.") %in% table$term))
+})
+
+test_that("large fits get a file, small ones do not, and nothing is left behind", {
+  before <- list.files(tempdir())
+  expect_same(ols(y ~ x | f, panel, threads = 2, memory_limit = "300MB"), feols(y ~ x | f, panel, vcov = "hetero"))
+  json <- .unwrap_result(.Call(C_model_spec, "y ~ x | f", "{}"))
+  spec <- jsonlite::fromJSON(json, simplifyVector = FALSE)
+  db <- open_database()
+  expect_null(plan_resources(db$con, 1e5, spec, NULL, NULL)$db_name)
+  expect_match(plan_resources(db$con, 1e11, spec, NULL, NULL)$db_name, "omnireg_")
+  expect_gt(physical_memory(db$con), 5e8)
+  close_database(db)
+  db <- open_database(tempfile(fileext = ".db"))
+  DBI::dbExecute(db$con, "CREATE TABLE t AS SELECT 1 AS x")
+  close_database(db)
+  expect_false(file.exists(db$path))
+  expect_setequal(setdiff(list.files(tempdir()), "duckdb"), setdiff(before, "duckdb"))
+})
+
+test_that("unusual columns neither break nor change a fit", {
+  odd <- panel
+  odd$list <- rep(list(1:2), n)
+  odd$matrix <- matrix(0, n, 2)
+  odd$X <- 0
+  expect_equal(coef(ols(y ~ x | f, odd)), coef(ols(y ~ x | f, panel)))
+  expect_error(ols(y ~ X, odd), "upper and lower case")
 })

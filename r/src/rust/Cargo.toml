@@ -10,6 +10,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 omnireg-core = { path = "core" }
+serde_json = "1"
 
 [workspace]
 

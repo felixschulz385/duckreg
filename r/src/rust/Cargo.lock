@@ -27,6 +27,7 @@ name = "omnireg-r"
 version = "0.0.0"
 dependencies = [
  "omnireg-core",
+ "serde_json",
 ]
 
 [[package]]

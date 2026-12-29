@@ -15,18 +15,24 @@ test_that("formulas reach the core in its notation", {
 })
 
 test_that("standard errors are translated", {
-  expect_equal(se_method("hetero"), "HC1")
-  expect_equal(se_method(~unit), list(CRV1 = "unit"))
-  expect_equal(se_method(~ unit + year), list(CRV1 = "unit + year"))
-  expect_error(se_method("cluster"), "must be")
-  expect_error(se_method(y ~ x), "one-sided")
+  expect_equal(se_options("hetero"), list(vcov = "HC1"))
+  expect_equal(se_options(~unit), list(vcov = "CRV1", clusters = list("unit")))
+  expect_equal(se_options(~ unit + year), list(vcov = "CRV1", clusters = list("unit", "year")))
+  expect_error(se_options("cluster"), "must be")
+  expect_error(se_options(y ~ x), "one-sided")
 })
 
-test_that("a release installs the core of the same version", {
-  v <- package_version("0.8.0")
-  expect_match(core_source(v, wheel_platform("Darwin", "arm64")),
-    "/v0.8.0/omnireg-0.8.0-cp310-abi3-macosx_11_0_arm64.whl", fixed = TRUE)
-  expect_equal(wheel_platform("Windows", "x86-64"), "win_amd64")
-  expect_match(core_source(v, wheel_platform("Linux", "aarch64")), "git+.*@v0.8.0$")
-  expect_match(core_source(package_version("0.8.0.9000")), "git+", fixed = TRUE)
+test_that("whole numbers reach the core as such", {
+  expect_equal(to_json(list(n = whole(1e5), big = whole(123456789012))), '{"n":100000,"big":123456789012}')
+})
+
+test_that("files are read by their type", {
+  dir <- normalizePath(tempdir(), "/")
+  path <- file.path(dir, "it's.CSV.gz")
+  file.create(path)
+  expect_equal(file_relation(path), sprintf("read_csv_auto('%s/it''s.CSV.gz')", dir))
+  expect_equal(file_relation(dir), sprintf("read_parquet('%s/**/*.parquet')", dir))
+  expect_error(file_relation("x.xlsx"), "unsupported")
+  expect_error(as_source("missing.parquet"), "not found")
+  expect_error(as_source(1:3), "must be a data frame")
 })

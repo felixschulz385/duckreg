@@ -1,20 +1,14 @@
 import json
-import warnings
 
 import numpy as np
 import pandas as pd
 import pytest
+from reference import reference
+from test_trial import MUNDLAK_ERRORS, MUNDLAK_FORMULAS, balanced_panel, build_spec_json, mundlak_fails
 
 import omnireg._core as omnireg_core
 from omnireg import ols
 
-try:
-    from test_trial import MUNDLAK_ERRORS, MUNDLAK_FORMULAS, balanced_panel, build_spec_json, mundlak_fails, python_core
-except ImportError:
-    from rust.tests.test_trial import (
-        MUNDLAK_ERRORS, MUNDLAK_FORMULAS, balanced_panel, build_spec_json, mundlak_fails,
-        python_core,
-    )
 
 
 def df_to_arrays(df: pd.DataFrame) -> dict:
@@ -59,18 +53,10 @@ def compare_arrays(
     rust_comp, py_comp = compression
     remove_singletons = singletons != "keep"
     # on a balanced panel Mundlak gives the numbers of demeaning
-    with warnings.catch_warnings(record=True) as caught, python_core():
-        warnings.simplefilter("always")
-        py_res = ols(
-            formula,
-            data=df,
-            se_method=se_method,
-            subset=subset,
-            remove_singletons=remove_singletons,
-            engine="numpy",
-            compression=py_comp,
-            demean_kwargs={"singleton_pruning": singletons},
-        )
+    ref = reference(
+        df, formula, ols, se_method=se_method, subset=subset, remove_singletons=remove_singletons,
+        engine="numpy", compression=py_comp, demean_kwargs={"singleton_pruning": singletons},
+    )
 
     cols = df_to_arrays(df)
     spec_json = build_spec_json(
@@ -79,38 +65,33 @@ def compare_arrays(
     opts_json = json.dumps({"compression": rust_comp, "mundlak": mundlak})
     rust_res = json.loads(omnireg_core.fit_arrays(cols, spec_json, opts_json))
 
-    assert rust_res["coef_names"] == list(py_res.coef_names_)
-    assert rust_res["n_obs"] == int(py_res.n_obs)
+    assert rust_res["coef_names"] == ref["coef_names"]
+    assert rust_res["n_obs"] == ref["n_obs"]
     if not mundlak:
-        assert rust_res["n_patterns"] == int(py_res.n_compressed_rows)
-    assert rust_res["dropped_collinear"] == list(py_res.dropped_collinear)
+        assert rust_res["n_patterns"] == ref["n_patterns"]
+    assert rust_res["dropped_collinear"] == ref["dropped"]
 
     rust_coef = np.array(
         [np.nan if v is None else float(v) for v in rust_res["coefficients"]],
         dtype=np.float64,
     )
-    np.testing.assert_allclose(rust_coef, py_res.point_estimate, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(rust_coef, ref["coefficients"], rtol=rtol, atol=atol)
 
     if se_method in ("none", None):
         assert rust_res["vcov"] is None
         assert rust_res["df_t"] is None
         assert rust_res["se_type"] == "none"
     else:
-        assert rust_res["df_t"] == int(py_res.results.df_t)
-        assert rust_res["se_type"] == str(py_res.se)
+        assert rust_res["df_t"] == ref["df_t"]
+        assert rust_res["se_type"] == ref["se_type"]
         rust_vcov = np.array(
             [[np.nan if x is None else float(x) for x in row] for row in rust_res["vcov"]],
             dtype=np.float64,
         )
-        rust_se = np.where(
-            np.isnan(np.diag(rust_vcov)),
-            np.nan,
-            np.sqrt(np.maximum(np.diag(rust_vcov), 0.0)),
-        )
-        np.testing.assert_allclose(rust_se, py_res.se(), rtol=rtol, atol=atol, equal_nan=True)
-        np.testing.assert_allclose(rust_vcov, py_res.vcov, rtol=rtol, atol=atol, equal_nan=True)
+        se = [np.sqrt(np.maximum(np.diag(v), 0.0)) for v in (rust_vcov, np.array(ref["vcov"]))]
+        np.testing.assert_allclose(*se, rtol=rtol, atol=atol, equal_nan=True)
+        np.testing.assert_allclose(rust_vcov, ref["vcov"], rtol=rtol, atol=atol, equal_nan=True)
 
-    py_warn_texts = [str(w.message) for w in caught]
     for marker in (
         "non-finite transformed values",
         "collinear variable(s) have been dropped",
@@ -118,8 +99,8 @@ def compare_arrays(
         "No residual degrees of freedom",
     ):
         assert any(marker in w for w in rust_res["warnings"]) == any(
-            marker in w for w in py_warn_texts
-        ), f"warning mismatch for {marker!r}: rust={rust_res['warnings']} py={py_warn_texts}"
+            marker in w for w in ref["warnings"]
+        ), f"warning mismatch for {marker!r}: rust={rust_res['warnings']} ref={ref['warnings']}"
     return rust_res
 
 

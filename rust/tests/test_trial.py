@@ -14,6 +14,7 @@ import pandas as pd
 import pytest
 import python_iv
 import python_mediation
+from reference import reference
 
 import omnireg._core as omnireg_core
 from omnireg import ols
@@ -92,18 +93,11 @@ def compare_cores(
     mundlak: bool = False,
 ):
     remove_singletons = singletons != "keep"
-    py_data = str(parquet_path) if parquet_path is not None else df
     # on a balanced panel Mundlak gives the numbers of demeaning
-    with python_core():
-        py_res = ols(
-            formula,
-            data=py_data,
-            se_method=se_method,
-            subset=subset,
-            remove_singletons=remove_singletons,
-            engine="duckdb",
-            demean_kwargs={"singleton_pruning": singletons},
-        )
+    ref = reference(
+        df, formula, ols, se_method=se_method, subset=subset, remove_singletons=remove_singletons,
+        engine="duckdb", demean_kwargs={"singleton_pruning": singletons},
+    )
 
     con = duckdb.connect(":memory:")
     try:
@@ -121,33 +115,32 @@ def compare_cores(
     finally:
         con.close()
 
-    assert rust_res["coef_names"] == list(py_res.coef_names_)
-    assert rust_res["n_obs"] == int(py_res.n_obs)
-    assert rust_res["dropped_collinear"] == list(py_res.dropped_collinear)
+    assert rust_res["coef_names"] == ref["coef_names"]
+    assert rust_res["n_obs"] == ref["n_obs"]
+    assert rust_res["dropped_collinear"] == ref["dropped"]
+    warned = [any("not positive semi-definite" in w for w in r["warnings"]) for r in (rust_res, ref)]
+    assert warned[0] == warned[1]
 
     rust_coef = np.array(
         [np.nan if v is None else float(v) for v in rust_res["coefficients"]],
         dtype=np.float64,
     )
-    np.testing.assert_allclose(rust_coef, py_res.point_estimate, rtol=rtol, atol=atol)
+    np.testing.assert_allclose(rust_coef, ref["coefficients"], rtol=rtol, atol=atol)
 
     if se_method == "none":
         assert rust_res["vcov"] is None
         assert rust_res["df_t"] is None
         assert rust_res["se_type"] == "none"
     else:
-        assert rust_res["df_t"] == int(py_res.results.df_t)
-        assert rust_res["se_type"] == str(py_res.se)
+        assert rust_res["df_t"] == ref["df_t"]
+        assert rust_res["se_type"] == ref["se_type"]
         rust_vcov = np.array(
             [[np.nan if x is None else float(x) for x in row] for row in rust_res["vcov"]],
             dtype=np.float64,
         )
-        rust_se = np.sqrt(np.maximum(np.diag(rust_vcov), 0.0))
-        # Preserve NaN where vcov diagonal is NaN (e.g. N <= K)
-        rust_se = np.where(np.isnan(np.diag(rust_vcov)), np.nan, rust_se)
-        py_se = py_res.se()
-        np.testing.assert_allclose(rust_se, py_se, rtol=rtol, atol=atol, equal_nan=True)
-        np.testing.assert_allclose(rust_vcov, py_res.vcov, rtol=rtol, atol=atol, equal_nan=True)
+        se = [np.sqrt(np.maximum(np.diag(v), 0.0)) for v in (rust_vcov, np.array(ref["vcov"]))]
+        np.testing.assert_allclose(*se, rtol=rtol, atol=atol, equal_nan=True)
+        np.testing.assert_allclose(rust_vcov, ref["vcov"], rtol=rtol, atol=atol, equal_nan=True)
     return rust_res
 
 
@@ -186,8 +179,7 @@ def test_discrete_compressed_and_continuous_and_large_mean():
 
 def check_meta(df, formula, se, raw):
     """`vcov_meta` of the Rust core equals the one of the Python core."""
-    with python_core():
-        expected = ols(formula, df, se_method=se, engine="duckdb").vcov_meta
+    expected = reference(df, formula, ols, se_method=se, engine="duckdb")["vcov_meta"]
     for key, value in raw["vcov_meta"].items():
         if value is None:
             assert expected.get(key) is None or np.isnan(expected[key]), key
@@ -240,13 +232,8 @@ def test_two_way_clustering_negative_variance(formula):
         df = pd.DataFrame({"x": rng.normal(size=n), "z": rng.normal(size=n),
                            "a": rng.integers(0, 3, n), "b": rng.integers(0, 3, n)})
         df["y"] = df.x + rng.normal(size=n)
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter("always")
-            raw = compare_cores(df, formula, se_method={"CRV1": "a + b"}, rtol=1e-6, atol=1e-9)
-        text = "not positive semi-definite"
-        warned = any(text in str(w.message) for w in caught)
-        assert warned == any(text in w for w in raw["warnings"])
-        negative += warned
+        raw = compare_cores(df, formula, se_method={"CRV1": "a + b"}, rtol=1e-6, atol=1e-9)
+        negative += any("not positive semi-definite" in w for w in raw["warnings"])
         lost += raw["vcov"][0][0] is None
     assert negative
     assert lost or formula != "y ~ 0 + x"  # a single negative variance has no estimate
@@ -595,8 +582,7 @@ def test_names_with_quotes_spaces_and_cell_and_sql():
     df_simple = df_cols.rename(columns={
         'my "y"': "y", "x one": "x", 'fe "a"': "fe_a", "fe b": "fe_b", "cl space": "cl"
     })
-    with python_core():
-        py_res = ols("y ~ x | fe_a^fe_b", data=df_simple, se_method={"CRV1": "cl"}, engine="duckdb")
+    ref = reference(df_simple, "y ~ x | fe_a^fe_b", ols, se_method={"CRV1": "cl"}, engine="duckdb")
 
     con = duckdb.connect(":memory:")
     try:
@@ -616,11 +602,9 @@ def test_names_with_quotes_spaces_and_cell_and_sql():
         }
         res = json.loads(omnireg_core.fit(con, "tbl", json.dumps(spec_dict)))
         assert res["coef_names"] == ["x one"]
-        assert res["n_obs"] == int(py_res.n_obs)
-        assert res["df_t"] == int(py_res.results.df_t)
-        np.testing.assert_allclose(res["coefficients"], py_res.point_estimate, rtol=1e-7)
-        se = np.sqrt(np.diag(res["vcov"]))
-        np.testing.assert_allclose(se, py_res.se(), rtol=1e-7)
+        assert (res["n_obs"], res["df_t"]) == (ref["n_obs"], ref["df_t"])
+        np.testing.assert_allclose(res["coefficients"], ref["coefficients"], rtol=1e-7)
+        np.testing.assert_allclose(res["vcov"], ref["vcov"], rtol=1e-7)
         assert temp_objects(con) == []
 
         # 3. Also test an explicit ["sql", ...] node
@@ -767,17 +751,16 @@ def test_compression_options(compression, formula):
     n = 3000
     df = pd.DataFrame({"x": rng.normal(size=n), "d": rng.integers(0, 4, n), "f": rng.integers(0, 6, n)})
     df["y"] = df.x + df.d + rng.normal(size=n)
-    with python_core():
-        py = ols(formula, df, se_method="HC1", engine="duckdb", compression=py_option)
+    ref = reference(df, formula, ols, se_method="HC1", engine="duckdb", compression=py_option)
     con = duckdb.connect()
     con.register("tbl", df)
     raw = json.loads(omnireg_core.fit(
         con, "tbl", build_spec_json(formula), json.dumps({"compression": rust_option})
     ))
-    np.testing.assert_allclose(raw["coefficients"], py.point_estimate, rtol=1e-9, atol=1e-12)
-    np.testing.assert_allclose(raw["vcov"], py.vcov, rtol=1e-8, atol=1e-12)
-    assert raw["n_patterns"] == py.n_compressed_rows
-    assert (raw["k_fe"], raw["k_fe_nested"], raw["n_fe_fully_nested"]) == (py._k_fe, *py._fe_nesting_cache)
+    np.testing.assert_allclose(raw["coefficients"], ref["coefficients"], rtol=1e-9, atol=1e-12)
+    np.testing.assert_allclose(raw["vcov"], ref["vcov"], rtol=1e-8, atol=1e-12)
+    assert raw["n_patterns"] == ref["n_patterns"]
+    assert [raw["k_fe"], raw["k_fe_nested"], raw["n_fe_fully_nested"]] == [ref["fe_params"][i] for i in (0, 2, 3)]
 
 
 def test_bad_options_raise():

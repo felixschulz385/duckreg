@@ -23,11 +23,11 @@ def test_compressed_numpy_se_matches_duckdb_and_uncompressed():
     y = 1.0 + 2.0 * treated + rng.normal(0.0, 1.5, size=n)
     df = pd.DataFrame({"y": y, "treated": treated})
 
-    for se_method in ("HC1", "iid"):
-        m_auto = ols("y ~ treated", data=df, se_method=se_method)
-        m_duckdb = ols("y ~ treated", data=df, se_method=se_method, engine="duckdb")
+    for vcov in ("HC1", "iid"):
+        m_auto = ols("y ~ treated", data=df, vcov=vcov)
+        m_duckdb = ols("y ~ treated", data=df, vcov=vcov, engine="duckdb")
         m_uncompressed = ols(
-            "y ~ treated", data=df, se_method=se_method, engine="memory", compression=-1
+            "y ~ treated", data=df, vcov=vcov, engine="memory", compression=-1
         )
         assert m_auto.resolved_compression is None
         assert m_auto.resolved_engine == "memory"
@@ -51,8 +51,8 @@ def test_hc2_hc3_match_across_backends():
 
     ses = {}
     for hc in ("HC1", "HC2", "HC3"):
-        np_m = ols("y ~ x1 + x2", data=df, se_method=hc, engine="memory")
-        db_m = ols("y ~ x1 + x2", data=df, se_method=hc, engine="duckdb")
+        np_m = ols("y ~ x1 + x2", data=df, vcov=hc, engine="memory")
+        db_m = ols("y ~ x1 + x2", data=df, vcov=hc, engine="duckdb")
         np.testing.assert_allclose(db_m.vcov, np_m.vcov, rtol=1e-6, atol=1e-9)
         ses[hc] = db_m.se().to_numpy()
 
@@ -73,8 +73,8 @@ def test_interactions_kept_in_fe_and_duckdb_fitter():
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "unit": unit})
 
     for formula in ("y ~ x1 * x2", "y ~ x1 * x2 | unit"):
-        m_np = ols(formula, data=df, se_method="HC1", engine="memory")
-        m_db = ols(formula, data=df, se_method="HC1", engine="duckdb")
+        m_np = ols(formula, data=df, vcov="HC1", engine="memory")
+        m_db = ols(formula, data=df, vcov="HC1", engine="duckdb")
         assert "x1:x2" in m_np.coef_names_
         assert m_db.coef_names_ == m_np.coef_names_
         np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-6)
@@ -83,7 +83,7 @@ def test_interactions_kept_in_fe_and_duckdb_fitter():
 
 
 def test_mediation_se_none_transforms_booleans_and_nested_fe():
-    """Findings 7 & 8: mediation supports se_method='none', transforms, bools, and nested FE DOF."""
+    """Findings 7 & 8: mediation supports vcov='none', transforms, bools, and nested FE DOF."""
     rng = np.random.default_rng(23)
     n_units, n_t = 40, 10
     n = n_units * n_t
@@ -97,26 +97,26 @@ def test_mediation_se_none_transforms_booleans_and_nested_fe():
     y = 0.4 * np.log(x_pos) + 1.5 * m + u_fe + t_fe + rng.normal(0.0, 0.2, size=n)
     df = pd.DataFrame({"y": y, "x": x_pos, "m": m, "flag": flag, "unit": unit, "year": year})
 
-    # se_method="none" must not crash and must populate point-estimate mediation_results
-    m_none = ols("y ~ x + via(m)", data=df, se_method="none")
+    # vcov="none" must not crash and must populate point-estimate mediation_results
+    m_none = ols("y ~ x + via(m)", data=df, vcov="none")
     assert m_none.mediation_results is not None
     assert m_none.mediation_results.effects is not None
     assert m_none.mediation_results.effects.direct_se is None
 
     # Transforms like log(x) must be applied rather than silently using raw x
-    m_log = ols("y ~ log(x) + via(m) | unit + year", data=df, se_method="HC1")
+    m_log = ols("y ~ log(x) + via(m) | unit + year", data=df, vcov="HC1")
     eff = m_log.mediation_results.effects
     assert eff.exposure_names == ["log(x)"]
     assert abs(eff.direct[0] - 0.4) < 0.15
     assert abs(eff.indirect[0, 0] - 1.2) < 0.2
 
     # Boolean exposure must work without SQL errors
-    m_bool = ols("y ~ flag + via(m)", data=df, se_method="HC1")
+    m_bool = ols("y ~ flag + via(m)", data=df, vcov="HC1")
     assert m_bool.mediation_results is not None
 
     # Clustered SE with FE nested in cluster must match DuckFE outcome equation SE
-    m_crv = ols("y ~ x + via(m) | unit + year", data=df, se_method={"CRV1": "unit"})
-    m_fe = ols("y ~ x + m | unit + year", data=df, se_method={"CRV1": "unit"})
+    m_crv = ols("y ~ x + via(m) | unit + year", data=df, vcov={"CRV1": "unit"})
+    m_fe = ols("y ~ x + m | unit + year", data=df, vcov={"CRV1": "unit"})
     med_out_se = m_crv.mediation_results.outcome_result.se().to_numpy()
     np.testing.assert_allclose(med_out_se, m_fe.se().to_numpy(), rtol=1e-6)
 
@@ -157,7 +157,7 @@ def test_numpy_demean_validates_nesting_and_handles_nulls():
         "fe1": [0.0, 0.0, 1.0, 1.0, np.nan],
     })
     for backend in ("memory", "duckdb"):
-        m = ols("y ~ x | fe1", data=null_df, se_method="none", engine=backend)
+        m = ols("y ~ x | fe1", data=null_df, vcov="none", engine=backend)
         assert m.n_obs == 4
 
 
@@ -170,7 +170,7 @@ def test_apostrophe_file_path_and_bool_compression_rejected(tmp_path):
     parquet_path = weird_dir / "data's.parquet"
     df.to_parquet(parquet_path, index=False)
 
-    model = ols("y ~ x", data=parquet_path, se_method="HC1")
+    model = ols("y ~ x", data=parquet_path, vcov="HC1")
     assert model.n_obs == 100
 
     for bad_comp in (True, False):
@@ -179,7 +179,7 @@ def test_apostrophe_file_path_and_bool_compression_rejected(tmp_path):
 
 
 def test_results_to_string_stars_and_first_stage_none():
-    """Finding 14: significance stars render and FirstStageResults.to_string handles se_method='none'."""
+    """Finding 14: significance stars render and FirstStageResults.to_string handles vcov='none'."""
     rng = np.random.default_rng(31)
     n = 300
     z = rng.standard_normal(n)
@@ -188,17 +188,17 @@ def test_results_to_string_stars_and_first_stage_none():
     y = 1.0 + 2.5 * endog + 1.5 * x + rng.normal(0.0, 0.2, size=n)
     df = pd.DataFrame({"y": y, "x": x, "endog": endog, "z": z})
 
-    m_ols = ols("y ~ x + endog", data=df, se_method="HC1")
+    m_ols = ols("y ~ x + endog", data=df, vcov="HC1")
     assert "***" in m_ols.results.to_string()
 
-    m_iv_none = ols("y ~ x | 0 | (endog ~ z)", data=df, se_method="none")
+    m_iv_none = ols("y ~ x | 0 | (endog ~ z)", data=df, vcov="none")
     fs_text = m_iv_none.first_stage["endog"].to_string()
     assert "F-statistic: N/A" in fs_text
     assert "P-value: N/A" in fs_text
 
 
-def test_2sls_first_stage_honors_se_method_and_reserved_fe_name():
-    """Findings 15 & 20: 2SLS first stage honors se_method and quotes reserved FE names."""
+def test_2sls_first_stage_honors_vcov_and_reserved_fe_name():
+    """Findings 15 & 20: 2SLS first stage honors vcov and quotes reserved FE names."""
     rng = np.random.default_rng(37)
     n_groups, n_t = 30, 8
     n = n_groups * n_t
@@ -210,8 +210,8 @@ def test_2sls_first_stage_honors_se_method_and_reserved_fe_name():
     y = 2.0 * endog + 1.0 * x + fe + rng.normal(0.0, 0.4, size=n)
     df = pd.DataFrame({"y": y, "x": x, "endog": endog, "z": z, "group": grp})
 
-    m_iid = ols("y ~ x | group | (endog ~ z)", data=df, se_method="iid")
-    m_hc1 = ols("y ~ x | group | (endog ~ z)", data=df, se_method="HC1")
+    m_iid = ols("y ~ x | group | (endog ~ z)", data=df, vcov="iid")
+    m_hc1 = ols("y ~ x | group | (endog ~ z)", data=df, vcov="HC1")
     assert m_iid.first_stage["endog"].results.se_type == "iid"
     assert m_hc1.first_stage["endog"].results.se_type == "HC1"
     assert m_iid.first_stage["endog"].f_statistic != m_hc1.first_stage["endog"].f_statistic
@@ -233,10 +233,10 @@ def test_threeway_and_unsupported_vcov_raise():
         "c3": np.arange(40) % 3,
     })
     with pytest.raises(VcovTypeNotSupportedError):
-        ols("y ~ x", data=df, se_method={"CRV1": "c1 + c2 + c3"})
+        ols("y ~ x", data=df, vcov={"CRV1": "c1 + c2 + c3"})
     for bad in ({"CRV3": "c1"}, "CRV3", "NW", "DK", "nid"):
         with pytest.raises(VcovTypeNotSupportedError):
-            ols("y ~ x", data=df, se_method=bad)
+            ols("y ~ x", data=df, vcov=bad)
 
 
 def test_intercept_only_model_matches_mean_and_se():
@@ -249,7 +249,7 @@ def test_intercept_only_model_matches_mean_and_se():
 
     for engine in ("memory", "duckdb"):
         for compression in (None, -1):
-            m = ols("y ~ 1", data=df, se_method="iid", engine=engine, compression=compression)
+            m = ols("y ~ 1", data=df, vcov="iid", engine=engine, compression=compression)
             assert m.coef_names_ == ["Intercept"]
             assert len(m.point_estimate.flatten()) == 1
             np.testing.assert_allclose(m.coef()["Intercept"], expected_mean, rtol=1e-6)
@@ -257,7 +257,7 @@ def test_intercept_only_model_matches_mean_and_se():
 
 
 def test_null_in_external_cluster_col_consistent_across_fitters():
-    """Item 4: NULL in se_method cluster column must be excluded consistently."""
+    """Item 4: NULL in vcov cluster column must be excluded consistently."""
     rng = np.random.default_rng(47)
     n = 120
     c = np.repeat(np.arange(12), 10).astype(float)
@@ -271,13 +271,13 @@ def test_null_in_external_cluster_col_consistent_across_fitters():
     df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog, "m": m_var, "fe": fe, "c": c})
 
     for formula in ("y ~ x", "y ~ x | fe", "y ~ x | | (endog ~ z)"):
-        m_np = ols(formula, data=df, se_method={"CRV1": "c"}, engine="memory")
-        m_db = ols(formula, data=df, se_method={"CRV1": "c"}, engine="duckdb")
+        m_np = ols(formula, data=df, vcov={"CRV1": "c"}, engine="memory")
+        m_db = ols(formula, data=df, vcov={"CRV1": "c"}, engine="duckdb")
         assert m_np.n_obs == m_db.n_obs == n - 5
         np.testing.assert_allclose(m_np.coef().to_numpy(), m_db.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-5)
 
-    m_med = ols("y ~ x + via(m)", data=df, se_method={"CRV1": "c"})
+    m_med = ols("y ~ x + via(m)", data=df, vcov={"CRV1": "c"})
     assert m_med.n_obs == n - 5
 
 
@@ -295,8 +295,8 @@ def test_sql_reserved_keywords_work_across_estimators_and_compression():
 
     for formula in ("y ~ order", "y ~ order | group", "y ~ order | group | (endog ~ z)"):
         for se in ("HC1", {"CRV1": "group"}):
-            m_np = ols(formula, data=df, se_method=se, engine="memory", compression="auto")
-            m_db = ols(formula, data=df, se_method=se, engine="duckdb", compression="auto")
+            m_np = ols(formula, data=df, vcov=se, engine="memory", compression="auto")
+            m_db = ols(formula, data=df, vcov=se, engine="duckdb", compression="auto")
             np.testing.assert_allclose(m_np.coef().to_numpy(), m_db.coef().to_numpy(), rtol=1e-5)
             np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-4)
 
@@ -316,8 +316,8 @@ def test_2sls_preserves_exogenous_interactions():
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "z": z, "endog": endog, "unit": unit})
 
     for formula in ("y ~ x1 * x2 | | (endog ~ z)", "y ~ x1 * x2 | unit | (endog ~ z)"):
-        m_np = ols(formula, data=df, se_method="HC1", engine="memory")
-        m_db = ols(formula, data=df, se_method="HC1", engine="duckdb")
+        m_np = ols(formula, data=df, vcov="HC1", engine="memory")
+        m_db = ols(formula, data=df, vcov="HC1", engine="duckdb")
         assert "x1:x2" in m_np.coef_names_
         assert m_db.coef_names_ == m_np.coef_names_
         np.testing.assert_allclose(m_np.coef().to_numpy(), m_db.coef().to_numpy(), rtol=1e-5)
@@ -367,7 +367,7 @@ def test_direct_duckdb_estimator_closes_connection_and_respects_autofetch_cap(tm
         db_name=":memory:", table_name=table, seed=42,
         formula=FormulaParser().parse("y ~ x | fe"), engine="duckdb",
     )
-    fe_model.fit(se_method="HC1")
+    fe_model.fit(vcov="HC1")
     assert fe_model.conn is None and fe_model._closed
 
     # Item 11: DuckRegression keeps df_compressed lazy when keep_connection_open=True
@@ -377,7 +377,7 @@ def test_direct_duckdb_estimator_closes_connection_and_respects_autofetch_cap(tm
         keep_connection_open=True,
     )
     try:
-        reg_model.fit(se_method="HC1")
+        reg_model.fit(vcov="HC1")
         assert reg_model._df_compressed is None
         assert not reg_model._data_fetched
         assert len(reg_model.df_compressed) > 0
@@ -401,13 +401,13 @@ def test_nested_fe_dof_subtracts_coarser_parent_and_handles_one_to_one():
     y = 2.0 * x + rng.standard_normal(n_states * firms_per_state)[firm] + rng.normal(0.0, 0.5, size=n)
     df = pd.DataFrame({"y": y, "x": x, "state": state, "firm": firm, "firm_copy": firm})
 
-    m_nested = ols("y ~ x | state + firm", data=df, se_method="HC1")
-    m_fine_only = ols("y ~ x | firm", data=df, se_method="HC1")
+    m_nested = ols("y ~ x | state + firm", data=df, vcov="HC1")
+    m_fine_only = ols("y ~ x | firm", data=df, vcov="HC1")
     assert m_nested.vcov_meta["dfk"] == 1 + n_states * firms_per_state
     np.testing.assert_allclose(m_nested.se().to_numpy(), m_fine_only.se().to_numpy(), rtol=1e-7)
 
     # 1-to-1 duplicate FE must subtract only one copy, not both
-    m_dup = ols("y ~ x | firm + firm_copy", data=df, se_method="HC1")
+    m_dup = ols("y ~ x | firm + firm_copy", data=df, vcov="HC1")
     assert m_dup.vcov_meta["dfk"] == 1 + n_states * firms_per_state
     np.testing.assert_allclose(m_dup.se().to_numpy(), m_fine_only.se().to_numpy(), rtol=1e-7)
 
@@ -423,8 +423,8 @@ def test_duckdb_2sls_discrete_instrument_se_matches_numpy():
     df = pd.DataFrame({"y": y, "d": d, "z": z})
 
     for se in ("iid", "HC1"):
-        m_np = ols("y ~ 1 | 0 | (d ~ z)", data=df, se_method=se, engine="memory")
-        m_db = ols("y ~ 1 | 0 | (d ~ z)", data=df, se_method=se, engine="duckdb")
+        m_np = ols("y ~ 1 | 0 | (d ~ z)", data=df, vcov=se, engine="memory")
+        m_db = ols("y ~ 1 | 0 | (d ~ z)", data=df, vcov=se, engine="duckdb")
         assert np.all(m_db.se().to_numpy() > 0.05)
         np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-6)
@@ -444,7 +444,7 @@ def test_auto_compression_samples_post_demeaning_for_fe():
     y = 1.5 * treated + rng.standard_normal(n_u)[unit] + rng.standard_normal(n_t)[year] + rng.normal(0, 0.3, n_kept)
     df = pd.DataFrame({"y": y, "treated": treated, "unit": unit, "year": year})
 
-    m = ols("y ~ treated | unit + year", data=df, se_method="HC1", compression="auto")
+    m = ols("y ~ treated | unit + year", data=df, vcov="HC1", compression="auto")
     assert m.resolved_compression == -1
     assert m.metadata["compression_sample_ratio"] > 0.75
 
@@ -465,7 +465,7 @@ def test_formula_parser_rejects_unknown_funcs_and_lags():
     x2 = rng.uniform(1.0, 5.0, n)
     y = 1.0 + 2.0 * (x1 * 2.0) + 3.0 * (np.log(x1) / np.log(x2 + 1.0)) + rng.normal(0, 0.05, n)
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2})
-    m = ols("y ~ I(x1 * 2) + (log(x1) / log(x2 + 1))", data=df, se_method="HC1")
+    m = ols("y ~ I(x1 * 2) + (log(x1) / log(x2 + 1))", data=df, vcov="HC1")
     assert abs(m.coef().iloc[1] - 2.0) < 0.05
     assert abs(m.coef().iloc[2] - 3.0) < 0.05
 
@@ -474,7 +474,7 @@ def test_multi_outcome_raises_not_implemented():
     """Finding 7: multi-outcome formulas raise explicitly instead of corrupting output."""
     df = pd.DataFrame({"y1": [1.0, 2.0, 3.0, 4.0], "y2": [2.0, 3.0, 4.0, 5.0], "x": [1.0, 2.0, 1.5, 2.5]})
     with pytest.raises(NotImplementedError, match="Multiple outcome"):
-        ols("y1 + y2 ~ x", data=df, se_method="HC1")
+        ols("y1 + y2 ~ x", data=df, vcov="HC1")
 
 
 def test_count_column_and_cluster_on_regressor():
@@ -491,16 +491,16 @@ def test_count_column_and_cluster_on_regressor():
     for formula_c, formula_r in [("y ~ count + x1", "y ~ cnt_renamed + x1"),
                                  ("y ~ count + x1 | fe", "y ~ cnt_renamed + x1 | fe")]:
         for engine in ("memory", "duckdb"):
-            mc = ols(formula_c, data=df, se_method="HC1", engine=engine)
-            mr = ols(formula_r, data=df_renamed, se_method="HC1", engine=engine)
+            mc = ols(formula_c, data=df, vcov="HC1", engine=engine)
+            mr = ols(formula_r, data=df_renamed, vcov="HC1", engine=engine)
             assert mc.n_obs == n
             np.testing.assert_allclose(mc.coef().to_numpy(), mr.coef().to_numpy(), rtol=1e-6)
             np.testing.assert_allclose(mc.se().to_numpy(), mr.se().to_numpy(), rtol=1e-6)
 
     # Clustering on a covariate (both pooled and FE)
     for formula in ("y ~ x1 + count", "y ~ x1 + count | fe"):
-        m_np = ols(formula, data=df, se_method={"CRV1": "count"}, engine="memory")
-        m_db = ols(formula, data=df, se_method={"CRV1": "count"}, engine="duckdb")
+        m_np = ols(formula, data=df, vcov={"CRV1": "count"}, engine="memory")
+        m_db = ols(formula, data=df, vcov={"CRV1": "count"}, engine="duckdb")
         np.testing.assert_allclose(m_np.coef().to_numpy(), m_db.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-5)
 
@@ -519,7 +519,7 @@ def test_mediation_cluster_on_covariate_forwards_fe_args_and_unified_api():
 
     for formula in ("y ~ x + c + via(m1, m2)", "y ~ x + c + via(m1, m2) | fe"):
         med = ols(
-            formula, data=df, se_method={"CRV1": "c"},
+            formula, data=df, vcov={"CRV1": "c"},
             demean_kwargs=dict(max_iterations=250, tolerance=1e-7),
         )
         assert med.max_iterations == 250
@@ -530,7 +530,7 @@ def test_mediation_cluster_on_covariate_forwards_fe_args_and_unified_api():
         assert isinstance(med.tidy(), pd.DataFrame)
         fe_part = " | fe" if " | fe" in formula else ""
         for mname in ("m1", "m2"):
-            ols_m = ols(f"{mname} ~ x + c{fe_part}", data=df, se_method={"CRV1": "c"})
+            ols_m = ols(f"{mname} ~ x + c{fe_part}", data=df, vcov={"CRV1": "c"})
             m_res = med.mediation_results.mediator_results[mname]
             np.testing.assert_allclose(m_res.coefficients.ravel(), ols_m.results.coefficients.ravel(), rtol=1e-10)
             np.testing.assert_allclose(m_res.vcov, ols_m.vcov, rtol=1e-10)
@@ -548,7 +548,7 @@ def test_student_t_pvalues_and_confint_use_dft():
     y = 1.0 + 0.3 * x + rng.standard_normal(G)[cl] * 0.5 + rng.normal(0, 0.5, n)
     df = pd.DataFrame({"y": y, "x": x, "cl": cl})
 
-    m = ols("y ~ x", data=df, se_method={"CRV1": "cl"})
+    m = ols("y ~ x", data=df, vcov={"CRV1": "cl"})
     assert m.results.df_t == G - 1
     expected_p = 2 * stats.t.sf(np.abs(m.tstat().to_numpy()), G - 1)
     expected_crit = stats.t.ppf(0.975, G - 1)
@@ -570,7 +570,7 @@ def test_small_scale_regressor_not_shrunk_by_default_alpha():
     df = pd.DataFrame({"y": y, "x": x})
 
     for engine in ("memory", "duckdb"):
-        m = ols("y ~ x", data=df, se_method="HC1", engine=engine)
+        m = ols("y ~ x", data=df, vcov="HC1", engine=engine)
         np.testing.assert_allclose(m.coef()["x"], 3.0e6, rtol=1e-2)
 
 
@@ -589,7 +589,7 @@ def test_2sls_merged_fe_cluster():
     df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog, "a": a, "b": b})
 
     # Merged FE clustering in 2SLS must not fail in raw-table WHERE clause
-    m_crv = ols("y ~ x | a^b | (endog ~ z)", data=df, se_method={"CRV1": "a^b"}, engine="duckdb")
+    m_crv = ols("y ~ x | a^b | (endog ~ z)", data=df, vcov={"CRV1": "a^b"}, engine="duckdb")
     assert m_crv.vcov is not None
 
 
@@ -606,7 +606,7 @@ def test_numpy_demean_converged_flag():
 
     m = ols(
         "y ~ x | fe", data=df, engine="memory",
-        demean_kwargs=dict(max_iterations=1), se_method="HC1",
+        demean_kwargs=dict(max_iterations=1), vcov="HC1",
     )
     assert m.as_dict()["estimation_info"]["converged"] is True
 
@@ -629,8 +629,8 @@ def test_large_mean_y_no_catastrophic_cancellation_duckdb():
 
     for df_case, comp in ((df_cont, -1), (df_comp, None)):
         for se in ("iid", "HC1"):
-            m_np = ols("y ~ x", data=df_case, engine="memory", compression=comp, se_method=se)
-            m_db = ols("y ~ x", data=df_case, engine="duckdb", compression=comp, se_method=se)
+            m_np = ols("y ~ x", data=df_case, engine="memory", compression=comp, vcov=se)
+            m_db = ols("y ~ x", data=df_case, engine="duckdb", compression=comp, vcov=se)
             se_np = m_np.se().to_numpy()
             se_db = m_db.se().to_numpy()
             assert np.all(np.isfinite(se_db)) and np.all(se_db > 0)
@@ -648,8 +648,8 @@ def test_int32_large_values_no_overflow():
     df = pd.DataFrame({"y": y, "x": x, "z": z, "endog": endog})
 
     for formula in ("y ~ x", "y ~ x | | (endog ~ z)"):
-        m_np = ols(formula, data=df, engine="memory", se_method="HC1")
-        m_db = ols(formula, data=df, engine="duckdb", se_method="HC1")
+        m_np = ols(formula, data=df, engine="memory", vcov="HC1")
+        m_db = ols(formula, data=df, engine="duckdb", vcov="HC1")
         np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-6)
         np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-5)
 
@@ -682,17 +682,17 @@ def test_sql_reserved_words_across_roles():
     order = 1.5 * endog + 0.5 * x + rng.normal(0, 0.3, size=n)
     df = pd.DataFrame({"order": order, "group": group, "x": x, "endog": endog})
 
-    m_ols = ols("order ~ x + group", data=df, engine="duckdb", se_method="HC1")
+    m_ols = ols("order ~ x + group", data=df, engine="duckdb", vcov="HC1")
     assert "group" in m_ols.coef_names_
 
-    m_iv = ols("order ~ x | | (endog ~ group)", data=df, engine="duckdb", se_method="HC1")
+    m_iv = ols("order ~ x | | (endog ~ group)", data=df, engine="duckdb", vcov="HC1")
     assert "endog" in m_iv.coef_names_
 
     m_iv2 = ols("y ~ x | | (order ~ group)", data=df.rename(columns={"endog": "y"}), engine="duckdb")
     assert "order" in m_iv2.coef_names_
 
     for med_fitter in ("memory", "duckdb"):
-        m_med = ols("group ~ x + via(order)", data=df, engine=med_fitter, se_method="HC1")
+        m_med = ols("group ~ x + via(order)", data=df, engine=med_fitter, vcov="HC1")
         assert "order" in m_med.mediation_results.mediator_results
 
 
@@ -778,8 +778,8 @@ def test_crv1_duckdb_out_of_core_and_mediation_duckdb_parity():
 
     # CRV1 DuckDB vs NumPy (OLS and FE)
     for formula in ("y ~ x + c", "y ~ x + c | fe"):
-        m_np = ols(formula, data=df, engine="memory", se_method={"CRV1": "cl"})
-        m_db = ols(formula, data=df, engine="duckdb", se_method={"CRV1": "cl"})
+        m_np = ols(formula, data=df, engine="memory", vcov={"CRV1": "cl"})
+        m_db = ols(formula, data=df, engine="duckdb", vcov={"CRV1": "cl"})
         np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-7)
         np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-6)
 
@@ -788,8 +788,8 @@ def test_crv1_duckdb_out_of_core_and_mediation_duckdb_parity():
         ("y ~ x + c + via(m1)", "HC1"),
         ("y ~ x + c + via(m1) | fe", {"CRV1": "cl"}),
     ):
-        med_np = ols(formula, data=df, engine="memory", se_method=se)
-        med_db = ols(formula, data=df, engine="duckdb", se_method=se)
+        med_np = ols(formula, data=df, engine="memory", vcov=se)
+        med_db = ols(formula, data=df, engine="duckdb", vcov=se)
         np.testing.assert_allclose(
             med_db.mediation_results.outcome_result.coefficients.flatten(),
             med_np.mediation_results.outcome_result.coefficients.flatten(),

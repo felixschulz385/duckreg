@@ -71,6 +71,8 @@ def _data_check(df) -> list:
 
 def reference(df, formula, **kw) -> dict:
     """The saved result for this model in the running test."""
+    if "vcov" in kw:
+        kw["se_method"] = kw.pop("vcov")
     test = os.environ["PYTEST_CURRENT_TEST"].split("::", 1)[1].rsplit(" (", 1)[0]
     call = f"{test} {formula} {json.dumps(kw, sort_keys=True)}"
     call = re.sub(r"\bmemory\b", "numpy", call)  # the name of the engine when the results were saved

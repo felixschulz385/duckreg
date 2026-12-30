@@ -24,7 +24,7 @@ from tests.helpers import (
     assert_coef_se_close,
     assert_coef_near_true,
     omnireg_coef_se,
-    omnireg_se_method,
+    omnireg_vcov,
     make_fe_regression_panel,
     pyfixest_coef_se,
     pyfixest_vcov,
@@ -121,7 +121,7 @@ def balanced_path(balanced_df, tmp_path_factory):
 
 def _ols(formula, path, vcov, engine):
     return ols(formula=formula, data=path, seed=42,
-                   compression=5, se_method=vcov, engine=engine)
+                   compression=5, vcov=vcov, engine=engine)
 
 
 def check_pooled(df, path, *, engine, has_iv, vcov):
@@ -135,7 +135,7 @@ def check_pooled(df, path, *, engine, has_iv, vcov):
     else:
         f_dr = "modis_median ~ ntl_harm + exog_control"
 
-    m = _ols(f_dr, path, omnireg_se_method(vcov), engine)
+    m = _ols(f_dr, path, omnireg_vcov(vcov), engine)
     pf_coef, pf_se = pyfixest_coef_se(fit_pf, "ntl_harm", has_iv)
     dr_coef, dr_se = omnireg_coef_se(m)
 
@@ -178,7 +178,7 @@ def test_pooled_simple_dgp_matches_pyfixest_and_truth(parquet_path_factory):
     path = parquet_path_factory(df, "pooled_simple_truth.parquet")
 
     pf_fit = pf.feols("y ~ x1 + x2", data=df, vcov="HC1")
-    model = ols("y ~ x1 + x2", data=path, se_method="HC1", engine="duckdb")
+    model = ols("y ~ x1 + x2", data=path, vcov="HC1", engine="duckdb")
     summary = model.tidy().set_index("variable")
 
     np.testing.assert_allclose(
@@ -258,7 +258,7 @@ class TestVcovVsPyfixest:
         X, y, n, k = simple['X'], simple['y'], simple['n'], simple['k']
         df = pd.DataFrame(X[:, 1:], columns=['x1', 'x2', 'x3'])
         df['y'] = y
-        our_se = ols('y ~ x1 + x2 + x3', data=df, se_method='HC2').se().values[1:]
+        our_se = ols('y ~ x1 + x2 + x3', data=df, vcov='HC2').se().values[1:]
         ref_se = self._pyfixest_se(df, 'y ~ x1 + x2 + x3', vcov='HC2').values[1:]
         np.testing.assert_allclose(our_se, ref_se, rtol=1e-3,
                                    err_msg="HC2 SE mismatch vs pyfixest")
@@ -274,28 +274,28 @@ class TestCompressionStructure:
     def test_required_columns_present(self, balanced_path):
         """df_compressed must contain count, sum_<outcome>, and sum_<outcome>_sq."""
         m = ols("modis_median ~ ntl_harm + exog_control",
-                    data=balanced_path, compression=3, se_method="none", retain_compressed=True)
+                    data=balanced_path, compression=3, vcov="none", retain_compressed=True)
         for col in ("count", "sum_modis_median", "sum_modis_median_sq"):
             assert col in m.df_compressed.columns, f"Missing column: {col!r}"
 
     def test_count_sums_to_n(self, balanced_df, balanced_path):
         """Sum of count column must equal the number of original rows."""
         m = ols("modis_median ~ ntl_harm + exog_control",
-                    data=balanced_path, compression=3, se_method="none", retain_compressed=True)
+                    data=balanced_path, compression=3, vcov="none", retain_compressed=True)
         assert m.df_compressed["count"].sum() == len(balanced_df)
 
     def test_higher_precision_more_strata(self, balanced_path):
         """compression=5 must yield at least as many strata as compression=3."""
         m3 = ols("modis_median ~ ntl_harm + exog_control",
-                     data=balanced_path, compression=3, se_method="none", retain_compressed=True)
+                     data=balanced_path, compression=3, vcov="none", retain_compressed=True)
         m5 = ols("modis_median ~ ntl_harm + exog_control",
-                     data=balanced_path, compression=5, se_method="none", retain_compressed=True)
+                     data=balanced_path, compression=5, vcov="none", retain_compressed=True)
         assert len(m5.df_compressed) >= len(m3.df_compressed)
 
     def test_compression_reduces_strata_count(self, balanced_df, balanced_path):
         """compression=1 must reduce the sample into fewer compressed strata."""
         m = ols("modis_median ~ ntl_harm + exog_control",
-                    data=balanced_path, compression=1, se_method="none")
+                    data=balanced_path, compression=1, vcov="none")
         assert 0 < m.n_compressed_rows < len(balanced_df)
         assert m.n_obs == len(balanced_df)
 
@@ -303,19 +303,19 @@ class TestCompressionStructure:
         """When CRV1 is requested the cluster column must survive into df_compressed."""
         m = ols("modis_median ~ ntl_harm + exog_control",
                     data=balanced_path, compression=3,
-                    se_method={"CRV1": "country"}, retain_compressed=True)
+                    vcov={"CRV1": "country"}, retain_compressed=True)
         assert "country" in m.df_compressed.columns
 
     def test_remove_singletons_no_op_without_fe(self, balanced_df, balanced_path):
         """remove_singletons=True must have no effect on a pooled OLS model."""
         m = ols("modis_median ~ ntl_harm",
-                    data=balanced_path, compression=3, se_method="none",
+                    data=balanced_path, compression=3, vcov="none",
                     remove_singletons=True)
         assert m.n_obs == len(balanced_df)
 
     def test_compression_minus_one_disables_grouping(self, balanced_df, balanced_path):
         m = ols("modis_median ~ ntl_harm + exog_control",
-                    data=balanced_path, compression=-1, se_method="none", retain_compressed=True)
+                    data=balanced_path, compression=-1, vcov="none", retain_compressed=True)
         assert m.n_compressed_rows == len(balanced_df)
         assert len(m.df_compressed) == len(balanced_df)
         assert np.all(m.df_compressed["count"].values == 1)

@@ -26,7 +26,7 @@ d = 0.7 * z + 0.3 * x + rng.normal(size=n)
 y = 1.0 + 1.5 * d + 0.5 * x + rng.normal(size=n)
 df = pd.DataFrame({"y": y, "x": x, "d": d, "z": z})
 
-m = ols("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", engine="duckdb")
+m = ols("y ~ x | 0 | (d ~ z)", data=df, vcov="HC1", engine="duckdb")
 assert "scipy.stats" not in sys.modules, f"scipy.stats imported: {sys.modules.get('scipy.stats')}"
 fstat = m.first_stage["d"].f_statistic
 assert fstat is not None and fstat > 10.0
@@ -62,7 +62,7 @@ def test_iterative_demean_memory_guard_accounts_for_dense_matrix():
     m = ols(
         "y ~ x | u + t",
         data=df,
-        se_method="HC1",
+        vcov="HC1",
         engine="duckdb",
         memory_limit="64MB",
         resources="off",
@@ -81,8 +81,8 @@ def test_errors_match_between_engines():
 
     for formula in ("y ~ x", "y ~ x | fe"):
         for se in ("iid", "HC1", {"CRV1": "fe"}):
-            m_duck = ols(formula, data=df, se_method=se, engine="duckdb", compression=-1)
-            m_np = ols(formula, data=df, se_method=se, engine="memory", compression=-1)
+            m_duck = ols(formula, data=df, vcov=se, engine="duckdb", compression=-1)
+            m_np = ols(formula, data=df, vcov=se, engine="memory", compression=-1)
             np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-10)
             np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-10)
 
@@ -99,7 +99,7 @@ def test_retained_rows_match_between_engines(formula, cluster):
     })
     rows = []
     for engine in ("memory", "duckdb"):
-        fit = ols(formula, df, se_method={"CRV1": cluster}, engine=engine, compression=8, retain_compressed=True)
+        fit = ols(formula, df, vcov={"CRV1": cluster}, engine=engine, compression=8, retain_compressed=True)
         rows.append(fit.df_compressed.round(8).sort_values(["x", cluster], ignore_index=True))
     assert set(rows[0][cluster]) == set(df[cluster])
     pd.testing.assert_frame_equal(*rows, check_dtype=False)
@@ -114,9 +114,9 @@ def test_retain_compressed():
     y = 1.0 + 2.0 * x + 0.5 * g + 0.2 * fe + rng.normal(0, 0.2, size=n)
     df = pd.DataFrame({"y": y, "x": x, "g": g, "fe": fe})
 
-    m_ols = ols("y ~ x", data=df, se_method="HC1", engine="duckdb", compression=-1, retain_compressed=True)
-    m_fe = ols("y ~ x | fe", data=df, se_method="HC1", engine="duckdb", compression=-1, retain_compressed=True)
-    m_cmp = ols("y ~ g", data=df, se_method="HC1", engine="duckdb", compression=None)
+    m_ols = ols("y ~ x", data=df, vcov="HC1", engine="duckdb", compression=-1, retain_compressed=True)
+    m_fe = ols("y ~ x | fe", data=df, vcov="HC1", engine="duckdb", compression=-1, retain_compressed=True)
+    m_cmp = ols("y ~ g", data=df, vcov="HC1", engine="duckdb", compression=None)
 
     assert len(m_ols.df_compressed) == n
     assert len(m_fe.df_compressed) == n
@@ -133,14 +133,14 @@ def test_auto_engine_uses_duckdb_when_a_pooled_fit_exceeds_the_budget():
     y = 1.0 + 2.0 * x + 0.5 * g + rng.normal(0, 0.5, size=n)
     df = pd.DataFrame({"y": y, "x": x, "g": g})
 
-    m_uncomp = ols("y ~ x", data=df, se_method="HC1", engine="auto", compression=-1, memory_limit="10MB", resources="off")
+    m_uncomp = ols("y ~ x", data=df, vcov="HC1", engine="auto", compression=-1, memory_limit="10MB", resources="off")
     assert m_uncomp.resolved_engine == "duckdb"
     assert m_uncomp.metadata["estimated_memory"] is not None
 
-    m_comp = ols("y ~ g", data=df, se_method="HC1", engine="auto", compression=None, memory_limit="10MB", resources="off")
+    m_comp = ols("y ~ g", data=df, vcov="HC1", engine="auto", compression=None, memory_limit="10MB", resources="off")
     assert m_comp.resolved_engine == "duckdb"
 
-    m_small = ols("y ~ x", data=df, se_method="HC1", engine="auto", compression=-1)
+    m_small = ols("y ~ x", data=df, vcov="HC1", engine="auto", compression=-1)
     assert m_small.resolved_engine == "memory"
 
 

@@ -289,7 +289,7 @@ def test_reference_beta_matches_omnireg(tmp_path, shape):
     benchlib.generate_parquet(case, path)
     reference = benchlib.reference_beta(path, case)["fe"]
     model = ols(benchlib.formulas(case)[0], pd.read_parquet(path),
-                    se_method={"CRV1": "fe1"}, fe_method="demean")
+                    vcov={"CRV1": "fe1"}, fe_method="demean")
     coef = model.coef()
     for name, value in reference.items():
         assert coef[name] == pytest.approx(value, abs=1e-9)

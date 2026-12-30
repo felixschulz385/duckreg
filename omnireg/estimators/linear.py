@@ -171,7 +171,7 @@ class _LinearEstimator(DuckEstimator):
     def estimate(self) -> np.ndarray:
         raise NotImplementedError("Use fit()")
 
-    def fit_vcov(self, se_method: str = SEMethod.HC1):
+    def fit_vcov(self, vcov: str = SEMethod.HC1):
         raise NotImplementedError("Use fit()")
 
     def _cleanup_tracked(self, keep_retained: bool = False) -> None:
@@ -341,15 +341,15 @@ class _LinearEstimator(DuckEstimator):
             singletons=singleton_mode,
         )
 
-    def fit(self, se_method: str = SEMethod.IID):
-        logger.debug("fit() START with se_method=%s", se_method)
-        self._no_vcov = se_method in (SEMethod.NONE, "none")
+    def fit(self, vcov: str = SEMethod.IID):
+        logger.debug("fit() START with vcov=%s", vcov)
+        self._no_vcov = vcov in (SEMethod.NONE, "none")
 
-        if isinstance(se_method, dict) or (
-            self.vcov_spec is None and not self._no_vcov and se_method is not None
+        if isinstance(vcov, dict) or (
+            self.vcov_spec is None and not self._no_vcov and vcov is not None
         ):
             self.vcov_spec = VcovSpec.build(
-                se_method=se_method,
+                vcov=vcov,
                 has_fixef=bool(self.fe_cols),
                 is_iv=self._is_iv,
                 has_cluster_col=bool(self.cluster_col),
@@ -358,7 +358,7 @@ class _LinearEstimator(DuckEstimator):
             effective = self.vcov_spec.vcov_detail
             if effective not in (SEMethod.IID, SEMethod.HC1, SEMethod.CRV1, "HC2", "HC3", "hetero"):
                 raise VcovTypeNotSupportedError(
-                    f"Unsupported se_method '{effective}'. "
+                    f"Unsupported vcov '{effective}'. "
                     "Supported types: iid, hetero, HC1, HC2, HC3, CRV1, none."
                 )
 

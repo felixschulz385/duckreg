@@ -83,7 +83,7 @@ def _same(data, formula, **kw):
 @pytest.mark.parametrize("engine", ["memory", "auto"])
 def test_fits_without_duckdb(tmp_path, kind, formula, engine):
     data = _as(kind, _frame(), tmp_path)
-    assert not _same(data, formula, engine=engine, se_method={"CRV1": "f"})
+    assert not _same(data, formula, engine=engine, vcov={"CRV1": "f"})
 
 
 def test_subset_and_transformations():
@@ -125,7 +125,7 @@ def test_key_types(tmp_path, kind, name):
         data = _as(kind, d, tmp_path)
     except Exception as exc:
         pytest.skip(f"no such column: {exc}")
-    opened = _same(data, "y ~ x | k", se_method={"CRV1": "k"})
+    opened = _same(data, "y ~ x | k", vcov={"CRV1": "k"})
     if kind == "pandas" or not direct:
         assert opened != direct or name.startswith("category of")
 
@@ -178,7 +178,7 @@ def test_user_table_is_not_changed(formula):
     d = _frame().dropna().reset_index(drop=True)  # no missing rows, so arrays may be shared
     before = d.copy(deep=True)
     for compression in (-1, None, 1):
-        assert not _fit(d, formula, compression=compression, se_method="HC1")[1]
+        assert not _fit(d, formula, compression=compression, vcov="HC1")[1]
     pd.testing.assert_frame_equal(d, before)
 
 

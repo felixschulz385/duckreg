@@ -261,7 +261,7 @@ class DuckEstimator(ABC):
         pass
 
     @abstractmethod
-    def fit_vcov(self, se_method: str = SEMethod.HC1):
+    def fit_vcov(self, vcov: str = SEMethod.HC1):
         """Compute variance-covariance matrix."""
         pass
 

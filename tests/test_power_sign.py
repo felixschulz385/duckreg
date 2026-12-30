@@ -25,7 +25,7 @@ def _panel_data(n=120, seed=42):
 def test_power_sign_ols(engine):
     df = _panel_data()
     formula = "y ~ I(-x^2) + I(x * 2^-1) + I(a^b^c)"
-    res = ols(formula, data=df, se_method="HC1", engine=engine).results
+    res = ols(formula, data=df, vcov="HC1", engine=engine).results
 
     X = np.column_stack([
         np.ones(len(df)),
@@ -37,7 +37,7 @@ def test_power_sign_ols(engine):
     np.testing.assert_allclose(res.coefficients, beta, rtol=1e-10)
 
     # Bare 2^-1 without intercept
-    res_const = ols("y ~ 0 + I(2^-1)", data=df, se_method="none", engine=engine).results
+    res_const = ols("y ~ 0 + I(2^-1)", data=df, vcov="none", engine=engine).results
     expected_const = np.linalg.lstsq(np.full((len(df), 1), 2.0 ** -1), df["y"].to_numpy(), rcond=None)[0]
     np.testing.assert_allclose(res_const.coefficients, expected_const, rtol=1e-10)
 
@@ -45,7 +45,7 @@ def test_power_sign_ols(engine):
 def test_power_sign_fixed_effects():
     df = _panel_data()
     formula = "y ~ I(-x^2) + I(x * 2^-1) + I(a^b^c) | f"
-    res = ols(formula, data=df, se_method="HC1").results
+    res = ols(formula, data=df, vcov="HC1").results
 
     X_raw = pd.DataFrame({
         "c1": -(df["x"] ** 2),
@@ -61,7 +61,7 @@ def test_power_sign_fixed_effects():
 def test_power_sign_2sls():
     df = _panel_data()
     formula = "y ~ I(-x^2) + I(x * 2^-1) + I(a^b^c) | 0 | (d ~ z)"
-    res = ols(formula, data=df, se_method="HC1").results
+    res = ols(formula, data=df, vcov="HC1").results
 
     exog = np.column_stack([
         np.ones(len(df)),

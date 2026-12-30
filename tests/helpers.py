@@ -104,7 +104,7 @@ def pyfixest_vcov(vcov: str):
     return {"CRV1": "country"} if vcov == "CRV1" else vcov
 
 
-def omnireg_se_method(vcov: str):
+def omnireg_vcov(vcov: str):
     return {"CRV1": "country"} if vcov == "CRV1" else vcov
 
 

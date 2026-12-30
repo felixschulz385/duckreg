@@ -20,7 +20,7 @@ def upgrade_data():
 
 
 def test_resources_close_retention_and_thread_one(upgrade_data):
-    model = ols("y ~ x", upgrade_data, se_method="none", threads=1, engine="duckdb")
+    model = ols("y ~ x", upgrade_data, vcov="none", threads=1, engine="duckdb")
     assert model._closed and model.conn is None
     assert int(model.metadata["threads"]) == 1
     model.close()
@@ -28,22 +28,22 @@ def test_resources_close_retention_and_thread_one(upgrade_data):
         _ = model.df_compressed
 
     retained = ols(
-        "y ~ x", upgrade_data, se_method="none", retain_compressed=True
+        "y ~ x", upgrade_data, vcov="none", retain_compressed=True
     )
     assert retained._closed
     assert retained.df_compressed is not None
 
 
 def test_automatic_compression_decisions(upgrade_data):
-    categorical = ols("y ~ period", upgrade_data, se_method="none")
-    continuous = ols("y ~ x", upgrade_data, se_method="none")
+    categorical = ols("y ~ period", upgrade_data, vcov="none")
+    continuous = ols("y ~ x", upgrade_data, vcov="none")
     assert categorical.resolved_compression is None
     assert continuous.resolved_compression == -1
 
 
 def test_automatic_memory_fallback(upgrade_data, monkeypatch):
     expected = ols(
-        "y ~ x", upgrade_data, se_method="none", engine="duckdb", compression=-1
+        "y ~ x", upgrade_data, vcov="none", engine="duckdb", compression=-1
     ).point_estimate
 
     def out_of_memory(*args, **kwargs):
@@ -51,7 +51,7 @@ def test_automatic_memory_fallback(upgrade_data, monkeypatch):
 
     monkeypatch.setattr(_core, "fit_arrays", out_of_memory)
     actual = ols(
-        "y ~ x", upgrade_data, se_method="none", engine="auto", compression=-1
+        "y ~ x", upgrade_data, vcov="none", engine="auto", compression=-1
     )
     np.testing.assert_allclose(actual.point_estimate, expected)
     assert actual.resolved_engine == "duckdb"
@@ -59,7 +59,7 @@ def test_automatic_memory_fallback(upgrade_data, monkeypatch):
 
 
 def test_numpy_map_matches_duckdb(upgrade_data):
-    kwargs = dict(se_method="HC1", compression=-1)
+    kwargs = dict(vcov="HC1", compression=-1)
     numpy_model = ols(
         "y ~ x | group + period", upgrade_data,
         engine="memory", **kwargs,
@@ -76,7 +76,7 @@ def test_numpy_map_matches_duckdb(upgrade_data):
 def test_none_is_strict_and_iv_diagnostics_are_unset(upgrade_data):
     model = ols(
         "y ~ x | | (endog ~ z)", upgrade_data,
-        se_method="none", engine="memory", compression=-1,
+        vcov="none", engine="memory", compression=-1,
     )
     assert model.vcov is None
     assert model.results.vcov is None

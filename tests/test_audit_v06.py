@@ -12,8 +12,8 @@ def _se(df, formula="y ~ x", **kw):
 
 # ---------------------------------------------------------------- finding 1
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
-@pytest.mark.parametrize("se_method", ["iid", "HC1"])
-def test_large_mean_outcome_ses_match_raw_ols(engine, se_method):
+@pytest.mark.parametrize("vcov", ["iid", "HC1"])
+def test_large_mean_outcome_ses_match_raw_ols(engine, vcov):
     rng = np.random.default_rng(201)
     n = 3000
     x = rng.integers(0, 3, size=n).astype(float)
@@ -23,27 +23,27 @@ def test_large_mean_outcome_ses_match_raw_ols(engine, se_method):
     b = np.linalg.lstsq(X, yc, rcond=None)[0]
     e = yc - X @ b
     inv = np.linalg.inv(X.T @ X)
-    if se_method == "iid":
+    if vcov == "iid":
         truth = np.sqrt(np.diag(inv * (e @ e) / (n - 2)))
     else:
         meat = (X * e[:, None]).T @ (X * e[:, None])
         truth = np.sqrt(np.diag(inv @ meat @ inv * n / (n - 2)))
-    se = _se(pd.DataFrame({"y": y, "x": x}), se_method=se_method, engine=engine)
+    se = _se(pd.DataFrame({"y": y, "x": x}), vcov=vcov, engine=engine)
     np.testing.assert_allclose(se, truth, rtol=1e-4)
 
 
 # ---------------------------------------------------------------- finding 2
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
-@pytest.mark.parametrize("se_method", ["iid", "HC1"])
-def test_dummy_trap_drops_with_warning(engine, se_method):
+@pytest.mark.parametrize("vcov", ["iid", "HC1"])
+def test_dummy_trap_drops_with_warning(engine, vcov):
     rng = np.random.default_rng(2)
     n = 5000
     a = rng.integers(0, 2, size=n).astype(float)
     df = pd.DataFrame({"a": a, "b": 1.0 - a, "x": rng.normal(size=n)})
     df["y"] = 1.0 + 2.0 * df["a"] + df["x"] + rng.normal(size=n)
     with pytest.warns(UserWarning, match="b"):
-        m = ols("y ~ a + b + x", data=df, se_method=se_method, engine=engine)
-    ref = ols("y ~ a + x", data=df, se_method=se_method, engine=engine)
+        m = ols("y ~ a + b + x", data=df, vcov=vcov, engine=engine)
+    ref = ols("y ~ a + x", data=df, vcov=vcov, engine=engine)
     assert list(m.coef_names_) == ["Intercept", "a", "x"]
     assert m.results.dropped_collinear == ["b"]
     assert "Dropped (collinear): b" in m.summary()
@@ -62,8 +62,8 @@ def test_time_invariant_regressor_with_unit_fe_drops_with_warning(engine):
         "female": female, "id": ids,
     })
     with pytest.warns(UserWarning, match="female"):
-        m = ols("y ~ x + female | id", data=df, se_method="HC1", engine=engine)
-    ref = ols("y ~ x | id", data=df, se_method="HC1", engine=engine)
+        m = ols("y ~ x + female | id", data=df, vcov="HC1", engine=engine)
+    ref = ols("y ~ x | id", data=df, vcov="HC1", engine=engine)
     assert list(m.coef_names_) == ["x"]
     assert m.results.dropped_collinear == ["female"]
     np.testing.assert_allclose(m.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
@@ -78,20 +78,20 @@ def test_all_regressors_absorbed_by_fe_raises(engine):
     female = (rng.random(200) < 0.5).astype(float)[ids]
     df = pd.DataFrame({"y": rng.normal(size=ids.size), "female": female, "id": ids})
     with pytest.raises(ValueError, match="collinear|absorbed"):
-        ols("y ~ female | id", data=df, se_method="HC1", engine=engine)
+        ols("y ~ female | id", data=df, vcov="HC1", engine=engine)
 
 
 # ---------------------------------------------------------------- finding 5
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
-@pytest.mark.parametrize("se_method", ["HC2", "HC3"])
-def test_hc23_compressed_equals_raw_without_warning(engine, se_method, caplog):
+@pytest.mark.parametrize("vcov", ["HC2", "HC3"])
+def test_hc23_compressed_equals_raw_without_warning(engine, vcov, caplog):
     rng = np.random.default_rng(5)
     n = 2000
     x = rng.integers(0, 4, size=n).astype(float)
     y = 1.0 + 0.5 * x + rng.normal(0, 1 + x, size=n)
     df = pd.DataFrame({"y": y, "x": x})
-    a = _se(df, se_method=se_method, engine=engine, compression=None)
-    b = _se(df, se_method=se_method, engine=engine, compression=-1)
+    a = _se(df, vcov=vcov, engine=engine, compression=None)
+    b = _se(df, vcov=vcov, engine=engine, compression=-1)
     np.testing.assert_allclose(a, b, rtol=1e-8)
     assert "Approximation" not in caplog.text
 
@@ -111,7 +111,7 @@ def test_float_nan_rows_dropped_identically_by_both_fitters(tmp_path):
     keep = ~np.isnan(y)
     ref = np.polyfit(x[keep], y[keep], 1)[::-1]  # [intercept, slope]
     for engine in ("memory", "duckdb"):
-        m = ols("y ~ x", data=str(path), se_method="iid", engine=engine)
+        m = ols("y ~ x", data=str(path), vcov="iid", engine=engine)
         np.testing.assert_allclose(m.coef().to_numpy(), ref, rtol=1e-8)
         assert m.n_obs == keep.sum()
 
@@ -126,7 +126,7 @@ def test_fe_nesting_detected_in_either_fe_order(order):
     x = rng.normal(size=firm.size)
     y = x + rng.normal(size=firm.size)
     df = pd.DataFrame({"y": y, "x": x, "firm": firm, "industry": industry, "year": year})
-    m = ols(f"y ~ x | {order} + year", data=df, se_method="HC1", engine="duckdb")
+    m = ols(f"y ~ x | {order} + year", data=df, vcov="HC1", engine="duckdb")
     k_fe, n_fe, k_nested, n_nested = m.get_vcov_fe_params()
     assert (k_nested, n_nested) == (10, 1)  # industry (10 levels) is spanned by firm
     assert k_fe == 100 + 10 + 8 and n_fe == 3
@@ -135,12 +135,12 @@ def test_fe_nesting_detected_in_either_fe_order(order):
 # ----------------------------------------------------------------- finding 4
 
 
-@pytest.mark.parametrize("se_method", ["HC2", "HC3"])
-def test_leverage_with_many_regressors_on_duckdb(se_method):
+@pytest.mark.parametrize("vcov", ["HC2", "HC3"])
+def test_leverage_with_many_regressors_on_duckdb(vcov):
     k = 60  # 40 already exceeded DuckDB's expression depth limit
     df = pd.DataFrame(np.random.default_rng(3).normal(size=(400, k + 1)), columns=["y", *(f"x{i}" for i in range(k))])
     formula = "y ~ " + " + ".join(df.columns[1:])
-    a, b = (ols(formula, data=df, se_method=se_method, engine=f) for f in ("memory", "duckdb"))
+    a, b = (ols(formula, data=df, vcov=vcov, engine=f) for f in ("memory", "duckdb"))
     np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-9, atol=1e-14)
 
 
@@ -156,7 +156,7 @@ def _corr_mediator_df(n=3000, seed=31):
     return pd.DataFrame({"y": y, "x": x, "m1": m1, "m2": m2, "g": rng.integers(0, 40, n)})
 
 
-def _oracle_tie_se(df, se_method):
+def _oracle_tie_se(df, vcov):
     """Stacked delta method on raw data: Var(TIE) = B'Cov(a)B + A'Var(b)A (+ 2 B'Cov(a,b)A)."""
     n = len(df)
     X = np.column_stack([np.ones(n), df["x"]])
@@ -175,12 +175,12 @@ def _oracle_tie_se(df, se_method):
     k, ko = X.shape[1], Xo.shape[1]
     u = X @ bread[:, 1]
     A = np.array(A)
-    if se_method == "iid":
+    if vcov == "iid":
         covA = bread[1, 1] * (E.T @ E) / (n - 1) * (n - 1) / (n - k)
         covb = bo * (eo @ eo) / (n - 1) * (n - 1) / (n - ko)
         return float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A))
-    if isinstance(se_method, dict):
-        g_ids = df[next(iter(se_method.values()))].to_numpy()
+    if isinstance(vcov, dict):
+        g_ids = df[next(iter(vcov.values()))].to_numpy()
         _, code = np.unique(g_ids, return_inverse=True)
         G = int(code.max()) + 1
         Sa = np.column_stack([np.bincount(code, weights=(E * u[:, None])[:, j], minlength=G) for j in range(2)])
@@ -191,7 +191,7 @@ def _oracle_tie_se(df, se_method):
         covb = ssc_o * (bo @ (So.T @ So) @ bo)
         covAb = np.sqrt(ssc_a * ssc_o) * (Sa.T @ (So @ bo[:, 2:]))
         return float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A + 2.0 * B @ covAb @ A))
-    power = {"HC2": 0.5, "HC3": 1.0}.get(se_method, 0.0)
+    power = {"HC2": 0.5, "HC3": 1.0}.get(vcov, 0.0)
     sa = (1.0 / np.maximum(1.0 - np.sum((X @ bread) * X, axis=1), 1e-10) ** power) if power else 1.0
     so = (1.0 / np.maximum(1.0 - np.sum((Xo @ bo) * Xo, axis=1), 1e-10) ** power) if power else 1.0
     Psi = E * (u * sa)[:, None]
@@ -202,25 +202,25 @@ def _oracle_tie_se(df, se_method):
 
 
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
-@pytest.mark.parametrize("se_method", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
-def test_total_indirect_se_includes_cross_mediator_covariance(engine, se_method):
+@pytest.mark.parametrize("vcov", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
+def test_total_indirect_se_includes_cross_mediator_covariance(engine, vcov):
     from omnireg import DuckMediation
 
     df = _corr_mediator_df()
     med = DuckMediation(
         db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
         mediators=["m1", "m2"], controls=[], fe_cols=[], fe_method=None,
-        cluster_col="g" if isinstance(se_method, dict) else None, engine=engine, seed=1,
+        cluster_col="g" if isinstance(vcov, dict) else None, engine=engine, seed=1,
     )
     med.conn.register("data", df)
-    med.fit(se_method=se_method)
+    med.fit(vcov=vcov)
     got = float(np.ravel(med.mediation_results.effects.total_indirect_se)[0])
-    np.testing.assert_allclose(got, _oracle_tie_se(df, se_method), rtol=1e-6)
+    np.testing.assert_allclose(got, _oracle_tie_se(df, vcov), rtol=1e-6)
 
 
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
-@pytest.mark.parametrize("se_method", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
-def test_single_mediator_total_indirect_se_matches_indirect_se(engine, se_method):
+@pytest.mark.parametrize("vcov", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
+def test_single_mediator_total_indirect_se_matches_indirect_se(engine, vcov):
     """With one mediator, total indirect SE must equal the specific indirect SE."""
     from omnireg import DuckMediation
 
@@ -228,10 +228,10 @@ def test_single_mediator_total_indirect_se_matches_indirect_se(engine, se_method
     med = DuckMediation(
         db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
         mediators=["m1"], controls=[], fe_cols=[], fe_method=None,
-        cluster_col="g" if isinstance(se_method, dict) else None, engine=engine, seed=1,
+        cluster_col="g" if isinstance(vcov, dict) else None, engine=engine, seed=1,
     )
     med.conn.register("data", df)
-    med.fit(se_method=se_method)
+    med.fit(vcov=vcov)
     eff = med.mediation_results.effects
     np.testing.assert_allclose(eff.total_indirect_se, np.ravel(eff.indirect_se), rtol=1e-12)
 
@@ -246,9 +246,9 @@ def test_time_invariant_regressor_with_two_way_fe_on_unbalanced_panel_drops(engi
     df["x"] = rng.normal(size=len(df))
     df["y"] = df["x"] + rng.normal(size=len(df))
     with pytest.warns(UserWarning, match="female"):
-        m = ols("y ~ x + female | id + year", data=df, se_method="HC1",
+        m = ols("y ~ x + female | id + year", data=df, vcov="HC1",
                     engine=engine)
-    ref = ols("y ~ x | id + year", data=df, se_method="HC1",
+    ref = ols("y ~ x | id + year", data=df, vcov="HC1",
                   engine=engine)
     assert list(m.coef_names_) == ["x"]
     assert m.results.dropped_collinear == ["female"]
@@ -265,7 +265,7 @@ def test_single_absorbed_regressor_with_two_way_fe_raises(engine):
     df["female"] = (rng.random(150) < 0.5).astype(float)[df["id"]]
     df["y"] = rng.normal(size=len(df))
     with pytest.raises(ValueError, match="collinear|absorbed"):
-        ols("y ~ female | id + year", data=df, se_method="HC1",
+        ols("y ~ female | id + year", data=df, vcov="HC1",
                 engine=engine)
 
 
@@ -337,14 +337,14 @@ def test_mediation_drops_collinear_control_and_rejects_collinear_exposure(engine
     )
     med.conn.register("data", df)
     with pytest.warns(UserWarning, match="c2"):
-        med.fit(se_method="HC1")
+        med.fit(vcov="HC1")
 
     ref = DuckMediation(
         db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
         mediators=["m"], controls=["c1"], engine=engine, seed=1,
     )
     ref.conn.register("data", df)
-    ref.fit(se_method="HC1")
+    ref.fit(vcov="HC1")
     np.testing.assert_allclose(med.mediation_results.effects.direct, ref.mediation_results.effects.direct, rtol=1e-10)
     np.testing.assert_allclose(med.mediation_results.effects.total_indirect, ref.mediation_results.effects.total_indirect, rtol=1e-10)
     np.testing.assert_allclose(med.mediation_results.effects.total_indirect_se, ref.mediation_results.effects.total_indirect_se, rtol=1e-10)
@@ -364,13 +364,13 @@ def test_mediation_drops_collinear_control_and_rejects_collinear_exposure(engine
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         with pytest.raises(ValueError, match="collinear|absorbed"):
-            med_bad.fit(se_method="HC1")
+            med_bad.fit(vcov="HC1")
     assert [w for w in caught if issubclass(w.category, UserWarning)] == []
 
 
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
-@pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "fe1"}])
-def test_collinearity_crv1_and_fe_parity(engine, se_method):
+@pytest.mark.parametrize("vcov", ["iid", "HC1", {"CRV1": "fe1"}])
+def test_collinearity_crv1_and_fe_parity(engine, vcov):
     rng = np.random.default_rng(42)
     n = 1200
     fe1 = np.repeat(np.arange(40), 30)
@@ -390,17 +390,17 @@ def test_collinearity_crv1_and_fe_parity(engine, se_method):
         ("y ~ x + a_i + b_t | fe1 + fe2", "y ~ x | fe1 + fe2"),
     ]
     for collin_f, clean_f in pairs:
-        ref = ols(clean_f, data=df, se_method=se_method, engine=engine)
+        ref = ols(clean_f, data=df, vcov=vcov, engine=engine)
         with pytest.warns(UserWarning):
-            fit = ols(collin_f, data=df, se_method=se_method, engine=engine)
+            fit = ols(collin_f, data=df, vcov=vcov, engine=engine)
         np.testing.assert_allclose(fit.coef().to_numpy(), ref.coef().to_numpy(), rtol=1e-10)
         np.testing.assert_allclose(fit.se().to_numpy(), ref.se().to_numpy(), rtol=1e-10)
         assert fit.results.df_t == ref.results.df_t
 
 
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
-@pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "fe1"}])
-def test_collinearity_matches_pyfixest(engine, se_method):
+@pytest.mark.parametrize("vcov", ["iid", "HC1", {"CRV1": "fe1"}])
+def test_collinearity_matches_pyfixest(engine, vcov):
     pf = pytest.importorskip("pyfixest")
     rng = np.random.default_rng(42)
     n = 1200
@@ -420,13 +420,13 @@ def test_collinearity_matches_pyfixest(engine, se_method):
         "y ~ x + a_i | fe1",
         "y ~ x + a_i + b_t | fe1 + fe2",
     ):
-        ref = pf.feols(formula, data=df, vcov=se_method)
+        ref = pf.feols(formula, data=df, vcov=vcov)
         with pytest.warns(UserWarning):
-            fit = ols(formula, data=df, se_method=se_method, engine=engine)
+            fit = ols(formula, data=df, vcov=vcov, engine=engine)
         np.testing.assert_allclose(fit.coef().to_numpy(), np.asarray(ref.coef()), rtol=1e-7)
         np.testing.assert_allclose(fit.se().to_numpy(), np.asarray(ref.se()), rtol=1e-7)
         np.testing.assert_allclose(fit.confint().to_numpy(), np.asarray(ref.confint()), rtol=1e-7)
-        if isinstance(se_method, dict):
+        if isinstance(vcov, dict):
             g = ref._G[0] if isinstance(ref._G, list) else ref._G
             assert fit.results.df_t == g - 1
 
@@ -441,6 +441,6 @@ def test_large_mean_outcome_r_squared_matches_raw_ols(engine):
     X = np.column_stack([np.ones(n), x])
     e = yc - X @ np.linalg.lstsq(X, yc, rcond=None)[0]
     r2 = 1.0 - (e @ e) / np.sum((yc - yc.mean()) ** 2)
-    m = ols("y ~ x", data=pd.DataFrame({"y": y, "x": x}), se_method="iid", engine=engine)
+    m = ols("y ~ x", data=pd.DataFrame({"y": y, "x": x}), vcov="iid", engine=engine)
     actual_r2 = 1.0 - m.vcov_meta["sigma2"] * (n - 1) / np.sum((yc - yc.mean()) ** 2)
     np.testing.assert_allclose(actual_r2, r2, rtol=1e-6)

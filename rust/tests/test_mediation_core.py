@@ -33,11 +33,11 @@ def mediation_data(n=600, seed=0):
     })
 
 
-def fit_class(formula, df, *, se_method, engine, **kw):
+def fit_class(formula, df, *, vcov, engine, **kw):
     """`DuckMediation` with controls, which `ols()` does not offer."""
     med = DuckMediation(db_name=":memory:", table_name="data", engine=engine, **kw)
     med.conn.register("data", df)
-    med.fit(se_method=se_method)
+    med.fit(vcov=vcov)
     return med
 
 
@@ -58,7 +58,7 @@ def test_matches_the_reference(effects, engine):
         for se in SE if effects else [*SE, "HC2", "HC3"]:
             if effects and rhs.startswith("0"):
                 continue
-            assert not isinstance(assert_same(df, f"y ~ {rhs}{effects}", se_method=se, engine=engine), str)
+            assert not isinstance(assert_same(df, f"y ~ {rhs}{effects}", vcov=se, engine=engine), str)
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -68,20 +68,20 @@ def test_controls(engine):
     base = dict(outcome="y", exposures=["x"], mediators=["m1", "m2"], engine=engine, fit=fit_class, seed=1)
     for se in ("HC1", {"CRV1": "c1 + c2"}):
         for controls in (["w"], ["w", "w2"], ["w", "on_m"]):  # `on_m` goes in the outcome equation only
-            fit = assert_same(df, None, controls=controls, se_method=se, **base)
+            fit = assert_same(df, None, controls=controls, vcov=se, **base)
             assert fit.dropped_collinear == controls[1:]
-        fit = assert_same(df, None, controls=["w", "by_f1"], fe_cols=["f1"], se_method=se, **base)
+        fit = assert_same(df, None, controls=["w", "by_f1"], fe_cols=["f1"], vcov=se, **base)
         assert fit.dropped_collinear == ["by_f1"]
         # no mediators, and no exposures
-        assert_same(df, None, controls=["w"], se_method=se, **{**base, "mediators": []})
-        assert_same(df, None, controls=["w"], se_method=se, **{**base, "exposures": []})
+        assert_same(df, None, controls=["w"], vcov=se, **{**base, "mediators": []})
+        assert_same(df, None, controls=["w"], vcov=se, **{**base, "exposures": []})
 
 
 @pytest.mark.parametrize("engine", ENGINES)
 def test_collinear_exposures_and_large_means(engine):
     df = mediation_data(seed=2)
     df["x2"], df["by_f1"] = 2 * df.x, df.f1 * 0.5
-    kw = dict(se_method="HC1", engine=engine)
+    kw = dict(vcov="HC1", engine=engine)
     assert "['x2']" in assert_same(df, "y ~ x + x2 + via(m1)", **kw)
     assert "['by_f1']" in assert_same(df, "y ~ x + by_f1 + via(m1) | f1", **kw)
     assert "collinear" in assert_same(df, "y ~ x + via(x2)", **kw)
@@ -102,7 +102,7 @@ def test_one_sample(engine):
     df.loc[50, "p"] = 0.0  # the log is not finite
     for formula in ("y ~ x + via(m1, m2)", "y ~ x + via(m1, log(p)) | f1"):
         for kw in ({}, {"remove_singletons": False}, {"subset": "w > 0"}):
-            assert_same(df, formula, se_method={"CRV1": "c1"}, engine=engine, **kw)
+            assert_same(df, formula, vcov={"CRV1": "c1"}, engine=engine, **kw)
 
 
 def test_negative_variance_of_an_effect():
@@ -112,7 +112,7 @@ def test_negative_variance_of_an_effect():
         df = pd.DataFrame(rng.normal(size=(60, 3)), columns=["x", "u", "e"])
         df["m"], df["y"] = 0.1 * df.x + df.u, 0.1 * df.u + df.e
         df["c1"], df["c2"] = rng.integers(0, 3, 60), rng.integers(0, 3, 60)
-        fit = assert_same(df, "y ~ x + via(m)", se_method={"CRV1": "c1 + c2"}, engine=ENGINES[seed % 2], atol=1e-9)
+        fit = assert_same(df, "y ~ x + via(m)", vcov={"CRV1": "c1 + c2"}, engine=ENGINES[seed % 2], atol=1e-9)
         seen += np.isnan(fit.mediation_results.effects.indirect_se).any()
     assert seen
 
@@ -131,7 +131,7 @@ def test_100_random_models():
         rhs = ["x", "x + w", "x*w", "w + x"][rng.integers(0, 4)]
         mediators = ["m1", "m2", "m1, m2", "m1, m2, m3"][rng.integers(0, 4)]
         se = [*SE, {"CRV1": "f1"}][rng.integers(0, len(SE) + 1)]
-        fit = assert_same(df, f"y ~ {rhs} + via({mediators}){effects}", rtol=1e-5, atol=1e-7, se_method=se,
+        fit = assert_same(df, f"y ~ {rhs} + via({mediators}){effects}", rtol=1e-5, atol=1e-7, vcov=se,
                           engine=ENGINES[rng.integers(0, 2)], remove_singletons=bool(rng.integers(0, 2)))
         fitted += not isinstance(fit, str)
     assert fitted > 80

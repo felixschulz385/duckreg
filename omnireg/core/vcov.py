@@ -107,14 +107,14 @@ class VcovSpec:
     @classmethod
     def build(
         cls,
-        se_method: str,
+        vcov: str,
         ssc_config: Optional[Dict[str, Any]] = None,
         has_fixef: bool = False,
         is_iv: bool = False,
         has_cluster_col: bool = False,
     ) -> "VcovSpec":
         """
-        Parse se_method string into a validated VcovSpec.
+        Parse vcov into a validated VcovSpec.
         This is the single place where validation and defaulting happens.
         Raises VcovTypeNotSupportedError or ValueError on invalid input.
 
@@ -125,7 +125,7 @@ class VcovSpec:
         """
         vcov_type, vcov_detail, is_clustered, cluster_vars = \
             parse_vcov_specification(
-                se_method, has_fixef=has_fixef, is_iv=is_iv,
+                vcov, has_fixef=has_fixef, is_iv=is_iv,
                 has_cluster_col=has_cluster_col,
             )
         if ssc_config is not None:

@@ -33,7 +33,7 @@ def test_every_type_of_key(tmp_path, kind):
     )
     for formula, se in [("y ~ x", {"CRV1": "k"}), ("y ~ x | k", {"CRV1": "g"}), ("y ~ x | k^g", {"CRV1": "k + g"})]:
         # BETWEEN is SQL text, so DuckDB reads the source
-        a, b = (ols(formula, path, engine=e, se_method=se, subset="x BETWEEN -1 AND 0.9", retain_compressed=True)
+        a, b = (ols(formula, path, engine=e, vcov=se, subset="x BETWEEN -1 AND 0.9", retain_compressed=True)
                 for e in ("memory", "duckdb"))
         assert (a.resolved_engine, b.resolved_engine) == ("memory", "duckdb")
         assert (a.n_obs, a.n_rows_dropped_singletons) == (b.n_obs, b.n_rows_dropped_singletons)
@@ -62,7 +62,7 @@ def test_memory_fit_of_a_source_that_duckdb_reads(effects):
     df["y"] = df.x + rng.normal(size=300)
     df.loc[3, "x"], df.loc[4, "h"] = np.nan, None
     # BETWEEN is SQL text, which only DuckDB evaluates
-    a, b = (ols(f"y ~ x{effects}", df, engine=e, se_method={"CRV1": "g"}, subset="x BETWEEN -1 AND 2")
+    a, b = (ols(f"y ~ x{effects}", df, engine=e, vcov={"CRV1": "g"}, subset="x BETWEEN -1 AND 2")
             for e in ("memory", "duckdb"))
     assert a.n_obs == b.n_obs
     np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-9)

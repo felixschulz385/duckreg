@@ -170,7 +170,7 @@ def test_direct_scratch_names_are_prefixed(tmp_path, formula):
         model = Duck2SLS(seed=1, vcov_spec=spec, **kwargs)
     else:
         model = (DuckFE if parsed.get_fe_names() else DuckRegression)(seed=1, vcov_spec=spec, **kwargs)
-    model.fit(se_method="HC1")
+    model.fit(vcov="HC1")
     model.close()
     with duckdb.connect(str(path)) as con:
         con.execute("DROP TABLE src")
@@ -224,7 +224,7 @@ def test_non_finite_transforms_are_dropped(case, engine, tmp_path):
     df = _frame_nonpositive()
     path = tmp_path / "data.parquet"  # DuckDB once folded isnan() away on parquet scans
     df.to_parquet(path)
-    kwargs = dict(engine=engine, se_method="HC1")
+    kwargs = dict(engine=engine, vcov="HC1")
     model, messages = _fit_with_warnings(F3_CASES[case], str(path), **kwargs)
     hand, none = _fit_with_warnings(F3_CASES[case], _finite_rows(df), **kwargs)
 
@@ -332,7 +332,7 @@ def _stacked_effects_se(df, mediators, clusters, fe, model):
 def test_clustered_mediation_se_matches_stacked_influence(mediators, clusters, fe, engine):
     df = _frame_clustered()
     formula = f"y ~ x + via({', '.join(mediators)})" + (" | fe" if fe else "")
-    model = ols(formula, df, se_method={"CRV1": " + ".join(clusters)}, engine=engine)
+    model = ols(formula, df, vcov={"CRV1": " + ".join(clusters)}, engine=engine)
     eff = model.mediation_results.effects
     indirect, total_indirect, total = _stacked_effects_se(df, mediators, clusters, fe, model)
     np.testing.assert_allclose(np.ravel(eff.indirect_se), indirect, rtol=1e-6)
@@ -341,10 +341,10 @@ def test_clustered_mediation_se_matches_stacked_influence(mediators, clusters, f
 
 
 @pytest.mark.parametrize("engine", ENGINES)
-@pytest.mark.parametrize("se_method", ["iid", "HC1"])
-def test_unclustered_mediation_se_has_no_cross_equation_term(se_method, engine):
+@pytest.mark.parametrize("vcov", ["iid", "HC1"])
+def test_unclustered_mediation_se_has_no_cross_equation_term(vcov, engine):
     df = _frame_clustered()
-    model = ols("y ~ x + via(m1)", df, se_method=se_method, engine=engine)
+    model = ols("y ~ x + via(m1)", df, vcov=vcov, engine=engine)
     res, eff = model.mediation_results, model.mediation_results.effects
     med, out = res.mediator_results["m1"], res.outcome_result
     a, b = med.coefficients.flat[1], out.coefficients.flat[2]
@@ -443,7 +443,7 @@ def _twoway_warns(seed, scale, engine):
     })
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        ols("y ~ x", df, se_method={"CRV1": "c1 + c2"}, engine=engine)
+        ols("y ~ x", df, vcov={"CRV1": "c1 + c2"}, engine=engine)
     return any("positive semi-definite" in str(w.message) for w in caught)
 
 
@@ -476,8 +476,8 @@ def _discrete_frame(n, seed=4):
 def test_discrete_transforms_are_compressed(formula, n, engine):
     df = _discrete_frame(n)
     se = {"CRV1": "cl"}
-    model = ols(formula, df, se_method=se, engine=engine)
-    full = ols(formula, df, se_method=se, engine=engine, compression=-1)
+    model = ols(formula, df, vcov=se, engine=engine)
+    full = ols(formula, df, vcov=se, engine=engine, compression=-1)
     assert model.resolved_compression is None
     assert model.n_compressed_rows < 400
     np.testing.assert_allclose(model.results.coefficients, full.results.coefficients, rtol=1e-10, atol=1e-10)
@@ -506,7 +506,7 @@ def test_available_cpus_respects_slurm():
 @pytest.mark.parametrize("formula", ["y ~ d", "y ~ d | q", "y ~ d + via(c)"])
 def test_bare_crv1_is_rejected_with_the_right_form(formula, se):
     with pytest.raises(ValueError, match=r"\{'CRV1': 'cluster_col'\}"):
-        ols(formula, _discrete_frame(500), se_method=se)
+        ols(formula, _discrete_frame(500), vcov=se)
 
 
 def test_bare_crv1_works_with_a_separate_cluster():
@@ -547,7 +547,7 @@ def _fe_frame():
 ])
 def test_transformed_fixed_effects_match_a_column_made_by_hand(formula, by_hand, backend):
     df = _fe_frame()
-    kwargs = dict(engine=backend, se_method="HC1")
+    kwargs = dict(engine=backend, vcov="HC1")
     model, hand = ols(formula, df, **kwargs), ols(by_hand, df, **kwargs)
     np.testing.assert_allclose(model.coef(), hand.coef(), rtol=1e-8)
     np.testing.assert_allclose(model.se(), hand.se(), rtol=1e-8)

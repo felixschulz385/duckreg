@@ -64,7 +64,7 @@ def test_matches_the_reference(effects, engine):
     for iv in ("(d1 ~ z1)", "(d1 ~ z1 + z2)", "(d1 + d2 ~ z1 + z2 + z3)"):
         for rhs in ("x + w", "1"):
             for se in SE:
-                fit = assert_same(df, f"y ~ {rhs} | {effects} | {iv}", se_method=se, engine=engine)
+                fit = assert_same(df, f"y ~ {rhs} | {effects} | {iv}", vcov=se, engine=engine)
                 assert not isinstance(fit, str)
 
 
@@ -72,11 +72,11 @@ def test_matches_the_reference(effects, engine):
 def test_without_intercept_and_with_large_means(engine):
     df = iv_data(seed=1)
     for se in SE:
-        assert_same(df, "y ~ 0 + x | 0 | (d1 ~ z1 + z2)", se_method=se, engine=engine)
+        assert_same(df, "y ~ 0 + x | 0 | (d1 ~ z1 + z2)", vcov=se, engine=engine)
     for name in ("y", "x", "d1", "z1"):
         df[name] += 1e6
     for effects in ("0", "f1"):
-        assert_same(df, f"y ~ x | {effects} | (d1 ~ z1)", se_method="HC1", engine=engine, rtol=1e-5, atol=1e-4)
+        assert_same(df, f"y ~ x | {effects} | (d1 ~ z1)", vcov="HC1", engine=engine, rtol=1e-5, atol=1e-4)
 
 
 @pytest.mark.parametrize("engine", ENGINES)
@@ -84,7 +84,7 @@ def test_collinear_columns_and_errors(engine):
     df = iv_data(seed=2)
     df["z4"], df["x2"], df["by_f1"] = 2 * df.z1 + df.x, 3 * df.x, df.f1 * 1.5
     df["d3"] = 2 * df.d1
-    kw = dict(se_method="HC1", engine=engine)
+    kw = dict(vcov="HC1", engine=engine)
     assert assert_same(df, "y ~ x + x2 | 0 | (d1 ~ z1 + z4)", **kw).dropped_collinear == ["x2", "z4"]
     assert assert_same(df, "y ~ x + by_f1 | f1 | (d1 ~ z1)", **kw).dropped_collinear == ["by_f1"]
     assert "underidentified" in assert_same(df, "y ~ x | f1 | (d1 ~ by_f1)", **kw)
@@ -103,13 +103,13 @@ def test_sample_of_both_stages(engine):
     df.loc[50, "p"] = 0.0  # the log is not finite
     for formula in ("y ~ x | 0 | (d1 ~ z1 + z2)", "y ~ x | f1 | (d1 ~ z1 + log(p))"):
         for kw in ({}, {"remove_singletons": False}, {"subset": "w > 0"}):
-            assert_same(df, formula, se_method={"CRV1": "c1"}, engine=engine, **kw)
+            assert_same(df, formula, vcov={"CRV1": "c1"}, engine=engine, **kw)
 
 
 @pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("effects", ["0", "f1"])
 def test_retained_rows(effects, engine):
-    df, kw = iv_data(n=200, seed=4), dict(se_method={"CRV1": "c1"}, engine=engine, retain_compressed=True)
+    df, kw = iv_data(n=200, seed=4), dict(vcov={"CRV1": "c1"}, engine=engine, retain_compressed=True)
     formula = f"y ~ x | {effects} | (d1 ~ z1)"
     a = ols(formula, df, **kw).df_compressed
     b = pd.DataFrame(reference(df, formula, **kw)["retained"])
@@ -131,7 +131,7 @@ def test_100_random_models():
         rhs = ["1", "x", "x + w", "x*w"][rng.integers(0, 4)] if k else ["1", "x", "0 + x", "x + w"][rng.integers(0, 4)]
         iv = ["d1 ~ z1", "d1 ~ z1 + z2", "d1 + d2 ~ z1 + z2", "d1 + d2 ~ z1 + z2 + z3"][rng.integers(0, 4)]
         se = [*SE, {"CRV1": "f1"}][rng.integers(0, len(SE) + 1)]
-        fit = assert_same(df, f"y ~ {rhs} | {effects} | ({iv})", rtol=1e-5, atol=1e-7, se_method=se,
+        fit = assert_same(df, f"y ~ {rhs} | {effects} | ({iv})", rtol=1e-5, atol=1e-7, vcov=se,
                           engine=ENGINES[rng.integers(0, 2)], remove_singletons=bool(rng.integers(0, 2)))
         fitted += not isinstance(fit, str)
     assert fitted > 90

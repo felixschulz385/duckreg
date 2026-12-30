@@ -45,7 +45,7 @@ EXPECTED_COLS = [
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
 def test_linear_and_joint_against_numpy(engine):
     df = _panel_df()
-    fit = ols("y ~ x1 + x2 + x3", data=df, se_method="HC1", engine=engine)
+    fit = ols("y ~ x1 + x2 + x3", data=df, vcov="HC1", engine=engine)
     b = fit.results.coefficients.flatten()
     v = fit.results.vcov
     df2 = fit.results.df_t
@@ -119,7 +119,7 @@ def test_against_car_and_marginaleffects_reference():
     # Reference generated with car 3.1.5 and marginaleffects 1.0.0 on _deterministic_car_df()
     # using lm(y ~ x1 + x2 + x3, data = df) (iid standard errors, df.residual = 26).
     df = _deterministic_car_df()
-    fit = ols("y ~ x1 + x2 + x3", data=df, se_method="iid", engine="memory")
+    fit = ols("y ~ x1 + x2 + x3", data=df, vcov="iid", engine="memory")
 
     # car::linearHypothesis (v3.1.5)
     r1 = fit.test("x1 = x2")
@@ -157,7 +157,7 @@ def test_against_car_and_marginaleffects_reference():
 
 def test_nonlinear_delta_method_by_hand():
     df = _panel_df()
-    fit = ols("y ~ x1 + x2 + x3", data=df, se_method="HC1")
+    fit = ols("y ~ x1 + x2 + x3", data=df, vcov="HC1")
     b = fit.results.coefficients.flatten()
     v = fit.results.vcov
     idx = {name: i for i, name in enumerate(fit.results.coef_names)}
@@ -185,7 +185,7 @@ def test_factor_terms_fe_clusters_2sls_and_mundlak(engine):
     df = _panel_df()
 
     # Factor terms: i(t), C(t, ref=1), plain text column name, i(t, x1)
-    fit_f = ols("y ~ x1 + i(t, ref=1) + grp", data=df, se_method="HC1", engine=engine)
+    fit_f = ols("y ~ x1 + i(t, ref=1) + grp", data=df, vcov="HC1", engine=engine)
     assert "i(t)" in fit_f.results.factor_terms
     assert "i(grp)" in fit_f.results.factor_terms
     res_t = fit_f.test("i(t) = 0").iloc[0]
@@ -197,17 +197,17 @@ def test_factor_terms_fe_clusters_2sls_and_mundlak(engine):
     manual_grp = fit_f.test("grp::g1 = 0, grp::g2 = 0, grp::g3 = 0").iloc[0]
     np.testing.assert_allclose(res_grp["statistic"], manual_grp["statistic"], rtol=1e-12)
 
-    fit_int = ols("y ~ i(t, x1)", data=df, se_method="HC1", engine=engine)
+    fit_int = ols("y ~ i(t, x1)", data=df, vcov="HC1", engine=engine)
     assert fit_int.test("i(t, x1) = 0").iloc[0]["df1"] == 4
 
     # Fixed effects + clustered SEs
-    fit_fe = ols("y ~ x1 + x2 + x3 | f", data=df, se_method={"CRV1": "f"}, engine=engine)
+    fit_fe = ols("y ~ x1 + x2 + x3 | f", data=df, vcov={"CRV1": "f"}, engine=engine)
     r_fe = fit_fe.test("x1 = x2, x3 = 0").iloc[0]
     assert r_fe["df1"] == 2
     assert r_fe["df2"] == 29
 
     # 2SLS second stage and first stage
-    fit_iv = ols("y ~ x1 + x2 | f | d ~ z + x3", data=df, se_method={"CRV1": "f"}, engine=engine)
+    fit_iv = ols("y ~ x1 + x2 | f | d ~ z + x3", data=df, vcov={"CRV1": "f"}, engine=engine)
     assert fit_iv.test("d = x1").iloc[0]["df1"] == 1
     fs = fit_iv.first_stage["d"]
     fs_res = fs.test("z = 0, x3 = 0").iloc[0]
@@ -223,7 +223,7 @@ def test_factor_terms_fe_clusters_2sls_and_mundlak(engine):
             x2 = rng.normal()
             rows.append({"unit": unit, "period": period, "x1": x1, "x2": x2, "y": unit * 0.2 + x1 - x2 + rng.normal()})
     bal = pd.DataFrame(rows)
-    fit_m = ols("y ~ x1 + x2 | unit", data=bal, fe_method="mundlak", se_method={"CRV1": "unit"}, engine=engine)
+    fit_m = ols("y ~ x1 + x2 | unit", data=bal, fe_method="mundlak", vcov={"CRV1": "unit"}, engine=engine)
     m_res = fit_m.test().iloc[0]
     assert m_res["df1"] == 2
     np.testing.assert_allclose(m_res["statistic"], fit_m.test("x1 = 0, x2 = 0").iloc[0]["statistic"], rtol=1e-12)
@@ -268,19 +268,19 @@ def test_df_t_none_zero_se_and_errors():
 
     # No covariance matrix
     df = _panel_df()
-    fit_none = ols("y ~ x1 + x2", data=df, se_method="none")
+    fit_none = ols("y ~ x1 + x2", data=df, vcov="none")
     with pytest.raises(ValueError, match="no covariance matrix"):
         fit_none.test("x1 = 0")
 
     # Mediation not supported
-    fit_med = ols("y ~ x1 + via(m)", data=df, se_method="HC1")
+    fit_med = ols("y ~ x1 + via(m)", data=df, vcov="HC1")
     with pytest.raises(NotImplementedError, match="not supported for mediation models"):
         fit_med.test("x1 = 0")
 
     # Too few clusters -> singular RVR'
     df_2c = df.copy()
     df_2c["c2"] = df_2c["f"] % 2
-    fit_2c = ols("y ~ x1 + x2 + x3", data=df_2c, se_method={"CRV1": "c2"})
+    fit_2c = ols("y ~ x1 + x2 + x3", data=df_2c, vcov={"CRV1": "c2"})
     with pytest.raises(ValueError, match="too few clusters"):
         fit_2c.test("x1 = 0, x2 = 0, x3 = 0")
 
@@ -288,7 +288,7 @@ def test_df_t_none_zero_se_and_errors():
     df_col = df.copy()
     df_col["x1_dup"] = 2.0 * df_col["x1"]
     with pytest.warns(UserWarning, match="collinear"):
-        fit_col = ols("y ~ x1 + x1_dup + x2", data=df_col, se_method="HC1")
+        fit_col = ols("y ~ x1 + x1_dup + x2", data=df_col, vcov="HC1")
     with pytest.raises(ValueError, match="nope"):
         fit_col.test("nope = 0")
     with pytest.raises(ValueError, match="collinear"):
@@ -303,7 +303,7 @@ def test_df_t_none_zero_se_and_errors():
     # All coefficients of factor dropped -> error
     df_fd = df.copy()
     with pytest.warns(UserWarning, match="collinear"):
-        fit_fd = ols("y ~ x1 + i(t) | t", data=df_fd, se_method="HC1")
+        fit_fd = ols("y ~ x1 + i(t) | t", data=df_fd, vcov="HC1")
     with pytest.raises(ValueError, match="collinear"):
         fit_fd.test("i(t) = 0")
 
@@ -311,7 +311,7 @@ def test_df_t_none_zero_se_and_errors():
 def test_joint_against_pyfixest():
     pf = pytest.importorskip("pyfixest")
     df = _panel_df()
-    fit = ols("y ~ x1 + x2 + x3 | f", data=df, se_method={"CRV1": "f"})
+    fit = ols("y ~ x1 + x2 + x3 | f", data=df, vcov={"CRV1": "f"})
     pf_fit = pf.feols("y ~ x1 + x2 + x3 | f", data=df, vcov={"CRV1": "f"})
     want, got = pf_fit.wald_test(), fit.test().iloc[0]
     np.testing.assert_allclose([got["statistic"], got["p_value"]], [want.stat, want.pvalue], rtol=1e-6, atol=1e-12)

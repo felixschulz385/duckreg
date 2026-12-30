@@ -20,7 +20,7 @@ from omnireg.utils.formula_parser import FormulaParser
 
 def build_spec_json(
     formula: str,
-    se_method="HC1",
+    vcov="HC1",
     subset: str | None = None,
     singletons: str = "iterative",
     override_vcov: str | None = None,
@@ -29,12 +29,12 @@ def build_spec_json(
     if override_vcov is not None:
         vcov_label = override_vcov
         clusters = ()
-    elif se_method in ("none", None):
+    elif vcov in ("none", None):
         vcov_label = "none"
         clusters = ()
     else:
         vs = VcovSpec.build(
-            se_method=se_method,
+            vcov=vcov,
             has_fixef=bool(parsed.get_fe_names()),
             is_iv=parsed.has_instruments(),
         )
@@ -63,7 +63,7 @@ def compare_cores(
     df: pd.DataFrame,
     formula: str,
     *,
-    se_method="HC1",
+    vcov="HC1",
     subset: str | None = None,
     singletons: str = "iterative",
     rtol: float = 1e-9,
@@ -74,7 +74,7 @@ def compare_cores(
     remove_singletons = singletons != "keep"
     # on a balanced panel Mundlak gives the numbers of demeaning
     ref = reference(
-        df, formula, se_method=se_method, subset=subset, remove_singletons=remove_singletons,
+        df, formula, vcov=vcov, subset=subset, remove_singletons=remove_singletons,
         engine="duckdb", demean_kwargs={"singleton_pruning": singletons},
     )
 
@@ -86,7 +86,7 @@ def compare_cores(
             con.register("tbl", df)
             relation = "tbl"
         spec_json = build_spec_json(
-            formula, se_method=se_method, subset=subset, singletons=singletons
+            formula, vcov=vcov, subset=subset, singletons=singletons
         )
         rust_raw = omnireg_core.fit(con, relation, spec_json, json.dumps({"mundlak": mundlak}))
         rust_res = json.loads(rust_raw)
@@ -106,7 +106,7 @@ def compare_cores(
     )
     np.testing.assert_allclose(rust_coef, ref["coefficients"], rtol=rtol, atol=atol)
 
-    if se_method == "none":
+    if vcov == "none":
         assert rust_res["vcov"] is None
         assert rust_res["df_t"] is None
         assert rust_res["se_type"] == "none"
@@ -134,7 +134,7 @@ def test_pooled_with_and_without_intercept():
 
     for formula in ("y ~ x1 + x2", "y ~ 0 + x1 + x2"):
         for se in ("iid", "HC1", "hetero", {"CRV1": "g"}, "none"):
-            compare_cores(df, formula, se_method=se, rtol=1e-9)
+            compare_cores(df, formula, vcov=se, rtol=1e-9)
 
 
 def test_discrete_compressed_and_continuous_and_large_mean():
@@ -146,19 +146,19 @@ def test_discrete_compressed_and_continuous_and_large_mean():
     y_disc = 1e8 + 2.0 * x_disc - 3.0 * z_disc + rng.normal(scale=1.0, size=n)
     df_disc = pd.DataFrame({"y": y_disc, "x": x_disc, "z": z_disc, "g": g})
     for se in ("iid", "HC1", {"CRV1": "g"}):
-        compare_cores(df_disc, "y ~ x + z", se_method=se, rtol=1e-9)
+        compare_cores(df_disc, "y ~ x + z", vcov=se, rtol=1e-9)
 
     x_cont = 1e8 + rng.normal(scale=1.0, size=n)
     z_cont = rng.normal(size=n)
     y_cont = 1e8 + 0.5 * (x_cont - 1e8) + 1.2 * z_cont + rng.normal(scale=1.0, size=n)
     df_cont = pd.DataFrame({"y": y_cont, "x": x_cont, "z": z_cont, "g": g})
     for se in ("iid", "HC1", {"CRV1": "g"}):
-        compare_cores(df_cont, "y ~ x + z", se_method=se, rtol=1e-9)
+        compare_cores(df_cont, "y ~ x + z", vcov=se, rtol=1e-9)
 
 
 def check_meta(df, formula, se, raw):
     """`vcov_meta` of the Rust core equals the one of the Python core."""
-    expected = reference(df, formula, se_method=se, engine="duckdb")["vcov_meta"]
+    expected = reference(df, formula, vcov=se, engine="duckdb")["vcov_meta"]
     for key, value in raw["vcov_meta"].items():
         if value is None:
             assert expected.get(key) is None or np.isnan(expected[key]), key
@@ -176,7 +176,7 @@ def test_leverage_corrected_errors(se):
     df["y"] = 1 + 0.5 * df.x - df.d + rng.normal(size=n) * (1 + df.d)
     df.loc[0, "x"] = 400.0  # one observation with a leverage near 1
     for formula in ("y ~ x + d", "y ~ 0 + x + d", "y ~ d + z", "y ~ 0 + d + z", "y ~ 1"):
-        check_meta(df, formula, se, compare_cores(df, formula, se_method=se, rtol=1e-9))
+        check_meta(df, formula, se, compare_cores(df, formula, vcov=se, rtol=1e-9))
 
 
 def test_leverage_with_many_regressors():
@@ -185,7 +185,7 @@ def test_leverage_with_many_regressors():
     X = rng.normal(size=(600, 40))
     df = pd.DataFrame(X, columns=[f"x{i}" for i in range(40)])
     df["y"] = X[:, 0] + rng.normal(size=600)
-    compare_cores(df, "y ~ " + " + ".join(df.columns[:-1]), se_method="HC3", rtol=1e-8)
+    compare_cores(df, "y ~ " + " + ".join(df.columns[:-1]), vcov="HC3", rtol=1e-8)
 
 
 def test_two_way_clustering():
@@ -198,7 +198,7 @@ def test_two_way_clustering():
     for formula in ("y ~ x + d", "y ~ 0 + x + d", "y ~ d", "y ~ x + d | a", "y ~ x + d | a + b"):
         for clusters in ("a + b", "state + txt", "a + state", "d + b"):
             se = {"CRV1": clusters}
-            raw = compare_cores(df, formula, se_method=se, rtol=1e-7, atol=1e-10)
+            raw = compare_cores(df, formula, vcov=se, rtol=1e-7, atol=1e-10)
             check_meta(df, formula, se, raw)
 
 
@@ -211,7 +211,7 @@ def test_two_way_clustering_negative_variance(formula):
         df = pd.DataFrame({"x": rng.normal(size=n), "z": rng.normal(size=n),
                            "a": rng.integers(0, 3, n), "b": rng.integers(0, 3, n)})
         df["y"] = df.x + rng.normal(size=n)
-        raw = compare_cores(df, formula, se_method={"CRV1": "a + b"}, rtol=1e-6, atol=1e-9)
+        raw = compare_cores(df, formula, vcov={"CRV1": "a + b"}, rtol=1e-6, atol=1e-9)
         negative += any("not positive semi-definite" in w for w in raw["warnings"])
         lost += raw["vcov"][0][0] is None
     assert negative
@@ -227,7 +227,7 @@ def test_one_effect():
     y = 0.8 * x1 - 1.4 * x2 + 0.5 * fe + rng.normal(scale=0.5, size=n)
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "fe": fe})
     for se in ("iid", "HC1", {"CRV1": "fe"}):
-        res = compare_cores(df, "y ~ x1 + x2 | fe", se_method=se, rtol=1e-7)
+        res = compare_cores(df, "y ~ x1 + x2 | fe", vcov=se, rtol=1e-7)
         assert res["method"] == "one-way"
 
 
@@ -241,7 +241,7 @@ def test_balanced_panel():
     y = 1.5 * x1 - 0.8 * x2 + 0.3 * unit + 0.2 * year + rng.normal(scale=0.4, size=n_i * n_t)
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "unit": unit, "year": year})
     for se in ("iid", "HC1", {"CRV1": "unit"}):
-        res = compare_cores(df, "y ~ x1 + x2 | unit + year", se_method=se, rtol=1e-7)
+        res = compare_cores(df, "y ~ x1 + x2 | unit + year", vcov=se, rtol=1e-7)
         assert res["method"] == "balanced-panel"
 
 
@@ -262,7 +262,7 @@ def test_staggered_panel():
     y = 1.1 * x1 + 0.6 * x2 + 0.4 * (unit % 7) + 0.3 * (year % 5) + rng.normal(scale=0.5, size=n)
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "unit": unit, "year": year})
     for se in ("iid", "HC1", {"CRV1": "unit"}):
-        res = compare_cores(df, "y ~ x1 + x2 | unit + year", se_method=se, rtol=1e-7)
+        res = compare_cores(df, "y ~ x1 + x2 | unit + year", vcov=se, rtol=1e-7)
         assert res["method"] == "direct"
 
 
@@ -282,14 +282,14 @@ def test_workers_firms_exact_and_pcg():
 
     df_exact = make_bipartite(500, 180, 5)
     res_exact = compare_cores(
-        df_exact, "y ~ x1 + x2 | worker + firm", se_method={"CRV1": "firm"}, rtol=1e-7
+        df_exact, "y ~ x1 + x2 | worker + firm", vcov={"CRV1": "firm"}, rtol=1e-7
     )
     assert res_exact["method"] == "direct"
 
     # > 2000 levels in the smaller FE to exercise Jacobi-PCG in memory
     df_pcg = make_bipartite(4500, 2200, 4)
     res_pcg = compare_cores(
-        df_pcg, "y ~ x1 + x2 | worker + firm", se_method={"CRV1": "firm"}, rtol=1e-7
+        df_pcg, "y ~ x1 + x2 | worker + firm", vcov={"CRV1": "firm"}, rtol=1e-7
     )
     assert res_pcg["method"] == "pcg-memory"
 
@@ -313,7 +313,7 @@ def test_more_than_two_effects():
         ("y ~ x1 + x2 | f1 + f4", "one-way"),
     ]:
         for se in ("iid", {"CRV1": "f1"}, {"CRV1": "f2 + f3"}):
-            assert compare_cores(df, formula, se_method=se, rtol=1e-7, atol=1e-9)["method"] == method
+            assert compare_cores(df, formula, vcov=se, rtol=1e-7, atol=1e-9)["method"] == method
     grid = pd.DataFrame(np.array(np.meshgrid(range(12), range(9), range(5))).reshape(3, -1).T, columns=["a", "b", "c"])
     rng = np.random.default_rng(41)
     grid["x"] = rng.normal(size=len(grid)) + grid.a
@@ -324,7 +324,7 @@ def test_more_than_two_effects():
 def test_more_than_two_effects_iterative():
     df = three_way(n=20_000, levels=(4000, 2500, 30), seed=42)
     df["f2"] = df.f2.str[1:].astype(int)
-    raw = compare_cores(df, "y ~ x1 + x2 | f1 + f2 + f3", se_method={"CRV1": "f1"}, rtol=1e-6, atol=1e-8)
+    raw = compare_cores(df, "y ~ x1 + x2 | f1 + f2 + f3", vcov={"CRV1": "f1"}, rtol=1e-6, atol=1e-8)
     assert raw["method"] == "pcg-memory"
 
 
@@ -332,7 +332,7 @@ def test_more_than_two_effects_iterative():
 def test_solve_in_sql_when_memory_is_short(formula):
     df = three_way(n=20_000, levels=(3000, 1500, 30), seed=43)
     df["y"] += 1e6
-    spec = build_spec_json(formula, se_method={"CRV1": "f1"})
+    spec = build_spec_json(formula, vcov={"CRV1": "f1"})
     results = []
     for limit in ("4GB", "70MB"):
         con = duckdb.connect(config={"memory_limit": limit})
@@ -371,7 +371,7 @@ MUNDLAK_FORMULAS = ("y ~ x1 + x2 | u", "y ~ x2 | u + t", "y ~ of_u + x1 + x2 | u
 @pytest.mark.parametrize("formula", MUNDLAK_FORMULAS)
 def test_mundlak(formula):
     for se in MUNDLAK_ERRORS:
-        raw = compare_cores(balanced_panel(), formula, se_method=se, mundlak=True, rtol=1e-8, atol=1e-11)
+        raw = compare_cores(balanced_panel(), formula, vcov=se, mundlak=True, rtol=1e-8, atol=1e-11)
         assert raw["method"] == "mundlak"
 
 
@@ -404,7 +404,7 @@ def test_mundlak_needs_a_balanced_panel():
 
 def test_declared_nesting():
     df = three_way()
-    compare_cores(df, "y ~ x1 | f1 %in% f4", se_method={"CRV1": "f4"}, rtol=1e-8)
+    compare_cores(df, "y ~ x1 | f1 %in% f4", vcov={"CRV1": "f4"}, rtol=1e-8)
     con = duckdb.connect()
     con.register("t", df)
     with pytest.raises(ValueError, match="f1 is not nested in f3"):
@@ -423,8 +423,8 @@ def test_disconnected_graph():
     x = rng.normal(size=len(w))
     y = 1.7 * x + 0.3 * (w % 5) - 0.4 * (f % 5) + rng.normal(scale=0.3, size=len(w))
     df = pd.DataFrame({"y": y, "x": x, "w": w, "f": f})
-    compare_cores(df, "y ~ x | w + f", se_method="HC1", rtol=1e-7)
-    compare_cores(df, "y ~ x | w + f", se_method={"CRV1": "f"}, rtol=1e-7)
+    compare_cores(df, "y ~ x | w + f", vcov="HC1", rtol=1e-7)
+    compare_cores(df, "y ~ x | w + f", vcov={"CRV1": "f"}, rtol=1e-7)
 
 
 def test_nested_fe_in_cluster_and_in_other_fe():
@@ -438,16 +438,16 @@ def test_nested_fe_in_cluster_and_in_other_fe():
     df = pd.DataFrame({"y": y, "x": x, "firm": firm, "region": region, "year": year})
 
     # Effect nested in cluster
-    compare_cores(df, "y ~ x | firm + year", se_method={"CRV1": "region"}, rtol=1e-7)
+    compare_cores(df, "y ~ x | firm + year", vcov={"CRV1": "region"}, rtol=1e-7)
     # Discrete regressor (compressed after absorption) + CRV1 where cluster != FE
     df_disc = df.copy()
     df_disc["x"] = (df_disc["x"] > 0).astype(float)
-    compare_cores(df_disc, "y ~ x | firm + year", se_method={"CRV1": "region"}, rtol=1e-7)
+    compare_cores(df_disc, "y ~ x | firm + year", vcov={"CRV1": "region"}, rtol=1e-7)
     # Duplicate FE name in spec_json should not panic
     con = duckdb.connect(":memory:")
     try:
         con.register("tbl", df_disc)
-        spec_dup = json.loads(build_spec_json("y ~ x | firm", se_method="HC1"))
+        spec_dup = json.loads(build_spec_json("y ~ x | firm", vcov="HC1"))
         spec_dup["effects"].append(spec_dup["effects"][0])
         res_dup = json.loads(omnireg_core.fit(con, "tbl", json.dumps(spec_dup)))
         assert res_dup["coef_names"] == ["x"]
@@ -455,10 +455,10 @@ def test_nested_fe_in_cluster_and_in_other_fe():
     finally:
         con.close()
     # Effect equal to cluster
-    compare_cores(df, "y ~ x | firm + year", se_method={"CRV1": "firm"}, rtol=1e-7)
+    compare_cores(df, "y ~ x | firm + year", vcov={"CRV1": "firm"}, rtol=1e-7)
     # Effect nested in the other effect
-    compare_cores(df, "y ~ x | firm + region", se_method="HC1", rtol=1e-7)
-    compare_cores(df, "y ~ x | firm + region", se_method={"CRV1": "region"}, rtol=1e-7)
+    compare_cores(df, "y ~ x | firm + region", vcov="HC1", rtol=1e-7)
+    compare_cores(df, "y ~ x | firm + region", vcov={"CRV1": "region"}, rtol=1e-7)
 
 
 def test_cluster_also_regressor():
@@ -470,8 +470,8 @@ def test_cluster_also_regressor():
     y = 0.5 * cl + 1.2 * x + 0.2 * fe + rng.normal(scale=0.5, size=n)
     df = pd.DataFrame({"y": y, "x": x, "cl": cl, "fe": fe})
 
-    compare_cores(df, "y ~ cl + x", se_method={"CRV1": "cl"}, rtol=1e-9)
-    compare_cores(df, "y ~ cl + x | fe", se_method={"CRV1": "cl"}, rtol=1e-7)
+    compare_cores(df, "y ~ cl + x", vcov={"CRV1": "cl"}, rtol=1e-9)
+    compare_cores(df, "y ~ cl + x | fe", vcov={"CRV1": "cl"}, rtol=1e-7)
 
 
 def test_missing_nan_inf_subset_and_log_zero():
@@ -495,8 +495,8 @@ def test_missing_nan_inf_subset_and_log_zero():
     keep_f[5] = np.nan
 
     df = pd.DataFrame({"y": y, "x": x, "z": z, "fe": fe_s, "keep": keep_f})
-    compare_cores(df, "y ~ log(x) + z", se_method="HC1", subset="keep == 1", rtol=1e-9)
-    compare_cores(df, "y ~ log(x) + z | fe", se_method="HC1", subset="keep == 1", rtol=1e-7)
+    compare_cores(df, "y ~ log(x) + z", vcov="HC1", subset="keep == 1", rtol=1e-9)
+    compare_cores(df, "y ~ log(x) + z | fe", vcov="HC1", subset="keep == 1", rtol=1e-7)
 
 
 def test_singletons():
@@ -514,7 +514,7 @@ def test_singletons():
     df = pd.DataFrame(rows, columns=["y", "x", "fe1", "fe2"])
 
     for mode in ("iterative", "one_pass", "keep"):
-        compare_cores(df, "y ~ x | fe1 + fe2", se_method="HC1", singletons=mode, rtol=1e-7)
+        compare_cores(df, "y ~ x | fe1 + fe2", vcov="HC1", singletons=mode, rtol=1e-7)
 
 
 def test_collinear_and_absorbed_regressors():
@@ -527,8 +527,8 @@ def test_collinear_and_absorbed_regressors():
     y = 1.5 * x1 + 0.5 * fe_val + rng.normal(scale=0.3, size=n)
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "fe": fe, "fe_val": fe_val})
 
-    compare_cores(df, "y ~ x1 + x2", se_method="HC1", rtol=1e-9)
-    compare_cores(df, "y ~ x1 + x2 + fe_val | fe", se_method="HC1", rtol=1e-7)
+    compare_cores(df, "y ~ x1 + x2", vcov="HC1", rtol=1e-9)
+    compare_cores(df, "y ~ x1 + x2 + fe_val | fe", vcov="HC1", rtol=1e-7)
 
 
 def test_names_with_quotes_spaces_and_cell_and_sql():
@@ -545,7 +545,7 @@ def test_names_with_quotes_spaces_and_cell_and_sql():
         "cl": vals_cl[rng.integers(0, len(vals_cl), size=n)],
     })
     df_vals["y"] = 2.0 * df_vals["x"] + rng.normal(scale=0.3, size=n)
-    compare_cores(df_vals, "y ~ x | fe1^fe2", se_method={"CRV1": "cl"}, rtol=1e-7)
+    compare_cores(df_vals, "y ~ x | fe1^fe2", vcov={"CRV1": "cl"}, rtol=1e-7)
 
     # 2. Column names with quotes and spaces via ModelSpec (FormulaParser only parses simple identifiers)
     df_cols = pd.DataFrame({
@@ -561,7 +561,7 @@ def test_names_with_quotes_spaces_and_cell_and_sql():
     df_simple = df_cols.rename(columns={
         'my "y"': "y", "x one": "x", 'fe "a"': "fe_a", "fe b": "fe_b", "cl space": "cl"
     })
-    ref = reference(df_simple, "y ~ x | fe_a^fe_b", se_method={"CRV1": "cl"}, engine="duckdb")
+    ref = reference(df_simple, "y ~ x | fe_a^fe_b", vcov={"CRV1": "cl"}, engine="duckdb")
 
     con = duckdb.connect(":memory:")
     try:
@@ -587,7 +587,7 @@ def test_names_with_quotes_spaces_and_cell_and_sql():
         assert temp_objects(con) == []
 
         # 3. Also test an explicit ["sql", ...] node
-        spec_sql = json.loads(build_spec_json("y ~ x", se_method="HC1"))
+        spec_sql = json.loads(build_spec_json("y ~ x", vcov="HC1"))
         spec_sql["exogenous"].append({"name": "x_sq", "expr": ["sql", "x * x", "x"]})
         con.register("tbl_s", df_simple)
         res_sql = json.loads(omnireg_core.fit(con, "tbl_s", json.dumps(spec_sql)))
@@ -610,7 +610,7 @@ def test_parquet_path(tmp_path: Path):
     pq_path = tmp_path / "sample.parquet"
     df.to_parquet(pq_path)
 
-    compare_cores(df, "y ~ x | fe", se_method="HC1", rtol=1e-7, parquet_path=pq_path)
+    compare_cores(df, "y ~ x | fe", vcov="HC1", rtol=1e-7, parquet_path=pq_path)
 
 
 def test_saturated_n_le_k():
@@ -620,7 +620,7 @@ def test_saturated_n_le_k():
         "x2": [0.0, 1.0, 1.0, 3.0],
         "x3": [1.0, 1.0, 0.0, 2.0],
     })
-    compare_cores(df, "y ~ x1 + x2 + x3", se_method="HC1", rtol=1e-9)
+    compare_cores(df, "y ~ x1 + x2 + x3", vcov="HC1", rtol=1e-9)
 
 
 def test_uncovered_features_raise():
@@ -632,7 +632,7 @@ def test_uncovered_features_raise():
         )
 
         # 5. Clustering on three variables
-        spec_3cl = json.loads(build_spec_json("y ~ x", se_method={"CRV1": "c1 + c2"}))
+        spec_3cl = json.loads(build_spec_json("y ~ x", vcov={"CRV1": "c1 + c2"}))
         spec_3cl["clusters"].append({"name": "f1", "expr": ["col", "f1"]})
         with pytest.raises(ValueError, match="three or more"):
             omnireg_core.fit(con, "t", json.dumps(spec_3cl))
@@ -651,7 +651,7 @@ def test_failing_query_leaves_connection_usable_and_clean():
     con = duckdb.connect(":memory:")
     try:
         con.execute("CREATE TEMP TABLE t AS SELECT 1.0 AS y, 2.0 AS x")
-        spec = build_spec_json("y ~ missing_col", se_method="HC1")
+        spec = build_spec_json("y ~ missing_col", vcov="HC1")
         with pytest.raises(duckdb.BinderException):
             omnireg_core.fit(con, "t", spec)
         assert temp_objects(con) == []
@@ -730,7 +730,7 @@ def test_compression_options(compression, formula):
     n = 3000
     df = pd.DataFrame({"x": rng.normal(size=n), "d": rng.integers(0, 4, n), "f": rng.integers(0, 6, n)})
     df["y"] = df.x + df.d + rng.normal(size=n)
-    ref = reference(df, formula, se_method="HC1", engine="duckdb", compression=py_option)
+    ref = reference(df, formula, vcov="HC1", engine="duckdb", compression=py_option)
     con = duckdb.connect()
     con.register("tbl", df)
     raw = json.loads(omnireg_core.fit(

@@ -8,12 +8,16 @@ All result containers include omnireg version information for reproducibility.
 When bugs are discovered, results from affected versions can be identified.
 """
 
+import json
+import math
+
 import numpy as np
 import pandas as pd
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import List, Optional, Dict, Any, Tuple
 
+from .. import _core
 from .._version import __version__
 
 
@@ -36,6 +40,7 @@ class RegressionResults:
     se_type: Optional[str] = None
     df_t: Optional[int] = None
     dropped_collinear: List[str] = field(default_factory=list)
+    factor_terms: Dict[str, List[str]] = field(default_factory=dict)
     # rmse, r2, adj_r2, loglik, aic, bic; with fixed effects also within_r2 and adj_within_r2.
     # 2SLS has no loglik, aic and bic. Empty for Mundlak
     fit_stats: Dict[str, float] = field(default_factory=dict)
@@ -159,6 +164,68 @@ class RegressionResults:
             ]
         )
         return pd.DataFrame(values, index=self.coef_names, columns=["ci_lower", "ci_upper"])
+
+    def test(self, hypothesis: Optional[str] = None, level: float = 0.95) -> pd.DataFrame:
+        """Test a linear or nonlinear null hypothesis on the fitted coefficients.
+
+        Returns a one-row DataFrame with columns ``hypothesis``, ``estimate``,
+        ``std_error``, ``statistic``, ``df1``, ``df2``, ``p_value``, ``ci_lower``,
+        and ``ci_upper``. ``statistic`` is a t-statistic for one restriction and
+        an F-statistic for several (for which ``estimate``, ``std_error``, and
+        the interval are NaN). Without ``hypothesis``, all non-intercept
+        coefficients are tested jointly.
+        """
+        from scipy import stats
+
+        crit = self._crit(level)
+        if hypothesis is not None and not isinstance(hypothesis, str):
+            raise TypeError(f"hypothesis must be a string or None, got {type(hypothesis).__name__}")
+        clean = lambda x: float(x) if math.isfinite(float(x)) else None
+        req = {
+            "hypothesis": hypothesis,
+            "coef_names": list(self.coef_names),
+            "coefficients": [clean(v) for v in self.coefficients.flatten()],
+            "vcov": None if self.vcov is None else [[clean(v) for v in row] for row in self.vcov],
+            "factor_terms": {k: list(v) for k, v in self.factor_terms.items()},
+            "dropped_collinear": list(self.dropped_collinear),
+        }
+        res = json.loads(_core.test_coef(json.dumps(req, allow_nan=False)))
+        df1 = int(res["df1"])
+        df2 = self.df_t
+        stat = np.nan if res["statistic"] is None else float(res["statistic"])
+        if df1 == 1:
+            est = float(res["estimate"])
+            se = float(res["std_error"])
+            if not math.isfinite(stat):
+                p_val = np.nan
+            elif df2 is None:
+                p_val = float(2 * stats.norm.sf(abs(stat)))
+            elif df2 <= 0:
+                p_val = np.nan
+            else:
+                p_val = float(2 * stats.t.sf(abs(stat), df2))
+            lo, hi = est - crit * se, est + crit * se
+        else:
+            est = se = lo = hi = np.nan
+            if not math.isfinite(stat):
+                p_val = np.nan
+            elif df2 is None:
+                p_val = float(stats.chi2.sf(df1 * stat, df1))
+            elif df2 <= 0:
+                p_val = np.nan
+            else:
+                p_val = float(stats.f.sf(stat, df1, df2))
+        return pd.DataFrame([{
+            "hypothesis": "all coefficients = 0" if hypothesis is None else hypothesis,
+            "estimate": est,
+            "std_error": se,
+            "statistic": stat,
+            "df1": df1,
+            "df2": np.nan if df2 is None else df2,
+            "p_value": p_val,
+            "ci_lower": lo,
+            "ci_upper": hi,
+        }])
     
     def to_string(self, precision: int = 4) -> str:
         """Generate a printable text summary of results.
@@ -254,6 +321,8 @@ class RegressionResults:
             })
         if self.dropped_collinear:
             result['dropped_collinear'] = list(self.dropped_collinear)
+        if self.factor_terms:
+            result['factor_terms'] = {k: list(v) for k, v in self.factor_terms.items()}
         return result
 
 
@@ -344,6 +413,10 @@ class FirstStageResults:
         df = self.results.to_tidy_df()
         df['is_instrument'] = df['variable'].isin(self.instrument_names)
         return df
+
+    def test(self, hypothesis: Optional[str] = None, level: float = 0.95) -> pd.DataFrame:
+        """Test a hypothesis on the first-stage coefficients."""
+        return self.results.test(hypothesis, level)
     
     def to_string(self, precision: int = 4) -> str:
         """Generate a printable text summary of first-stage results.

@@ -36,6 +36,7 @@ class LinearFitResult:
     se_type: str
     n_obs: int
     fit_stats: Dict[str, float] = field(default_factory=dict)
+    factor_terms: Dict[str, List[str]] = field(default_factory=dict)
 
 
 def _source_relation_sql(relation: str) -> str:
@@ -404,6 +405,7 @@ class _LinearEstimator(DuckEstimator):
             self.vcov = fit_res.vcov
             self.vcov_meta = fit_res.vcov_meta
             self.fit_stats = fit_res.fit_stats
+            self.factor_terms = fit_res.factor_terms
             self._se_type = fit_res.se_type
             if self.n_obs:
                 comp_rows = self.n_compressed_rows or self.n_obs

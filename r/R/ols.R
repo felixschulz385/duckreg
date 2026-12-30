@@ -212,7 +212,8 @@ equation <- function(fit) {
     nobs = fit$n_obs,
     df.residual = fit$df_t,
     se_type = if (!is.null(fit$vcov)) fit$se_type,
-    fit_stats = lapply(fit$fit_stats, function(v) if (is.null(v)) NA_real_ else v)
+    fit_stats = lapply(fit$fit_stats, function(v) if (is.null(v)) NA_real_ else v),
+    factor_terms = if (length(fit$factor_terms)) lapply(fit$factor_terms, as.character) else list()
   )
 }
 

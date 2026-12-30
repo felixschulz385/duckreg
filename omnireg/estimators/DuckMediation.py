@@ -209,6 +209,7 @@ class DuckMediation(CoreEstimator):
                 se_type=res.se_type,
                 df_t=eq["df_t"],
                 dropped_collinear=list(res.dropped_collinear),
+                factor_terms=dict(res.factor_terms),
                 fit_stats=res.fit_stats,
             )
 
@@ -291,6 +292,10 @@ class DuckMediation(CoreEstimator):
         if self.mediation_results is None:
             raise ValueError("No results available. Call fit() first.")
         return self.mediation_results.to_tidy_df()
+
+    def test(self, hypothesis: Optional[str] = None, level: float = 0.95):
+        """Hypothesis tests are not supported for mediation models."""
+        raise NotImplementedError("Hypothesis tests are not supported for mediation models.")
 
     def summary(self, precision: int = 4, include_diagnostics: bool = True) -> str:
         """Return formatted mediation results as a human-readable string."""

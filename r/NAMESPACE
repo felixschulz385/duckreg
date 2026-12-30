@@ -10,6 +10,7 @@ S3method(tidy,omnireg)
 S3method(vcov,omnireg)
 export(glance)
 export(ols)
+export(test_coef)
 export(tidy)
 importFrom(generics,
   glance,

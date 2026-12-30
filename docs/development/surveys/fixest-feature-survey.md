@@ -121,7 +121,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | Coefficient table, confidence intervals | ● | ● | ● 95% only | Add the level | S | planned |
 | R², adjusted, within, RMSE | ● | ● | – | Very good: sums of squares are mostly there | S | planned |
-| Wald and joint tests | ● | ● | – | Very good: small matrices | S | planned |
+| Wald and joint tests | ● | ● | ● | Very good: small matrices | S | done |
 | Log-likelihood, AIC, BIC | ● | ◐ log-likelihood, Poisson only | – | Trivial for OLS | S | planned |
 | Residuals and fitted values | ● | ● | – | Good: written to a table or Parquet file, not returned as an array | M | planned |
 | Prediction on new data | ● | ● | – | Good, after estimated effects | M | planned |

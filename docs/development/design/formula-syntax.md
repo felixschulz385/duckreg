@@ -119,7 +119,7 @@ Each step is one pull request, with the parser and the computation in Rust and t
 
 | Step | Release | Size |
 |---|---|---|
-| 1. Test formulas | v0.9.1 | M |
+| 1. Test formulas | v0.9.1 | M — **built** (`fit.test()`, `test_coef()`). Differences from the plan above: single restrictions (`q = 1`, including no input with one non-intercept coefficient) return a t-test, estimate, standard error, and confidence interval, while `q > 1` returns F(q, df) with missing estimate, standard error, and interval; missing `df` uses normal and chi-squared distributions (`p = P(chi2(q) >= q * F)`). Factor terms accept `C(...)`, ignored `ref = ...`, and plain text-column names, and can only stand alone or equal a coefficient-free expression; dropped members are excluded. `Intercept` and `(Intercept)` are interchangeable. Backticks match exact names; whitespace outside backticks is ignored (exact match wins on ties, else ambiguity error). Mediation raises an error |
 | 2. Parser for `vcov`, with `a`, `^`, `+` and the cluster shorthands. Replaces the parsing in `omnireg/core/vcov.py` and `r/R/ols.R`. Renames `se_method` | v0.9.1 | M |
 | 3. `subset` as a formula | v0.9.1 | S |
 | 4. `near`, `NW`, `DK`, `panel` | v0.9.2 | M |

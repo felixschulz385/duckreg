@@ -115,6 +115,7 @@ Depending on the model type, useful methods and attributes include:
 - `as_dict()`: structured model summary for serialization,
 - `tidy()`: tidy coefficient output,
 - `coef()`, `se()`, `tstat()`, `pvalue()`, `confint()`: direct coefficient accessors,
+- `test()`: linear or nonlinear hypothesis tests on the coefficients,
 - `results`: underlying result container,
 - `first_stage`: first-stage IV results for 2SLS models.
 

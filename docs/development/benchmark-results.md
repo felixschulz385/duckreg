@@ -37,6 +37,28 @@ v0.8.0 first tries up to eight rounds of alternating means, which do not help on
 
 **Setup.** `master` at `bd2d8a0` against v0.8.0 (`3a01ea6`), five pairs unless noted, with [`compare_versions.py`](../../benchmarks/README.md#compare-two-versions-or-two-engines). Both versions alternate on the same node, which other jobs shared, with data and temporary files on its own disk. Four threads, DuckDB 2.0.1 as the engine with 60% of the job's memory, December 2026. Small fixed effects have 1,000 and 100 levels, large ones 100,000 and 20,000. Errors are clustered by the first effect unless noted.
 
+## v0.9.0: the Rust core against v0.8.0 at 100M rows
+
+**Preliminary: large fixed effects are still running.** For small fixed effects and without fixed effects, every fit finishes at 2 GB. The median time is between 29% lower and 3% higher than in v0.8.0.
+
+| Model, 100M rows | Memory limit | Pairs | v0.8.0 | Rust core | Ratio of times | Range over pairs | Ratio of processor times | Peak memory, v0.8.0 | Peak memory, Rust core |
+|---|---|---|---|---|---|---|---|---|---|
+| OLS without fixed effects, `HC1` | 4 GB | 4 | 34.4 s | 34.4 s | 1.03 | 0.40 to 1.23 | 0.90 | 1.3 GB | 1.2 GB |
+| OLS without fixed effects, `HC1` | 2 GB | 4 | 38.6 s | 34.1 s | 0.88 | 0.85 to 0.89 | 0.89 | 0.9 GB | 0.9 GB |
+| OLS, small fixed effects | 4 GB | 2 | 704 s | 564 s | 0.80 | 0.79 to 0.82 | 0.80 | 2.6 GB | 2.6 GB |
+| OLS, small fixed effects | 2 GB | 2 | 665 s | 548 s | 0.82 | 0.80 to 0.84 | 0.83 | 1.5 GB | 1.4 GB |
+| 2SLS, small fixed effects | 4 GB | 2 | 798 s | 698 s | 0.88 | 0.81 to 0.95 | 0.79 | 2.6 GB | 2.6 GB |
+| 2SLS, small fixed effects | 2 GB | 2 | 4,116 s | 3,008 s | 0.83 | 0.56 to 1.10 | 0.80 | 1.5 GB | 1.5 GB |
+| Mediation, small fixed effects | 4 GB | 2 | 427 s | 290 s | 0.71 | 0.55 to 0.87 | 0.85 | 2.6 GB | 2.6 GB |
+| Mediation, small fixed effects | 2 GB | 2 | 2,638 s | 2,102 s | 0.83 | 0.69 to 0.97 | 0.88 | 1.4 GB | 1.4 GB |
+| OLS, two-way, 5 periods per unit | 8 GB | 1 | 1,267 s | 500 s | 0.39 | one pair | 0.52 | 5.5 GB | 5.4 GB |
+
+Coefficients and standard errors agree to a relative difference of at most 3e-11.
+
+Elapsed times are rough. 2SLS and mediation at 2 GB ran on a node crowded with other jobs, and the first pair of 2SLS took twice as long as the second with v0.8.0. Processor time is the steadier measure there.
+
+**Setup.** As for 10M rows, on nodes shared with other jobs. The last row uses the code of PR #57 (`6ddb223`), the others `bd2d8a0`. That change does not affect them, because they do not use the solver in SQL.
+
 ## v0.9.0: the in-memory engine against DuckDB
 
 **With four threads, the in-memory engine is at most 4% slower than DuckDB and up to 47% faster. With 16 threads, DuckDB is faster at 10M rows in four of the six models tested.** The in-memory engine needs 30 to 47% less memory and much less processor time.

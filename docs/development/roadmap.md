@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated 2026-12-29. This is the only active plan. Finished work is in the [release history](release-history.md).
+Updated 2026-12-30. This is the only active plan. Finished work is in the [release history](release-history.md).
 
 **Goal:** the regressions economists run every day, on data larger than memory, with results that match `fixest`.
 
@@ -25,6 +25,7 @@ Sizes: S small, one layer · M several layers and both backends · L a new solve
 | Own Rust code for speed? | No. The Rust core exists so that all languages share one implementation | [Rust note](design/rust-backend.md) |
 | Library of algorithm definitions? | Yes, about eight short pages, each written when its algorithm next changes | [algorithm definitions](design/algorithm-specs.md) |
 | Formulas for standard errors and tests? | Yes, from v0.9.1 on (decided 2026-12-29). The usual names stay as shorthands, and `se_method` becomes `vcov` | [plan](design/formula-syntax.md) |
+| Tables and plots? | From the usual packages of each language, plus one plot function in Python (decided 2026-12-30) | [plan](design/tables-and-plots.md) |
 | Poisson with fixed effects? | Yes, in v0.9.6, once weights exist. It is the most important missing estimator, in our judgment | [survey](surveys/fixest-feature-survey.md) |
 
 ## v0.7.0: release what is built
@@ -98,8 +99,11 @@ Julia follows later in the same way as R.
 - [ ] Several outcomes and stepwise regressors from one set of cross-products. Decide first how missing values are treated, since models with different samples cannot share a scan. (M)
 - [ ] Split samples and stepwise fixed effects. (M)
 - [ ] Several kinds of standard errors from one fit. (M)
-- [ ] Regression tables with several models side by side, through a plug-in for `maketables`. (S)
-- [ ] Coefficient and event-study plots, with `matplotlib` as an optional dependency. (S)
+- [ ] [Tables and plots](design/tables-and-plots.md):
+  - [ ] Report the levels of each factor, with the reference level, in Python and R. (S)
+  - [ ] Python: tables through `maketables`, with several models side by side. (S)
+  - [ ] Python: `coefplot()` for coefficients and event studies, with `matplotlib` as an optional dependency. It reads coefficients as the tests do. (S)
+  - [ ] R: test `modelplot()`, and add examples for tables, coefficient plots and event studies. (S)
 
 **Done when** ten models on the same sample take less than twice the time of one, without fixed effects.
 
@@ -121,7 +125,7 @@ Julia follows later in the same way as R.
 
 ## Later, if there is demand
 
-Varying slopes · two-stage difference-in-differences · Gelbach decomposition · multiple-testing corrections · always-valid inference · PyTorch or a database server as an engine.
+Tables of descriptive statistics · Varying slopes · two-stage difference-in-differences · Gelbach decomposition · multiple-testing corrections · always-valid inference · PyTorch or a database server as an engine.
 
 ## Not planned
 

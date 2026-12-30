@@ -5,10 +5,12 @@ The formulas are in ``rust/core/src/vcov.rs``.
 
 from __future__ import annotations
 
+import json
 import logging
-import warnings
-from typing import Dict, Any, Optional, List
+from typing import Dict, Any, Optional, List, Tuple
 from dataclasses import dataclass
+
+from .. import _core
 
 logger = logging.getLogger(__name__)
 
@@ -98,16 +100,17 @@ class VcovSpec:
     Passed as a single typed object through all layers.
     Never re-parsed or re-defaulted downstream.
     """
-    vcov_type: str                     # broad: 'iid' | 'hetero' | 'CRV' | 'HAC'
-    vcov_detail: str                   # specific: 'iid' | 'HC1' | 'HC2' | 'HC3' | 'CRV1' | 'CRV3'
+    vcov_type: str                     # broad: 'iid' | 'hetero' | 'CRV' | 'none'
+    vcov_detail: str                   # specific: 'iid' | 'hetero' | 'HC1' | 'HC2' | 'HC3' | 'CRV1' | 'none'
     is_clustered: bool
-    cluster_vars: Optional[List[str]]  # logical column names; None if not clustered
+    cluster_vars: Optional[List[str]]  # simplified terms, e.g. ['firm^year', 'state']; None if not clustered
     ssc: SSCConfig                     # resolved, non-None SSCConfig
+    terms: Tuple[Tuple[str, ...], ...] = ()  # column names per term
 
     @classmethod
     def build(
         cls,
-        vcov: str,
+        vcov: str | Dict[str, str],
         ssc_config: Optional[Dict[str, Any]] = None,
         has_fixef: bool = False,
         is_iv: bool = False,
@@ -116,18 +119,16 @@ class VcovSpec:
         """
         Parse vcov into a validated VcovSpec.
         This is the single place where validation and defaulting happens.
-        Raises VcovTypeNotSupportedError or ValueError on invalid input.
+        Raises VcovTypeNotSupportedError, TypeError, or ValueError on invalid input.
 
         When ``ssc_config`` is *None* (the default), SSC settings are
         auto-determined from formula properties via ``SSCConfig.for_formula()``.
         Pass an explicit ``ssc_config`` only for component-level testing or
         legacy callers; the high-level ``ols()`` API no longer exposes it.
         """
-        vcov_type, vcov_detail, is_clustered, cluster_vars = \
-            parse_vcov_specification(
-                vcov, has_fixef=has_fixef, is_iv=is_iv,
-                has_cluster_col=has_cluster_col,
-            )
+        vcov_type, vcov_detail, is_clustered, cluster_vars, terms = _parse_vcov(
+            vcov, has_fixef=has_fixef, is_iv=is_iv, has_cluster_col=has_cluster_col,
+        )
         if ssc_config is not None:
             ssc = SSCConfig.from_dict(ssc_config)
         else:
@@ -142,7 +143,13 @@ class VcovSpec:
             is_clustered=is_clustered,
             cluster_vars=cluster_vars,
             ssc=ssc,
+            terms=terms,
         )
+
+    @property
+    def formula(self) -> str:
+        """Canonical vcov text for the Rust model_spec builder."""
+        return _format_vcov(self.vcov_detail, self.terms)
 
     @property
     def needs_cluster_data(self) -> bool:
@@ -162,141 +169,82 @@ class VcovTypeNotSupportedError(Exception):
 # VCOV Specification Parsing and Validation
 # ============================================================================
 
+def _to_vcov_text(vcov: str | Dict[str, str]) -> str:
+    if isinstance(vcov, str):
+        return vcov
+    if isinstance(vcov, dict):
+        if len(vcov) != 1:
+            raise TypeError("vcov dict must have exactly one entry, e.g. {'CRV1': 'firm + year'}")
+        method, rhs = next(iter(vcov.items()))
+        if not isinstance(method, str) or not isinstance(rhs, str):
+            raise TypeError("vcov dict key and value must be strings")
+        return f"{method} ~ {rhs}"
+    raise TypeError("vcov must be a string or a dict like {'CRV1': 'firm + year'}")
+
+
+def _format_vcov(method: str, terms: Tuple[Tuple[str, ...], ...]) -> str:
+    if not terms:
+        return method
+
+    def _quote(name: str) -> str:
+        if any(ch in name for ch in "+^~()") or name != name.strip():
+            return f"`{name}`"
+        return name
+
+    rhs = " + ".join("^".join(_quote(c) for c in term) for term in terms)
+    return f"{method} ~ {rhs}"
+
+
+def _parse_vcov(
+    vcov: str | Dict[str, str],
+    has_fixef: bool = False,
+    is_iv: bool = False,
+    has_cluster_col: bool = False,
+) -> tuple[str, str, bool, List[str] | None, Tuple[Tuple[str, ...], ...]]:
+    text = _to_vcov_text(vcov)
+    if has_cluster_col and isinstance(vcov, str) and vcov.strip() == "CRV1":
+        return "CRV", "CRV1", True, None, ()
+    try:
+        parsed = json.loads(_core.parse_vcov(text))
+    except NotImplementedError as exc:
+        raise VcovTypeNotSupportedError(str(exc)) from None
+
+    method = parsed["method"]
+    terms = tuple(tuple(t) for t in parsed["terms"])
+
+    if method == "iid":
+        return "iid", "iid", False, None, ()
+    if method == "none":
+        return "none", "none", False, None, ()
+    if method in ("hetero", "HC1", "HC2", "HC3"):
+        if method in ("HC2", "HC3"):
+            if has_fixef:
+                raise VcovTypeNotSupportedError(
+                    f"{method} standard errors are not supported for "
+                    "regressions with fixed effects."
+                )
+            if is_iv:
+                raise VcovTypeNotSupportedError(
+                    f"{method} standard errors are not supported for IV regressions."
+                )
+        return "hetero", method, False, None, ()
+    if method == "CRV1":
+        cluster_vars = ["^".join(t) for t in terms] or None
+        return "CRV", "CRV1", True, cluster_vars, terms
+    raise ValueError(f"Unknown vcov type '{method}'.")
+
+
 def parse_vcov_specification(
     vcov: str | Dict[str, str],
     has_fixef: bool = False,
     is_iv: bool = False,
     has_cluster_col: bool = False,
-) -> tuple[str, str | list[str], bool, List[str] | None]:
-    """
-    Deparse the vcov argument to extract standard error computation details.
-
-    Parameters
-    ----------
-    vcov : Union[str, Dict[str, str]]
-        The vcov argument. Can be:
-        - A string like "iid", "hetero", "HC1", "CRV1", "NW", "DK"
-        - A dict like {"CRV1": "cluster_var"} or {"NW": "lag=4"}
-    has_fixef : bool
-        Whether the regression has fixed effects. Used for validation.
-    is_iv : bool
-        Whether the regression is an IV regression. Used for validation.
-    has_cluster_col : bool
-        Whether the caller supplies the cluster variable separately, so that
-        a bare "CRV1" is valid.
-
-    Returns
-    -------
-    Tuple[str, str | List[str], bool, List[str] | None]
-        - vcov_type : str
-            Broad category: "iid", "hetero", "CRV", "HAC", or "nid"
-        - vcov_type_detail : str or list
-            Specific type: "iid", "hetero", "HC1", "HC2", "HC3", "CRV1", "CRV3", "NW", "DK", "nid"
-        - is_clustered : bool
-            Whether clustering is used (True for CRV types)
-        - clustervar : list[str] or None
-            Names of cluster variables (only for CRV types)
-
-    Raises
-    ------
-    VcovTypeNotSupportedError
-        If HC2/HC3 with fixed effects or IV, or if cluster variables are provided
-        with non-clustering vcov types (e.g., {"HC1": "state"})
-    TypeError
-        If vcov is not a string or dict
-    ValueError
-        If the vcov type is unknown, or "CRV1" names no cluster variable
-    """
-    
-    # Parse input
-    if isinstance(vcov, dict):
-        vcov_type_detail = next(iter(vcov.keys()))
-        deparse_vcov = next(iter(vcov.values())).split("+")
-        if isinstance(deparse_vcov, str):
-            deparse_vcov = [deparse_vcov]
-        deparse_vcov = [x.strip() for x in deparse_vcov]
-    elif isinstance(vcov, str):
-        vcov_type_detail = vcov.strip()
-        deparse_vcov = []
-    elif isinstance(vcov, list):
-        vcov_type_detail = vcov[0] if vcov else "iid"
-        deparse_vcov = vcov[1:] if len(vcov) > 1 else []
-    else:
-        raise TypeError("arg vcov must be a dict, string or list")
-
-    # Classify vcov type
-    if vcov_type_detail == "iid":
-        vcov_type = "iid"
-        is_clustered = False
-        clustervar = None
-        # Validate: no cluster variables for non-cluster SE type
-        if deparse_vcov:
-            raise VcovTypeNotSupportedError(
-                f"Cluster variable(s) provided: {deparse_vcov}, "
-                f"but vcov type is '{vcov_type_detail}' (non-clustering). "
-                f"Use 'CRV1' for cluster-robust standard errors."
-            )
-    
-    elif vcov_type_detail in ["hetero", "HC1", "HC2", "HC3"]:
-        vcov_type = "hetero"
-        is_clustered = False
-        clustervar = None
-        # Validate: no cluster variables for non-cluster SE type
-        if deparse_vcov:
-            raise VcovTypeNotSupportedError(
-                f"Cluster variable(s) provided: {deparse_vcov}, "
-                f"but vcov type is '{vcov_type_detail}' (non-clustering). "
-                f"Use 'CRV1' for cluster-robust standard errors."
-            )
-        
-        # Validate HC2/HC3 restrictions
-        if vcov_type_detail in ["HC2", "HC3"]:
-            if has_fixef:
-                raise VcovTypeNotSupportedError(
-                    f"{vcov_type_detail} standard errors are not supported for "
-                    "regressions with fixed effects."
-                )
-            if is_iv:
-                raise VcovTypeNotSupportedError(
-                    f"{vcov_type_detail} standard errors are not supported for IV regressions."
-                )
-    
-    elif vcov_type_detail == "CRV1":
-        vcov_type = "CRV"
-        is_clustered = True
-        clustervar = [v for v in deparse_vcov if v] or None
-        if not clustervar and not has_cluster_col:
-            raise ValueError(
-                "CRV1 needs a cluster variable, e.g. {'CRV1': 'cluster_col'}."
-            )
-        if clustervar and any("^" in var for var in clustervar):
-            clustervar = [var.replace("^", "_") for var in clustervar]
-            warnings.warn(
-                f"The '^' character in cluster variable names has been replaced by '_'. "
-                f"Cluster variable(s): {list(dict.fromkeys(clustervar))}",
-                UserWarning
-            )
-        if clustervar:
-            clustervar = list(dict.fromkeys(clustervar)) or None
-        if clustervar and len(clustervar) > 2:
-            raise VcovTypeNotSupportedError(
-                f"Three-way or higher clustering is not supported: {clustervar}. "
-                f"Provide one or two cluster variables, e.g. {{'CRV1': '{clustervar[0]} + {clustervar[1]}'}}."
-            )
-
-    elif vcov_type_detail in ["CRV3", "NW", "DK", "nid"]:
-        raise VcovTypeNotSupportedError(
-            f"vcov type '{vcov_type_detail}' is not supported. "
-            f"Supported types: iid, hetero, HC1, HC2, HC3, CRV1."
-        )
-    
-    else:
-        raise ValueError(
-            f"Unknown vcov type '{vcov_type_detail}'. "
-            f"Supported types: iid, hetero, HC1, HC2, HC3, CRV1"
-        )
-
-    return vcov_type, vcov_type_detail, is_clustered, clustervar
+) -> tuple[str, str, bool, List[str] | None]:
+    """Parse a vcov string or dict via the Rust parser."""
+    vcov_type, vcov_detail, is_clustered, cluster_vars, _ = _parse_vcov(
+        vcov, has_fixef=has_fixef, is_iv=is_iv, has_cluster_col=has_cluster_col,
+    )
+    return vcov_type, vcov_detail, is_clustered, cluster_vars
 
 
 # ============================================================================

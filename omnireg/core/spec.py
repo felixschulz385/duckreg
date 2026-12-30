@@ -92,6 +92,7 @@ class ModelSpec:
     mediators: tuple = ()
     effects: tuple = ()
     clusters: tuple = ()
+    dependence: tuple = ()
     nested: tuple = ()
     intercept: bool = True
     vcov: str = "HC1"
@@ -103,6 +104,12 @@ class ModelSpec:
             if not all(isinstance(t, Term) for t in terms):
                 raise ValueError(f"{field} must hold Term objects")
             object.__setattr__(self, field, terms)
+        if not all(
+            isinstance(t, (tuple, list)) and t and all(isinstance(c, str) for c in t)
+            for t in self.dependence
+        ):
+            raise ValueError("dependence must hold non-empty sequences of cluster names")
+        object.__setattr__(self, "dependence", tuple(tuple(t) for t in self.dependence))
         nested = tuple(
             (c, p) for item in self.nested
             for c, p in (item,)
@@ -120,17 +127,18 @@ def from_json(text: str) -> ModelSpec:
     data = json.loads(text)
     for field in _TERM_FIELDS:
         data[field] = [Term(**t) for t in data[field]]
+    if "dependence" not in data:
+        data["dependence"] = [(t.name,) for t in data["clusters"]]
     data["nested"] = [(c, Term(**p)) for c, p in data.get("nested", ())]
     data["sample"] = SampleSpec(**data["sample"])
     return ModelSpec(**data)
 
 
-def from_formula(formula, *, vcov: str, clusters=(), subset: str | None = None,
+def from_formula(formula, *, vcov: str, subset: str | None = None,
                  singletons: str = "iterative") -> ModelSpec:
-    """Build a ModelSpec from a parsed ``Formula``; ``clusters`` are column or merged-effect names."""
+    """Build a ModelSpec from a parsed ``Formula``."""
     options = json.dumps({
         "vcov": vcov,
-        "clusters": list(clusters),
         "subset": subset,
         "singletons": singletons,
     })

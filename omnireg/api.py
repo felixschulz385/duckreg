@@ -345,7 +345,7 @@ def ols(
     # ------------------------------------------------------------------
     # 6. Build VcovSpec (once at the API boundary)
     # ------------------------------------------------------------------
-    no_vcov = vcov in (SEMethod.NONE, "none")
+    no_vcov = isinstance(vcov, str) and vcov.strip() == "none"
     vcov_spec = None if no_vcov else VcovSpec.build(
         vcov=vcov, has_fixef=bool(fe_cols), is_iv=has_iv,
     )

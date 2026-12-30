@@ -202,7 +202,11 @@ class DuckEstimator(ABC):
             reserved.update(v.sql_name for v in formula.mediators)
         reserved.update(getattr(self, "outcome_vars", []) or [])
         reserved.update(getattr(self, "covariates", []) or [])
-        reserved.update(getattr(self, "_effective_cluster_cols", []) or [])
+        vcov_spec = getattr(self, "vcov_spec", None)
+        if vcov_spec is not None and vcov_spec.terms:
+            reserved.update(c for term in vcov_spec.terms for c in term)
+        else:
+            reserved.update(getattr(self, "_effective_cluster_cols", []) or [])
         return "__omnireg_count__" if "count" in reserved else "count"
 
     def __enter__(self):

@@ -14,8 +14,10 @@
 #' @param data A data frame, an Arrow table, or the path of a Parquet, CSV,
 #'   JSON or Feather file, or of a folder of Parquet files.
 #' @param vcov Standard errors: `"HC1"` (default, same as `"hetero"`), `"iid"`,
-#'   `"HC2"`, `"HC3"`, `"none"`, or a formula with one or two cluster
-#'   variables, such as `~unit` or `~unit + year`.
+#'   `"HC2"`, `"HC3"`, `"none"`, or a cluster formula (as a one- or two-sided
+#'   formula or a string) with up to four terms after simplification, such as
+#'   `~unit`, `~unit + year`, `~firm^year + state`, or `cluster ~ firm + year`.
+#'   Backticks keep names with operators or spaces literally.
 #' @param subset Condition that selects rows, as SQL text: `"year >= 2000"`.
 #' @param engine `"memory"` keeps the prepared data in memory, `"duckdb"` also
 #'   works with data larger than memory. `"auto"` chooses by the size of the data.
@@ -46,7 +48,7 @@ ols <- function(fml, data, vcov = "HC1", subset = NULL, engine = "auto",
   if (!is.null(threads) && !(is.numeric(threads) && length(threads) == 1 && threads >= 1)) {
     stop("`threads` must be a positive number", call. = FALSE)
   }
-  json <- .unwrap_result(.Call(C_model_spec, enc2utf8(text), to_json(c(se_options(vcov), list(subset = subset)))))
+  json <- .unwrap_result(.Call(C_model_spec, enc2utf8(text), to_json(list(vcov = enc2utf8(vcov_text(vcov)), subset = subset))))
   spec <- jsonlite::fromJSON(json, simplifyVector = FALSE)
 
   source <- as_source(data)
@@ -139,17 +141,10 @@ formula_text <- function(fml) {
   paste0(to_text(y), " ~ ", to_text(rhs), if (!is.null(iv)) paste0(" | (", to_text(iv), ")"))
 }
 
-se_options <- function(vcov) {
-  if (inherits(vcov, "formula")) {
-    if (length(vcov) != 2) stop("`vcov` must be one-sided, such as ~unit", call. = FALSE)
-    clusters <- trimws(strsplit(to_text(vcov[[2]]), "+", fixed = TRUE)[[1]])
-    return(list(vcov = "CRV1", clusters = as.list(unique(clusters))))
-  }
-  choices <- c("HC1", "hetero", "iid", "HC2", "HC3", "none")
-  if (!is.character(vcov) || length(vcov) != 1 || !vcov %in% choices) {
-    stop("`vcov` must be a formula such as ~unit, or one of ", toString(dQuote(choices, FALSE)), call. = FALSE)
-  }
-  list(vcov = if (vcov == "hetero") "HC1" else vcov)
+vcov_text <- function(vcov) {
+  if (inherits(vcov, "formula")) return(to_text(vcov))
+  if (is.character(vcov) && length(vcov) == 1L && !is.na(vcov)) return(vcov)
+  stop("`vcov` must be a formula such as ~unit or a string such as \"HC1\"", call. = FALSE)
 }
 
 # The table expression that DuckDB reads, and how to make it known to a connection.
@@ -265,7 +260,9 @@ new_omnireg <- function(fit, spec, text) {
     estimator = if (length(spec$endogenous)) "2SLS" else if (length(spec$mediators)) "mediation" else "OLS",
     formula = text,
     fixef_vars = as.character(labels(spec$effects)),
-    cluster = if (length(spec$clusters)) paste(labels(spec$clusters), collapse = " + "),
+    cluster = if (length(spec$dependence)) {
+      paste(vapply(spec$dependence, function(t) paste(t, collapse = "^"), ""), collapse = " + ")
+    },
     dropped = unique(as.character(unname(dropped))),
     first_stage = pairs(fit$first_stages, first_stage, fit$instruments),
     equations = if (length(mediators)) {

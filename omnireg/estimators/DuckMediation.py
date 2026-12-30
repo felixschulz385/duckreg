@@ -146,13 +146,12 @@ class DuckMediation(CoreEstimator):
 
     def _build_spec(
         self,
-        vcov_label: str,
-        clusters_arg: Tuple[str, ...],
+        vcov_text: str,
         subset_clean: Optional[str],
         singleton_mode: str,
     ) -> ModelSpec:
         if self.formula is not None:
-            spec = super()._build_spec(vcov_label, clusters_arg, subset_clean, singleton_mode)
+            spec = super()._build_spec(vcov_text, subset_clean, singleton_mode)
             if self._controls_raw:
                 spec = replace(
                     spec,
@@ -178,6 +177,9 @@ class DuckMediation(CoreEstimator):
             if (self.fe_cols and self.fe_method == "demean")
             else ()
         )
+        dep_terms = self.vcov_spec.terms if self.vcov_spec is not None else ()
+        cluster_cols = dict.fromkeys(c for term in dep_terms for c in term)
+        vcov_label = self.vcov_spec.vcov_detail if self.vcov_spec is not None else "HC1"
         return ModelSpec(
             outcomes=(self._raw_term(self.outcome_col),),
             exogenous=tuple(
@@ -185,7 +187,8 @@ class DuckMediation(CoreEstimator):
             ),
             mediators=tuple(self._raw_term(r) for r in self._mediators_raw),
             effects=effects,
-            clusters=tuple(_split_cell(c) for c in clusters_arg),
+            clusters=tuple(Term(c, ("col", c)) for c in cluster_cols),
+            dependence=dep_terms,
             intercept=self._no_fe_has_intercept,
             vcov=vcov_label,
             sample=SampleSpec(

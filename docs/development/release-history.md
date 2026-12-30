@@ -2,6 +2,34 @@
 
 What each release did and why. Current plans are in the [roadmap](roadmap.md). What users must change is in the [migration notes](../guide/migration.md).
 
+## v0.9.0 (December 2026, PRs #46 to #64)
+
+All models now run in one core written in Rust, which Python and R share. There are no new features. Some options and internal functions are renamed or gone, see the [migration notes](../guide/migration.md#090).
+
+**Rust core** (PRs #47, #49, #50, #52 to #54)
+
+- OLS, fixed effects, 2SLS and mediation, the formula parser and the choice of the engine are in the [core](design/compiled-core.md). The Python versions are deleted.
+- Coefficients and standard errors agree with v0.8.0 to a relative difference of at most 3e-11 in the benchmarks.
+- `engine="numpy"` is now `engine="memory"`.
+- Each release has one wheel per system, so users do not need Rust.
+
+**R** (PRs #54, #64)
+
+- The [R package](../../r/README.md) calls the core directly and no longer needs Python.
+- Releases have ready-made packages for Windows and macOS.
+- Ctrl-C during a fit is always reported as an interrupt.
+
+**Speed and memory** (PRs #46, #56, #57, #61)
+
+- At 10M rows with 8 GB, no model is slower than v0.8.0 in the median, and most take 6 to 43% less time.
+- Every model tested at 100M rows with 2 GB finishes. See the [benchmark results](benchmark-results.md).
+- More models without fixed effects are fitted in memory: the limit is now 10 million rows instead of 50,000.
+
+**Wrong results fixed** (PRs #51, #54)
+
+- The first-stage F is no longer reported when it cannot be computed. Before, it could be meaningless, for example negative.
+- A column whose name differs from another only in case, such as `X` next to `x`, could give the slope of the wrong column. It is now an error.
+
 ## v0.8.0 (December 2026, PRs #21 to #44)
 
 `duckreg` is now `omnireg`, and `duckreg()` is now `ols()`. Existing scripts need changes, see the [migration notes](../guide/migration.md#080).

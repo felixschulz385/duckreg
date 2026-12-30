@@ -269,7 +269,11 @@ class TestVcovParsing:
         ({"CRV1": "state + year"}, "CRV",   "CRV1",  True,  ["state", "year"]),
         ({"CRV1": "s+f"},          "CRV",   "CRV1",  True,  ["s", "f"]),
         ({"CRV1": "s + s"},        "CRV",   "CRV1",  True,  ["s"]),
-        ({"CRV1": "a^b + a_b"},    "CRV",   "CRV1",  True,  ["a_b"]),
+        ({"CRV1": "a^b + a_b"},    "CRV",   "CRV1",  True,  ["a^b", "a_b"]),
+        ("~ firm^year + state",    "CRV",   "CRV1",  True,  ["firm^year", "state"]),
+        ("cluster ~ s + f",        "CRV",   "CRV1",  True,  ["s", "f"]),
+        ("~ a + a^b",              "CRV",   "CRV1",  True,  ["a"]),
+        ("~ a + b + c + d",        "CRV",   "CRV1",  True,  ["a", "b", "c", "d"]),
     ])
     def test_valid_specs(self, spec, exp_type, exp_detail, exp_clust, exp_vars):
         vt, vd, ic, cv = parse_vcov_specification(spec)
@@ -278,9 +282,9 @@ class TestVcovParsing:
         assert ic == exp_clust
         assert cv == exp_vars
 
-    def test_three_way_clustering_raises(self):
-        with pytest.raises(VcovTypeNotSupportedError, match="Three-way"):
-            parse_vcov_specification({"CRV1": "s + f + t"})
+    def test_five_way_clustering_raises(self):
+        with pytest.raises(VcovTypeNotSupportedError, match="5 terms"):
+            parse_vcov_specification({"CRV1": "s + f + t + u + v"})
 
     @pytest.mark.parametrize("spec", [{"CRV3": "state"}, "CRV3", "NW", "DK", "nid"])
     def test_unsupported_se_types_raise(self, spec):
@@ -739,6 +743,7 @@ class TestTwoWayCluster:
         fit = ols("y ~ x | a^b", data=df, vcov={"CRV1": "a^b + c"}, engine=engine)
         assert fit.vcov.shape == (1, 1)
         assert fit.results.df_t == 11
+        assert fit.as_dict()["model_spec"]["cluster_col"] == "a^b + c"
 
 
 if __name__ == "__main__":

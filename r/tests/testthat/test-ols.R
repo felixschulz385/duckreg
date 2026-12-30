@@ -46,6 +46,38 @@ test_that("OLS, fixed effects and clustering match fixest", {
   }
 })
 
+test_that("cluster formulas match fixest for interactions and up to four terms", {
+  set.seed(1)
+  panel$a <- sample.int(35L, n, TRUE)
+  panel$b <- sample.int(30L, n, TRUE)
+  panel$c <- sample.int(25L, n, TRUE)
+  panel$d2 <- sample.int(20L, n, TRUE)
+  # fixest 0.14.2 fails in sma() on a 4-way formula; the list form computes the same estimator.
+  ref_4way <- fixest::vcov_cluster(cluster = list(a = panel$a, b = panel$b, c = panel$c, d2 = panel$d2))
+  for (engine in c("memory", "duckdb")) {
+    for (pair in list(
+      list(~ a^b, ~ a^b),
+      list(~ a^b + c, ~ a^b + c),
+      list(~ a + b + c, ~ a + b + c),
+      list(~ a + b + c + d2, ref_4way)
+    )) {
+      expect_same(ols(y ~ x + d, panel, vcov = pair[[1]], engine = engine),
+                  feols(y ~ x + d, panel, vcov = pair[[2]]))
+      expect_same(ols(y ~ x + d | f, panel, vcov = pair[[1]], engine = engine),
+                  feols(y ~ x + d | f, panel, vcov = pair[[2]]))
+    }
+    expect_same(ols(y ~ x | f | d ~ z, panel, vcov = ~ a^b + c, engine = engine),
+                feols(y ~ x | f | d ~ z, panel, vcov = ~ a^b + c))
+  }
+  m <- ols(y ~ x + d, panel, vcov = "~ a^b + c")
+  expect_equal(m$cluster, "a^b + c")
+  m2 <- ols(y ~ x + d, panel, vcov = cluster ~ a + b)
+  expect_equal(vcov(m2), vcov(ols(y ~ x + d, panel, vcov = ~ a + b)))
+  expect_error(ols(y ~ x, panel, vcov = "a"), "~ a")
+  expect_error(ols(y ~ x, panel, vcov = NW(3) ~ t), "NW\\(3\\)")
+  expect_error(ols(y ~ x, panel, vcov = HC1 ~ a), "HC1")
+})
+
 test_that("instruments match fixest, with and without fixed effects", {
   m <- ols(y ~ x | f | d ~ z, panel, vcov = ~f)
   expect_same(m, feols(y ~ x | f | d ~ z, panel, vcov = ~f))

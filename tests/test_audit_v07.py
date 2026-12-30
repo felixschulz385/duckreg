@@ -505,7 +505,7 @@ def test_available_cpus_respects_slurm():
 @pytest.mark.parametrize("se", ["CRV1", {"CRV1": ""}, {"CRV1": "  "}])
 @pytest.mark.parametrize("formula", ["y ~ d", "y ~ d | q", "y ~ d + via(c)"])
 def test_bare_crv1_is_rejected_with_the_right_form(formula, se):
-    with pytest.raises(ValueError, match=r"\{'CRV1': 'cluster_col'\}"):
+    with pytest.raises(ValueError, match=r"~ cluster_col"):
         ols(formula, _discrete_frame(500), vcov=se)
 
 

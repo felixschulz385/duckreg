@@ -222,8 +222,8 @@ def test_2sls_first_stage_honors_vcov_and_reserved_fe_name():
 # ============================================================================
 
 
-def test_threeway_and_unsupported_vcov_raise():
-    """Items 1 & 2: three-way clustering and unsupported SE types must raise explicitly."""
+def test_fiveway_and_unsupported_vcov_raise():
+    """Items 1 & 2: five-way clustering and unsupported SE types must raise explicitly."""
     rng = np.random.default_rng(41)
     df = pd.DataFrame({
         "y": rng.standard_normal(40),
@@ -231,9 +231,11 @@ def test_threeway_and_unsupported_vcov_raise():
         "c1": np.repeat(np.arange(4), 10),
         "c2": np.tile(np.arange(5), 8),
         "c3": np.arange(40) % 3,
+        "c4": np.arange(40) % 6,
+        "c5": np.arange(40) % 7,
     })
     with pytest.raises(VcovTypeNotSupportedError):
-        ols("y ~ x", data=df, vcov={"CRV1": "c1 + c2 + c3"})
+        ols("y ~ x", data=df, vcov={"CRV1": "c1 + c2 + c3 + c4 + c5"})
     for bad in ({"CRV3": "c1"}, "CRV3", "NW", "DK", "nid"):
         with pytest.raises(VcovTypeNotSupportedError):
             ols("y ~ x", data=df, vcov=bad)

@@ -86,6 +86,7 @@ extern OmniResult omnireg_r_fit_spec(void *host, const HostOps *ops,
 extern OmniResult omnireg_r_model_spec(const uint8_t *formula, size_t formula_len,
                                        const uint8_t *options, size_t options_len);
 extern OmniResult omnireg_r_plan(const uint8_t *request, size_t request_len);
+extern OmniResult omnireg_r_test_coef(const uint8_t *request, size_t request_len);
 extern OmniResult omnireg_r_test_execute(void *host, const HostOps *ops,
                                          const uint8_t *sql, size_t sql_len);
 extern OmniQueryResult omnireg_r_test_query(void *host, const HostOps *ops,
@@ -412,6 +413,12 @@ SEXP C_plan(SEXP request) {
     return wrap_omni_result(omnireg_r_plan(text, len), R_NilValue);
 }
 
+SEXP C_test_coef(SEXP request) {
+    size_t len = 0;
+    const uint8_t *text = sexp_utf8(request, &len);
+    return wrap_omni_result(omnireg_r_test_coef(text, len), R_NilValue);
+}
+
 SEXP C_fit_spec(SEXP con, SEXP relation, SEXP spec_json, SEXP options, SEXP callbacks) {
     HostCtx ctx = make_host_ctx(con, callbacks);
     size_t rel_len = 0, spec_len = 0, opts_len = 0;
@@ -557,6 +564,7 @@ SEXP C_test_callback_error(SEXP con, SEXP callbacks) {
 static const R_CallMethodDef CallEntries[] = {
     {"C_model_spec", (DL_FUNC)&C_model_spec, 2},
     {"C_plan", (DL_FUNC)&C_plan, 1},
+    {"C_test_coef", (DL_FUNC)&C_test_coef, 1},
     {"C_fit_spec", (DL_FUNC)&C_fit_spec, 5},
     {"C_raise_interrupt", (DL_FUNC)&C_raise_interrupt, 0},
     {"C_check_user_interrupt", (DL_FUNC)&C_check_user_interrupt, 0},

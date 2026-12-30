@@ -111,7 +111,7 @@ pub struct VcovMeta {
     pub vcov_type_detail: String,
     pub sigma2: Option<f64>,
     pub n_clusters: Option<usize>,
-    pub n_clusters_by_var: Option<[usize; 2]>,
+    pub n_clusters_by_var: Option<Vec<usize>>,
     pub n_clusters_intersection: Option<usize>,
 }
 
@@ -175,10 +175,16 @@ pub fn compute_fe_nesting_stats(
             continue;
         }
         let fe_lvl = levels_map.get(&fe.name).copied().unwrap_or(0);
-        for c in &spec.clusters {
-            if fe.name == c.name
-                || engine.count_groups(&[fe.name.clone(), c.name.clone()])? == fe_lvl
-            {
+        for term in &spec.dependence {
+            if term.len() == 1 && term[0] == fe.name {
+                n_fe_fully_nested += 1;
+                k_fe_nested += fe_lvl;
+                break;
+            }
+            let mut keys = Vec::with_capacity(1 + term.len());
+            keys.push(fe.name.clone());
+            keys.extend(term.iter().cloned());
+            if engine.count_groups(&keys)? == fe_lvl {
                 n_fe_fully_nested += 1;
                 k_fe_nested += fe_lvl;
                 break;
@@ -954,8 +960,8 @@ pub fn fit_mediation(
         let v_med = |j: usize, k: usize| -> f64 {
             med_fits[k].vcov.as_ref().and_then(|v| v[first + j][first + j]).unwrap_or(f64::NAN)
         };
-        let clusters: Vec<String> = spec.clusters.iter().map(|c| c.name.clone()).collect();
-        let (by, signs) = cluster_terms(&clusters);
+        let (by, weights) = cluster_terms(&spec.dependence);
+        let signs: Vec<f64> = weights.iter().map(|&w| w as f64).collect();
         let ssc = |fit: &FitResultJson| fit.vcov_meta.as_ref().and_then(|m| m.ssc).unwrap_or(f64::NAN);
 
         // cov[j][k][i]: covariance of a[j][k] with coefficient i of exposures and mediators in the
@@ -1076,13 +1082,40 @@ fn at_least_zero(v: f64) -> f64 {
     if v < 0.0 { 0.0 } else { v }
 }
 
-/// The groupings whose meats add up to the clustered meat, with their signs. Without clusters the
-/// observations.
-fn cluster_terms(clusters: &[String]) -> (Vec<Vec<String>>, Vec<f64>) {
-    match clusters {
-        [a, b] => (vec![vec![a.clone()], vec![b.clone()], vec![a.clone(), b.clone()]], vec![1.0, 1.0, -1.0]),
-        _ => (vec![clusters.to_vec()], vec![1.0]),
+/// Inclusion-exclusion groupings whose meats add up to the clustered meat, with integer weights.
+/// Without terms, the observations themselves.
+fn cluster_terms(terms: &[Vec<String>]) -> (Vec<Vec<String>>, Vec<i64>) {
+    if terms.is_empty() {
+        return (vec![vec![]], vec![1]);
     }
+    let k = terms.len();
+    let mut subsets: Vec<usize> = (1usize..1usize << k).collect();
+    subsets.sort_by_key(|m| (m.count_ones(), m.trailing_zeros()));
+    let mut acc: Vec<(std::collections::BTreeSet<String>, i64)> = Vec::new();
+    for mask in subsets {
+        let size = mask.count_ones();
+        let sign = if size % 2 == 1 { 1i64 } else { -1i64 };
+        let mut union = std::collections::BTreeSet::new();
+        for (i, term) in terms.iter().enumerate() {
+            if (mask >> i) & 1 == 1 {
+                union.extend(term.iter().cloned());
+            }
+        }
+        if let Some((_, w)) = acc.iter_mut().find(|(s, _)| s == &union) {
+            *w += sign;
+        } else {
+            acc.push((union, sign));
+        }
+    }
+    let mut by = Vec::new();
+    let mut weights = Vec::new();
+    for (set, w) in acc {
+        if w != 0 {
+            by.push(set.into_iter().collect());
+            weights.push(w);
+        }
+    }
+    (by, weights)
 }
 
 fn weighted_sum(parts: &[Vec<f64>], weights: &[f64]) -> Vec<f64> {
@@ -1192,50 +1225,64 @@ fn variance(
         vcov_type_detail: spec.vcov.clone(),
         ..VcovMeta::default()
     };
-    let mut vcov_mat = match (spec.vcov.as_str(), spec.clusters.as_slice()) {
-        ("CRV1", [cluster]) => {
-            let m = one(meats(engine, scores, &[vec![cluster.name.clone()]])?)?;
-            if m.n_groups < 2 {
-                return Err(Error::Message(
-                    "Cluster-robust standard errors require at least 2 clusters.".into(),
-                ));
+    let mut vcov_mat = match spec.vcov.as_str() {
+        "CRV1" => {
+            let terms = &spec.dependence;
+            let n_terms = terms.len();
+            let (by, weights) = cluster_terms(terms);
+            let parts = meats(engine, scores, &by)?;
+            fn key_set(cols: &[String]) -> std::collections::BTreeSet<&str> {
+                cols.iter().map(String::as_str).collect()
             }
-            let ssc = adj_value * cluster_adj(m.n_groups);
-            meta.vcov_type = "cluster";
-            meta.ssc = opt_f64(ssc);
-            meta.dft = (m.n_groups as i64) - 1;
-            meta.n_clusters = Some(m.n_groups);
-            sandwich(ssc, &m.matrix)
-        }
-        ("CRV1", [c1, c2]) => {
-            let (a, b) = (c1.name.clone(), c2.name.clone());
-            let parts = meats(engine, scores, &[vec![a.clone()], vec![b.clone()], vec![a, b]])?;
-            let [m1, m2, m12] = <[Meat; 3]>::try_from(parts)
-                .map_err(|_| Error::Message("expected three meats".into()))?;
-            let g_min = m1.n_groups.min(m2.n_groups);
+            let counts: Vec<usize> = terms
+                .iter()
+                .map(|term| {
+                    let target = key_set(term);
+                    by.iter()
+                        .zip(&parts)
+                        .find(|(cols, _)| key_set(cols) == target)
+                        .map_or(0, |(_, m)| m.n_groups)
+                })
+                .collect();
+            let g_min = counts.iter().copied().min().unwrap_or(0);
             if g_min < 2 {
-                return Err(Error::Message(
-                    "Two-way cluster-robust standard errors require at least 2 clusters in each dimension.".into(),
-                ));
+                let msg = match n_terms {
+                    1 => "Cluster-robust standard errors require at least 2 clusters.",
+                    2 => "Two-way cluster-robust standard errors require at least 2 clusters in each dimension.",
+                    _ => "Multi-way cluster-robust standard errors require at least 2 clusters in each term.",
+                };
+                return Err(Error::Message(msg.into()));
             }
-            // all three terms use the smaller number of clusters, as fixest does
+            // all terms use the smallest number of clusters, as fixest does for two-way
             let ssc = adj_value * cluster_adj(g_min);
             meta.vcov_type = "cluster";
             meta.ssc = opt_f64(ssc);
             meta.dft = (g_min as i64) - 1;
             meta.n_clusters = Some(g_min);
-            meta.n_clusters_by_var = Some([m1.n_groups, m2.n_groups]);
-            meta.n_clusters_intersection = Some(m12.n_groups);
-            let combine = |sign: f64| -> Vec<f64> {
-                (0..dim * dim)
-                    .map(|i| m1.matrix[i] + m2.matrix[i] + sign * m12.matrix[i])
-                    .collect()
-            };
-            // the same meats added up give a positive scale for each coefficient
-            let scale = sandwich(ssc.abs(), &combine(1.0));
-            clamp_negative(sandwich(ssc, &combine(-1.0)), &scale, k_eff, warnings)
+            if n_terms >= 2 {
+                meta.n_clusters_by_var = Some(counts);
+            }
+            if n_terms == 2 {
+                let both: std::collections::BTreeSet<&str> =
+                    terms.iter().flat_map(|t| t.iter().map(String::as_str)).collect();
+                meta.n_clusters_intersection = by
+                    .iter()
+                    .zip(&parts)
+                    .find(|(cols, _)| key_set(cols) == both)
+                    .map(|(_, m)| m.n_groups);
+            }
+            if n_terms == 1 {
+                sandwich(ssc, &parts[0].matrix)
+            } else {
+                let matrices: Vec<Vec<f64>> = parts.into_iter().map(|m| m.matrix).collect();
+                let signed: Vec<f64> = weights.iter().map(|&w| w as f64).collect();
+                let abs_w: Vec<f64> = weights.iter().map(|&w| w.abs() as f64).collect();
+                // the same meats with absolute weights give a positive scale for each coefficient
+                let scale = sandwich(ssc.abs(), &weighted_sum(&matrices, &abs_w));
+                clamp_negative(sandwich(ssc, &weighted_sum(&matrices, &signed)), &scale, k_eff, n_terms, warnings)
+            }
         }
-        ("iid", _) => {
+        "iid" => {
             let only_e = [INTERCEPT_MARKER.to_string()];
             let rss = one(engine.meat(&Scores { cols: &only_e, ..*scores }, &[vec![]])?)?.matrix[0];
             let sigma2 = rss / (n_obs.saturating_sub(1).max(1) as f64);
@@ -1245,7 +1292,7 @@ fn variance(
             symmetrize(&mut v, dim);
             slice_square(&v, dim, &reported)
         }
-        (kind, _) => {
+        kind => {
             let leverage = leverage(kind, bread);
             let m = one(meats(engine, &Scores { leverage, ..*scores }, &[vec![]])?)?;
             sandwich(adj_value, &m.matrix)
@@ -1296,10 +1343,16 @@ fn uncentre_intercept(v: &mut [f64], x_means: &[f64]) {
     }
 }
 
-/// Two-way clustering can give a variance matrix that is not positive semi-definite: negative
+/// Multi-way clustering can give a variance matrix that is not positive semi-definite: negative
 /// eigenvalues become zero, and a coefficient whose negative variance would become zero gets NaN,
 /// because a standard error of zero would claim certainty.
-fn clamp_negative(vcov: Vec<f64>, scale: &[f64], k: usize, warnings: &mut Vec<String>) -> Vec<f64> {
+fn clamp_negative(
+    vcov: Vec<f64>,
+    scale: &[f64],
+    k: usize,
+    n_terms: usize,
+    warnings: &mut Vec<String>,
+) -> Vec<f64> {
     if k == 0 || !vcov.iter().all(|x| x.is_finite()) {
         return vcov;
     }
@@ -1309,9 +1362,10 @@ fn clamp_negative(vcov: Vec<f64>, scale: &[f64], k: usize, warnings: &mut Vec<St
     // unit-free: judge negativity after scaling out the units of each regressor
     let unit: Vec<f64> = (0..k * k).map(|i| vcov[i] / (d2[i / k] * d2[i % k]).sqrt()).collect();
     if eigh(&unit, k).0.iter().any(|&w| w < -1e-10) {
-        warnings.push(
-            "Two-way cluster variance-covariance matrix is not positive semi-definite; negative eigenvalues have been clamped to zero.".into(),
-        );
+        let label = if n_terms >= 3 { "Multi-way" } else { "Two-way" };
+        warnings.push(format!(
+            "{label} cluster variance-covariance matrix is not positive semi-definite; negative eigenvalues have been clamped to zero."
+        ));
     }
     let (values, vectors) = eigh(&vcov, k);
     if values.iter().all(|&w| w >= 0.0) {
@@ -1348,5 +1402,52 @@ fn ssc_adj_value(n_obs: usize, dfk: usize, vcov_type: &str, warnings: &mut Vec<S
         (n_obs as f64) / ((n_obs - dfk) as f64)
     } else {
         ((n_obs - 1) as f64) / ((n_obs - dfk) as f64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn to_terms(items: &[&[&str]]) -> Vec<Vec<String>> {
+        items.iter().map(|t| t.iter().map(|s| s.to_string()).collect()).collect()
+    }
+
+    fn as_map(by: Vec<Vec<String>>, weights: Vec<i64>) -> BTreeMap<Vec<String>, i64> {
+        by.into_iter().zip(weights).collect()
+    }
+
+    #[test]
+    fn cluster_terms_inclusion_exclusion() {
+        assert_eq!(cluster_terms(&[]), (vec![vec![]], vec![1]));
+        assert_eq!(
+            cluster_terms(&to_terms(&[&["a"]])),
+            (to_terms(&[&["a"]]), vec![1])
+        );
+        assert_eq!(
+            cluster_terms(&to_terms(&[&["a"], &["b"]])),
+            (to_terms(&[&["a"], &["b"], &["a", "b"]]), vec![1, 1, -1])
+        );
+        let (by, w) = cluster_terms(&to_terms(&[&["a", "b"], &["b", "c"], &["a", "c"]]));
+        assert_eq!(
+            as_map(by, w),
+            BTreeMap::from([
+                (vec!["a".into(), "b".into()], 1),
+                (vec!["b".into(), "c".into()], 1),
+                (vec!["a".into(), "c".into()], 1),
+                (vec!["a".into(), "b".into(), "c".into()], -2),
+            ])
+        );
+        let (by, w) = cluster_terms(&to_terms(&[&["a", "b"], &["b", "c"], &["c", "d"]]));
+        assert_eq!(
+            as_map(by, w),
+            BTreeMap::from([
+                (vec!["a".into(), "b".into()], 1),
+                (vec!["b".into(), "c".into()], 1),
+                (vec!["c".into(), "d".into()], 1),
+                (vec!["a".into(), "b".into(), "c".into()], -1),
+                (vec!["b".into(), "c".into(), "d".into()], -1),
+            ])
+        );
     }
 }

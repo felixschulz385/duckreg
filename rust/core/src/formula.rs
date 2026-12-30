@@ -1279,7 +1279,7 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
     if parts.len() > 3 && !matches!(parts[3], "" | "0") {
         return Err(Error::Message(
             "Cluster variables are no longer supported in the 4th pipe segment. \
-             Use se_method={'CRV1': 'cluster_var'} instead."
+             Use vcov='~ cluster_var' instead."
                 .to_string(),
         ));
     }
@@ -2196,10 +2196,9 @@ fn parse_expr_text(text: &str, sql: &str, is_subset: bool) -> SpecExpr {
 // ---------------------------------------------------------------------------
 
 #[derive(Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 struct ModelSpecOptions {
     vcov: String,
-    clusters: Vec<String>,
     subset: Option<String>,
     singletons: String,
 }
@@ -2208,7 +2207,6 @@ impl Default for ModelSpecOptions {
     fn default() -> Self {
         Self {
             vcov: "HC1".to_string(),
-            clusters: Vec::new(),
             subset: None,
             singletons: "iterative".to_string(),
         }
@@ -2237,6 +2235,7 @@ struct ModelSpecJson {
     mediators: Vec<SpecTerm>,
     effects: Vec<SpecTerm>,
     clusters: Vec<SpecTerm>,
+    dependence: Vec<Vec<String>>,
     nested: Vec<(String, SpecTerm)>,
     intercept: bool,
     vcov: String,
@@ -2281,49 +2280,29 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
             .map_err(|e| Error::Message(format!("invalid model_spec options: {e}")))?
     };
 
+    let dep = crate::dependence::parse_dependence(&options.vcov)
+        .map_err(crate::dependence::DependenceError::into_core_error)?;
     let parsed = parse_formula_record(formula)?;
 
     let mut merged_terms: Vec<SpecTerm> = Vec::with_capacity(parsed.merged_fes.len());
-    let mut merged_map: HashMap<&str, usize> = HashMap::new();
     for mfe in &parsed.merged_fes {
         let mut comps = Vec::with_capacity(mfe.components.len());
         for c in &mfe.components {
             comps.push(variable_to_term(c)?.expr);
         }
-        let idx = merged_terms.len();
-        merged_map.insert(mfe.name.as_str(), idx);
         merged_terms.push(SpecTerm {
             name: mfe.name.clone(),
             expr: SpecExpr::Cell(comps),
         });
     }
 
-    let mut clusters = Vec::with_capacity(options.clusters.len());
-    for c in &options.clusters {
-        if c.contains('^') {
-            let parts: Vec<&str> = c.split('^').map(str::trim).collect();
-            let name = parts.join("_");
-            let cols = parts
-                .into_iter()
-                .map(|p| SpecExpr::Col(p.to_string()))
-                .collect();
-            clusters.push(SpecTerm {
-                name,
-                expr: SpecExpr::Cell(cols),
-            });
-        } else if let Some(&idx) = merged_map.get(c.as_str()) {
-            let t = &merged_terms[idx];
-            clusters.push(SpecTerm {
-                name: t.name.clone(),
-                expr: t.expr.clone(),
-            });
-        } else {
-            clusters.push(SpecTerm {
-                name: c.clone(),
-                expr: SpecExpr::Col(c.clone()),
-            });
-        }
-    }
+    let clusters: Vec<SpecTerm> = crate::dependence::cluster_columns(&dep.terms)
+        .into_iter()
+        .map(|name| SpecTerm {
+            expr: SpecExpr::Col(name.clone()),
+            name,
+        })
+        .collect();
 
     let endog_names: HashSet<&str> = parsed
         .endogenous
@@ -2415,9 +2394,10 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         mediators,
         effects,
         clusters,
+        dependence: dep.terms,
         nested,
         intercept: parsed.has_intercept,
-        vcov: options.vcov,
+        vcov: dep.method,
         sample: SpecSample {
             where_expr,
             singletons: options.singletons,
@@ -2445,10 +2425,10 @@ mod tests {
         assert!(f.contains("\"has_intercept\":false"));
         let s = model_spec(
             "y ~ x + log(x + 1) + x:z + 0 | f + a^b | (d ~ z1 + z2)",
-            r#"{"vcov":"CRV1","clusters":["g","a_b"]}"#,
+            r#"{"vcov":"CRV1 ~ g + a^b"}"#,
         )
         .unwrap();
         assert!(s.contains("\"log(x+1.0)\""));
-        assert!(s.contains("\"a_b\""));
+        assert!(s.contains("\"dependence\":[[\"g\"],[\"a\",\"b\"]]"));
     }
 }

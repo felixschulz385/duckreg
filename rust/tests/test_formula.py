@@ -31,13 +31,35 @@ def _has_nfkc_col(expr) -> bool:
     return False
 
 
-def _assert_spec_matches(new_spec: dict, ref_spec: dict, context: str) -> None:
-    if new_spec == ref_spec:
+def _simplify_dep(raw_clusters: list[str]) -> tuple[list[dict], list[list[str]]]:
+    deduped: list[list[str]] = []
+    seen_sets: list[set[str]] = []
+    for item in raw_clusters:
+        parts = list(dict.fromkeys(p.strip() for p in item.split("^")))
+        s = set(parts)
+        if s not in seen_sets:
+            deduped.append(parts)
+            seen_sets.append(s)
+    simplified = [
+        parts for i, (parts, s) in enumerate(zip(deduped, seen_sets))
+        if not any(j != i and sj.issubset(s) for j, sj in enumerate(seen_sets))
+    ]
+    cols = list(dict.fromkeys(c for term in simplified for c in term))
+    return [{"name": c, "expr": ["col", c]} for c in cols], simplified
+
+
+def _assert_spec_matches(new_spec: dict, ref_spec: dict, raw_opts: dict, context: str) -> None:
+    raw_clusters = raw_opts.get("clusters", []) if raw_opts.get("vcov", "CRV1") == "CRV1" else []
+    expected_clusters, expected_dep = _simplify_dep(raw_clusters)
+    expected = dict(ref_spec)
+    expected["clusters"] = expected_clusters
+    expected["dependence"] = expected_dep
+    if new_spec == expected:
         return
     # Check term-by-term and sample.where for NFKC-only differences
-    assert list(new_spec) == list(ref_spec), context
-    for key in ref_spec:
-        nv, rv = new_spec[key], ref_spec[key]
+    assert set(new_spec) == set(expected), context
+    for key in expected:
+        nv, rv = new_spec[key], expected[key]
         if nv == rv:
             continue
         if key == "sample":
@@ -66,6 +88,10 @@ def test_parse_formula_and_model_spec_match_saved_corpus():
         # 1. parse_formula
         if "err" in ref_parse:
             err_type, err_msg = ref_parse["err"]
+            err_msg = err_msg.replace(
+                "Use se_method={'CRV1': 'cluster_var'} instead.",
+                "Use vcov='~ cluster_var' instead.",
+            )
             exc_cls = ValueError if err_type == "ValueError" else NotImplementedError
             with pytest.raises(exc_cls) as exc_info:
                 omnireg_core.parse_formula(formula)
@@ -74,17 +100,30 @@ def test_parse_formula_and_model_spec_match_saved_corpus():
             got_parse = json.loads(omnireg_core.parse_formula(formula))
             assert got_parse == ref_parse["ok"], f"case #{idx} ({formula!r}) parse mismatch"
 
-        # 2. model_spec
-        opts_json = json.dumps(opts)
+        # 2. model_spec (translate old `clusters` option into vcov formula text)
+        new_opts = {k: v for k, v in opts.items() if k != "clusters"}
+        if opts.get("clusters"):
+            vcov_opt = opts.get("vcov", "CRV1")
+            if vcov_opt == "CRV1":
+                new_opts["vcov"] = f"CRV1 ~ " + " + ".join(opts["clusters"])
+            else:
+                bad_opts = {**new_opts, "vcov": f"{vcov_opt} ~ " + " + ".join(opts["clusters"])}
+                with pytest.raises(ValueError, match="cannot be combined with a formula"):
+                    omnireg_core.model_spec(formula, json.dumps(bad_opts))
+        opts_json = json.dumps(new_opts)
         if "err" in ref_spec:
             err_type, err_msg = ref_spec["err"]
+            err_msg = err_msg.replace(
+                "Use se_method={'CRV1': 'cluster_var'} instead.",
+                "Use vcov='~ cluster_var' instead.",
+            )
             exc_cls = ValueError if err_type == "ValueError" else NotImplementedError
             with pytest.raises(exc_cls) as exc_info:
                 omnireg_core.model_spec(formula, opts_json)
             assert str(exc_info.value) == err_msg, f"case #{idx} ({formula!r}) spec error mismatch"
         else:
             got_spec = json.loads(omnireg_core.model_spec(formula, opts_json))
-            _assert_spec_matches(got_spec, ref_spec["ok"], f"case #{idx} ({formula!r}, {opts!r})")
+            _assert_spec_matches(got_spec, ref_spec["ok"], opts, f"case #{idx} ({formula!r}, {opts!r})")
 
 
 def test_deep_nesting_does_not_overflow():

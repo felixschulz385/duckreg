@@ -27,23 +27,19 @@ def build_spec_json(
 ) -> str:
     parsed = FormulaParser().parse(formula)
     if override_vcov is not None:
-        vcov_label = override_vcov
-        clusters = ()
+        vcov_text = override_vcov
     elif vcov in ("none", None):
-        vcov_label = "none"
-        clusters = ()
+        vcov_text = "none"
     else:
         vs = VcovSpec.build(
             vcov=vcov,
             has_fixef=bool(parsed.get_fe_names()),
             is_iv=parsed.has_instruments(),
         )
-        vcov_label = vs.vcov_detail
-        clusters = tuple(vs.cluster_vars or ())
+        vcov_text = vs.formula
     spec = from_formula(
         parsed,
-        vcov=vcov_label,
-        clusters=clusters,
+        vcov=vcov_text,
         subset=subset,
         singletons=singletons,
     )
@@ -631,11 +627,13 @@ def test_uncovered_features_raise():
             "5.0 AS m, 1 AS f1, 1 AS f2, 1 AS f3, 1 AS c1, 2 AS c2"
         )
 
-        # 5. Clustering on three variables
-        spec_3cl = json.loads(build_spec_json("y ~ x", vcov={"CRV1": "c1 + c2"}))
-        spec_3cl["clusters"].append({"name": "f1", "expr": ["col", "f1"]})
-        with pytest.raises(ValueError, match="three or more"):
-            omnireg_core.fit(con, "t", json.dumps(spec_3cl))
+        # 5. Clustering on five terms
+        spec_5cl = json.loads(build_spec_json("y ~ x", vcov={"CRV1": "c1 + c2"}))
+        for name in ("f1", "f2", "f3"):
+            spec_5cl["clusters"].append({"name": name, "expr": ["col", name]})
+            spec_5cl["dependence"].append([name])
+        with pytest.raises(ValueError, match="at most 4 terms"):
+            omnireg_core.fit(con, "t", json.dumps(spec_5cl))
 
         # 6. HC2 and HC3 with fixed effects
         for se in ("HC2", "HC3"):

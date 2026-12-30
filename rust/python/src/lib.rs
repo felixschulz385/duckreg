@@ -419,6 +419,11 @@ fn machine_limits(machine_json: &str) -> PyResult<(u64, u64)> {
 }
 
 #[pyfunction]
+fn parse_vcov(text: &str) -> PyResult<String> {
+    core_result_to_py(core_rs::parse_vcov(text))
+}
+
+#[pyfunction]
 fn parse_formula(formula: &str) -> PyResult<String> {
     core_result_to_py(core_rs::parse_formula(formula))
 }
@@ -441,6 +446,7 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fits_in_memory, m)?)?;
     m.add_function(wrap_pyfunction!(plan_resources, m)?)?;
     m.add_function(wrap_pyfunction!(machine_limits, m)?)?;
+    m.add_function(wrap_pyfunction!(parse_vcov, m)?)?;
     m.add_function(wrap_pyfunction!(parse_formula, m)?)?;
     m.add_function(wrap_pyfunction!(model_spec, m)?)?;
     m.add_function(wrap_pyfunction!(test_coef, m)?)?;

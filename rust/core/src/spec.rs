@@ -72,6 +72,8 @@ pub struct ModelSpec {
     pub n_controls: Option<usize>,
     pub effects: Vec<Term>,
     pub clusters: Vec<Term>,
+    /// Cluster terms as lists of names in `clusters`; one single-column term per cluster when omitted in JSON.
+    pub dependence: Vec<Vec<String>>,
     /// Effects that the user declares to be nested in another variable, which is only checked.
     pub nested: Vec<(String, Term)>,
     pub intercept: bool,
@@ -203,6 +205,8 @@ struct RawModelSpec {
     effects: Vec<RawTerm>,
     #[serde(default)]
     clusters: Vec<RawTerm>,
+    #[serde(default)]
+    dependence: Option<Vec<Vec<String>>>,
     #[serde(default)]
     nested: Vec<(String, RawTerm)>,
     #[serde(default = "default_true")]
@@ -378,11 +382,6 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
             "mediators cannot be combined with instrumental variables".into(),
         ));
     }
-    if raw.clusters.len() > 2 {
-        return Err(Error::Message(
-            "clustering on three or more variables is not supported".into(),
-        ));
-    }
     if raw.outcomes.len() != 1 {
         return Err(Error::Message(format!(
             "expected exactly one outcome, got {}",
@@ -396,6 +395,11 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
             if !raw.clusters.is_empty() {
                 return Err(Error::Message(format!(
                     "cluster variable(s) provided with non-clustering vcov '{vcov}'"
+                )));
+            }
+            if raw.dependence.as_ref().is_some_and(|d| !d.is_empty()) {
+                return Err(Error::Message(format!(
+                    "dependence terms provided with non-clustering vcov '{vcov}'"
                 )));
             }
         }
@@ -455,6 +459,33 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
     }
     let effects = dedup_effects;
     let clusters = parse_terms(raw.clusters)?;
+    let dependence = match raw.dependence {
+        Some(dep) => {
+            if dep.len() > 4 {
+                return Err(Error::Message(format!(
+                    "Clustering on {} terms is not supported (at most 4 terms).",
+                    dep.len()
+                )));
+            }
+            for term in &dep {
+                if term.is_empty() {
+                    return Err(Error::Message("dependence term cannot be empty".into()));
+                }
+                for name in term {
+                    if !clusters.iter().any(|c| c.name == *name) {
+                        return Err(Error::Message(format!(
+                            "dependence references unknown cluster '{name}'"
+                        )));
+                    }
+                }
+            }
+            if vcov == "CRV1" && dep.is_empty() {
+                return Err(Error::Message("CRV1 requires a cluster variable".into()));
+            }
+            dep
+        }
+        None => clusters.iter().map(|t| vec![t.name.clone()]).collect(),
+    };
     let (children, parents): (Vec<String>, Vec<RawTerm>) = raw.nested.into_iter().unzip();
     let nested = children.into_iter().zip(parse_terms(parents)?).collect();
     let where_expr = raw.sample.where_expr.as_ref().map(parse_expr).transpose()?;
@@ -480,6 +511,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         mediators,
         effects,
         clusters,
+        dependence,
         nested,
         intercept: raw.intercept,
         vcov,

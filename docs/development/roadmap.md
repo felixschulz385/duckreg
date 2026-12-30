@@ -70,7 +70,7 @@ Decided on 2026-12-29: v0.9.0 is the first release with the [Rust core](design/c
 - [x] Port the formula parser. (M)
 - [x] Port the preparation of the data in DuckDB, the choice of the engine and the first-stage F. (M)
 - [x] R package that calls the core on R's own DuckDB connection, without Python. (L)
-- [ ] Repeat the 10M-row and 100M-row benchmarks before the release.
+- [x] Repeat the 10M-row and 100M-row benchmarks before the release. [Results](benchmark-results.md#v090-the-rust-core-against-v080-at-100m-rows); large fixed effects at 2 GB have no paired comparison for 2SLS and mediation.
 
 Julia follows later in the same way as R.
 

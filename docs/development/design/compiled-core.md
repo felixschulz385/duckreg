@@ -222,6 +222,10 @@ Time of `ols()` in memory for data that DuckDB reads, against the version before
 
 A column name that differs from another only in case, such as `X` next to `x`, gave the slope of the wrong column. It is now an error.
 
+### Benchmarks before the release
+
+30 December 2026, on sciCORE. Every model tested at 100M rows with 2 GB finishes. In paired runs on the code for the release, no median time is more than 3% above v0.8.0. 2SLS and mediation with large fixed effects at 100M rows and 2 GB were not run in pairs, so the 10% limit is not confirmed for them. All numbers are in the [benchmark results](../benchmark-results.md#v090-the-rust-core-against-v080-at-10m-rows).
+
 ## Risks
 
 - **Calls between languages:** the iterative solver in SQL sends many queries. Errors and interrupts must pass through the core cleanly.

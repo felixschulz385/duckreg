@@ -313,8 +313,10 @@ def test_joint_against_pyfixest():
     df = _panel_df()
     fit = ols("y ~ x1 + x2 + x3 | f", data=df, se_method={"CRV1": "f"})
     pf_fit = pf.feols("y ~ x1 + x2 + x3 | f", data=df, vcov={"CRV1": "f"})
+    want, got = pf_fit.wald_test(), fit.test().iloc[0]
+    np.testing.assert_allclose([got["statistic"], got["p_value"]], [want.stat, want.pvalue], rtol=1e-6, atol=1e-12)
+
+    # pyfixest reports q * F and a chi-squared p-value for other restrictions
     R = np.array([[1.0, -1.0, 0.0], [0.0, 0.0, 1.0]])
-    wt = pf_fit.wald_test(R=R, q=np.zeros(2))
-    res = fit.test("x1 = x2, x3 = 0").iloc[0]
-    np.testing.assert_allclose(res["statistic"], float(wt["statistic"]), rtol=1e-6)
-    np.testing.assert_allclose(res["p_value"], float(wt["pvalue"]), rtol=1e-6)
+    want = pf_fit.wald_test(R=R, q=np.zeros(2), distribution="chi2")
+    np.testing.assert_allclose(2 * fit.test("x1 = x2, x3 = 0").iloc[0]["statistic"], want.stat, rtol=1e-6)

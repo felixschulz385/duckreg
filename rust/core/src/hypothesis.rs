@@ -136,9 +136,7 @@ impl NameTable {
         let mut best: Vec<(&NameEntry, bool)> = Vec::new();
         for entry in &self.entries {
             if let Some((end, exact)) = match_ignoring_ws(text, start, &entry.pattern) {
-                if entry.pattern.chars().last().is_some_and(is_word_char)
-                    && text[end..].chars().next().is_some_and(is_word_char)
-                {
+                if name_goes_on(text, end) {
                     continue;
                 }
                 if end > best_end {
@@ -153,7 +151,7 @@ impl NameTable {
 
         let factor_call = self.match_factor_call_at(text, start, restriction)?;
         if let Some((f_end, f_target)) = &factor_call {
-            if *f_end > best_end {
+            if *f_end > best_end && !name_goes_on(text, *f_end) {
                 return Ok(Some((*f_end, f_target.clone())));
             }
         }
@@ -169,6 +167,33 @@ impl NameTable {
             .collect();
         let matched = text[start..best_end].trim();
         Ok(pick_best(&filtered, matched, restriction)?.map(|t| (best_end, t)))
+    }
+
+    /// `text` with the commas, equal signs, brackets and quotes inside names replaced, so that it can
+    /// be split. Positions stay the same.
+    fn mask(&self, text: &str) -> String {
+        const SPECIAL: [char; 6] = [',', '=', '(', ')', '\'', '"'];
+        let mut out = text.to_string();
+        let mut at = 0;
+        let mut before = '=';
+        while let Some(c) = text[at..].chars().next() {
+            let mut end = at + c.len_utf8();
+            if c == '`' {
+                end = text[end..].find('`').map_or(text.len(), |close| end + close + 1);
+            } else if "+-*/^(,=".contains(before) && !c.is_whitespace() {
+                let names = self.entries.iter().filter(|e| e.pattern.contains(SPECIAL));
+                let ends = names.filter_map(|e| match_ignoring_ws(text, at, &e.pattern).map(|(end, _)| end));
+                if let Some(name_end) = ends.filter(|&end| !name_goes_on(text, end)).max() {
+                    end = name_end;
+                    out.replace_range(at..end, &text[at..end].replace(SPECIAL, "_"));
+                }
+            }
+            if !c.is_whitespace() {
+                before = if end > at + c.len_utf8() { '_' } else { c };
+            }
+            at = end;
+        }
+        out
     }
 
     fn match_factor_call_at(&self, text: &str, start: usize, restriction: &str) -> Result<Option<(usize, Target)>> {
@@ -228,6 +253,13 @@ impl NameTable {
         let (key, members) = &found[0];
         Ok(Some((close + 1, Target::Factor { key: key.clone(), members: members.clone() })))
     }
+}
+
+/// Whether the text at `end` continues a longer name, such as `year::2000` after `year`.
+fn name_goes_on(text: &str, end: usize) -> bool {
+    let next = text[end..].chars().next();
+    text[end..].trim_start().starts_with(':')
+        || (next.is_some_and(is_word_char) && text[..end].chars().last().is_some_and(is_word_char))
 }
 
 fn pick_best(entries: &[&NameEntry], shown: &str, restriction: &str) -> Result<Option<Target>> {
@@ -778,7 +810,7 @@ fn read_unknown_token(rest: &str) -> Option<&str> {
     }
     let mut end = 0usize;
     for (i, ch) in rest.char_indices() {
-        if is_word_char(ch) {
+        if is_word_char(ch) || ch == ':' {
             end = i + ch.len_utf8();
         } else {
             break;
@@ -961,13 +993,14 @@ fn compile_restrictions(
     coef_names: &[String],
     dropped: &[String],
 ) -> Result<Vec<(String, Vec<Op>)>> {
-    let parts = split_top_level(hypothesis, ',', false)
-        .ok_or_else(|| delimiter_error(hypothesis, 0, ','))?;
+    let masked = names.mask(hypothesis);
+    let parts = split_top_level(&masked, ',', false).ok_or_else(|| delimiter_error(&masked, 0, ','))?;
     let mut out = Vec::new();
     let mut offset = 0usize;
-    for raw in parts {
+    for masked_part in parts {
         let part_base = offset;
-        offset += raw.len() + 1;
+        offset += masked_part.len() + 1;
+        let raw = &hypothesis[part_base..part_base + masked_part.len()];
         let lead = raw.len() - raw.trim_start().len();
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -976,8 +1009,16 @@ fn compile_restrictions(
                 part_base + lead + 1
             )));
         }
-        let sides = split_top_level(raw, '=', true)
-            .ok_or_else(|| delimiter_error(raw, part_base, '='))?;
+        let mut side_start = part_base;
+        let sides: Vec<&str> = split_top_level(masked_part, '=', true)
+            .ok_or_else(|| delimiter_error(masked_part, part_base, '='))?
+            .into_iter()
+            .map(|side| {
+                let start = side_start;
+                side_start += side.len() + 1;
+                &hypothesis[start..start + side.len()]
+            })
+            .collect();
         if sides.len() == 1 {
             let side = parse_side(sides[0], part_base, trimmed, names)?;
             match side {
@@ -1139,6 +1180,11 @@ fn run_test(req: TestRequest) -> Result<TestResult> {
     let mut r = Vec::with_capacity(q * m);
     for (label, ops) in &restrictions {
         let (val, grad) = eval_ops(ops, &coef_vals, &local_idx, m, label)?;
+        if grad.iter().all(|&d| d == 0.0) {
+            return Err(Error::Message(format!(
+                "restriction '{label}' does not change with the coefficients at their estimates"
+            )));
+        }
         g.push(val);
         r.extend(grad);
     }
@@ -1330,6 +1376,17 @@ mod tests {
         let rp = run_test(req(Some("Intercept = 0"), &["(Intercept)", "x"], &[2.0, 3.0], Some(diag(&[1.0, 1.0])), &[], &[])).unwrap();
         approx(rp.estimate.unwrap(), 2.0, 1e-12);
 
+        // Commas, equal signs, brackets and quotes inside a name need no backticks
+        let odd = ["r::A, b", "r::B (c", "r::d'E", "r::f=g", "r::A"];
+        for (i, name) in odd.iter().enumerate() {
+            for text in [format!("{name} = 0"), format!("({name}) - 0 = 0"), format!("0 = 1 * {name}")] {
+                let got = run_test(req(Some(&text), &odd, &[1.0, 2.0, 3.0, 4.0, 5.0], Some(diag(&[1.0; 5])), &[], &[]));
+                approx(got.unwrap().estimate.unwrap().abs(), i as f64 + 1.0, 1e-12);
+            }
+        }
+        let joint = run_test(req(Some("r::A, r::A, b"), &odd, &[1.0; 5], Some(diag(&[1.0; 5])), &[], &[])).unwrap();
+        assert_eq!(joint.df1, 2);
+
         // Comma inside backticks does not split restrictions
         let rc = run_test(req(Some("`a,b` = 0"), &["a,b"], &[7.0], Some(diag(&[1.0])), &[], &[])).unwrap();
         approx(rc.estimate.unwrap(), 7.0, 1e-12);
@@ -1413,6 +1470,16 @@ mod tests {
         for bad in ["x = ", "x == 0", "x + * y", "x = 0, ", "(x = 0"] {
             let e = run_test(req(Some(bad), &["x", "y"], &[1.0, 2.0], Some(diag(&[1.0, 1.0])), &[], &[])).unwrap_err();
             assert!(format!("{e:?}").contains("position"), "for {bad}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn names_that_are_not_in_the_model() {
+        let factors = &[("i(year)", &["year::2001"][..])];
+        for (text, shown) in [("year::2000 = 0", "'year::2000'"), ("x:w = 0", "'x:w'"), ("x = x", "does not change")] {
+            let err = run_test(req(Some(text), &["x", "year::2001"], &[1.0, 2.0], Some(diag(&[1.0, 1.0])), factors, &[]));
+            let err = format!("{:?}", err.unwrap_err());
+            assert!(err.contains(shown), "{text}: {err}");
         }
     }
 

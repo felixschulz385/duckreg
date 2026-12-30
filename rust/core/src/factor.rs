@@ -1,6 +1,6 @@
 //! Factor variables: `i(f)`, `i(f, x)` and text columns become one regressor per level.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::arrays;
 use crate::engine::{as_numbers, as_texts, filtered_source, is_numeric_type};
@@ -76,13 +76,13 @@ pub fn has_factors(spec: &ModelSpec) -> bool {
 }
 
 /// Replace every factor by its levels. `is_text` tells whether a source column is text, and
-/// `find_levels` returns the levels of a column in the rows of the model. Returns whether there
-/// was a factor.
+/// `find_levels` returns the levels of a column in the rows of the model. Returns the generated
+/// coefficient names of each factor term (`i(f)` or `i(f, x)`).
 fn expand(
     spec: &mut ModelSpec,
     is_text: impl Fn(&str) -> bool,
     find_levels: impl FnOnce(&ModelSpec, &[String]) -> Result<Vec<FactorLevels>>,
-) -> Result<bool> {
+) -> Result<BTreeMap<String, Vec<String>>> {
     if !spec.is_mediation() {
         for term in spec.exogenous.iter_mut().chain(&mut spec.instruments) {
             if let Expr::Col(column) = &term.expr {
@@ -109,7 +109,7 @@ fn expand(
         }
     }
     if columns.is_empty() {
-        return Ok(false);
+        return Ok(BTreeMap::new());
     }
     if spec.is_mediation() {
         return Err(Error::Unsupported("Factor variables are not supported together with mediators".into()));
@@ -125,6 +125,7 @@ fn expand(
     // without a constant, one factor keeps all levels
     let mut has_constant = spec.intercept || !spec.effects.is_empty();
     let mut n_terms = 0;
+    let mut factor_terms: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for terms in [&mut spec.exogenous, &mut spec.instruments] {
         let mut out: Vec<Term> = Vec::with_capacity(terms.len());
         for term in terms.drain(..) {
@@ -150,6 +151,11 @@ fn expand(
                 )));
             }
             has_constant |= by.is_none();
+            let key = match by {
+                None => format!("i({column})"),
+                Some(by) => format!("i({column}, {})", by.name),
+            };
+            let members = factor_terms.entry(key).or_default();
             for (i, (label, value)) in levels.iter().enumerate() {
                 if Some(i) == omitted {
                     continue;
@@ -163,6 +169,9 @@ fn expand(
                 if let Some(by) = by {
                     name = format!("{name}:{}", by.name);
                     expr = Expr::Binary { op: BinaryOp::Mul, left: Box::new(expr), right: Box::new(by.expr.clone()) };
+                }
+                if !members.contains(&name) {
+                    members.push(name.clone());
                 }
                 // i(f) and i(f, ref = 2) share levels
                 if !out.iter().any(|t| t.name == name) {
@@ -183,7 +192,7 @@ fn expand(
             spec.endogenous.len()
         )));
     }
-    Ok(true)
+    Ok(factor_terms)
 }
 
 fn all_terms(spec: &ModelSpec) -> impl Iterator<Item = &Term> {
@@ -196,10 +205,14 @@ fn is_text_type(dtype: &str) -> bool {
     upper == "VARCHAR" || upper.starts_with("ENUM(")
 }
 
-pub fn expand_in_duckdb(conn: &mut dyn Connection, relation: &str, spec: &mut ModelSpec) -> Result<bool> {
+pub fn expand_in_duckdb(
+    conn: &mut dyn Connection,
+    relation: &str,
+    spec: &mut ModelSpec,
+) -> Result<BTreeMap<String, Vec<String>>> {
     let plain = |t: &Term| matches!(t.expr, Expr::Col(_));
     if !has_factors(spec) && !spec.exogenous.iter().chain(&spec.instruments).any(plain) {
-        return Ok(false);
+        return Ok(BTreeMap::new());
     }
     let source = filtered_source(conn, relation, all_terms(spec).map(|t| &t.expr), spec)?;
     let types = &source.types;
@@ -259,7 +272,7 @@ pub fn expand_in_memory(
     host: &mut dyn Interrupt,
     columns: &HashMap<String, arrays::ArrayColumn<'_>>,
     spec: &mut ModelSpec,
-) -> Result<bool> {
+) -> Result<BTreeMap<String, Vec<String>>> {
     let is_text = |c: &str| matches!(columns.get(c), Some(arrays::ArrayColumn::Factor { .. }));
     expand(spec, is_text, |spec, names| {
         let mut seen = HashSet::new();

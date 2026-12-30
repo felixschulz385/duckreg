@@ -9,17 +9,19 @@ mod engine;
 mod factor;
 mod formula;
 mod host;
+mod hypothesis;
 mod linalg;
 mod memory;
 mod resources;
 mod spec;
 mod vcov;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use arrays::{ArrayColumn, OwnedColumn};
 pub use formula::{model_spec, parse_formula};
 pub use host::{Column, Connection, Error, Interrupt, Result};
+pub use hypothesis::test_coef;
 
 use engine::{
     compress_frame, describe_query, prepare_frame, query_scalar_usize, retain_rows, sample_distinct_ratio,
@@ -120,9 +122,37 @@ fn to_json(fit: &FitResultJson) -> Result<String> {
     serde_json::to_string(fit).map_err(|e| Error::Message(format!("failed to serialize fit result: {e}")))
 }
 
-fn with_levels(mut fit: FitResultJson, spec: &ModelSpec, has_factors: bool) -> FitResultJson {
+fn filter_factor_terms(
+    factor_terms: &BTreeMap<String, Vec<String>>,
+    coef_names: &[String],
+    dropped: &[String],
+) -> BTreeMap<String, Vec<String>> {
+    factor_terms
+        .iter()
+        .filter_map(|(k, members)| {
+            let kept: Vec<String> = members
+                .iter()
+                .filter(|m| coef_names.contains(m) || dropped.contains(m))
+                .cloned()
+                .collect();
+            (!kept.is_empty()).then(|| (k.clone(), kept))
+        })
+        .collect()
+}
+
+fn with_levels(
+    mut fit: FitResultJson,
+    spec: &ModelSpec,
+    factor_terms: BTreeMap<String, Vec<String>>,
+) -> FitResultJson {
     let names = |terms: &[Term]| terms.iter().map(|t| t.name.clone()).collect();
-    fit.expanded = has_factors.then(|| (names(&spec.exogenous), names(&spec.instruments)));
+    fit.expanded = (!factor_terms.is_empty()).then(|| (names(&spec.exogenous), names(&spec.instruments)));
+    if !factor_terms.is_empty() {
+        for (_, fs) in &mut fit.first_stages {
+            fs.factor_terms = filter_factor_terms(&factor_terms, &fs.coef_names, &fs.dropped_collinear);
+        }
+        fit.factor_terms = filter_factor_terms(&factor_terms, &fit.coef_names, &fit.dropped_collinear);
+    }
     fit
 }
 
@@ -168,13 +198,13 @@ pub fn fit(
     options: &Options,
 ) -> Result<String> {
     let mut spec = read_spec(spec_json, options)?;
-    let has_factors = factor::expand_in_duckdb(conn, relation, &mut spec)?;
+    let factor_terms = factor::expand_in_duckdb(conn, relation, &mut spec)?;
     let mut cleanup = TempCleanup::new();
     let res = match options.engine {
         EngineChoice::Duckdb => fit_in_duckdb(conn, &mut cleanup, relation, &spec, options),
         _ => fit_chosen(conn, &mut cleanup, relation, &spec, options),
     }
-    .and_then(|fit| to_json(&with_levels(fit, &spec, has_factors)));
+    .and_then(|fit| to_json(&with_levels(fit, &spec, factor_terms)));
     if let (Ok(_), Some(table)) = (&res, &options.retain) {
         cleanup.release(table);
     }
@@ -259,9 +289,9 @@ pub fn fit_arrays(
     retained: Option<&mut Vec<OwnedColumn>>,
 ) -> Result<String> {
     let mut spec = read_spec(spec_json, options)?;
-    let has_factors = factor::expand_in_memory(host, columns, &mut spec)?;
+    let factor_terms = factor::expand_in_memory(host, columns, &mut spec)?;
     let fit = fit_in_memory(host, columns, &spec, options, retained, Vec::new())?;
-    to_json(&with_levels(fit, &spec, has_factors))
+    to_json(&with_levels(fit, &spec, factor_terms))
 }
 
 fn fit_in_memory(

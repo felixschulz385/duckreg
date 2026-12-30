@@ -31,7 +31,9 @@ With 2 GB, large systems do not fit in memory and an iterative solver works in S
 |---|---|---|---|---|---|---|---|
 | Mediation, large fixed effects | 3 | 56.8 s | 67.1 s | 45.9 s | 1.18 | 0.81 | 0.84 |
 | OLS, large fixed effects | 3 | 101.8 s | 89.4 s | 65.8 s | 0.89 | 0.65 | 0.74 |
+| 2SLS, large fixed effects | 3 | 130.1 s | 97.5 s | 69.8 s | 0.77 | 0.57 | 0.69 |
 | OLS, two-way, 5 periods per unit | 3 | 105.2 s | 31.3 s | 30.1 s | 0.30 | 0.29 | 0.38 |
+| OLS, three-way, 8 periods per unit | 3 | 140.6 s | 32.1 s | 29.8 s | 0.25 | 0.22 | 0.30 |
 
 v0.8.0 first tries up to eight rounds of alternating means, which do not help on panels with 5 periods per unit.
 
@@ -39,7 +41,7 @@ v0.8.0 first tries up to eight rounds of alternating means, which do not help on
 
 ## v0.9.0: the Rust core against v0.8.0 at 100M rows
 
-**Preliminary: large fixed effects are still running.** For small fixed effects and without fixed effects, every fit finishes at 2 GB. The median time is between 29% lower and 3% higher than in v0.8.0.
+**Every model tested at 2 GB finishes. Where both versions ran in pairs, the median time is between 61% lower and 3% higher than in v0.8.0.** This leaves out one 2SLS run on a crowded node with a larger gain. 2SLS and mediation with large fixed effects at 2 GB have no paired runs. They took 9 to 20% longer than earlier runs of v0.8.0 on other nodes, see [below](#large-fixed-effects-at-2-gb).
 
 | Model, 100M rows | Memory limit | Pairs | v0.8.0 | Rust core | Ratio of times | Range over pairs | Ratio of processor times | Peak memory, v0.8.0 | Peak memory, Rust core |
 |---|---|---|---|---|---|---|---|---|---|
@@ -52,12 +54,33 @@ v0.8.0 first tries up to eight rounds of alternating means, which do not help on
 | Mediation, small fixed effects | 4 GB | 2 | 427 s | 290 s | 0.71 | 0.55 to 0.87 | 0.85 | 2.6 GB | 2.6 GB |
 | Mediation, small fixed effects | 2 GB | 2 | 2,638 s | 2,102 s | 0.83 | 0.69 to 0.97 | 0.88 | 1.4 GB | 1.4 GB |
 | OLS, two-way, 5 periods per unit | 8 GB | 1 | 1,267 s | 500 s | 0.39 | one pair | 0.52 | 5.5 GB | 5.4 GB |
+| 2SLS, two-way, 5 periods per unit (before the fix) | 8 GB | 1 | 4,967 s | 1,216 s | 0.24 | one pair | 0.49 | 5.5 GB | 5.4 GB |
+| Mediation, two-way, 5 periods per unit | 8 GB | 1 | 727 s | 291 s | 0.40 | one pair | 0.52 | 5.4 GB | 5.3 GB |
+| OLS, large fixed effects (1M and 200,000 levels) | 8 GB | 1 | 6,477 s | 5,078 s | 0.78 | one pair | 0.97 | 5.1 GB | 5.0 GB |
+| 2SLS, large fixed effects | 8 GB | 1 | 7,285 s | 5,424 s | 0.74 | one pair | 0.90 | 5.1 GB | 5.1 GB |
+| Mediation, large fixed effects | 8 GB | 1 | 4,552 s | 3,564 s | 0.78 | one pair | 0.97 | 5.0 GB | 5.0 GB |
 
 Coefficients and standard errors agree to a relative difference of at most 3e-11.
 
-Elapsed times are rough. 2SLS and mediation at 2 GB ran on a node crowded with other jobs, and the first pair of 2SLS took twice as long as the second with v0.8.0. Processor time is the steadier measure there.
+Elapsed times are rough. 2SLS and mediation with small fixed effects at 2 GB, and 2SLS with 5 periods per unit, ran on a node crowded with other jobs. With v0.8.0, the first pair of 2SLS at 2 GB took twice as long as the second. Processor time is the steadier measure there.
 
-**Setup.** As for 10M rows, on nodes shared with other jobs. The last row uses the code of PR #57 (`6ddb223`), the others `bd2d8a0`. That change does not affect them, because they do not use the solver in SQL.
+### Large fixed effects at 2 GB
+
+The Rust core ran once per model with the fix, without v0.8.0 next to it. The v0.8.0 times come from other nodes with a different load, so the ratios of times are a weak comparison:
+
+| Model, 100M rows, 2 GB | v0.8.0 | Rust core | Ratio of times | Ratio of processor times | Peak memory, Rust core |
+|---|---|---|---|---|---|
+| OLS | 41,689 s | 29,539 s | 0.71 | 0.93 | 1.6 GB |
+| 2SLS | 25,564 s and 28,170 s | 30,741 s | 1.20 and 1.09 | 1.03 and 0.86 | 1.6 GB |
+| Mediation | 24,371 s and 22,467 s | 26,920 s | 1.10 and 1.20 | 0.99 and 0.91 | 1.5 GB |
+
+The three Rust fits ran at the same time on one node. The OLS run of v0.8.0 was on the crowded node. Processor times are about equal or lower, which suggests that load on the nodes explains the longer 2SLS and mediation times. Only paired runs can confirm this.
+
+The Rust results at 2 GB agree with those of v0.8.0 at 8 GB to a relative difference of at most 7e-13.
+
+Before the fix, OLS did not finish in the time left after the v0.8.0 run in the same 16-hour job. Panels with 5 periods per unit were not run at 2 GB with 100M rows; the lowest limit tested there was 4 GB, before the fix, and OLS finished.
+
+**Setup.** As for 10M rows, on nodes shared with other jobs. Models with large fixed effects or 5 periods per unit use the code of PR #57 (`6ddb223`), except 2SLS with 5 periods per unit. The other rows use `bd2d8a0`. That fix does not affect them, because they do not use the solver in SQL.
 
 ## v0.9.0: the in-memory engine against DuckDB
 

@@ -1,6 +1,6 @@
 # Plan: formulas for standard errors and tests
 
-Date: 2026-12-29. Status: **decided; the [tests](#tests) are built.** The order of work is in the [roadmap](../roadmap.md).
+Date: 2026-12-29. Status: **decided; the [tests](#tests) and [cluster formulas](#standard-errors) (step 2) are built.** The order of work is in the [roadmap](../roadmap.md).
 
 A formula will describe three things: the model, which errors may be correlated, and the hypothesis to test. Calls in the style of `fixest` and `pyfixest` keep working, because the usual names are shorthands for these formulas.
 
@@ -28,7 +28,7 @@ The right side says which pairs of observations may have correlated errors. The 
 | `p^q` | product of both weights: `p` and `q` |
 | `p + q` | `p + q - p*q`: `p` or `q` |
 
-`^` binds more tightly than `+`. `near` and `dist` are functions only in front of a bracket, so columns may have these names. Rows with a missing value in any of the variables leave the sample, as for clusters today.
+`^` binds more tightly than `+`. `near` and `dist` are functions only in front of a bracket, so columns may have these names. Rows with a missing value in any variable that remains after simplification leave the sample; missing values in a dropped variable (such as `b` in `~ a + a^b`) do not remove rows.
 
 ### Shorthands
 
@@ -123,13 +123,13 @@ Each step is one pull request, with the parser and the computation in Rust and t
 | Step | Release | Size |
 |---|---|---|
 | 1. Test formulas (built) | v0.9.1 | M |
-| 2. Parser for `vcov`, with `a`, `^`, `+` and the cluster shorthands. Replaces the parsing in `omnireg/core/vcov.py` and `r/R/ols.R`. Renames `se_method` | v0.9.1 | M |
+| 2. Parser for `vcov`, with `a`, `^`, `+` and the cluster shorthands. Replaces the parsing in `omnireg/core/vcov.py` and `r/R/ols.R`. Renames `se_method` (built) | v0.9.1 | M |
 | 3. `subset` as a formula | v0.9.1 | S |
 | 4. `near`, `NW`, `DK`, `panel` | v0.9.2 | M |
 | 5. `dist`, `conley` | v0.9.2 | L |
 | 6. `jackknife ~`, `wild ~` | v0.9.4 | M each |
 
-`{"CRV1": "a^b"}` will always group by `a` and `b` from step 2 on. Today it is read as the name `a_b`, with a warning, which works for a fixed effect `a^b` of the model.
+`{"CRV1": "a^b"}` always groups by `a` and `b`. `{"CRV1": "a_b"}` means the column `a_b`, also if the model has the fixed effect `a^b`.
 
 ## Checks
 

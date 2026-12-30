@@ -24,7 +24,7 @@ total effect         TE_j = DE_j + TIE_j
 Each equation is fitted by OLS with the chosen [variance](variance.md). Standard errors use the first-order delta method:
 
 - Under `iid` and heteroskedastic (`HC1`, `HC2`, `HC3`) errors, mediator and outcome coefficients are treated as uncorrelated (`Cov(A, B) = 0`).
-- Under clustered (`CRV1`) errors, `Cov(A_{.,k}, theta_out)` is included from the cross-product of cluster scores between mediator equation `k` and the outcome equation. Each clustering term is weighted by `sign(c) * sqrt(|c_k * c_out|)`.
+- Under clustered (`CRV1`) errors, `Cov(A_{.,k}, theta_out)` is included from the cross-product of scores between mediator equation `k` and the outcome equation, using the same inclusion-exclusion weights from `cluster_terms`. Each clustering term is weighted by `sign(c) * sqrt(|c_k * c_out|)`.
 - For multiple mediators, the mediator-block contribution `B' Cov(A_{j,.}) B` comes from the variance of exposure `j` on the combined residual `sum_k B_k u_k` over the shared mediator regressors.
 
 ## 3. Sample
@@ -55,7 +55,7 @@ Collinear and absorbed columns are detected with tolerance `collin_tol` (default
 | Variance of an effect negative (two-way clusters, few of them) | its standard error is `NaN`, with a warning |
 | Zero mediators | no mediator equations; `TIE = 0`, `TE = DE` |
 | HC2 or HC3 with fixed effects | error |
-| `se_method="none"` | point estimates only; all effect SEs are `None` |
+| `vcov="none"` | point estimates only; all effect SEs are `None` |
 | No intercept and no exposure or control (no FE) | error |
 | `fe_method="mundlak"` | error |
 | Not enough memory in NumPy | fit is repeated with DuckDB |

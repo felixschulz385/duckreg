@@ -1,12 +1,12 @@
 # Variance of OLS estimates
 
 Status: built (on the engine core since v0.8.0).
-Last checked against the code: 2026-12-26.
+Last checked against the code: 2026-12-30.
 References: MacKinnon and White (1985) for HC2 and HC3; Cameron, Gelbach and Miller (2011) for two-way clustering. The small-sample corrections follow `fixest` and `pyfixest`.
 
 ## 1. Purpose
 
-Standard errors for OLS, with and without absorbed fixed effects: homoskedastic, robust to heteroskedasticity, and clustered one or two ways.
+Standard errors for OLS, with and without absorbed fixed effects: homoskedastic, robust to heteroskedasticity, and multi-way clustered (up to four terms).
 
 ## 2. Definition
 
@@ -16,25 +16,25 @@ Standard errors for OLS, with and without absorbed fixed effects: homoskedastic,
 V = c * B M B
 ```
 
-| `se_method` | M | c |
+| `vcov` | M | c |
 |---|---|---|
 | `"iid"` | `e'e / (N-1) * X'X` | `(N-1) / (N-K)` |
 | `"HC1"`, `"hetero"` | `sum_i e_i^2 x_i x_i'` | `N / (N-K)` |
 | `"HC2"` | `sum_i e_i^2 / (1-h_i) x_i x_i'` | `N / (N-K)` |
 | `"HC3"` | `sum_i e_i^2 / (1-h_i)^2 x_i x_i'` | `N / (N-K)` |
-| `{"CRV1": "g"}` | `sum_g s_g s_g'`, with `s_g = sum_(i in g) e_i x_i` | `(N-1) / (N-K) * G / (G-1)` |
-| `{"CRV1": "g + h"}` | `M_g + M_h - M_gh` | as CRV1, with `G = min(G_g, G_h)` in all three parts |
+| `"~ g"` (or `{"CRV1": "g"}`) | `sum_g s_g s_g'`, with `s_g = sum_(i in g) e_i x_i` | `(N-1) / (N-K) * G / (G-1)` |
+| `"~ g + h"` (up to four terms) | inclusion-exclusion `sum_p w_p M_p` over non-empty subsets of terms (`M_g + M_h - M_gh` for two terms) | as CRV1, with `G` the smallest cluster count among the remaining terms |
 
-`h_i = x_i' B x_i` is the leverage, `G` the number of clusters, `gh` the combinations of both cluster variables that occur, and `K` the number of parameters from section 5. For `iid` the two factors give the usual `e'e / (N-K)`.
+`h_i = x_i' B x_i` is the leverage, `G` the number of clusters, `gh` the combinations of both variables that occur, and `K` the number of parameters from section 5. For `iid` the two factors give the usual `e'e / (N-K)`. For combinations of three or four terms, using the smallest `G` across the remaining terms (not the products) is our choice.
 
 ## 3. Sample
 
-The estimation sample. Rows with a missing cluster are not part of it. `N` counts observations, also when the data are [compressed](compression.md).
+The estimation sample. Rows with a missing value in any variable that remains after simplifying the `vcov` formula are dropped. `N` counts observations, also when the data are [compressed](compression.md).
 
 ## 4. Algorithm
 
 1. Compute the cross-products and solve for the coefficients.
-2. Make one pass over the data for `M`. The two-way case gets its three sums from the same call.
+2. Make one pass over the data for `M`. Multi-way clustering gets all non-zero inclusion-exclusion products from the same call (`cluster_terms` in `rust/core/src/vcov.rs`).
 3. Compute `V` and average it with its transpose.
 
 With an intercept, steps 1 and 2 use regressors minus their means. A linear map then gives the variance of the original intercept. Without an intercept, and after absorption, plain cross-products are used.
@@ -48,9 +48,9 @@ K = k + sum_j L_j - (m-1) - sum_(j in S) (L_j - 1)
 `m` is the number of effects, `L_j` the number of levels of effect j. Without fixed effects `K = k`. `k` includes the intercept, if there is one. `S` contains the effects that cost no additional degrees of freedom. Each counts once:
 
 - effects nested in another effect of the model, for every variance type;
-- effects nested in a cluster variable, for clustered variances. This includes an effect that is the cluster.
+- effects nested in at least one cluster term, for clustered variances. This includes an effect that equals a single-variable term (`firm` is not nested in `firm^year`, while `firm^year` is nested in `firm` and `firm^year`).
 
-t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `G - 1` (two-way: the smaller `G`).
+t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `G - 1` (multi-way: the smallest `G` among the remaining terms).
 
 ## 6. Special cases
 
@@ -59,12 +59,12 @@ t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `
 | `N <= K` | warning; standard errors are `NaN` |
 | Fewer than two clusters in a cluster variable | error |
 | HC2 or HC3 with fixed effects | error |
-| More than two cluster variables | error |
-| Same variable named twice as cluster | one-way clustering |
+| More than four cluster terms after simplification | error |
+| Same variable named twice in a term, repeated terms, or superset terms (`~ a + a^b`) | simplified in `rust/core/src/dependence.rs` |
 | Cluster is also a regressor | grouped by the original value, never by a rounded or demeaned one |
 | Leverage of 1 | `1 - h_i` is set to at least 1e-10 |
-| Two-way matrix with negative eigenvalues | set to zero, with a warning if they exceed rounding error. The warning does not depend on the units of the regressors. A coefficient whose variance is negative and would become zero gets `NaN` |
-| `se_method="none"` | no variance is computed |
+| Multi-way matrix with negative eigenvalues | set to zero, with a warning ("Two-way" for two terms, "Multi-way" for three or more) if they exceed rounding error. Scale uses the absolute inclusion-exclusion weights. The warning does not depend on the units of the regressors. A coefficient whose variance is negative and would become zero gets `NaN` |
+| `vcov="none"` | no variance is computed |
 
 ## 7. Differences
 

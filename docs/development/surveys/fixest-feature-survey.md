@@ -81,8 +81,8 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | HC2, HC3 without fixed effects | ● | ● | ● | | | done |
 | HC2, HC3 with fixed effects | ● | – | – | Possible with one effect, or if all but the largest have few levels: leverage then follows from group counts and a small matrix. Hard otherwise | M–L | no |
 | Clustered, one-way and two-way | ● | ● | ● | | | done |
-| Clustered, three-way and more | ● up to 4 | ● | – | Good: the same formula with more terms | S | planned |
-| Cluster on an interaction `a^b` | ● | – | – | Good: group by two columns | S | planned |
+| Clustered, three-way and more | ● up to 4 | ● | ● up to 4 | Good: the same formula with more terms | S | done |
+| Cluster on an interaction `a^b` | ● | – | ● | Good: group by two columns | S | done |
 | Jackknife by cluster (CRV3) | – | ● | – | Very good if effects are nested in clusters: cross-products per cluster | M | planned |
 | Wild cluster bootstrap | – | ● extra package | – | Very good: needs only sums per cluster | M | planned |
 | Driscoll-Kraay | ● | ● | – | Very good: scores per period, then a small matrix | S–M | planned |

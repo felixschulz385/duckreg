@@ -79,7 +79,7 @@ Julia follows later in the same way as R.
 - [x] Interactions of three or more variables; IV part without parentheses. (S)
 - [x] R², adjusted and within R², RMSE, information criteria, level of confidence intervals. (S)
 - [x] [Tests written as formulas](design/formula-syntax.md#tests): `fit.test("x1 = x2")`, joint and nonlinear. (M)
-- [ ] [Clusters written as a formula](design/formula-syntax.md#standard-errors): `vcov="~ firm^year + state"`, up to four terms. Renames `se_method` to `vcov`. (M)
+- [x] [Clusters written as a formula](design/formula-syntax.md#standard-errors): `vcov="~ firm^year + state"`, up to four terms. Renames `se_method` to `vcov`. (M)
 - [ ] `subset` as a formula, in addition to SQL text. (S)
 - [ ] Small-sample correction as a public option. (S)
 - [ ] Weights: analytic and frequency. Last in this release, because it touches the solvers and every variance. (M–L)

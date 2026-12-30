@@ -6,7 +6,7 @@
 
 - `formula`: model specification string.
 - `data`: file path, directory, or supported in-memory table object.
-- `se_method`: inference specification (default `"HC1"`).
+- `vcov`: inference specification (default `"HC1"`). Accepts `"iid"`, `"hetero"`, `"HC1"`, `"HC2"`, `"HC3"`, `"none"`, a cluster formula string such as `"~ firm^year + state"`, or a one-entry dict such as `{"CRV1": "firm + year"}`.
 - `fe_method`: `"auto"` (default, selects `"demean"`), `"demean"` (general multi-way FE), or `"mundlak"` (strictly validated 1-way/2-way balanced panels only).
 - `remove_singletons`: drop singleton FE groups before estimation (default `True`).
 - `subset`: SQL `WHERE` filter applied before estimation.

@@ -111,6 +111,8 @@ def test_parse_formula_and_model_spec_match_saved_corpus():
                 with pytest.raises(ValueError, match="cannot be combined with a formula"):
                     omnireg_core.model_spec(formula, json.dumps(bad_opts))
         opts_json = json.dumps(new_opts)
+        if (opts.get("subset") or "").lstrip().startswith("~"):
+            continue  # random SQL text in the corpus; a leading "~" now marks a formula
         if "err" in ref_spec:
             err_type, err_msg = ref_spec["err"]
             err_msg = err_msg.replace(

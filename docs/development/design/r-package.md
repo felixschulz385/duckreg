@@ -31,7 +31,7 @@ modelsummary::modelsummary(m)
 - **The core decides** which engine runs, how much memory DuckDB gets and whether its database is a file. R only reports the installed memory, the Slurm variables and the folders for temporary files. R cannot tell how much space is free on a disk, so the core does not check it there.
 - **Errors, warnings and Ctrl-C** pass through the core as R errors, warnings and interrupts. The connection is closed in every case.
 - **`x` and `X`.** DuckDB does not distinguish them. The core refuses a model that would take one for the other.
-- **`subset`** is SQL text, as in Python.
+- **`subset`** is a formula or SQL text, as in Python.
 
 ## Installation
 

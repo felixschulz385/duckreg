@@ -33,7 +33,11 @@ formula or a string) with up to four terms after simplification, such as
 \code{~unit}, \code{~unit + year}, \code{~firm^year + state}, or \code{cluster ~ firm + year}.
 Backticks keep names with operators or spaces literally.}
 
-\item{subset}{Condition that selects rows, as SQL text: \code{"year >= 2000"}.}
+\item{subset}{Condition that selects rows, as a formula:
+\code{~ year >= 2000 & state \%in\% c("CA", "NY")}. It can use the columns of
+\code{data}, but no other R objects. A comparison with a missing value is
+missing, also with \code{\%in\%}, and such rows are left out. SQL text also works:
+\code{"year BETWEEN 2000 AND 2010"}.}
 
 \item{engine}{\code{"memory"} keeps the prepared data in memory, \code{"duckdb"} also
 works with data larger than memory. \code{"auto"} chooses by the size of the data.}

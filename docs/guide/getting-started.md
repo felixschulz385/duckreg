@@ -101,9 +101,11 @@ Subset a larger file-backed dataset:
 model = ols(
     "y ~ x1 + x2 | region",
     data="data/full_sample.parquet",
-    subset="year >= 2015 AND treated IS NOT NULL",
+    subset="~ year >= 2015 & region != 'North'",
 )
 ```
+
+`subset` also takes SQL text, see [selecting rows](options.md#selecting-rows).
 
 ## Returned objects
 

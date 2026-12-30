@@ -18,7 +18,11 @@
 #'   formula or a string) with up to four terms after simplification, such as
 #'   `~unit`, `~unit + year`, `~firm^year + state`, or `cluster ~ firm + year`.
 #'   Backticks keep names with operators or spaces literally.
-#' @param subset Condition that selects rows, as SQL text: `"year >= 2000"`.
+#' @param subset Condition that selects rows, as a formula:
+#'   `~ year >= 2000 & state %in% c("CA", "NY")`. It can use the columns of
+#'   `data`, but no other R objects. A comparison with a missing value is
+#'   missing, also with `%in%`, and such rows are left out. SQL text also works:
+#'   `"year BETWEEN 2000 AND 2010"`.
 #' @param engine `"memory"` keeps the prepared data in memory, `"duckdb"` also
 #'   works with data larger than memory. `"auto"` chooses by the size of the data.
 #' @param threads Number of threads for DuckDB.
@@ -48,7 +52,7 @@ ols <- function(fml, data, vcov = "HC1", subset = NULL, engine = "auto",
   if (!is.null(threads) && !(is.numeric(threads) && length(threads) == 1 && threads >= 1)) {
     stop("`threads` must be a positive number", call. = FALSE)
   }
-  json <- .unwrap_result(.Call(C_model_spec, enc2utf8(text), to_json(list(vcov = enc2utf8(vcov_text(vcov)), subset = subset))))
+  json <- .unwrap_result(.Call(C_model_spec, enc2utf8(text), to_json(list(vcov = enc2utf8(vcov_text(vcov)), subset = subset_text(subset)))))
   spec <- jsonlite::fromJSON(json, simplifyVector = FALSE)
 
   source <- as_source(data)
@@ -116,9 +120,10 @@ physical_memory <- function(con) {
 
 is_call_to <- function(e, op) is.call(e) && identical(e[[1]], as.name(op))
 
+deparse_line <- function(e) paste(deparse(e, width.cutoff = 500L, control = NULL), collapse = " ")
+
 to_text <- function(e) {
-  text <- paste(deparse(e, width.cutoff = 500L, control = NULL), collapse = " ")
-  gsub("\"([^\"']*)\"", "'\\1'", text) # double quotes are column names in SQL
+  gsub("\"([^\"']*)\"", "'\\1'", deparse_line(e)) # double quotes are column names in SQL
 }
 
 formula_text <- function(fml) {
@@ -145,6 +150,13 @@ vcov_text <- function(vcov) {
   if (inherits(vcov, "formula")) return(to_text(vcov))
   if (is.character(vcov) && length(vcov) == 1L && !is.na(vcov)) return(vcov)
   stop("`vcov` must be a formula such as ~unit or a string such as \"HC1\"", call. = FALSE)
+}
+
+subset_text <- function(subset) {
+  if (is.null(subset)) return(NULL)
+  if (inherits(subset, "formula") && length(subset) == 2L) return(enc2utf8(deparse_line(subset)))
+  if (is.character(subset) && length(subset) == 1L && !is.na(subset)) return(enc2utf8(subset))
+  stop("`subset` must be a one-sided formula such as ~ year >= 2000 or SQL text", call. = FALSE)
 }
 
 # The table expression that DuckDB reads, and how to make it known to a connection.

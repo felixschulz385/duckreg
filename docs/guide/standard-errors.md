@@ -17,7 +17,7 @@ In Python, `vcov` accepts a string or a one-entry dictionary such as `{"CRV1": "
 
 Column names are the trimmed text between `+` and `^`. Backticks keep any name literally, including names with `+`, `^`, `~`, brackets, or outer spaces. Repeated variables within a term and repeated terms count once. A term that contains all variables of another term is dropped (`~ firm + firm^year` becomes `~ firm`), and rows with missing values in a dropped variable stay in the sample.
 
-Clustering uses inclusion and exclusion over the remaining terms. The small-sample factor `G / (G - 1)` and the `t`-test degrees of freedom `G - 1` use the smallest number of clusters `G` among the remaining terms (not the interaction products). For combinations of three or four terms, there is no standard convention, so using the smallest `G` across the remaining terms is our choice.
+Clustering uses inclusion and exclusion over the remaining terms. The small-sample factor `G / (G - 1)` and the `t`-test degrees of freedom `G - 1` use the smallest number of clusters `G` among the remaining terms (not the interaction products). `fixest` does the same.
 
 `NW`, `DK`, `conley`, `CRV3`, `jackknife`, `wild`, `near(...)`, and `dist(...)` are not supported yet and raise an error. `near` and `dist` without brackets are treated as column names.
 

@@ -24,12 +24,12 @@ FORMULAS = [
 ]
 
 
-def _make_data(n: int = 220, seed: int = 123) -> pd.DataFrame:
+def _make_data(n: int = 220, seed: int = 123, groups=(12, 10, 8, 9)) -> pd.DataFrame:
     rng = np.random.default_rng(seed)
-    a = rng.integers(0, 12, size=n)
-    b = rng.integers(0, 10, size=n)
-    c = rng.integers(0, 8, size=n)
-    d = rng.integers(0, 9, size=n)
+    a = rng.integers(0, groups[0], size=n)
+    b = rng.integers(0, groups[1], size=n)
+    c = rng.integers(0, groups[2], size=n)
+    d = rng.integers(0, groups[3], size=n)
     fe1 = rng.integers(0, 6, size=n)
     fe2 = rng.integers(0, 5, size=n)
     x1 = rng.normal(size=n) + 0.15 * a + 0.1 * fe1
@@ -223,7 +223,7 @@ def test_2sls_matches_direct_double_sum(engine, vcov_fml, terms):
 @pytest.mark.parametrize("engine", ENGINES)
 @pytest.mark.parametrize("vcov_fml,terms", FORMULAS)
 def test_mediation_matches_direct_double_sum(engine, vcov_fml, terms):
-    df = _make_data()
+    df = _make_data(n=600, seed=3, groups=(40, 35, 30, 25))  # gives positive definite matrices
     fit = ols("y ~ x1 + x2 + via(m1, m2)", data=df, vcov=vcov_fml, engine=engine)
     n = len(df)
     X_m = np.column_stack([np.ones(n), df["x1"], df["x2"]])
@@ -247,34 +247,31 @@ def test_mediation_matches_direct_double_sum(engine, vcov_fml, terms):
     scales = np.r_[np.full(6, np.sqrt(ssc_m)), np.full(5, np.sqrt(ssc_o))]
     cov = (psi.T @ w @ psi) * np.outer(scales, scales)
 
-    # Check only when each individual equation matrix is PSD (else block clamping applies)
-    m1_v = cov[:3, :3]
-    m2_v = cov[3:6, 3:6]
-    o_v = cov[6:, 6:]
-    if all(np.all(np.linalg.eigvalsh(blk) >= -1e-12) for blk in (m1_v, m2_v, o_v)):
-        eff = fit.mediation_results.effects
-        for j in range(2):
-            idx_a1, idx_a2 = 1 + j, 3 + 1 + j
-            idx_d, idx_b1, idx_b2 = 6 + 1 + j, 6 + 3, 6 + 4
-            assert_se = lambda val, g: np.testing.assert_allclose(
-                val, np.sqrt(max(float(g @ cov @ g), 0.0)), rtol=1e-8, atol=1e-11
-            )
-            g_dir = np.zeros(11); g_dir[idx_d] = 1.0
-            assert_se(eff.direct_se[j], g_dir)
+    # negative eigenvalues would be set to zero within each equation
+    for blk in (cov[:3, :3], cov[3:6, 3:6], cov[6:, 6:]):
+        assert np.all(np.linalg.eigvalsh(blk) > 0)
+    eff = fit.mediation_results.effects
+    for j in range(2):
+        idx_a1, idx_a2 = 1 + j, 3 + 1 + j
+        idx_d, idx_b1, idx_b2 = 6 + 1 + j, 6 + 3, 6 + 4
+        assert_se = lambda val, g: np.testing.assert_allclose(
+            val, np.sqrt(max(float(g @ cov @ g), 0.0)), rtol=1e-8, atol=1e-11
+        )
+        g_dir = np.zeros(11); g_dir[idx_d] = 1.0
+        assert_se(eff.direct_se[j], g_dir)
 
-            g_i1 = np.zeros(11); g_i1[idx_a1] = co[3]; g_i1[idx_b1] = a1[1 + j]
-            assert_se(eff.indirect_se[j, 0], g_i1)
+        g_i1 = np.zeros(11); g_i1[idx_a1] = co[3]; g_i1[idx_b1] = a1[1 + j]
+        assert_se(eff.indirect_se[j, 0], g_i1)
 
-            g_i2 = np.zeros(11); g_i2[idx_a2] = co[4]; g_i2[idx_b2] = a2[1 + j]
-            assert_se(eff.indirect_se[j, 1], g_i2)
+        g_i2 = np.zeros(11); g_i2[idx_a2] = co[4]; g_i2[idx_b2] = a2[1 + j]
+        assert_se(eff.indirect_se[j, 1], g_i2)
 
-            g_tie = g_i1 + g_i2
-            assert_se(eff.total_indirect_se[j], g_tie)
+        g_tie = g_i1 + g_i2
+        assert_se(eff.total_indirect_se[j], g_tie)
 
-            g_tot = g_dir + g_tie
-            assert_se(eff.total_se[j], g_tot)
+        g_tot = g_dir + g_tie
+        assert_se(eff.total_se[j], g_tot)
 
-    # Always verify memory and duckdb agree
     other = "duckdb" if engine == "memory" else "memory"
     fit2 = ols("y ~ x1 + x2 + via(m1, m2)", data=df, vcov=vcov_fml, engine=other)
     for attr in ("direct_se", "indirect_se", "total_indirect_se", "total_se"):

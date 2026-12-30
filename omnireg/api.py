@@ -87,11 +87,14 @@ def ols(
             files, an in-memory pandas/Polars/PyArrow DataFrame, or a DuckDB
             relation object.
         vcov: Standard error method.  Either a string (``'iid'``, ``'HC1'``,
-            ``'HC2'``, ``'HC3'``, ``'none'``) or a dict specifying one-way or
-            two-way cluster-robust SEs::
+            ``'HC2'``, ``'HC3'``, ``'none'``) or a formula with up to four
+            cluster terms::
 
-                vcov = {"CRV1": "state"}          # one-way clustering
-                vcov = {"CRV1": "state + year"}   # two-way clustering
+                vcov = "~ state"               # one-way clustering
+                vcov = "~ state + year"        # two-way clustering
+                vcov = "~ firm^year + state"   # firm-year cells, or states
+
+            ``{"CRV1": "state + year"}`` means ``"~ state + year"``.
 
             For ``'HC2'`` and ``'HC3'``, omnireg matches ``pyfixest`` by
             applying the ``N / (N - dfk)`` small-sample adjustment (unlike
@@ -147,10 +150,10 @@ def ols(
 
             ols("y ~ x1 + x2 | unit + year", data=df)
 
-        Cluster-robust SEs via *vcov* dict (no cluster in formula)::
+        Cluster-robust SEs via *vcov*::
 
             ols("y ~ x1 + x2 | unit + year", data=df,
-                vcov={"CRV1": "unit"})
+                vcov="~ unit")
 
         IV with fixest-style syntax::
 

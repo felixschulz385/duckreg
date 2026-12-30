@@ -1253,7 +1253,7 @@ fn variance(
                 };
                 return Err(Error::Message(msg.into()));
             }
-            // all terms use the smallest number of clusters, as fixest does for two-way
+            // all terms use the smallest number of clusters, as fixest does
             let ssc = adj_value * cluster_adj(g_min);
             meta.vcov_type = "cluster";
             meta.ssc = opt_f64(ssc);

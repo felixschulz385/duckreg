@@ -25,7 +25,7 @@ V = c * B M B
 | `"~ g"` (or `{"CRV1": "g"}`) | `sum_g s_g s_g'`, with `s_g = sum_(i in g) e_i x_i` | `(N-1) / (N-K) * G / (G-1)` |
 | `"~ g + h"` (up to four terms) | inclusion-exclusion `sum_p w_p M_p` over non-empty subsets of terms (`M_g + M_h - M_gh` for two terms) | as CRV1, with `G` the smallest cluster count among the remaining terms |
 
-`h_i = x_i' B x_i` is the leverage, `G` the number of clusters, `gh` the combinations of both variables that occur, and `K` the number of parameters from section 5. For `iid` the two factors give the usual `e'e / (N-K)`. For combinations of three or four terms, using the smallest `G` across the remaining terms (not the products) is our choice.
+`h_i = x_i' B x_i` is the leverage, `G` the number of clusters, `gh` the combinations of both variables that occur, and `K` the number of parameters from section 5. For `iid` the two factors give the usual `e'e / (N-K)`. `fixest` uses the same smallest `G`.
 
 ## 3. Sample
 

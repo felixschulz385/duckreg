@@ -1,7 +1,9 @@
 # How the compiled core calls back into R. Everything it reads or writes goes through DBI.
+# Ctrl-C only counts inside tryCatch: anywhere else in a call of the core it would skip the core's
+# own cleanup and end as an error. Each .Call with .host_callbacks therefore suspends interrupts.
 .host_try <- function(expr) {
   tryCatch(
-    list(0L, expr),
+    list(0L, allowInterrupts(expr)),
     error = function(e) list(1L, e),
     interrupt = function(e) list(2L, e)
   )
@@ -69,19 +71,19 @@ from_core <- function(res, ...) jsonlite::fromJSON(.unwrap_result(res), ...)
 fit_spec <- function(con, relation, spec, options = list()) {
   .check_con(con)
   options <- if (length(options)) to_json(options) else "{}"
-  from_core(.Call(C_fit_spec, con, relation, spec, options, .host_callbacks))
+  from_core(suspendInterrupts(.Call(C_fit_spec, con, relation, spec, options, .host_callbacks)))
 }
 
 .test_execute <- function(con, sql) {
   .check_con(con)
   .check_scalar_string(sql, "sql")
-  invisible(.unwrap_result(.Call(C_test_execute, con, sql, .host_callbacks)))
+  invisible(.unwrap_result(suspendInterrupts(.Call(C_test_execute, con, sql, .host_callbacks))))
 }
 
 .test_query <- function(con, sql) {
   .check_con(con)
   .check_scalar_string(sql, "sql")
-  .unwrap_result(.Call(C_test_query, con, sql, .host_callbacks))
+  .unwrap_result(suspendInterrupts(.Call(C_test_query, con, sql, .host_callbacks)))
 }
 
 .test_register <- function(con, name, cols) {
@@ -101,24 +103,24 @@ fit_spec <- function(con, relation, spec, options = list()) {
     stop("All registered columns must have equal length.", call. = FALSE)
   }
   invisible(.unwrap_result(
-    .Call(C_test_register, con, name, names(dbl_cols), dbl_cols, .host_callbacks)
+    suspendInterrupts(.Call(C_test_register, con, name, names(dbl_cols), dbl_cols, .host_callbacks))
   ))
 }
 
 .test_unregister <- function(con, name) {
   .check_con(con)
   .check_scalar_string(name, "name")
-  invisible(.unwrap_result(.Call(C_test_unregister, con, name, .host_callbacks)))
+  invisible(.unwrap_result(suspendInterrupts(.Call(C_test_unregister, con, name, .host_callbacks))))
 }
 
 .test_check_interrupt <- function(con) {
   .check_con(con)
-  invisible(.unwrap_result(.Call(C_test_check_interrupt, con, .host_callbacks)))
+  invisible(.unwrap_result(suspendInterrupts(.Call(C_test_check_interrupt, con, .host_callbacks))))
 }
 
 .test_interrupt_loop <- function(con, iters = 1000L) {
   .check_con(con)
-  invisible(.unwrap_result(.Call(C_test_interrupt_loop, con, as.integer(iters), .host_callbacks)))
+  invisible(.unwrap_result(suspendInterrupts(.Call(C_test_interrupt_loop, con, as.integer(iters), .host_callbacks))))
 }
 
 .test_panic <- function(msg = "panic from test") {
@@ -128,5 +130,5 @@ fit_spec <- function(con, relation, spec, options = list()) {
 
 .test_callback_error <- function(con) {
   .check_con(con)
-  invisible(.unwrap_result(.Call(C_test_callback_error, con, .host_callbacks)))
+  invisible(.unwrap_result(suspendInterrupts(.Call(C_test_callback_error, con, .host_callbacks))))
 }

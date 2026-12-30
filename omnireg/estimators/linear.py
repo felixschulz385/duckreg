@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import warnings
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -35,6 +35,7 @@ class LinearFitResult:
     vcov_meta: Optional[Dict[str, Any]]
     se_type: str
     n_obs: int
+    fit_stats: Dict[str, float] = field(default_factory=dict)
 
 
 def _source_relation_sql(relation: str) -> str:
@@ -402,6 +403,7 @@ class _LinearEstimator(DuckEstimator):
             self.dropped_collinear = fit_res.dropped_collinear
             self.vcov = fit_res.vcov
             self.vcov_meta = fit_res.vcov_meta
+            self.fit_stats = fit_res.fit_stats
             self._se_type = fit_res.se_type
             if self.n_obs:
                 comp_rows = self.n_compressed_rows or self.n_obs

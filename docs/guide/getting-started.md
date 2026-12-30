@@ -118,6 +118,18 @@ Depending on the model type, useful methods and attributes include:
 - `results`: underlying result container,
 - `first_stage`: first-stage IV results for 2SLS models.
 
+`confint(level=0.9)` changes the level of the confidence intervals, which is 0.95 by default.
+
+`model.results.fit_stats` is a dictionary with `rmse`, `r2`, `adj_r2`, `loglik`, `aic` and `bic`, and with fixed effects also `within_r2` and `adj_within_r2`:
+
+- The definitions follow `fixest`, except that without an intercept `fixest` multiplies 1 - R² by n / (n - 1).
+- `rmse` divides by the number of observations. The degrees of freedom do not enter.
+- The adjusted R², AIC and BIC count every fixed effect as a parameter.
+- For 2SLS, R² uses the residuals of the second stage, with the fitted endogenous variables, as `fixest` does since version 0.13. `rmse` uses the actual endogenous variables. There is no log-likelihood, AIC or BIC.
+- Each first stage and each mediation equation has its own.
+- `fe_method="mundlak"` leaves the dictionary empty, because its residuals differ from those of the fixed-effects regression.
+- `rmse`, `loglik`, `aic` and `bic` are imprecise if the model fits almost perfectly (1 - R² below about 1e-9).
+
 Result containers track metadata such as:
 
 - coefficient names and estimates,

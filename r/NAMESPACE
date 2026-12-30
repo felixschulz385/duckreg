@@ -2,6 +2,7 @@
 
 S3method(confint,omnireg)
 S3method(glance,omnireg)
+S3method(logLik,omnireg)
 S3method(nobs,omnireg)
 S3method(print,omnireg)
 S3method(summary,omnireg)
@@ -16,6 +17,7 @@ importFrom(generics,
 )
 importFrom(stats,
   confint,
+  logLik,
   nobs,
   vcov
 )

@@ -183,6 +183,7 @@ class DuckEstimator(ABC):
             se_type=getattr(self, "_se_type", None),
             df_t=int(df_t) if df_t is not None else None,
             dropped_collinear=list(getattr(self, "dropped_collinear", []) or []),
+            fit_stats=getattr(self, "fit_stats", {}),
         )
         return self._results
 
@@ -331,6 +332,6 @@ class DuckEstimator(ABC):
         """Return p-values."""
         return self._require_results().pvalue()
 
-    def confint(self):
+    def confint(self, level: float = 0.95):
         """Return confidence intervals."""
-        return self._require_results().confint()
+        return self._require_results().confint(level)

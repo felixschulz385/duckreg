@@ -10,9 +10,19 @@ On 100M-row Parquet files, v0.7.0 (still called `duckreg` in the figure) finishe
 
 ## Installation
 
+Install the wheel for your system from the [v0.9.0 release](https://github.com/felixschulz385/omnireg/releases/tag/v0.9.0), for example on Linux:
+
 ```bash
-pip install https://github.com/felixschulz385/omnireg/releases/download/v0.8.0/omnireg-0.8.0-py3-none-any.whl
+pip install https://github.com/felixschulz385/omnireg/releases/download/v0.9.0/omnireg-0.9.0-cp310-abi3-manylinux_2_28_x86_64.whl
 ```
+
+On other systems, replace `manylinux_2_28_x86_64`:
+
+| System | Ending |
+|---|---|
+| Mac with an Apple chip | `macosx_11_0_arm64` |
+| Mac with an Intel processor | `macosx_11_0_x86_64` |
+| Windows | `win_amd64` |
 
 The package is not on PyPI. The development version (`pip install .` in a clone) compiles the Rust core and needs [Rust](https://rustup.rs).
 

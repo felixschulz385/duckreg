@@ -40,8 +40,9 @@ works with data larger than memory. \code{"auto"} chooses by the size of the dat
 \value{
 A list of class \code{omnireg} with \code{coefficients}, \code{vcov}, \code{nobs},
 \code{df.residual}, \code{estimator}, \code{formula}, \code{se_type}, \code{fixef_vars}, \code{dropped}
-(collinear terms), \code{first_stage} (instruments), \code{equations} and \code{effects}
-(mediation), and \code{core_version}. For mediation, \code{coefficients} are those
+(collinear terms), \code{fit_stats} (RMSE, R2, adjusted and within R2,
+log-likelihood, AIC and BIC), \code{first_stage} (instruments), \code{equations} and
+\code{effects} (mediation), and \code{core_version}. For mediation, \code{coefficients} are those
 of the outcome equation, and \code{effects} has the direct, indirect and total
 effects.
 }

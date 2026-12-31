@@ -244,4 +244,5 @@ class CoreEstimator(_LinearEstimator):
         return LinearFitResult(
             np.array(coefficients, dtype=np.float64), fit["coef_names"], fit["dropped_collinear"], vcov, meta,
             fit["se_type"], fit["n_obs"],
+            {name: np.nan if value is None else value for name, value in fit["fit_stats"].items()},
         )

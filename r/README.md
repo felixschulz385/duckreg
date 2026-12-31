@@ -42,7 +42,7 @@ The data can be a data frame, an Arrow table, a file or a folder of Parquet file
 | 2SLS | `y ~ x \| unit \| d ~ z` |
 | Mediation | `y ~ x + via(m) \| unit` |
 
-`coef()`, `vcov()`, `confint()`, `nobs()`, `tidy()` and `glance()` work on the result. `modelsummary` also needs the package `broom`. You can save the result with `saveRDS()`.
+`coef()`, `vcov()`, `confint()`, `nobs()`, `logLik()`, `AIC()`, `BIC()`, `tidy()` and `glance()` work on the result. `glance()` includes R², adjusted and within R², and RMSE. Models with instruments have no log-likelihood. `modelsummary` also needs the package `broom`. You can save the result with `saveRDS()`.
 
 ## Differences from `fixest`
 

@@ -52,6 +52,29 @@ test_that("instruments match fixest, with and without fixed effects", {
   expect_same(ols(y ~ x | d ~ z, panel), feols(y ~ x | d ~ z, panel, vcov = "hetero"))
 })
 
+test_that("fit statistics match fixest", {
+  skip_if_not_installed("fixest", "0.13.0") # older versions define R2 with instruments differently
+  expect_stats <- function(m, ref) {
+    g <- glance(m)
+    # without an intercept, fixest multiplies 1 - R2 by n / (n - 1); we do not
+    if (!"(Intercept)" %in% names(coef(ref)) && is.null(ref$fixef_vars)) g$r.squared <- 1 - (1 - g$r.squared) * n / (n - 1)
+    expected <- c(fixest::r2(ref, c("r2", "ar2", "wr2", "war2")), fixest::fitstat(ref, "rmse", simplify = TRUE))
+    expect_equal(unlist(g[c("r.squared", "adj.r.squared", "within.r.squared", "adj.within.r.squared", "rmse")]),
+                 expected, tolerance = 1e-7, ignore_attr = TRUE)
+    if (m$estimator == "2SLS") return(expect_error(logLik(m), "no log-likelihood"))
+    expect_equal(c(logLik(m), AIC(m), BIC(m)), c(logLik(ref), AIC(ref), BIC(ref)), tolerance = 1e-7, ignore_attr = TRUE)
+    expect_equal(c(g$logLik, g$AIC, g$BIC), c(logLik(m), AIC(m), BIC(m)))
+  }
+  for (engine in c("memory", "duckdb")) {
+    expect_stats(ols(y ~ x + d, panel, engine = engine), feols(y ~ x + d, panel))
+    expect_stats(ols(y ~ 0 + x + d, panel, engine = engine), feols(y ~ 0 + x + d, panel))
+    expect_stats(ols(y ~ x | f, panel, engine = engine), feols(y ~ x | f, panel))
+    expect_stats(ols(y ~ x + d | f + t, panel, engine = engine), feols(y ~ x + d | f + t, panel))
+    expect_stats(ols(y ~ x | f | d ~ z, panel, engine = engine), feols(y ~ x | f | d ~ z, panel))
+    expect_stats(ols(y ~ x | d ~ z, panel, engine = engine), feols(y ~ x | d ~ z, panel))
+  }
+})
+
 test_that("missing values are dropped in every column type", {
   for (engine in c("memory", "duckdb")) {
     for (v in c("int", "num", "flag")) {

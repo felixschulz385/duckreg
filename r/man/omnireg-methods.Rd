@@ -5,6 +5,7 @@
 \alias{vcov.omnireg}
 \alias{nobs.omnireg}
 \alias{confint.omnireg}
+\alias{logLik.omnireg}
 \alias{print.omnireg}
 \alias{summary.omnireg}
 \alias{tidy.omnireg}
@@ -16,6 +17,8 @@
 \method{nobs}{omnireg}(object, ...)
 
 \method{confint}{omnireg}(object, parm, level = 0.95, ...)
+
+\method{logLik}{omnireg}(object, ...)
 
 \method{print}{omnireg}(x, digits = max(3L, getOption("digits") - 3L), ...)
 
@@ -40,6 +43,8 @@
 }
 \description{
 \code{coef()}, \code{vcov()}, \code{nobs()}, \code{df.residual()} and \code{confint()} work as for
-\code{\link[stats:lm]{stats::lm()}}. \code{tidy()} and \code{glance()} return the data frames that \code{broom}
+\code{\link[stats:lm]{stats::lm()}}. \code{logLik()}, \code{AIC()} and \code{BIC()} count parameters as \code{fixest}
+does, without the error variance. They are not available with instruments.
+\code{tidy()} and \code{glance()} return the data frames that \code{broom}
 and \code{modelsummary} expect.
 }

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
@@ -22,6 +22,8 @@ pub struct FitResultJson {
     pub sizes: Sizes,
     /// Regressors of the regression, with the group means of Mundlak.
     pub regressors: Vec<String>,
+    /// See `fit_stats`. Empty for Mundlak.
+    pub fit_stats: FitStats,
     pub warnings: Vec<String>,
     /// Where the fit ran: `memory` or `duckdb`. Empty for the equations inside a system.
     #[serde(skip_serializing_if = "str::is_empty")]
@@ -47,6 +49,9 @@ pub struct FitResultJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expanded: Option<(Vec<String>, Vec<String>)>,
 }
+
+/// Fit statistics by name; `None` where one is not defined.
+type FitStats = BTreeMap<&'static str, Option<f64>>;
 
 /// Effects of a mediation model, one row per exposure. The standard errors are `None` without a
 /// variance.
@@ -178,6 +183,50 @@ pub fn compute_fe_nesting_stats(
         }
     }
     Ok((k_fe_nested, n_fe_fully_nested))
+}
+
+/// Sum of squared residuals. `coefs` are the coefficients of the residual on the columns of `g`,
+/// which is centred if the equation has an intercept.
+// shortcut: the difference of cross-products is only exact to about 1e-10 of the outcome's
+// variation; sum squared residuals in the engine if near-perfect fits matter
+fn ssr(g: &Gram, coefs: &[f64], intercept: bool) -> f64 {
+    let dim = coefs.len();
+    let centred: f64 = (0..dim * dim).map(|i| coefs[i / dim] * g.cross[i] * coefs[i % dim]).sum();
+    let mean: f64 = if intercept { 0.0 } else { coefs.iter().zip(&g.means).map(|(c, m)| c * m).sum() };
+    at_least_zero(centred + g.n as f64 * mean * mean)
+}
+
+/// RMSE, R², adjusted R², log-likelihood, AIC and BIC, and with fixed effects within R². Defined as
+/// in `fixest`, except that without an intercept `fixest` multiplies 1 - R² by n / (n - 1).
+///
+/// The outcome is the first column of `g`, `k` the number of coefficients, and `tss` the outcome's
+/// sum of squares around its mean before the effects were absorbed.
+fn fit_stats(g: &Gram, ssr: f64, intercept: bool, k: usize, n_fe: usize, k_fe: usize, tss: Option<f64>) -> FitStats {
+    let n = g.n as f64;
+    let ratio = |a: f64, b: f64| if b > 0.0 { a / b } else { f64::NAN };
+    let r2 = |null: f64, adjust: f64| opt_f64(1.0 - ratio(ssr, null) * adjust);
+    let has_fe = n_fe > 0;
+    let tss = if has_fe { tss.unwrap_or(f64::NAN) } else { g.cross[0] };
+    let k_all = if has_fe { (k + k_fe + 1 - n_fe) as f64 } else { k as f64 };
+    let df_null = if has_fe || intercept { n - 1.0 } else { n };
+    let loglik = -n / 2.0 * ((2.0 * std::f64::consts::PI * ssr / n).ln() + 1.0);
+    let mut out = BTreeMap::from([
+        ("rmse", opt_f64((ssr / n).sqrt())),
+        ("r2", r2(tss, 1.0)),
+        ("adj_r2", r2(tss, ratio(df_null, n - k_all))),
+        ("loglik", opt_f64(loglik)),
+        ("aic", opt_f64(2.0 * (k_all - loglik))),
+        ("bic", opt_f64(n.ln() * k_all - 2.0 * loglik)),
+    ]);
+    if has_fe {
+        let within = g.cross[0] + n * g.means[0] * g.means[0];
+        // zero if the fixed effects explain the outcome
+        let within = if within <= 1e-12 * tss { 0.0 } else { within };
+        let df_fe = n - k_all + k as f64;
+        out.insert("within_r2", r2(within, 1.0));
+        out.insert("adj_within_r2", r2(within, ratio(df_fe, n - k_all)));
+    }
+    out
 }
 
 /// `regressors` start with `n_group_means` group means (`Some` for Mundlak), which are estimated
@@ -430,6 +479,17 @@ pub fn fit_linear(
     let kept_names = kept_names[hidden..].to_vec();
     let coefs_json: Vec<Option<f64>> = theta[hidden..].iter().copied().map(opt_f64).collect();
 
+    // Mundlak's group means stand in for the fixed effects, so its residuals are not comparable
+    let stats = if n_group_means.is_some() {
+        FitStats::new()
+    } else {
+        let slope = |name: &String| resid[1..].iter().find(|(r, _)| r == name).map_or(0.0, |r| r.1);
+        let coefs: Vec<f64> = std::iter::once(1.0).chain(regressors.iter().map(slope)).collect();
+        let tss = pre_demean_ss.and_then(|ss| ss.get(outcome).copied());
+        let ssr = ssr(&g, &coefs, shift.is_some());
+        fit_stats(&g, ssr, shift.is_some(), theta.len(), spec.effects.len(), sizes.k_fe, tss)
+    };
+
     let equation = Equation { bread, cols: score_cols, resid, centers };
     if spec.vcov == "none" {
         let fit = FitResultJson {
@@ -444,6 +504,7 @@ pub fn fit_linear(
             method: method.to_string(),
             sizes,
             regressors: regressors.to_vec(),
+            fit_stats: stats,
             warnings: warnings.clone(),
             ..FitResultJson::default()
         };
@@ -467,6 +528,7 @@ pub fn fit_linear(
         method: method.to_string(),
         sizes,
         regressors: regressors.to_vec(),
+        fit_stats: stats,
         warnings: warnings.clone(),
         ..FitResultJson::default()
     };
@@ -603,6 +665,23 @@ pub fn fit_iv(
     }
     theta.extend(&beta);
 
+    // as in fixest since 0.13: R² uses the residuals of the second stage, y - X_hat b, RMSE those
+    // with the actual endogenous variables. 2SLS does not maximise a likelihood.
+    let residual_ss = |names: &[String], b: &[f64]| -> Result<(Gram, f64)> {
+        let gram = moments.sub(&[std::slice::from_ref(outcome), names].concat())?;
+        let coefs: Vec<f64> = std::iter::once(1.0).chain(b.iter().map(|b| -b)).collect();
+        let ss = ssr(&gram, &coefs, intercept);
+        Ok((gram, ss))
+    };
+    let on_z: Vec<f64> =
+        (0..p).map(|i| (0..q).map(|j| l[(first + i) * dim + first + j] * beta[j]).sum()).collect();
+    let (gram_z, ssr_second) = residual_ss(&z, &on_z)?;
+    let (_, ssr_actual) = residual_ss(&regressors, &beta)?;
+    let tss = pre_demean_ss.and_then(|ss| ss.get(outcome).copied());
+    let mut stats = fit_stats(&gram_z, ssr_second, intercept, dim, spec.effects.len(), sizes.k_fe, tss);
+    stats.retain(|name, _| !matches!(*name, "loglik" | "aic" | "bic"));
+    stats.insert("rmse", opt_f64((ssr_actual / n).sqrt()));
+
     let (mut vcov, mut meta) = (None, None);
     if spec.vcov != "none" {
         let mut score_cols = z.clone();
@@ -636,6 +715,7 @@ pub fn fit_iv(
         method: method.to_string(),
         sizes,
         regressors: columns.to_vec(),
+        fit_stats: stats,
         warnings: warnings.clone(),
         first_stages,
         instruments: kept_inst,

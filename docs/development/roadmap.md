@@ -78,7 +78,7 @@ Julia follows later in the same way as R.
 
 - [x] Factor variables: `i(f)`, `i(f, x)`, `C(f)`, text columns, reference level. Gives simple event studies. (M)
 - [x] Interactions of three or more variables; IV part without parentheses. (S)
-- [ ] R², adjusted and within R², RMSE, information criteria, level of confidence intervals. (S)
+- [x] R², adjusted and within R², RMSE, information criteria, level of confidence intervals. (S)
 - [ ] [Tests written as formulas](design/formula-syntax.md#tests): `fit.test("x1 = x2")`, joint and nonlinear. (M)
 - [ ] [Clusters written as a formula](design/formula-syntax.md#standard-errors): `vcov="~ firm^year + state"`, up to four terms. Renames `se_method` to `vcov`. (M)
 - [ ] `subset` as a formula, in addition to SQL text. (S)

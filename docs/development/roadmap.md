@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated 2026-12-30. This is the only active plan. Finished work is in the [release history](release-history.md).
+Updated 2026-12-31. This is the only active plan. Finished work is in the [release history](release-history.md).
 
 **Goal:** the regressions economists run every day, on data larger than memory, with results that match `fixest`.
 
@@ -82,8 +82,8 @@ Julia follows later in the same way as R.
 - [x] [Tests written as formulas](design/formula-syntax.md#tests): `fit.test("x1 = x2")`, joint and nonlinear. (M)
 - [x] [Clusters written as a formula](design/formula-syntax.md#standard-errors): `vcov="~ firm^year + state"`, up to four terms. Renames `se_method` to `vcov`. (M)
 - [x] `subset` as a formula, in addition to SQL text. (S)
-- [ ] Small-sample correction as a public option. (S)
-- [ ] Sort the Python tests, after the open pull requests for this release and before weights. (S)
+- [x] Small-sample correction as a public option. (S)
+- [ ] Sort the Python tests, before weights. (S)
   - Move the eight files named after past reviews (`test_audit_*`, `test_econ_audit_*`, `test_perf_batch*`, `test_v05_audit_fixes.py`) into files by topic, and update the links in the [algorithm definitions](../algorithms/).
   - Merge duplicates in separate commits. A test goes only if another one catches the same error, and the commit says which. Tests for past bugs stay.
   - Install `pyfixest` in the local test environment, so that the comparisons are not skipped. Shorten the two slowest tests.

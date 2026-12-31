@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import logging
 from typing import Dict, Any, Optional, List, Tuple
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from .. import _core
 
@@ -16,80 +16,38 @@ logger = logging.getLogger(__name__)
 
 
 # ============================================================================
-# Type Aliases and Configuration Classes
+# Configuration Classes
 # ============================================================================
 
-# Type aliases for clarity
-
-
-@dataclass
+@dataclass(frozen=True)
 class SSCConfig:
-    """Small sample correction configuration.
-    
-    Matches pyfixest's SSC options for consistent behavior.
-    
+    """Small-sample correction, with the names and defaults of ``pyfixest.ssc()``.
+
     Attributes
     ----------
-    kadj : bool
-        Whether to adjust for number of parameters (N-1)/(N-k)
-    kfixef : str
-        How to count fixed effects: "none", "nonnested", or "full"
-    Gadj : bool
-        Whether to apply cluster adjustment G/(G-1)
-    Gdf : str
-        Cluster df adjustment: "conventional" or "min"
+    k_adj : bool
+        Whether to multiply by (N-1)/(N-K), or N/(N-K) for robust errors
+    k_fixef : str
+        Which levels of the fixed effects K counts: "nonnested", "full" or "none"
+    G_adj : bool
+        Whether to multiply clustered variances by G/(G-1)
+    G_df : str
+        G with several cluster terms: "min" (the smallest) or "conventional" (each its own)
     """
-    kadj: bool = True
-    kfixef: str = "nonnested"
-    Gadj: bool = True
-    Gdf: str = "conventional"
-
-    @classmethod
-    def default(cls) -> "SSCConfig":
-        """Return a default SSCConfig instance."""
-        return cls()
+    k_adj: bool = True
+    k_fixef: str = "nonnested"
+    G_adj: bool = True
+    G_df: str = "min"
 
     @classmethod
     def from_dict(cls, d: Optional[Dict[str, Any]]) -> "SSCConfig":
-        """Create from dictionary with defaults."""
-        if d is None:
-            return cls()
-        return cls(
-            kadj=d.get('kadj', True),
-            kfixef=d.get('kfixef', 'nonnested'),
-            Gadj=d.get('Gadj', True),
-            Gdf=d.get('Gdf', 'conventional')
-        )
-    
-    @classmethod
-    def for_formula(
-        cls,
-        has_fixef: bool = False,
-        is_clustered: bool = False,
-        is_iv: bool = False,
-    ) -> "SSCConfig":
-        """Auto-determine SSC settings from formula properties.
-
-        Matches pyfixest defaults: ``Gdf='min'`` when clustering is present.
-        ``kfixef='nonnested'`` is always used — nesting detection in
-        ``_compute_fe_nesting`` adjusts ``dfk`` correctly for FE levels nested
-        inside cluster variables.
-        """
-        return cls(
-            kadj=True,
-            kfixef='nonnested',
-            Gadj=True,
-            Gdf='min' if is_clustered else 'conventional',
-        )
+        """Fill in the defaults; the core checks names and values."""
+        options = json.dumps({"ssc": {} if d is None else d})
+        return cls(**json.loads(_core.model_spec("y ~ 1", options))["ssc"])
 
     def to_dict(self) -> Dict[str, Any]:
         """Convert to dictionary."""
-        return {
-            'kadj': self.kadj,
-            'kfixef': self.kfixef,
-            'Gadj': self.Gadj,
-            'Gdf': self.Gdf
-        }
+        return asdict(self)
 
 
 @dataclass(frozen=True)
@@ -104,14 +62,14 @@ class VcovSpec:
     vcov_detail: str                   # specific: 'iid' | 'hetero' | 'HC1' | 'HC2' | 'HC3' | 'CRV1' | 'none'
     is_clustered: bool
     cluster_vars: Optional[List[str]]  # simplified terms, e.g. ['firm^year', 'state']; None if not clustered
-    ssc: SSCConfig                     # resolved, non-None SSCConfig
+    ssc: SSCConfig = SSCConfig()
     terms: Tuple[Tuple[str, ...], ...] = ()  # column names per term
 
     @classmethod
     def build(
         cls,
         vcov: str | Dict[str, str],
-        ssc_config: Optional[Dict[str, Any]] = None,
+        ssc: Optional[Dict[str, Any]] = None,
         has_fixef: bool = False,
         is_iv: bool = False,
         has_cluster_col: bool = False,
@@ -120,29 +78,16 @@ class VcovSpec:
         Parse vcov into a validated VcovSpec.
         This is the single place where validation and defaulting happens.
         Raises VcovTypeNotSupportedError, TypeError, or ValueError on invalid input.
-
-        When ``ssc_config`` is *None* (the default), SSC settings are
-        auto-determined from formula properties via ``SSCConfig.for_formula()``.
-        Pass an explicit ``ssc_config`` only for component-level testing or
-        legacy callers; the high-level ``ols()`` API no longer exposes it.
         """
         vcov_type, vcov_detail, is_clustered, cluster_vars, terms = _parse_vcov(
             vcov, has_fixef=has_fixef, is_iv=is_iv, has_cluster_col=has_cluster_col,
         )
-        if ssc_config is not None:
-            ssc = SSCConfig.from_dict(ssc_config)
-        else:
-            ssc = SSCConfig.for_formula(
-                has_fixef=has_fixef,
-                is_clustered=is_clustered,
-                is_iv=is_iv,
-            )
         return cls(
             vcov_type=vcov_type,
             vcov_detail=vcov_detail,
             is_clustered=is_clustered,
             cluster_vars=cluster_vars,
-            ssc=ssc,
+            ssc=SSCConfig.from_dict(ssc),
             terms=terms,
         )
 

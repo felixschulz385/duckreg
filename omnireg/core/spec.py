@@ -5,6 +5,7 @@ import math
 from dataclasses import asdict, dataclass
 
 from .. import _core
+from .vcov import SSCConfig
 
 Expr = tuple  # nested, e.g. ("log", ("+", ("col", "x"), ("num", 1.0)))
 
@@ -96,6 +97,7 @@ class ModelSpec:
     nested: tuple = ()
     intercept: bool = True
     vcov: str = "HC1"
+    ssc: SSCConfig = SSCConfig()
     sample: SampleSpec = SampleSpec()
 
     def __post_init__(self):
@@ -130,6 +132,7 @@ def from_json(text: str) -> ModelSpec:
     if "dependence" not in data:
         data["dependence"] = [(t.name,) for t in data["clusters"]]
     data["nested"] = [(c, Term(**p)) for c, p in data.get("nested", ())]
+    data["ssc"] = SSCConfig(**data.get("ssc", {}))
     data["sample"] = SampleSpec(**data["sample"])
     return ModelSpec(**data)
 

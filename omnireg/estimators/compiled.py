@@ -13,7 +13,6 @@ import pandas as pd
 from .. import _core
 from ..core.loaders import ArrayEngine, load
 from ..core.spec import ModelSpec, columns, to_json
-from ..core.vcov import SSCConfig
 from ..utils.formula_parser import quote_identifier
 from .linear import LinearFitResult, _LinearEstimator
 
@@ -134,12 +133,7 @@ class CoreEstimator(_LinearEstimator):
     """Everything after the choice of the engine happens in the compiled core."""
 
     def _core_spec(self, spec: ModelSpec) -> ModelSpec:
-        if self._no_vcov:
-            return replace(spec, vcov="none")
-        ssc = self.vcov_spec.ssc
-        if ssc != SSCConfig.for_formula(is_clustered=self.vcov_spec.is_clustered):
-            raise NotImplementedError(f"unsupported small-sample correction: {ssc}")
-        return spec
+        return replace(spec, vcov="none") if self._no_vcov else replace(spec, ssc=self.vcov_spec.ssc)
 
     def _core_options(self, **extra) -> str:
         named = {"auto": "auto", None: "exact", -1: "never"}
@@ -247,7 +241,7 @@ class CoreEstimator(_LinearEstimator):
             meta.setdefault("ssc", np.nan)
             if meta["vcov_type"] == "iid":
                 meta.setdefault("sigma2", np.nan)
-            meta["ssc_kfixef"] = self.vcov_spec.ssc.kfixef
+            meta["ssc_kfixef"] = self.vcov_spec.ssc.k_fixef
         coefficients: List[float] = fit["coefficients"]
         return LinearFitResult(
             np.array(coefficients, dtype=np.float64), fit["coef_names"], fit["dropped_collinear"], vcov, meta,

@@ -64,7 +64,7 @@ A formula may have up to four terms, which gives at most 15 products.
 
 ### Small-sample correction
 
-It stays an option of its own, `ssc`, because it is no assumption about the errors. The defaults follow `fixest`:
+It stays an option of its own, `ssc` ([built](../../guide/standard-errors.md#small-sample-correction)), because it is no assumption about the errors. The defaults follow `fixest`:
 
 | Formula | Factor besides `(N-1)/(N-K)` | Degrees of freedom of t |
 |---|---|---|

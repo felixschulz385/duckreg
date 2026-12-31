@@ -78,6 +78,25 @@ test_that("cluster formulas match fixest for interactions and up to four terms",
   expect_error(ols(y ~ x, panel, vcov = HC1 ~ a), "HC1")
 })
 
+test_that("every small-sample correction matches fixest", {
+  choices <- expand.grid(K.adj = c(TRUE, FALSE), K.fixef = c("nonnested", "full", "none"), G.adj = c(TRUE, FALSE),
+                         G.df = c("min", "conventional"), stringsAsFactors = FALSE)
+  for (i in seq_len(nrow(choices))) {
+    ssc <- as.list(choices[i, ])
+    ref <- do.call(fixest::ssc, ssc)
+    for (vcov in list("iid", "hetero", ~f, ~ f + t)) {
+      expect_same(ols(y ~ x + d | f + t, panel, vcov = vcov, ssc = ssc),
+                  feols(y ~ x + d | f + t, panel, vcov = vcov, ssc = ref))
+    }
+    expect_same(ols(y ~ x | f | d ~ z, panel, vcov = ~ f + t, ssc = ref),
+                feols(y ~ x | f | d ~ z, panel, vcov = ~ f + t, ssc = ref))
+  }
+  expect_equal(vcov(ols(y ~ x, panel, ssc = list())), vcov(ols(y ~ x, panel)))
+  expect_error(ols(y ~ x, panel, ssc = list(k_adj = FALSE)), "K.adj")
+  expect_error(ols(y ~ x, panel, ssc = list(K.fixef = "some")), "unknown variant `some`")
+  expect_error(ols(y ~ x, panel, ssc = fixest::ssc(t.df = "conventional")), "t.df")
+})
+
 test_that("instruments match fixest, with and without fixed effects", {
   m <- ols(y ~ x | f | d ~ z, panel, vcov = ~f)
   expect_same(m, feols(y ~ x | f | d ~ z, panel, vcov = ~f))

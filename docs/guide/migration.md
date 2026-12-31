@@ -6,6 +6,7 @@ What to check when you update. The full list of changes is in the [release histo
 
 - In Python, `se_method` is renamed to `vcov`. Passing `se_method=` to `ols()` raises a `TypeError` that names `vcov`. There is no transition period.
 - `vcov` accepts cluster formulas such as `"~ firm^year + state"` (up to four terms after simplification). `{"CRV1": "a^b"}` always groups by the columns `a` and `b`, without replacing `^` by `_` or emitting a warning. `{"CRV1": "a_b"}` always means the column `a_b`, even when the model has the fixed effect `a^b`.
+- `SSCConfig` in `omnireg.core.vcov` and `model.ssc_config` use the names of `pyfixest`: `k_adj`, `k_fixef`, `G_adj` and `G_df`. `G_df` is always `"min"` by default. `VcovSpec.build(ssc_config=...)` is now `ssc=`. Results do not change.
 - `x:x` and `x*x` raise an error. Before, `x:x` was the square of `x`, which `fixest` reads as `x`. Write `I(x^2)`.
 - `z*w` among the instruments now means `z + w + z:w`, as in `fixest`. Before, it was only the product. Run such models again.
 

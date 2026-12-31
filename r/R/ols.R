@@ -27,6 +27,15 @@
 #'   works with data larger than memory. `"auto"` chooses by the size of the data.
 #' @param threads Number of threads for DuckDB.
 #' @param memory_limit Memory limit for DuckDB, such as `"8GB"`.
+#' @param ssc Small-sample correction, as a list with any of the arguments of
+#'   `fixest::ssc()`, or a call to that function. `K.adj = TRUE` multiplies the
+#'   variance by `(N-1)/(N-K)`, or by `N/(N-K)` for robust standard errors.
+#'   `K.fixef` says which levels of the fixed effects `K` counts:
+#'   `"nonnested"` (default, all but those nested in clusters), `"full"` or
+#'   `"none"`. `G.adj = TRUE` multiplies clustered variances by `G/(G-1)`.
+#'   `G.df` says which `G` several cluster terms use: `"min"` (default, the
+#'   smallest) or `"conventional"` (each its own). `K.exact` and `t.df` can only
+#'   have their defaults.
 #'
 #' @return A list of class `omnireg` with `coefficients`, `vcov`, `nobs`,
 #'   `df.residual`, `estimator`, `formula`, `se_type`, `fixef_vars`, `dropped`
@@ -44,7 +53,7 @@
 #' @useDynLib omnireg, .registration = TRUE
 #' @export
 ols <- function(fml, data, vcov = "HC1", subset = NULL, engine = "auto",
-                threads = NULL, memory_limit = NULL) {
+                threads = NULL, memory_limit = NULL, ssc = NULL) {
   text <- formula_text(fml)
   if (!is.character(engine) || length(engine) != 1 || !engine %in% c("auto", "memory", "duckdb")) {
     stop("`engine` must be \"auto\", \"memory\" or \"duckdb\"", call. = FALSE)
@@ -52,7 +61,8 @@ ols <- function(fml, data, vcov = "HC1", subset = NULL, engine = "auto",
   if (!is.null(threads) && !(is.numeric(threads) && length(threads) == 1 && threads >= 1)) {
     stop("`threads` must be a positive number", call. = FALSE)
   }
-  json <- .unwrap_result(.Call(C_model_spec, enc2utf8(text), to_json(list(vcov = enc2utf8(vcov_text(vcov)), subset = subset_text(subset)))))
+  options <- list(vcov = enc2utf8(vcov_text(vcov)), subset = subset_text(subset), ssc = ssc_options(ssc))
+  json <- .unwrap_result(.Call(C_model_spec, enc2utf8(text), to_json(options)))
   spec <- jsonlite::fromJSON(json, simplifyVector = FALSE)
 
   source <- as_source(data)
@@ -150,6 +160,20 @@ vcov_text <- function(vcov) {
   if (inherits(vcov, "formula")) return(to_text(vcov))
   if (is.character(vcov) && length(vcov) == 1L && !is.na(vcov)) return(vcov)
   stop("`vcov` must be a formula such as ~unit or a string such as \"HC1\"", call. = FALSE)
+}
+
+# The core has the names of pyfixest: k_adj for K.adj.
+ssc_options <- function(ssc) {
+  if (!length(ssc)) return(NULL)
+  known <- c("K.adj", "K.fixef", "G.adj", "G.df")
+  if (!is.list(ssc) || !all(names(ssc) %in% c(known, "K.exact", "t.df")) || is.null(names(ssc))) {
+    stop("`ssc` must be a list with any of ", paste(known, collapse = ", "), call. = FALSE)
+  }
+  if (!is.null(ssc$K.exact) && !isFALSE(ssc$K.exact) || !is.null(ssc$t.df) && !identical(ssc$t.df, "min")) {
+    stop("`ssc` supports only K.exact = FALSE and t.df = \"min\"", call. = FALSE)
+  }
+  ssc <- unclass(ssc)[intersect(names(ssc), known)]
+  stats::setNames(ssc, sub("^K_", "k_", sub(".", "_", names(ssc), fixed = TRUE)))
 }
 
 subset_text <- function(subset) {

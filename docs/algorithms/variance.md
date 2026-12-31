@@ -1,7 +1,7 @@
 # Variance of OLS estimates
 
 Status: built (on the engine core since v0.8.0).
-Last checked against the code: 2026-12-30.
+Last checked against the code: 2026-12-31.
 References: MacKinnon and White (1985) for HC2 and HC3; Cameron, Gelbach and Miller (2011) for two-way clustering. The small-sample corrections follow `fixest` and `pyfixest`.
 
 ## 1. Purpose
@@ -24,6 +24,13 @@ V = c * B M B
 | `"HC3"` | `sum_i e_i^2 / (1-h_i)^2 x_i x_i'` | `N / (N-K)` |
 | `"~ g"` (or `{"CRV1": "g"}`) | `sum_g s_g s_g'`, with `s_g = sum_(i in g) e_i x_i` | `(N-1) / (N-K) * G / (G-1)` |
 | `"~ g + h"` (up to four terms) | inclusion-exclusion `sum_p w_p M_p` over non-empty subsets of terms (`M_g + M_h - M_gh` for two terms) | as CRV1, with `G` the smallest cluster count among the remaining terms |
+
+The option `ssc` changes `c`, with the definitions of `fixest`:
+
+- `k_adj = false` leaves out the factor with `N-K`.
+- `G_adj = false` leaves out `G / (G-1)`.
+- `G_df = "conventional"` multiplies each `M_p` by its own `G_p / (G_p - 1)`. The default takes the smallest `G` for all.
+- `k_fixef` changes `K`, see section 5.
 
 `h_i = x_i' B x_i` is the leverage, `G` the number of clusters, `gh` the combinations of both variables that occur, and `K` the number of parameters from section 5. For `iid` the two factors give the usual `e'e / (N-K)`. `fixest` uses the same smallest `G`.
 
@@ -50,13 +57,15 @@ K = k + sum_j L_j - (m-1) - sum_(j in S) (L_j - 1)
 - effects nested in another effect of the model, for every variance type;
 - effects nested in at least one cluster term, for clustered variances. This includes an effect that equals a single-variable term (`firm` is not nested in `firm^year`, while `firm^year` is nested in `firm` and `firm^year`).
 
+With `ssc`, `k_fixef = "full"` leaves out the last sum, and `k_fixef = "none"` gives `K = k`.
+
 t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `G - 1` (multi-way: the smallest `G` among the remaining terms).
 
 ## 6. Special cases
 
 | Case | Result |
 |---|---|
-| `N <= K` | warning; standard errors are `NaN` |
+| `N <= K` | warning; standard errors are `NaN`, also with `k_adj = false` |
 | Fewer than two clusters in a cluster variable | error |
 | HC2 or HC3 with fixed effects | error |
 | More than four cluster terms after simplification | error |
@@ -74,6 +83,7 @@ t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `
 ## 8. Checks
 
 - `pyfixest`: `test_vcov.py`, `test_pooled_ols.py`, `test_fe_demean.py`, `test_two_way_solve.py::test_staggered_panel_matches_pyfixest`
+- `ssc`: `test_ssc.py`, all 24 choices against `pyfixest`, and against `fixest` in `r/tests/testthat/test-ols.R`
 - Closed form, both engines: `test_econ_audit_batch4.py::test_e4_pooled_ols_no_intercept_matches_closed_form`
 - Nested effects: `test_audit_v06.py::test_fe_nesting_detected_in_either_fe_order`, `test_linear_engines.py::test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted`
 - Special cases: `test_econ_audit_batch1.py::test_single_cluster_raises_value_error`, `::test_saturated_n_le_dfk_warns_and_returns_nan_inference`, `test_audit_v07.py::test_twoway_psd_warning_does_not_depend_on_units`

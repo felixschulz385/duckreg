@@ -1,6 +1,7 @@
 import pytest
 
 from omnireg.utils import resources as R
+from omnireg.utils.resources import available_cpus, detect_memory_cap
 
 GB, MB = R.GB, R.MB
 
@@ -71,3 +72,16 @@ def test_small_disk_keeps_positive_max_temp(tmp_path, monkeypatch):
     assert plan.mode == "file"
     assert plan.max_temp_directory_size != "0MB"
     assert int(plan.max_temp_directory_size[:-2]) > 0
+
+
+@pytest.mark.parametrize("env", [
+    {"SLURM_MEM_PER_NODE": "0"},
+    {"SLURM_MEM_PER_CPU": "0", "SLURM_CPUS_PER_TASK": "4"},
+])
+def test_slurm_memory_zero_sets_no_cap(env, tmp_path):
+    assert detect_memory_cap(str(tmp_path), env) == detect_memory_cap(str(tmp_path), {})
+
+
+def test_available_cpus_respects_slurm():
+    assert available_cpus({"SLURM_CPUS_PER_TASK": "1"}) == 1
+    assert available_cpus({"SLURM_CPUS_PER_TASK": "100000"}) == available_cpus({})

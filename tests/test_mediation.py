@@ -22,8 +22,11 @@ Covers:
 import numpy as np
 import pandas as pd
 import pytest
+from scipy import stats
 
-from omnireg import DuckMediation, MediationResults, MediationEffects
+from omnireg import DuckMediation, MediationResults, MediationEffects, ols
+from omnireg.core.vcov import VcovSpec
+from omnireg.utils.formula_parser import FormulaParser
 
 
 # ============================================================================
@@ -831,3 +834,351 @@ def test_mediation_control_dropped_only_in_outcome_eq(engine):
     assert med.dropped_collinear == ["c_med_only"]
 
 
+ENGINES = ["memory", "duckdb"]
+
+
+def _corr_mediator_df(n=3000, seed=31):
+    rng = np.random.default_rng(seed)
+    x = rng.normal(size=n)
+    shared = rng.normal(size=n)  # common shock => mediator errors correlated
+    m1 = 0.8 * x + shared + rng.normal(0, 0.5, n)
+    m2 = -0.5 * x - 0.9 * shared + rng.normal(0, 0.5, n)
+    y = 0.3 * x + 1.2 * m1 + 0.6 * m2 + rng.normal(0, 0.5, n)
+    return pd.DataFrame({"y": y, "x": x, "m1": m1, "m2": m2, "g": rng.integers(0, 40, n)})
+
+
+def _oracle_tie_se(df, vcov):
+    """Stacked delta method on raw data: Var(TIE) = B'Cov(a)B + A'Var(b)A (+ 2 B'Cov(a,b)A)."""
+    n = len(df)
+    X = np.column_stack([np.ones(n), df["x"]])
+    bread = np.linalg.inv(X.T @ X)
+    Em, A = [], []
+    for m in ("m1", "m2"):
+        th = bread @ X.T @ df[m].to_numpy()
+        A.append(th[1])
+        Em.append(df[m].to_numpy() - X @ th)
+    E = np.column_stack(Em)
+    Xo = np.column_stack([np.ones(n), df["x"], df["m1"], df["m2"]])
+    bo = np.linalg.inv(Xo.T @ Xo)
+    tho = bo @ Xo.T @ df["y"].to_numpy()
+    eo = df["y"].to_numpy() - Xo @ tho
+    B = tho[2:]
+    k, ko = X.shape[1], Xo.shape[1]
+    u = X @ bread[:, 1]
+    A = np.array(A)
+    if vcov == "iid":
+        covA = bread[1, 1] * (E.T @ E) / (n - 1) * (n - 1) / (n - k)
+        covb = bo * (eo @ eo) / (n - 1) * (n - 1) / (n - ko)
+        return float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A))
+    if isinstance(vcov, dict):
+        g_ids = df[next(iter(vcov.values()))].to_numpy()
+        _, code = np.unique(g_ids, return_inverse=True)
+        G = int(code.max()) + 1
+        Sa = np.column_stack([np.bincount(code, weights=(E * u[:, None])[:, j], minlength=G) for j in range(2)])
+        So = np.column_stack([np.bincount(code, weights=(Xo * eo[:, None])[:, j], minlength=G) for j in range(ko)])
+        ssc_a = ((n - 1) / (n - k)) * (G / (G - 1))
+        ssc_o = ((n - 1) / (n - ko)) * (G / (G - 1))
+        covA = ssc_a * (Sa.T @ Sa)
+        covb = ssc_o * (bo @ (So.T @ So) @ bo)
+        covAb = np.sqrt(ssc_a * ssc_o) * (Sa.T @ (So @ bo[:, 2:]))
+        return float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A + 2.0 * B @ covAb @ A))
+    power = {"HC2": 0.5, "HC3": 1.0}.get(vcov, 0.0)
+    sa = (1.0 / np.maximum(1.0 - np.sum((X @ bread) * X, axis=1), 1e-10) ** power) if power else 1.0
+    so = (1.0 / np.maximum(1.0 - np.sum((Xo @ bo) * Xo, axis=1), 1e-10) ** power) if power else 1.0
+    Psi = E * (u * sa)[:, None]
+    covA = Psi.T @ Psi * n / (n - k)
+    Po = Xo * (eo * so)[:, None]
+    covb = bo @ (Po.T @ Po) @ bo * n / (n - ko)
+    return float(np.sqrt(B @ covA @ B + A @ covb[2:, 2:] @ A))
+
+
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
+@pytest.mark.parametrize("vcov", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
+def test_total_indirect_se_includes_cross_mediator_covariance(engine, vcov):
+    from omnireg import DuckMediation
+
+    df = _corr_mediator_df()
+    med = DuckMediation(
+        db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
+        mediators=["m1", "m2"], controls=[], fe_cols=[], fe_method=None,
+        cluster_col="g" if isinstance(vcov, dict) else None, engine=engine, seed=1,
+    )
+    med.conn.register("data", df)
+    med.fit(vcov=vcov)
+    got = float(np.ravel(med.mediation_results.effects.total_indirect_se)[0])
+    np.testing.assert_allclose(got, _oracle_tie_se(df, vcov), rtol=1e-6)
+
+
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
+@pytest.mark.parametrize("vcov", ["iid", "HC1", "HC2", "HC3", {"CRV1": "g"}])
+def test_single_mediator_total_indirect_se_matches_indirect_se(engine, vcov):
+    """With one mediator, total indirect SE must equal the specific indirect SE."""
+    from omnireg import DuckMediation
+
+    df = _corr_mediator_df(n=1500)
+    med = DuckMediation(
+        db_name=":memory:", table_name="data", outcome="y", exposures=["x"],
+        mediators=["m1"], controls=[], fe_cols=[], fe_method=None,
+        cluster_col="g" if isinstance(vcov, dict) else None, engine=engine, seed=1,
+    )
+    med.conn.register("data", df)
+    med.fit(vcov=vcov)
+    eff = med.mediation_results.effects
+    np.testing.assert_allclose(eff.total_indirect_se, np.ravel(eff.indirect_se), rtol=1e-12)
+
+
+def _frame_clustered(n_g=40, m=12, seed=3):
+    r = np.random.default_rng(seed)
+    n = n_g * m
+    g1 = np.repeat(np.arange(n_g), m)
+    g2 = np.tile(np.arange(30), n)[:n]
+    fe = r.integers(0, 6, n)
+    c = (r.exponential(size=n_g) - 1)[g1] + 0.5 * r.normal(size=30)[g2]
+    cx = r.normal(size=n_g)[g1]
+    x = cx + 0.3 * r.normal(size=n)
+    m1 = 0.5 * x + c + 0.2 * fe + r.normal(size=n)
+    m2 = 0.3 * x - 0.5 * c + r.normal(size=n)
+    y = 0.3 * x + 0.6 * m1 - 0.4 * m2 + c * cx + 0.1 * fe + r.normal(size=n)
+    return pd.DataFrame(dict(y=y, x=x, m1=m1, m2=m2, g1=g1, g2=g2, fe=fe))
+
+
+def _stacked_effects_se(df, mediators, clusters, fe, model):
+    """SEs from one influence function per effect, stacked over both equations.
+
+    Each equation's influence function is scaled by the square root of its
+    small-sample factor, read off omnireg's own per-equation slope variances.
+    """
+    cols = ["y", "x", *mediators]
+    data = df[cols].astype(float)
+    if fe:
+        data = data - data.groupby(df.fe).transform("mean")
+    const = [] if fe else [np.ones(len(df))]
+
+    def cluster_cov(psi):
+        def meat(keys):
+            S = pd.DataFrame(psi).groupby(keys).sum().to_numpy()
+            return S.T @ S
+        keys = [df[c] for c in clusters]
+        if len(keys) == 1:
+            return meat(keys)
+        return meat(keys[:1]) + meat(keys[1:]) - meat(keys)
+
+    def equation(dep, rhs, result):
+        X = np.column_stack(const + [data[v] for v in rhs])
+        beta = np.linalg.lstsq(X, data[dep], rcond=None)[0]
+        psi = (X * (data[dep] - X @ beta).to_numpy()[:, None]) @ np.linalg.inv(X.T @ X)
+        k0 = len(const)
+        ssc = np.diag(result.vcov)[k0:] / np.diag(cluster_cov(psi))[k0:]
+        np.testing.assert_allclose(ssc, ssc[0], rtol=1e-6)
+        assert 0.9 < ssc[0] < 1.2
+        return beta[k0:], psi[:, k0:] * np.sqrt(ssc[0])
+
+    results = model.mediation_results
+    a, psi_a = [], []
+    for med in mediators:
+        beta, psi = equation(med, ["x"], results.mediator_results[med])
+        a.append(beta[0])
+        psi_a.append(psi[:, 0])
+    theta, psi_out = equation("y", ["x", *mediators], results.outcome_result)
+    b = theta[1:]
+
+    indirect = [b[k] * psi_a[k] + a[k] * psi_out[:, 1 + k] for k in range(len(mediators))]
+    total_indirect = sum(indirect)
+    total = total_indirect + psi_out[:, 0]
+    se = np.sqrt(np.diag(cluster_cov(np.column_stack([*indirect, total_indirect, total]))))
+    return se[:-2], se[-2], se[-1]
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("fe", [False, True])
+@pytest.mark.parametrize("clusters", [["g1"], ["g1", "g2"]])
+@pytest.mark.parametrize("mediators", [["m1"], ["m1", "m2"]])
+def test_clustered_mediation_se_matches_stacked_influence(mediators, clusters, fe, engine):
+    df = _frame_clustered()
+    formula = f"y ~ x + via({', '.join(mediators)})" + (" | fe" if fe else "")
+    model = ols(formula, df, vcov={"CRV1": " + ".join(clusters)}, engine=engine)
+    eff = model.mediation_results.effects
+    indirect, total_indirect, total = _stacked_effects_se(df, mediators, clusters, fe, model)
+    np.testing.assert_allclose(np.ravel(eff.indirect_se), indirect, rtol=1e-6)
+    np.testing.assert_allclose(eff.total_indirect_se, [total_indirect], rtol=1e-6)
+    np.testing.assert_allclose(eff.total_se, [total], rtol=1e-6)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("vcov", ["iid", "HC1"])
+def test_unclustered_mediation_se_has_no_cross_equation_term(vcov, engine):
+    df = _frame_clustered()
+    model = ols("y ~ x + via(m1)", df, vcov=vcov, engine=engine)
+    res, eff = model.mediation_results, model.mediation_results.effects
+    med, out = res.mediator_results["m1"], res.outcome_result
+    a, b = med.coefficients.flat[1], out.coefficients.flat[2]
+    expected = np.sqrt(b**2 * med.vcov[1, 1] + a**2 * out.vcov[2, 2])
+    np.testing.assert_allclose(np.ravel(eff.indirect_se), [expected], rtol=1e-10)
+
+
+def test_mediation_effects_tidy_uses_exact_norm_ppf_and_sf():
+    eff = MediationEffects(
+        exposure_names=["x"],
+        mediator_names=["m1"],
+        direct=np.array([10.0]),
+        direct_se=np.array([1.0]),
+        indirect=np.array([[2.0]]),
+        indirect_se=np.array([[1.0]]),
+        total_indirect=np.array([2.0]),
+        total_indirect_se=np.array([1.0]),
+        total=np.array([12.0]),
+        total_se=np.array([1.0]),
+    )
+    tidy = eff.to_tidy_df()
+    row_direct = tidy[tidy["effect_type"] == "direct"].iloc[0]
+
+    crit = float(stats.norm.ppf(0.975))
+    assert row_direct["ci_lower"] == pytest.approx(10.0 - crit, rel=0, abs=1e-12)
+    assert row_direct["ci_upper"] == pytest.approx(10.0 + crit, rel=0, abs=1e-12)
+    assert abs(row_direct["ci_upper"] - (10.0 + 1.96)) > 1e-5
+
+    # At |z| = 10, 1 - norm.cdf(10) underflows to 0.0, whereas norm.sf(10) stays finite > 0.
+    assert np.isfinite(row_direct["p_value"]) and row_direct["p_value"] > 0.0
+    assert row_direct["p_value"] == pytest.approx(float(2 * stats.norm.sf(10.0)), rel=1e-12)
+
+
+class _NoFetchdfCursor:
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def fetchdf(self, *args, **kwargs):
+        raise AssertionError(".fetchdf() must not be called in DuckDB mediation")
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+
+class _NoFetchdfConn:
+    def __init__(self, conn):
+        self._conn = conn
+
+    def execute(self, *args, **kwargs):
+        return _NoFetchdfCursor(self._conn.execute(*args, **kwargs))
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+@pytest.mark.parametrize(
+    "cluster_spec", [{"CRV1": "c1"}, {"CRV1": "c1 + c2"}, {"CRV1": "c1 + C1"}],
+)
+def test_mediation_cross_meat_sql_matches_numpy_without_fetchdf(cluster_spec):
+    rng = np.random.default_rng(413)
+    n = 400
+    c1 = rng.integers(0, 10, size=n)
+    c2 = rng.integers(0, 10, size=n)
+    x = rng.normal(size=n)
+    u1 = rng.normal(0.0, 0.5, size=10)[c1]
+    u2 = rng.normal(0.0, 0.5, size=10)[c2]
+    e1 = u1 + u2 + rng.normal(0.0, 0.3, size=n)
+    e2 = 0.5 * u1 - 0.5 * u2 + rng.normal(0.0, 0.3, size=n) + 0.5 * e1
+    m1 = 0.8 * x + e1
+    m2 = -0.4 * x + e2
+    y = 0.5 + 0.3 * x + 1.2 * m1 + 0.9 * m2 + rng.normal(0.0, 0.3, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "m1": m1, "m2": m2, "c1": c1, "c2": c2})
+
+    parsed = FormulaParser().parse("y ~ x + via(m1, m2)")
+    vcov_spec = VcovSpec.build(cluster_spec)
+
+    def _fit_med(fitter_name: str, guard_fetchdf: bool = False) -> DuckMediation:
+        med = DuckMediation(
+            db_name=":memory:",
+            table_name="data",
+            outcome="y",
+            exposures=["x"],
+            mediators=["m1", "m2"],
+            vcov_spec=vcov_spec,
+            engine=fitter_name,
+            formula=parsed,
+            seed=42,
+        )
+        med.conn.register("data", df)
+        if guard_fetchdf:
+            med.conn = _NoFetchdfConn(med.conn)
+        med.fit(vcov="CRV1")
+        return med
+
+    med_np = _fit_med("memory")
+    med_db = _fit_med("duckdb", guard_fetchdf=True)
+
+    eff_np = med_np.mediation_results.effects
+    eff_db = med_db.mediation_results.effects
+    np.testing.assert_allclose(eff_db.total_indirect_se, eff_np.total_indirect_se, rtol=1e-10)
+    np.testing.assert_allclose(eff_db.total_se, eff_np.total_se, rtol=1e-10)
+    np.testing.assert_allclose(eff_db.indirect_se, eff_np.indirect_se, rtol=1e-10)
+    np.testing.assert_allclose(eff_db.direct_se, eff_np.direct_se, rtol=1e-10)
+
+
+def test_mediation_se_none_transforms_booleans_and_nested_fe():
+    """Mediation supports vcov='none', transforms, bools, and nested FE DOF."""
+    rng = np.random.default_rng(23)
+    n_units, n_t = 40, 10
+    n = n_units * n_t
+    unit = np.repeat(np.arange(n_units), n_t)
+    year = np.tile(np.arange(n_t), n_units)
+    x_pos = rng.uniform(0.5, 5.0, size=n)
+    flag = rng.integers(0, 2, size=n).astype(bool)
+    u_fe = rng.standard_normal(n_units)[unit]
+    t_fe = rng.standard_normal(n_t)[year]
+    m = 0.8 * np.log(x_pos) + u_fe + t_fe + rng.normal(0.0, 0.2, size=n)
+    y = 0.4 * np.log(x_pos) + 1.5 * m + u_fe + t_fe + rng.normal(0.0, 0.2, size=n)
+    df = pd.DataFrame({"y": y, "x": x_pos, "m": m, "flag": flag, "unit": unit, "year": year})
+
+    # vcov="none" must not crash and must populate point-estimate mediation_results
+    m_none = ols("y ~ x + via(m)", data=df, vcov="none")
+    assert m_none.mediation_results is not None
+    assert m_none.mediation_results.effects is not None
+    assert m_none.mediation_results.effects.direct_se is None
+
+    # Transforms like log(x) must be applied rather than silently using raw x
+    m_log = ols("y ~ log(x) + via(m) | unit + year", data=df, vcov="HC1")
+    eff = m_log.mediation_results.effects
+    assert eff.exposure_names == ["log(x)"]
+    assert abs(eff.direct[0] - 0.4) < 0.15
+    assert abs(eff.indirect[0, 0] - 1.2) < 0.2
+
+    # Boolean exposure must work without SQL errors
+    m_bool = ols("y ~ flag + via(m)", data=df, vcov="HC1")
+    assert m_bool.mediation_results is not None
+
+    # Clustered SE with FE nested in cluster must match DuckFE outcome equation SE
+    m_crv = ols("y ~ x + via(m) | unit + year", data=df, vcov={"CRV1": "unit"})
+    m_fe = ols("y ~ x + m | unit + year", data=df, vcov={"CRV1": "unit"})
+    med_out_se = m_crv.mediation_results.outcome_result.se().to_numpy()
+    np.testing.assert_allclose(med_out_se, m_fe.se().to_numpy(), rtol=1e-6)
+
+
+def test_mediation_cluster_on_covariate_forwards_fe_args_and_unified_api():
+    """Mediation clusters on covariate, forwards max_iterations/tolerance, unified API."""
+    rng = np.random.default_rng(131)
+    n = 300
+    fe = np.repeat(np.arange(15), 20)
+    c = np.repeat(np.arange(10), 30).astype(float)
+    x = rng.standard_normal(n)
+    m1 = 0.7 * x + 0.2 * c + rng.normal(0, 0.3, n)
+    m2 = -0.4 * x + 0.1 * c + rng.normal(0, 0.3, n)
+    y = 1.0 + 0.5 * x + 1.2 * m1 - 0.8 * m2 + 0.3 * c + rng.normal(0, 0.3, n)
+    df = pd.DataFrame({"y": y, "x": x, "c": c, "m1": m1, "m2": m2, "fe": fe})
+
+    for formula in ("y ~ x + c + via(m1, m2)", "y ~ x + c + via(m1, m2) | fe"):
+        med = ols(
+            formula, data=df, vcov={"CRV1": "c"},
+            demean_kwargs=dict(max_iterations=250, tolerance=1e-7),
+        )
+        assert med.max_iterations == 250
+        assert med.tolerance == 1e-7
+        assert isinstance(med.summary(), str)
+        d = med.as_dict()
+        assert "equations" in d and "effects" in d
+        assert isinstance(med.tidy(), pd.DataFrame)
+        fe_part = " | fe" if " | fe" in formula else ""
+        for mname in ("m1", "m2"):
+            ols_m = ols(f"{mname} ~ x + c{fe_part}", data=df, vcov={"CRV1": "c"})
+            m_res = med.mediation_results.mediator_results[mname]
+            np.testing.assert_allclose(m_res.coefficients.ravel(), ols_m.results.coefficients.ravel(), rtol=1e-10)
+            np.testing.assert_allclose(m_res.vcov, ols_m.vcov, rtol=1e-10)

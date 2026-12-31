@@ -3,6 +3,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from omnireg import ols
+
 
 def make_fe_regression_panel(
     *,
@@ -162,3 +164,51 @@ def assert_coef_se_close(
     )
 
 
+def transform_frame(n=600, seed=0):
+    r = np.random.default_rng(seed)
+    df = pd.DataFrame({
+        "g": r.integers(0, 20, n),
+        "x": r.uniform(1, 5, n),
+        "z": r.normal(size=n),
+        "w": r.normal(size=n),
+    })
+    df["m"] = np.exp(0.2 * df.x + 0.3 * r.normal(size=n))
+    df["y"] = 1 + df.x + np.log(df.x) + 0.5 * df.m + df.x * df.z + r.normal(size=n)
+    return df
+
+
+def lstsq_slopes(y, cols, g=None):
+    """lstsq slopes; with groups, within-transformed, else with intercept."""
+    X = np.column_stack(cols).astype(float)
+    y = np.asarray(y, dtype=float)
+    if g is None:
+        return np.linalg.lstsq(np.c_[np.ones(len(y)), X], y, rcond=None)[0]
+    d = pd.DataFrame(np.c_[y, X])
+    d = (d - d.groupby(np.asarray(g)).transform("mean")).to_numpy()
+    return np.linalg.lstsq(d[:, 1:], d[:, 0], rcond=None)[0]
+
+
+def standard_errors(df, formula="y ~ x", **kw):
+    return ols(formula, data=df, **kw).se().to_numpy()
+
+
+def discrete_frame(n, seed=4):
+    r = np.random.default_rng(seed)
+    df = pd.DataFrame({
+        "q": r.integers(1, 6, n),
+        "d": r.integers(0, 2, n),
+        "c": r.uniform(1, 2, n),
+        "cl": r.integers(0, 30, n),
+    })
+    df["y"] = np.log(df.q) + df.d + r.normal(size=n)
+    return df
+
+
+def fe_frame():
+    rng = np.random.default_rng(3)
+    n = 800
+    g, t = rng.integers(1, 9, n), rng.integers(0, 5, n)
+    df = pd.DataFrame({"g": g, "t": t, "z": rng.normal(size=n), "m": rng.normal(size=n)})
+    df["x"] = df.z + 0.3 * g + rng.normal(size=n)
+    df["y"] = df.x + 0.5 * df.m + g + 0.2 * t + rng.normal(size=n)
+    return df.assign(lg=np.log(g), big=(g > 3).astype(int), mod=g % 3)

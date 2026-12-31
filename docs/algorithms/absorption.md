@@ -109,7 +109,7 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 - Weakly connected effects: `::test_weakly_connected_graph_exact_at_any_scale`
 - Singletons: `rust/tests/test_arrays.py::test_nonfinite_domain_results_and_singletons`, `test_fe_demean.py::TestSingletonRemovalDemean`
 - Nested effects: `rust/tests/test_arrays.py::test_three_and_more_effects`, `test_fe_demean.py::test_nested_formula_matches_plain_absorption`
-- Absorbed regressors: `test_econ_audit_batch1.py::test_near_balanced_2fe_drops_absorbed_sum`, `::test_3fe_pcg_drops_absorbed_sum`
+- Absorbed regressors: `test_collinearity.py::test_near_balanced_2fe_drops_absorbed_sum`, `::test_3fe_pcg_drops_absorbed_sum`
 - Balanced panel: `rust/tests/test_arrays.py::test_fixed_effects_topologies`
 
 Code: `absorb.rs` (DuckDB), `arrays.rs` (in memory) and `linalg.rs` in `rust/core/src/`. The [demeaning plan](../development/archive/demeaning-plan.md) keeps the original experiments.

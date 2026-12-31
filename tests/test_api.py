@@ -16,6 +16,8 @@ from omnireg.utils.summary import (
     format_model_summary,
     format_summary,
 )
+import omnireg as omnireg_pkg
+import omnireg.estimators as omnireg_estimators
 
 
 # ============================================================================
@@ -480,3 +482,10 @@ class TestResultApiAlignment:
             model.summary()
         with pytest.raises(ValueError, match="Call fit\\(\\) first"):
             model.tidy()
+
+
+def test_all_exports_exist():
+    """Every symbol in __all__ must exist on its module."""
+    for mod in (omnireg_pkg, omnireg_estimators):
+        for name in mod.__all__:
+            assert hasattr(mod, name), f"{mod.__name__}.__all__ lists missing symbol {name!r}"

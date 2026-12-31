@@ -3,15 +3,18 @@
 import datetime
 import decimal
 import warnings
+import sys
 
 import numpy as np
 import pandas as pd
 import pytest
+import duckdb
 
 import omnireg.core.session as session
 from omnireg import ols
 from omnireg.core import loaders
 from omnireg.estimators.linear import _LinearEstimator
+from tests.helpers import transform_frame
 
 pa = pytest.importorskip("pyarrow")
 N = 240
@@ -221,3 +224,57 @@ def test_big_integer_keys_stay_apart():
     d = _frame().assign(k=pd.array([None, *[BIG + k % 2 for k in range(N - 1)]], dtype="Int64"))
     fit = ols("i ~ 1 + x | k", pa.Table.from_pandas(d), engine="memory", remove_singletons=False)
     assert fit.get_vcov_fe_params()[0] == 2
+
+
+def _write_arrow(df, path, kind):
+    pa = pytest.importorskip("pyarrow")
+    from pyarrow import feather
+    table = pa.Table.from_pandas(df, preserve_index=False)
+    if kind == "feather":
+        feather.write_feather(table, path)
+    else:
+        writer = pa.ipc.new_file if kind == "file" else pa.ipc.new_stream
+        with writer(str(path), table.schema) as sink:
+            sink.write_table(table)
+
+
+@pytest.mark.parametrize("kind", ["feather", "file", "stream", "relation"])
+def test_arrow_files_and_foreign_relations(kind, tmp_path):
+    df = transform_frame()
+    if kind == "relation":
+        con = duckdb.connect()
+        con.register("src", df)
+        data = con.sql("SELECT * FROM src")
+    else:
+        data = tmp_path / ("d.feather" if kind == "feather" else "d.arrow")
+        _write_arrow(df, data, kind)
+    model = ols("y ~ x | g", data)
+    expected = ols("y ~ x | g", df)
+    np.testing.assert_allclose(model.results.coefficients, expected.results.coefficients)
+    assert model.n_obs == len(df)
+    assert model._source_n_rows == expected._source_n_rows == len(df)  # sizes the resource plan
+
+
+def test_arrow_file_without_pyarrow_names_the_package(tmp_path, monkeypatch):
+    path = tmp_path / "d.arrow"
+    path.write_bytes(b"")
+    monkeypatch.setitem(sys.modules, "pyarrow", None)
+    with pytest.raises(ImportError, match="'pyarrow'"):
+        ols("y ~ x", path)
+
+
+def test_apostrophe_file_path_and_bool_compression_rejected(tmp_path):
+    """Apostrophe paths work and boolean compression is rejected."""
+    rng = np.random.default_rng(29)
+    df = pd.DataFrame({"x": rng.standard_normal(100), "y": rng.standard_normal(100)})
+    weird_dir = tmp_path / "O'Brien"
+    weird_dir.mkdir()
+    parquet_path = weird_dir / "data's.parquet"
+    df.to_parquet(parquet_path, index=False)
+
+    model = ols("y ~ x", data=parquet_path, vcov="HC1")
+    assert model.n_obs == 100
+
+    for bad_comp in (True, False):
+        with pytest.raises(TypeError, match="compression"):
+            ols("y ~ x", data=df, compression=bad_comp)

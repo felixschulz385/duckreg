@@ -19,6 +19,13 @@ def significance_stars(p_val: Optional[float]) -> str:
     return ""
 
 
+def format_fit_stats(fit_stats: Dict[str, float], precision: int = 4) -> str:
+    """One line with the fit statistics, without the log-likelihood."""
+    labels = {"rmse": "RMSE", "r2": "R2", "adj_r2": "Adj. R2", "within_r2": "Within R2",
+              "adj_within_r2": "Adj. within R2", "aic": "AIC", "bic": "BIC"}
+    return "  ".join(f"{label}: {fit_stats[k]:.{precision}f}" for k, label in labels.items() if k in fit_stats)
+
+
 def format_coef_table(
     coef_names: Sequence[str],
     coefs: Sequence[float],
@@ -217,6 +224,8 @@ def format_model_summary(
             dropped = model_spec.get('dropped_collinear') or coefficients.get('dropped_collinear')
             if dropped:
                 lines.append(f"Dropped (collinear): {', '.join(dropped)}")
+            if coefficients.get('fit_stats'):
+                lines.append(format_fit_stats(coefficients['fit_stats'], precision))
     
     # First stage diagnostics for IV models
     first_stage = model_summary.get('first_stage')

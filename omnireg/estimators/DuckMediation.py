@@ -209,6 +209,7 @@ class DuckMediation(CoreEstimator):
                 se_type=res.se_type,
                 df_t=eq["df_t"],
                 dropped_collinear=list(res.dropped_collinear),
+                fit_stats=res.fit_stats,
             )
 
         mediators = fit.get("mediators", [])

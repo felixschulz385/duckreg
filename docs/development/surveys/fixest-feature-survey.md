@@ -144,8 +144,8 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 | Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
-| Regression tables | ● | ● | – | Connect to `maketables`, which accepts plug-ins | S | planned |
-| Coefficient and event-study plots | ● | ● | – | Small functions on top of `tidy()` | S | planned |
+| Regression tables | ● | ● | – | Python: connect to `maketables`, which accepts plug-ins. R: `modelsummary` works | S | planned |
+| Coefficient and event-study plots | ● | ● | – | Python: one function on top of `tidy()`. R: `modelplot()` works | S | planned |
 
 ### 10. Data size and speed
 

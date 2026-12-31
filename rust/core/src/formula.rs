@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize, Serializer};
@@ -50,7 +50,7 @@ fn is_formula_function(ident: &str) -> bool {
     )
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Transform {
     None,
@@ -100,14 +100,18 @@ pub struct VariableRecord {
     pub transform: Transform,
     pub transform_shift: f64,
     pub is_expression: bool,
-    /// Set for `i()` and `C()`.
+    /// Set for `i()`, `C()` and interactions in the IV part, which are not read again from `name`.
     #[serde(skip)]
-    factor: Option<SpecExpr>,
+    expr: Option<SpecExpr>,
 }
 
 impl VariableRecord {
     fn is_intercept(&self) -> bool {
         self.name == "_intercept"
+    }
+
+    fn is_factor(&self) -> bool {
+        matches!(self.expr, Some(SpecExpr::Factor { .. }))
     }
 
     fn is_expr(&self) -> bool {
@@ -147,8 +151,7 @@ impl VariableRecord {
 pub struct InteractionRecord {
     pub name: String,
     pub sql_name: String,
-    pub var1: VariableRecord,
-    pub var2: VariableRecord,
+    pub components: Vec<VariableRecord>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -602,7 +605,7 @@ fn make_variable(
         transform,
         transform_shift,
         is_expression,
-        factor: None,
+        expr: None,
     }
 }
 
@@ -739,12 +742,12 @@ fn parse_factor(term: &str, inner: &str) -> Result<VariableRecord> {
         }
     };
     let mut out = make_expression_variable(term);
-    out.factor = Some(SpecExpr::Factor { column, reference, by });
+    out.expr = Some(SpecExpr::Factor { column, reference, by });
     Ok(out)
 }
 
 fn reject_factors(variables: &[VariableRecord], place: &str) -> Result<()> {
-    match variables.iter().find(|v| v.factor.is_some()) {
+    match variables.iter().find(|v| v.is_factor()) {
         Some(v) => Err(Error::Unsupported(format!(
             "Factor variables ({}) are not supported {place}. They can be covariates and instruments.",
             v.name
@@ -861,28 +864,76 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
     parts
 }
 
-fn find_interaction_separator(term: &str) -> Option<(char, bool)> {
-    let mut depth: isize = 0;
-    let mut colon_found = false;
-    let bytes = term.as_bytes();
-    for (i, ch) in term.char_indices() {
-        if ch == '(' {
-            depth += 1;
-        } else if ch == ')' {
-            depth -= 1;
-        } else if depth == 0 {
-            if ch == '*' {
-                return Some(('*', true));
-            }
-            if ch == ':'
-                && !((i + 1 < bytes.len() && bytes[i + 1] == b':')
-                    || (i > 0 && bytes[i - 1] == b':'))
-            {
-                colon_found = true;
+type TermKey = (String, Transform, u64, bool);
+
+fn owned_key(v: &VariableRecord) -> TermKey {
+    let (n, t, s, e) = v.term_key();
+    (n.to_string(), t, s, e)
+}
+
+/// The columns that one term stands for, each as the variables to multiply: `x*z` gives x, z and
+/// x:z. Leaves out what is in `seen`, where the order of the variables does not count.
+fn expand_term(term: &str, seen: &mut HashSet<BTreeSet<TermKey>>) -> Result<Vec<Vec<VariableRecord>>> {
+    let mut groups = Vec::new();
+    for group in split_top_level(term, '*') {
+        groups.push(split_top_level(&group, ':'));
+    }
+    let interacted = groups.len() > 1 || groups[0].len() > 1;
+    if interacted && groups.iter().flatten().any(|name| name.is_empty()) {
+        return Err(Error::Message(format!(
+            "An interaction needs a variable on both sides of ':' and '*'; got {}",
+            py_repr(term)
+        )));
+    }
+    if groups.len() > 10 {
+        return Err(Error::Message(format!(
+            "'*' can join at most 10 variables, because it adds all their interactions; got {}",
+            py_repr(term)
+        )));
+    }
+    let mut variables: Vec<Vec<VariableRecord>> = Vec::new();
+    for group in &groups {
+        variables.push(group.iter().map(|name| parse_single_variable(name)).collect::<Result<_>>()?);
+    }
+    if interacted {
+        let mut keys = HashSet::new();
+        for var in variables.iter().flatten() {
+            reject_factors(std::slice::from_ref(var), "in an interaction; write i(f, x) instead of i(f):x")?;
+            if !keys.insert(owned_key(var)) {
+                return Err(Error::Message(format!(
+                    "{} appears twice in the interaction {}; write I(x^2) for the square of x",
+                    py_repr(&var.display_name),
+                    py_repr(term)
+                )));
             }
         }
     }
-    colon_found.then_some((':', false))
+    // each subset of the parts joined by '*', lower orders first, as in R
+    let mut subsets: Vec<usize> = (1..1 << variables.len()).collect();
+    subsets.sort_by_key(|subset| subset.count_ones());
+    let mut out = Vec::new();
+    for subset in subsets {
+        let parts = variables.iter().enumerate().filter(|(i, _)| subset >> i & 1 == 1);
+        let product: Vec<VariableRecord> = parts.flat_map(|(_, group)| group.clone()).collect();
+        if seen.insert(product.iter().map(owned_key).collect()) {
+            out.push(product);
+        }
+    }
+    Ok(out)
+}
+
+fn interaction_name(components: &[VariableRecord]) -> String {
+    components.iter().map(|v| v.display_name.as_str()).collect::<Vec<_>>().join(":")
+}
+
+fn interaction_sql_name(components: &[VariableRecord]) -> String {
+    components.iter().map(|v| v.sql_name.as_str()).collect::<Vec<_>>().join("_x_")
+}
+
+fn interaction_expr(components: &[VariableRecord]) -> Result<SpecExpr> {
+    let mut factors = components.iter().map(|v| Ok(variable_to_term(v)?.expr));
+    let first = factors.next().expect("an interaction has variables")?;
+    factors.try_fold(first, |product, expr| Ok(SpecExpr::Binary("*", Box::new(product), Box::new(expr?))))
 }
 
 #[allow(clippy::type_complexity)]
@@ -892,25 +943,7 @@ fn parse_covariates_with_interactions(
     let mut covariates = Vec::new();
     let mut interactions = Vec::new();
     let mut mediators = Vec::new();
-    let mut seen_terms: HashSet<(String, Transform, u64, bool)> = HashSet::new();
-    let mut seen_interactions: HashSet<((String, Transform, u64, bool), (String, Transform, u64, bool))> =
-        HashSet::new();
-
-    fn owned_key(v: &VariableRecord) -> (String, Transform, u64, bool) {
-        let (n, t, s, e) = v.term_key();
-        (n.to_string(), t, s, e)
-    }
-
-    fn add_var(
-        var: VariableRecord,
-        target: &mut Vec<VariableRecord>,
-        seen: &mut HashSet<(String, Transform, u64, bool)>,
-    ) {
-        let key = owned_key(&var);
-        if seen.insert(key) {
-            target.push(var);
-        }
-    }
+    let mut seen = HashSet::new();
 
     for raw_term in split_terms(cov_string) {
         let term = raw_term.trim();
@@ -920,42 +953,24 @@ fn parse_covariates_with_interactions(
         if let Some(inner) = match_via_call(term) {
             for med_name in split_top_level(inner, ',') {
                 if !med_name.is_empty() {
-                    add_var(parse_single_variable(&med_name)?, &mut mediators, &mut seen_terms);
+                    let var = parse_single_variable(&med_name)?;
+                    if seen.insert(BTreeSet::from([owned_key(&var)])) {
+                        mediators.push(var);
+                    }
                 }
             }
             continue;
         }
-        if let Some((sep, include_main)) = find_interaction_separator(term) {
-            let parts = split_top_level(term, sep);
-            if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
-                return Err(Error::Message(format!(
-                    "Only 2-way interactions are supported; got {}",
-                    py_repr(term)
-                )));
+        for mut components in expand_term(term, &mut seen)? {
+            if components.len() == 1 {
+                covariates.append(&mut components);
+            } else {
+                interactions.push(InteractionRecord {
+                    name: interaction_name(&components),
+                    sql_name: interaction_sql_name(&components),
+                    components,
+                });
             }
-            let var1 = parse_single_variable(&parts[0])?;
-            let var2 = parse_single_variable(&parts[1])?;
-            for var in [&var1, &var2] {
-                reject_factors(std::slice::from_ref(var), "in an interaction; write i(f, x) instead of i(f):x")?;
-            }
-            if include_main {
-                add_var(var1.clone(), &mut covariates, &mut seen_terms);
-                add_var(var2.clone(), &mut covariates, &mut seen_terms);
-            }
-            let pair = (owned_key(&var1), owned_key(&var2));
-            if !seen_interactions.insert(pair) {
-                continue;
-            }
-            let name = format!("{}:{}", var1.display_name, var2.display_name);
-            let sql_name = format!("{}_x_{}", var1.sql_name, var2.sql_name);
-            interactions.push(InteractionRecord {
-                name,
-                sql_name,
-                var1,
-                var2,
-            });
-        } else {
-            add_var(parse_single_variable(term)?, &mut covariates, &mut seen_terms);
         }
     }
 
@@ -1043,38 +1058,60 @@ fn parse_fixed_effects(
     Ok((fixed_effects, merged_fes, nested_fes))
 }
 
-fn parse_instruments(iv_string: &str) -> Result<(Vec<VariableRecord>, Vec<VariableRecord>)> {
-    let s = iv_string.trim();
-    if s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
-        let inner = s[1..s.len() - 1].trim();
-        if let Some((endog_raw, inst_raw)) = inner.split_once('~') {
-            let endog_part = endog_raw.trim();
-            let inst_part = inst_raw.trim();
-            if endog_part.is_empty() || inst_part.is_empty() {
-                return Err(Error::Message(format!(
-                    "IV specification requires both endogenous variables and instruments.  Got: {}",
-                    py_repr(s)
-                )));
+/// One side of the IV part. An interaction becomes one variable with the product as expression.
+fn parse_iv_side(text: &str) -> Result<Vec<VariableRecord>> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for term in split_terms(text) {
+        if term.is_empty() {
+            continue;
+        }
+        for mut components in expand_term(&term, &mut seen)? {
+            if components.len() == 1 {
+                out.append(&mut components);
+            } else {
+                let mut var = make_expression_variable(&interaction_name(&components));
+                var.expr = Some(interaction_expr(&components)?);
+                out.push(var);
             }
-            let endogenous = parse_variable_list(endog_part)?;
-            let instruments = parse_variable_list(inst_part)?;
-            reject_factors(&endogenous, "as endogenous variables")?;
-            // the number of levels is not known yet
-            let has_factor = instruments.iter().any(|v| v.factor.is_some());
-            if instruments.len() < endogenous.len() && !has_factor {
-                return Err(Error::Message(format!(
-                    "Number of instruments ({}) must be at least equal to number of endogenous variables ({})",
-                    instruments.len(),
-                    endogenous.len()
-                )));
-            }
-            return Ok((endogenous, instruments));
         }
     }
-    Err(Error::Message(format!(
-        "IV specification must use fixest-style syntax '(endog ~ inst1 + inst2)' in the 3rd pipe segment. Got: {}",
-        py_repr(s)
-    )))
+    Ok(out)
+}
+
+/// `d ~ z1 + z2`, with or without parentheses around it.
+fn parse_instruments(iv_string: &str) -> Result<(Vec<VariableRecord>, Vec<VariableRecord>)> {
+    let s = iv_string.trim();
+    let wrapped = s.starts_with('(') && find_matching_paren(s, 0) == Some(s.len() - 1);
+    let inner = if wrapped { &s[1..s.len() - 1] } else { s };
+    let (endog_part, inst_part) = match inner.split_once('~') {
+        Some((endog, inst)) if !inst.contains('~') => (endog.trim(), inst.trim()),
+        _ => {
+            return Err(Error::Message(format!(
+                "The IV part is written 'endog ~ inst1 + inst2', as in 'y ~ x | fe | endog ~ inst'. Got: {}",
+                py_repr(s)
+            )))
+        }
+    };
+    if endog_part.is_empty() || inst_part.is_empty() {
+        return Err(Error::Message(format!(
+            "IV specification requires both endogenous variables and instruments.  Got: {}",
+            py_repr(s)
+        )));
+    }
+    let endogenous = parse_iv_side(endog_part)?;
+    let instruments = parse_iv_side(inst_part)?;
+    reject_factors(&endogenous, "as endogenous variables")?;
+    // the number of levels is not known yet
+    let has_factor = instruments.iter().any(|v| v.is_factor());
+    if instruments.len() < endogenous.len() && !has_factor {
+        return Err(Error::Message(format!(
+            "Number of instruments ({}) must be at least equal to number of endogenous variables ({})",
+            instruments.len(),
+            endogenous.len()
+        )));
+    }
+    Ok((endogenous, instruments))
 }
 
 #[derive(Eq, PartialEq, Hash)]
@@ -1116,9 +1153,10 @@ fn deduplicate_sql_names(formula: &mut FormulaRecord) {
         dedup_var(v, &mut alloc);
     }
     for inter in &mut formula.interactions {
-        dedup_var(&mut inter.var1, &mut alloc);
-        dedup_var(&mut inter.var2, &mut alloc);
-        let base_sql = format!("{}_x_{}", inter.var1.sql_name, inter.var2.sql_name);
+        for v in &mut inter.components {
+            dedup_var(v, &mut alloc);
+        }
+        let base_sql = interaction_sql_name(&inter.components);
         inter.sql_name = alloc(AllocKey::Inter(inter.name.clone()), &base_sql);
     }
     for v in &mut formula.fixed_effects {
@@ -1179,7 +1217,10 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
     let outcomes = parse_variable_list(lhs.trim())?;
     reject_factors(&outcomes, "as the outcome")?;
 
-    let parts: Vec<&str> = rhs.split('|').map(str::trim).collect();
+    let mut parts: Vec<&str> = rhs.split('|').map(str::trim).collect();
+    if parts.len() == 2 && parts[1].contains('~') {
+        parts.insert(1, "0"); // y ~ x | d ~ z has no fixed effects
+    }
     if parts.len() > 4 {
         return Err(Error::Message(
             "Formula can have at most 4 parts separated by |".to_string(),
@@ -1192,7 +1233,7 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
         (cov_string, has_intercept) = strip_no_intercept(&cov_string);
     }
 
-    let (covariates, interactions, mediators) = if !cov_string.is_empty() {
+    let (covariates, mut interactions, mediators) = if !cov_string.is_empty() {
         parse_covariates_with_interactions(&cov_string)?
     } else {
         (Vec::new(), Vec::new(), Vec::new())
@@ -1217,6 +1258,11 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
     } else {
         (Vec::new(), Vec::new())
     };
+    // an endogenous interaction is no control, as for single variables in model_spec
+    fn variables(name: &str) -> BTreeSet<&str> {
+        name.split(':').collect()
+    }
+    interactions.retain(|i| endogenous.iter().all(|v| variables(&v.display_name) != variables(&i.name)));
 
     if !has_intercept
         && covariates.is_empty()
@@ -2198,8 +2244,8 @@ struct ModelSpecJson {
 }
 
 fn variable_to_term(var: &VariableRecord) -> Result<SpecTerm> {
-    let expr = if let Some(factor) = &var.factor {
-        factor.clone()
+    let expr = if let Some(expr) = &var.expr {
+        expr.clone()
     } else if var.is_expr() {
         let sql = var.sql_expression()?;
         let parsed = parse_expr_text(&var.name, &sql, false);
@@ -2291,11 +2337,9 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         }
     }
     for inter in &parsed.interactions {
-        let e1 = variable_to_term(&inter.var1)?.expr;
-        let e2 = variable_to_term(&inter.var2)?.expr;
         exogenous.push(SpecTerm {
             name: inter.name.clone(),
-            expr: SpecExpr::Binary("*", Box::new(e1), Box::new(e2)),
+            expr: interaction_expr(&inter.components)?,
         });
     }
 

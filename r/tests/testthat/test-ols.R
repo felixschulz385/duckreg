@@ -38,6 +38,8 @@ test_that("OLS, fixed effects and clustering match fixest", {
     expect_same(ols(y ~ x + d, panel, engine = engine), feols(y ~ x + d, panel, vcov = "hetero"))
     expect_same(ols(y ~ x + d, panel, vcov = "iid", engine = engine), feols(y ~ x + d, panel, vcov = "iid"))
     expect_same(ols(y ~ x * d + d:exp(z), panel, engine = engine), feols(y ~ x * d + d:exp(z), panel, vcov = "hetero"))
+    expect_same(ols(y ~ x * d * z, panel, engine = engine), feols(y ~ x * d * z, panel, vcov = "hetero"))
+    expect_same(ols(y ~ x:d:z | f, panel, engine = engine), feols(y ~ x:d:z | f, panel, vcov = "hetero"))
     expect_same(ols(y ~ x + d | f + t, panel, vcov = ~f, engine = engine),
                 feols(y ~ x + d | f + t, panel, vcov = ~f))
     expect_same(ols(y ~ x | f, panel, vcov = ~ f + t, engine = engine), feols(y ~ x | f, panel, vcov = ~ f + t))
@@ -50,6 +52,7 @@ test_that("instruments match fixest, with and without fixed effects", {
   expect_equal(m$estimator, "2SLS")
   expect_gt(m$first_stage$d$f_statistic, 10)
   expect_same(ols(y ~ x | d ~ z, panel), feols(y ~ x | d ~ z, panel, vcov = "hetero"))
+  expect_same(ols(y ~ x | f | d ~ z * m, panel), feols(y ~ x | f | d ~ z * m, panel, vcov = "hetero"))
 })
 
 test_that("factor variables match fixest", {

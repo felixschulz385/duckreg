@@ -17,7 +17,8 @@ ols("y ~ x1 + x2 | unit + year", data=df, fe_method="demean")
 IV / 2SLS:
 
 ```python
-ols("y ~ x1 | unit + year | (endog ~ z1 + z2)", data=df)
+ols("y ~ x1 | unit + year | endog ~ z1 + z2", data=df)
+ols("y ~ x1 | endog ~ z1 + z2", data=df)  # without fixed effects
 ```
 
 Mediation using `via(...)` in the covariate slot:
@@ -30,14 +31,28 @@ Supported formula features in the parser include:
 
 - multiple covariates separated by `+`,
 - fixed effects in the second pipe segment,
-- IV specifications in the third pipe segment with `(endog ~ instruments)`,
+- IV specifications in the last pipe segment with `endog ~ instruments`, with or without parentheses around it,
 - simple transforms such as `log(...)`, `log1p(...)`, `exp(...)`, and `sqrt(...)`,
 - powers such as `x^2`,
-- interactions of two variables, `x:z`, or `x*z` with both main effects,
+- interactions of two or more variables, see below,
 - factor variables, see below,
 - boolean expressions inside parentheses where supported by the parser.
 
-Not supported yet: interactions of more than two variables, varying slopes (`fe[x]`), lags and leads, stepwise formulas and several outcomes. Create the columns in your data first. The [roadmap](../development/roadmap.md) says when each is planned.
+Not supported yet: varying slopes (`fe[x]`), lags and leads, stepwise formulas and several outcomes. Create the columns in your data first. The [roadmap](../development/roadmap.md) says when each is planned.
+
+## Interactions
+
+| Term | Coefficients |
+|---|---|
+| `x:z:w` | the product of the three |
+| `x*z` | `x`, `z` and `x:z` |
+| `x*z*w` | the three variables, `x:z`, `x:w`, `z:w` and `x:z:w` |
+| `x*z:w` | `x`, `z:w` and `x:z:w` |
+
+- They also work for endogenous variables and instruments: `y ~ x | unit | d ~ z*w` has the instruments `z`, `w` and `z:w`.
+- `x:z` and `z:x` are the same term. The first one in the formula counts.
+- `x:x` raises an error. Write `I(x^2)` for the square.
+- `*` can join up to 10 variables.
 
 ## Factor variables
 

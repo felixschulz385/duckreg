@@ -1,6 +1,6 @@
 # Plan: formulas for standard errors and tests
 
-Date: 2026-12-29. Status: **decided, not built.** The order of work is in the [roadmap](../roadmap.md).
+Date: 2026-12-29. Status: **decided; the [tests](#tests) are built.** The order of work is in the [roadmap](../roadmap.md).
 
 A formula will describe three things: the model, which errors may be correlated, and the hypothesis to test. Calls in the style of `fixest` and `pyfixest` keep working, because the usual names are shorthands for these formulas.
 
@@ -100,6 +100,9 @@ Later shorthands arrive with their features: `"pretrends"` with event studies, `
 - **Names:** the longest text that is the name of a coefficient or of a term is read as that name. `log(x)` is therefore the coefficient `log(x)` if there is one. Backticks make a name explicit, as in `marginaleffects`.
 - **Computation:** Rust computes the value `g(b)` and its exact derivatives `R` from the parsed expression. The statistic is `g' (R V R')^-1 g / q`, compared with F(q, df). It uses the coefficients and `V` only and does not read the data.
 - **Errors:** unknown or dropped coefficients, restrictions that repeat each other, and more restrictions than `V` allows, for example with few clusters.
+- **One restriction** gives a t-test with estimate and interval, several give an F-test.
+- **Terms** such as `i(year)` stand alone or equal an expression without coefficients. Members dropped as collinear are left out. `C(year)` and `ref = ...` are accepted.
+- **Mediation** models raise an error.
 - **Left out at first:** one-sided and equivalence tests.
 
 The wild cluster bootstrap in v0.9.4 takes its null hypothesis from the same formula, but needs sums per cluster.
@@ -119,7 +122,7 @@ Each step is one pull request, with the parser and the computation in Rust and t
 
 | Step | Release | Size |
 |---|---|---|
-| 1. Test formulas | v0.9.1 | M |
+| 1. Test formulas (built) | v0.9.1 | M |
 | 2. Parser for `vcov`, with `a`, `^`, `+` and the cluster shorthands. Replaces the parsing in `omnireg/core/vcov.py` and `r/R/ols.R`. Renames `se_method` | v0.9.1 | M |
 | 3. `subset` as a formula | v0.9.1 | S |
 | 4. `near`, `NW`, `DK`, `panel` | v0.9.2 | M |

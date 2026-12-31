@@ -7,7 +7,7 @@ use std::str;
 use std::thread;
 use std::time::Duration;
 
-use omnireg_core::{fit, model_spec, plan_resources, Column, Connection, Error, Interrupt, Options, Result};
+use omnireg_core::{fit, model_spec, plan_resources, test_coef, Column, Connection, Error, Interrupt, Options, Result};
 
 const STATUS_OK: c_int = 0;
 const STATUS_ERR_MESSAGE: c_int = 1;
@@ -419,6 +419,12 @@ pub unsafe extern "C" fn omnireg_r_model_spec(
 pub unsafe extern "C" fn omnireg_r_plan(request: *const u8, request_len: usize) -> OmniResult {
     let request = str_from_raw(request, request_len);
     into_omni_result(catch_unwind(AssertUnwindSafe(|| plan_resources(request))))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn omnireg_r_test_coef(request: *const u8, request_len: usize) -> OmniResult {
+    let request = str_from_raw(request, request_len);
+    into_omni_result(catch_unwind(AssertUnwindSafe(|| test_coef(request))))
 }
 
 #[no_mangle]

@@ -125,3 +125,101 @@ glance.omnireg <- function(x, ...) {
     rmse = stat("rmse"), logLik = stat("loglik"), AIC = stat("aic"), BIC = stat("bic")
   )
 }
+
+#' Test a linear or nonlinear hypothesis
+#'
+#' Tests one or more restrictions written as text on the coefficients of a
+#' model fitted with [ols()]. A single restriction returns a t-statistic,
+#' estimate, standard error and confidence interval. Multiple restrictions
+#' return a joint F-statistic (with `NA` for the estimate, standard error and
+#' interval). Without `hypothesis`, all coefficients except the intercept are
+#' tested jointly. When `df.residual` is missing, the normal and chi-squared
+#' distributions are used.
+#'
+#' @param object A model fitted with [ols()].
+#' @param hypothesis Text stating the null hypothesis, such as `"x1 = x2"`,
+#'   `"x1 = 0, x2 = 0"`, `"x1 / x2 = 1"` or `"i(year) = 0"`. `NULL` tests all
+#'   coefficients except the intercept jointly.
+#' @param level Confidence level for the interval of a single restriction.
+#' @return A one-row data frame with columns `hypothesis`, `estimate`,
+#'   `std.error`, `statistic`, `p.value`, `df`, `df.residual`, `conf.low` and
+#'   `conf.high`.
+#' @export
+test_coef <- function(object, hypothesis = NULL, level = 0.95) {
+  if (!inherits(object, "omnireg")) {
+    stop("`object` must be a model fitted with ols()", call. = FALSE)
+  }
+  if (identical(object$estimator, "mediation")) {
+    stop("Hypothesis tests are not supported for mediation models.", call. = FALSE)
+  }
+  if (!is.null(hypothesis)) .check_scalar_string(hypothesis, "hypothesis")
+  if (!is.numeric(level) || length(level) != 1L || is.na(level) || !(level > 0 && level < 1)) {
+    stop("`level` must be a number between 0 and 1", call. = FALSE)
+  }
+  clean <- function(x) replace(as.numeric(x), !is.finite(x), NA_real_)
+  b <- object$coefficients
+  v <- object$vcov
+  ft <- object$factor_terms
+  req <- list(
+    hypothesis = hypothesis,
+    coef_names = I(as.character(names(b))),
+    coefficients = I(clean(b)),
+    vcov = if (is.null(v)) NULL else I(lapply(seq_len(nrow(v)), function(i) I(clean(v[i, ])))),
+    factor_terms = if (length(ft)) {
+      lapply(ft, function(x) I(as.character(x)))
+    } else {
+      stats::setNames(list(), character(0))
+    },
+    dropped_collinear = I(as.character(object$dropped))
+  )
+  json <- as.character(jsonlite::toJSON(req, auto_unbox = TRUE, null = "null", na = "null", digits = NA))
+  res <- jsonlite::fromJSON(.unwrap_result(.Call(C_test_coef, enc2utf8(json))))
+  df1 <- as.integer(res$df1)
+  df2 <- object$df.residual
+  stat <- if (is.null(res$statistic)) NaN else as.numeric(res$statistic)
+  if (df1 == 1L) {
+    est <- as.numeric(res$estimate)
+    se <- as.numeric(res$std_error)
+    if (!is.finite(stat)) {
+      p_val <- NaN
+    } else if (is.null(df2)) {
+      p_val <- 2 * stats::pnorm(-abs(stat))
+    } else if (df2 <= 0) {
+      p_val <- NaN
+    } else {
+      p_val <- 2 * stats::pt(-abs(stat), df2)
+    }
+    crit <- if (is.null(df2)) {
+      stats::qnorm((1 + level) / 2)
+    } else if (df2 <= 0) {
+      NaN
+    } else {
+      stats::qt((1 + level) / 2, df2)
+    }
+    lo <- est - crit * se
+    hi <- est + crit * se
+  } else {
+    est <- se <- lo <- hi <- NA_real_
+    if (!is.finite(stat)) {
+      p_val <- NaN
+    } else if (is.null(df2)) {
+      p_val <- stats::pchisq(df1 * stat, df1, lower.tail = FALSE)
+    } else if (df2 <= 0) {
+      p_val <- NaN
+    } else {
+      p_val <- stats::pf(stat, df1, df2, lower.tail = FALSE)
+    }
+  }
+  data.frame(
+    hypothesis = if (is.null(hypothesis)) "all coefficients = 0" else hypothesis,
+    estimate = est,
+    std.error = se,
+    statistic = stat,
+    p.value = p_val,
+    df = df1,
+    df.residual = if (is.null(df2)) NA_integer_ else as.integer(df2),
+    conf.low = lo,
+    conf.high = hi,
+    stringsAsFactors = FALSE
+  )
+}

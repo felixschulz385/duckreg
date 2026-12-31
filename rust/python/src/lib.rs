@@ -429,6 +429,11 @@ fn model_spec(formula: &str, options_json: &str) -> PyResult<String> {
     core_result_to_py(core_rs::model_spec(formula, options_json))
 }
 
+#[pyfunction]
+fn test_coef(request_json: &str) -> PyResult<String> {
+    core_result_to_py(core_rs::test_coef(request_json))
+}
+
 #[pymodule]
 fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fit, m)?)?;
@@ -438,5 +443,6 @@ fn _core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(machine_limits, m)?)?;
     m.add_function(wrap_pyfunction!(parse_formula, m)?)?;
     m.add_function(wrap_pyfunction!(model_spec, m)?)?;
+    m.add_function(wrap_pyfunction!(test_coef, m)?)?;
     Ok(())
 }

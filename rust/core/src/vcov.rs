@@ -48,6 +48,9 @@ pub struct FitResultJson {
     /// Models with factors: the names of the exogenous terms and of the instruments, by level.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expanded: Option<(Vec<String>, Vec<String>)>,
+    /// Factor terms: canonical name (`i(f)` or `i(f, x)`) to its expanded coefficient names.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub factor_terms: BTreeMap<String, Vec<String>>,
 }
 
 /// Fit statistics by name; `None` where one is not defined.
@@ -723,6 +726,19 @@ pub fn fit_iv(
     })
 }
 
+/// `g' V^-1 g / q`, or `None` when `V` is singular after scaling out the diagonal.
+pub(crate) fn wald_stat(g: &[f64], v: &[f64], q: usize) -> Option<f64> {
+    // judge singularity after scaling out the units of the restrictions
+    let scale: Vec<f64> = (0..q).map(|i| v[i * q + i].max(0.0).sqrt()).collect();
+    let scaled: Vec<f64> = (0..q * q).map(|k| v[k] / (scale[k / q] * scale[k % q])).collect();
+    if scale.contains(&0.0) || eigh(&scaled, q).0.iter().any(|&e| e <= 1e-12) {
+        return None;
+    }
+    let g: Vec<f64> = g.iter().zip(&scale).map(|(g, s)| g / s).collect();
+    let solved = matmul(&safe_inv(&scaled, q).ok()?, &g, q, q, 1);
+    opt_f64(g.iter().zip(solved).map(|(g, s)| g * s).sum::<f64>() / q as f64)
+}
+
 /// F statistic for the joint significance of the instruments.
 fn first_stage_f(fit: &FitResultJson, name: &str, instruments: &[String], warnings: &mut Vec<String>) -> Option<f64> {
     let at: Vec<usize> = (0..fit.coef_names.len()).filter(|&i| instruments.contains(&fit.coef_names[i])).collect();
@@ -732,19 +748,16 @@ fn first_stage_f(fit: &FitResultJson, name: &str, instruments: &[String], warnin
     if q == 0 {
         return None;
     }
-    // judge singularity after scaling out the units of the instruments
-    let scale: Vec<f64> = (0..q).map(|i| v[i * q + i].max(0.0).sqrt()).collect();
-    let scaled: Vec<f64> = (0..q * q).map(|k| v[k] / (scale[k / q] * scale[k % q])).collect();
-    if scale.contains(&0.0) || eigh(&scaled, q).0.iter().any(|&e| e <= 1e-12) {
-        warnings.push(format!(
-            "The first-stage F of '{name}' is not available: the covariance matrix of the instruments' \
-             coefficients is singular, for example because there are too few clusters."
-        ));
-        return None;
+    match wald_stat(&b, &v, q) {
+        Some(f) => Some(f),
+        None => {
+            warnings.push(format!(
+                "The first-stage F of '{name}' is not available: the covariance matrix of the instruments' \
+                 coefficients is singular, for example because there are too few clusters."
+            ));
+            None
+        }
     }
-    let b: Vec<f64> = b.iter().zip(&scale).map(|(b, s)| b / s).collect();
-    let solved = matmul(&safe_inv(&scaled, q).ok()?, &b, q, q, 1);
-    opt_f64(b.iter().zip(solved).map(|(b, s)| b * s).sum::<f64>() / q as f64)
 }
 
 /// Means and cross-products of the outcome and the right-hand side, from which the equations of a

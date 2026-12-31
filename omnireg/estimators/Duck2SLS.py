@@ -117,6 +117,7 @@ class Duck2SLS(CoreEstimator):
                     se_type=res.se_type,
                     df_t=first["df_t"],
                     dropped_collinear=list(fit["dropped_collinear"]),
+                    factor_terms=dict(res.factor_terms),
                     fit_stats=res.fit_stats,
                 ),
                 instrument_names=fit["instruments"],

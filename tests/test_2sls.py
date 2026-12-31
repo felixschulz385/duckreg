@@ -784,49 +784,6 @@ class TestEndToEndSEParity2SLS:
 
 
 # ===========================================================================
-# SSC auto-selection for Duck2SLS
-# ===========================================================================
-
-class TestSSCAutoSelection2SLS:
-    """Verify SSC is automatically determined from formula/vcov for Duck2SLS.
-
-    Mirrors :class:`TestSSCAutoSelection` in *test_fe_demean.py* but exercises
-    the 2SLS code path with demeaned FE absorption.
-    """
-
-    def _fit(self, iv_parquet, vcov):
-        m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
-                   engine="memory", remove_singletons=False)
-        m.fit(vcov=vcov)
-        return m
-
-    def test_default_kfixef_is_nonnested(self, iv_parquet):
-        """Non-clustered 2SLS should auto-select kfixef='nonnested'."""
-        m = self._fit(iv_parquet, "HC1")
-        assert m.vcov_spec.ssc.kfixef == 'nonnested'
-
-    def test_default_kadj_is_true(self, iv_parquet):
-        """Auto-selected SSC must have kadj=True."""
-        m = self._fit(iv_parquet, "HC1")
-        assert m.vcov_spec.ssc.kadj is True
-
-    def test_nonclustered_gdf_is_conventional(self, iv_parquet):
-        """Non-clustered 2SLS gets Gdf='conventional'."""
-        m = self._fit(iv_parquet, "HC1")
-        assert m.vcov_spec.ssc.Gdf == 'conventional'
-
-    def test_clustered_gdf_is_min(self, iv_parquet):
-        """Clustered 2SLS auto-selects Gdf='min' (matching pyfixest default)."""
-        m = self._fit(iv_parquet, {"CRV1": "firm_id"})
-        assert m.vcov_spec.ssc.Gdf == 'min'
-
-    def test_ssc_config_attr_reflects_auto_ssc(self, iv_parquet):
-        """ssc_config must be consistent with vcov_spec.ssc for introspection."""
-        m = self._fit(iv_parquet, "HC1")
-        assert m.ssc_config == m.vcov_spec.ssc.to_dict()
-
-
-# ===========================================================================
 # Compression correctness for Duck2SLS
 # ===========================================================================
 

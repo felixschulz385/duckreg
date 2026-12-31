@@ -59,6 +59,7 @@ def ols(
     resources: str = "auto",
     collin_tol: float = 1e-12,
     demean_kwargs: Optional[Dict[str, Any]] = None,
+    ssc: Optional[Dict[str, Any]] = None,
     **kwargs,
 ) -> object:
     """Fit a least-squares model; the formula decides between OLS, 2SLS and mediation.
@@ -140,6 +141,16 @@ def ols(
             (``"input"`` | ``"ascending_groups"`` | ``"descending_groups"``),
             ``drop_constant_variables`` (bool, default ``False``). The last two
             have no effect any more.
+        ssc: Small-sample correction, as a dict with any of these keys. The
+            defaults are those of ``fixest`` and ``pyfixest``:
+
+            * ``k_adj`` (``True``) – multiply the variance by ``(N-1)/(N-K)``,
+              or by ``N/(N-K)`` for ``'HC1'`` to ``'HC3'``.
+            * ``k_fixef`` (``"nonnested"``) – levels of the fixed effects in
+              ``K``: all but those nested in clusters, ``"full"`` or ``"none"``.
+            * ``G_adj`` (``True``) – multiply clustered variances by ``G/(G-1)``.
+            * ``G_df`` (``"min"``) – with several cluster terms, ``G`` is the
+              smallest number of clusters; ``"conventional"``: each its own.
         **kwargs: DuckDB session and reproducibility settings:
 
             * ``threads`` (int) – number of DuckDB threads.
@@ -355,7 +366,7 @@ def ols(
     # ------------------------------------------------------------------
     no_vcov = isinstance(vcov, str) and vcov.strip() == "none"
     vcov_spec = None if no_vcov else VcovSpec.build(
-        vcov=vcov, has_fixef=bool(fe_cols), is_iv=has_iv,
+        vcov=vcov, has_fixef=bool(fe_cols), is_iv=has_iv, ssc=ssc,
     )
 
     # ------------------------------------------------------------------

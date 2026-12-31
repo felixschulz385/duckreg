@@ -351,6 +351,7 @@ class _LinearEstimator(DuckEstimator):
                 has_fixef=bool(self.fe_cols),
                 is_iv=self._is_iv,
                 has_cluster_col=bool(self.cluster_col),
+                ssc=self.ssc_config,
             )
         elif self.vcov_spec is not None and not self._no_vcov:
             effective = self.vcov_spec.vcov_detail
@@ -372,6 +373,7 @@ class _LinearEstimator(DuckEstimator):
                 f"~ {self.cluster_col}",
                 has_fixef=bool(self.fe_cols),
                 is_iv=self._is_iv,
+                ssc=self.ssc_config,
             )
 
         if vcov_spec is not None:

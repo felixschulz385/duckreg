@@ -5,7 +5,7 @@ use serde::Serialize;
 use crate::engine::{Engine, Gram, Meat, Scores};
 use crate::host::{Error, Result};
 use crate::linalg::{collinear_columns, eigh, matmul, safe_inv, safe_solve, symmetrize};
-use crate::spec::{ModelSpec, Term, INTERCEPT_MARKER};
+use crate::spec::{GDf, KFixef, ModelSpec, Term, INTERCEPT_MARKER};
 
 #[derive(Serialize, Default)]
 pub struct FitResultJson {
@@ -104,7 +104,11 @@ pub struct Sizes {
 /// How the variance was computed; the fields of `vcov_meta` in the Python package.
 #[derive(Serialize, Default)]
 pub struct VcovMeta {
+    /// The factor on the whole variance; `weights` holds factors that differ between products.
     pub ssc: Option<f64>,
+    /// Weights of the products from `cluster_terms`, with their own `G / (G - 1)` for `GDf::Conventional`.
+    #[serde(skip)]
+    weights: Vec<f64>,
     pub dfk: usize,
     pub dft: i64,
     pub vcov_type: &'static str,
@@ -960,8 +964,9 @@ pub fn fit_mediation(
         let v_med = |j: usize, k: usize| -> f64 {
             med_fits[k].vcov.as_ref().and_then(|v| v[first + j][first + j]).unwrap_or(f64::NAN)
         };
-        let (by, weights) = cluster_terms(&spec.dependence);
-        let signs: Vec<f64> = weights.iter().map(|&w| w as f64).collect();
+        let (by, _) = cluster_terms(&spec.dependence);
+        // all equations have the same sample, and so the same weights
+        let weights = out.vcov_meta.as_ref().map_or(&[][..], |m| &m.weights);
         let ssc = |fit: &FitResultJson| fit.vcov_meta.as_ref().and_then(|m| m.ssc).unwrap_or(f64::NAN);
 
         // cov[j][k][i]: covariance of a[j][k] with coefficient i of exposures and mediators in the
@@ -972,7 +977,7 @@ pub fn fit_mediation(
                 let meats = engine.cross_meat(&state.scores(), &out_state.scores(), &by)?;
                 let (p, q) = (state.cols.len(), out_state.cols.len());
                 let weight = (ssc(&med_fits[k]) * ssc(&out)).abs().sqrt();
-                let meat = weighted_sum(&meats, &signs);
+                let meat = weighted_sum(&meats, weights);
                 let left = matmul(&state.bread, &meat, p, p, q);
                 let full = matmul(&left, &out_state.bread, p, q, q);
                 for (j, rows) in cov.iter_mut().enumerate() {
@@ -1012,7 +1017,7 @@ pub fn fit_mediation(
                     let leverage = leverage(&spec.vcov, &state.bread);
                     let meats = engine.meat(&Scores { leverage, ..scores }, &by)?;
                     let meats: Vec<Vec<f64>> = meats.into_iter().map(|m| m.matrix).collect();
-                    congruence(&state.bread, &weighted_sum(&meats, &signs), dim, dim)
+                    congruence(&state.bread, &weighted_sum(&meats, weights), dim, dim)
                 };
                 (0..ne).map(|j| at_least_zero(scale * v[(first + j) * (dim + 1)])).collect()
             }
@@ -1191,12 +1196,10 @@ fn variance(
         k_fe
     };
 
-    let dfk = if n_fe == 0 {
-        k_eff
-    } else if k_fe_nested == 0 {
-        k_eff + k_fe_adj
-    } else {
-        (k_eff + k_fe_adj + n_fe_fully_nested).saturating_sub(k_fe_nested)
+    let dfk = match spec.ssc.k_fixef {
+        KFixef::None => k_eff,
+        KFixef::Full => k_eff + k_fe_adj,
+        KFixef::Nonnested => (k_eff + k_fe_adj + n_fe_fully_nested).saturating_sub(k_fe_nested),
     };
 
     let reported: Vec<usize> = (hidden..dim).collect();
@@ -1216,9 +1219,10 @@ fn variance(
         }
         Ok(parts)
     };
-    let adj_value = ssc_adj_value(n_obs, dfk, &spec.vcov, warnings);
+    let adj_value = ssc_adj_value(n_obs, dfk, spec, warnings);
     let mut meta = VcovMeta {
         ssc: opt_f64(adj_value),
+        weights: vec![1.0],
         dfk,
         dft: (n_obs as i64) - (dfk as i64),
         vcov_type: "hetero",
@@ -1253,8 +1257,15 @@ fn variance(
                 };
                 return Err(Error::Message(msg.into()));
             }
-            // all terms use the smallest number of clusters, as fixest does
-            let ssc = adj_value * cluster_adj(g_min);
+            let cluster_adj = |g: usize| if spec.ssc.g_adj { g as f64 / (g - 1) as f64 } else { 1.0 };
+            // by default all terms use the smallest number of clusters, as in fixest
+            let own_adj = n_terms >= 2 && spec.ssc.g_df == GDf::Conventional;
+            let ssc = if own_adj { adj_value } else { adj_value * cluster_adj(g_min) };
+            meta.weights = weights
+                .iter()
+                .zip(&parts)
+                .map(|(&w, m)| w as f64 * if own_adj { cluster_adj(m.n_groups) } else { 1.0 })
+                .collect();
             meta.vcov_type = "cluster";
             meta.ssc = opt_f64(ssc);
             meta.dft = (g_min as i64) - 1;
@@ -1275,11 +1286,10 @@ fn variance(
                 sandwich(ssc, &parts[0].matrix)
             } else {
                 let matrices: Vec<Vec<f64>> = parts.into_iter().map(|m| m.matrix).collect();
-                let signed: Vec<f64> = weights.iter().map(|&w| w as f64).collect();
-                let abs_w: Vec<f64> = weights.iter().map(|&w| w.abs() as f64).collect();
+                let abs_w: Vec<f64> = meta.weights.iter().map(|w| w.abs()).collect();
                 // the same meats with absolute weights give a positive scale for each coefficient
                 let scale = sandwich(ssc.abs(), &weighted_sum(&matrices, &abs_w));
-                clamp_negative(sandwich(ssc, &weighted_sum(&matrices, &signed)), &scale, k_eff, n_terms, warnings)
+                clamp_negative(sandwich(ssc, &weighted_sum(&matrices, &meta.weights)), &scale, k_eff, n_terms, warnings)
             }
         }
         "iid" => {
@@ -1317,10 +1327,6 @@ fn variance(
 
 fn one(parts: Vec<Meat>) -> Result<Meat> {
     parts.into_iter().next().ok_or_else(|| Error::Message("the engine returned no meat".into()))
-}
-
-fn cluster_adj(groups: usize) -> f64 {
-    groups as f64 / (groups - 1) as f64
 }
 
 /// The variance in the user's coordinates from the one with centred regressors: the intercept is
@@ -1391,14 +1397,16 @@ fn clamp_negative(
     out
 }
 
-fn ssc_adj_value(n_obs: usize, dfk: usize, vcov_type: &str, warnings: &mut Vec<String>) -> f64 {
+fn ssc_adj_value(n_obs: usize, dfk: usize, spec: &ModelSpec, warnings: &mut Vec<String>) -> f64 {
     if n_obs <= dfk {
         warnings.push(format!(
             "No residual degrees of freedom (N={n_obs} <= dfk={dfk}); small-sample variance adjustment is undefined and set to NaN."
         ));
         return f64::NAN;
     }
-    if matches!(vcov_type, "HC1" | "HC2" | "HC3" | "hetero") {
+    if !spec.ssc.k_adj {
+        1.0
+    } else if matches!(spec.vcov.as_str(), "HC1" | "HC2" | "HC3" | "hetero") {
         (n_obs as f64) / ((n_obs - dfk) as f64)
     } else {
         ((n_obs - 1) as f64) / ((n_obs - dfk) as f64)

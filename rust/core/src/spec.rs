@@ -1,4 +1,4 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::host::{Error, Result};
@@ -58,6 +58,47 @@ pub struct SampleSpec {
     pub singletons: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KFixef {
+    Nonnested,
+    Full,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GDf {
+    Min,
+    Conventional,
+}
+
+/// The small-sample correction, with the names of `pyfixest` and the definitions of `fixest`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ssc {
+    pub k_adj: bool,
+    pub k_fixef: KFixef,
+    #[serde(rename = "G_adj")]
+    pub g_adj: bool,
+    #[serde(rename = "G_df")]
+    pub g_df: GDf,
+}
+
+impl Default for Ssc {
+    fn default() -> Self {
+        Self { k_adj: true, k_fixef: KFixef::Nonnested, g_adj: true, g_df: GDf::Min }
+    }
+}
+
+impl Ssc {
+    pub fn parse(value: Option<Value>) -> Result<Self> {
+        value.map_or(Ok(Self::default()), |v| {
+            serde_json::from_value(v).map_err(|e| Error::Message(format!("invalid ssc: {e}")))
+        })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelSpec {
     pub outcomes: Vec<Term>,
@@ -78,6 +119,7 @@ pub struct ModelSpec {
     pub nested: Vec<(String, Term)>,
     pub intercept: bool,
     pub vcov: String,
+    pub ssc: Ssc,
     pub sample: SampleSpec,
 }
 
@@ -213,6 +255,8 @@ struct RawModelSpec {
     intercept: bool,
     #[serde(default = "default_vcov")]
     vcov: String,
+    #[serde(default)]
+    ssc: Option<Value>,
     #[serde(default = "default_sample")]
     sample: RawSampleSpec,
 }
@@ -515,6 +559,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         nested,
         intercept: raw.intercept,
         vcov,
+        ssc: Ssc::parse(raw.ssc)?,
         sample: SampleSpec {
             where_expr,
             singletons,

@@ -54,6 +54,7 @@ def _assert_spec_matches(new_spec: dict, ref_spec: dict, raw_opts: dict, context
     expected = dict(ref_spec)
     expected["clusters"] = expected_clusters
     expected["dependence"] = expected_dep
+    expected["ssc"] = {"k_adj": True, "k_fixef": "nonnested", "G_adj": True, "G_df": "min"}
     if new_spec == expected:
         return
     # Check term-by-term and sample.where for NFKC-only differences

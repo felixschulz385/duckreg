@@ -11,7 +11,8 @@ ols(
   subset = NULL,
   engine = "auto",
   threads = NULL,
-  memory_limit = NULL
+  memory_limit = NULL,
+  ssc = NULL
 )
 }
 \arguments{
@@ -45,6 +46,16 @@ works with data larger than memory. \code{"auto"} chooses by the size of the dat
 \item{threads}{Number of threads for DuckDB.}
 
 \item{memory_limit}{Memory limit for DuckDB, such as \code{"8GB"}.}
+
+\item{ssc}{Small-sample correction, as a list with any of the arguments of
+\code{fixest::ssc()}, or a call to that function. \code{K.adj = TRUE} multiplies the
+variance by \code{(N-1)/(N-K)}, or by \code{N/(N-K)} for robust standard errors.
+\code{K.fixef} says which levels of the fixed effects \code{K} counts:
+\code{"nonnested"} (default, all but those nested in clusters), \code{"full"} or
+\code{"none"}. \code{G.adj = TRUE} multiplies clustered variances by \code{G/(G-1)}.
+\code{G.df} says which \code{G} several cluster terms use: \code{"min"} (default, the
+smallest) or \code{"conventional"} (each its own). \code{K.exact} and \code{t.df} can only
+have their defaults.}
 }
 \value{
 A list of class \code{omnireg} with \code{coefficients}, \code{vcov}, \code{nobs},

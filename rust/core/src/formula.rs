@@ -2312,6 +2312,7 @@ fn parse_subset(text: &str) -> Result<SpecExpr> {
 #[serde(default, deny_unknown_fields)]
 struct ModelSpecOptions {
     vcov: String,
+    ssc: Option<serde_json::Value>,
     subset: Option<String>,
     singletons: String,
 }
@@ -2320,6 +2321,7 @@ impl Default for ModelSpecOptions {
     fn default() -> Self {
         Self {
             vcov: "HC1".to_string(),
+            ssc: None,
             subset: None,
             singletons: "iterative".to_string(),
         }
@@ -2352,6 +2354,7 @@ struct ModelSpecJson {
     nested: Vec<(String, SpecTerm)>,
     intercept: bool,
     vcov: String,
+    ssc: crate::spec::Ssc,
     sample: SpecSample,
 }
 
@@ -2512,6 +2515,7 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         nested,
         intercept: parsed.has_intercept,
         vcov: dep.method,
+        ssc: crate::spec::Ssc::parse(options.ssc)?,
         sample: SpecSample {
             where_expr,
             singletons: options.singletons,

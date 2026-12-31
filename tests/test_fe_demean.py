@@ -11,7 +11,6 @@ Coef / SE accuracy (vs pyfixest.feols oracle):
 VCOV / inference infrastructure:
   - TestDuckFEVcovParams   — get_vcov_fe_params() one-way, two-way, nested
   - TestEndToEndSEParity   — SE == pyfixest for HC1 / iid / CRV1 (two-way FE)
-  - TestSSCAutoSelection   — auto SSC from formula: kfixef, Gdf per vcov type
   - TestCompressionCorrectness — nobs == len(data), compression stability
 """
 
@@ -426,44 +425,6 @@ class TestEndToEndSEParity:
             err_msg=f"SE mismatch (demean) for vcov={pf_vcov}: "
                     f"omnireg={dr_se} pyfixest={pf_se}",
         )
-
-
-# ============================================================================
-# TestSSCAutoSelection — auto SSC determined from formula properties (demean)
-# ============================================================================
-
-class TestSSCAutoSelection:
-    """Verify SSC is automatically determined from formula/vcov properties."""
-
-    def test_default_kfixef_is_nonnested(self, panel_data):
-        """Non-clustered model should auto-select kfixef='nonnested'."""
-        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    vcov="HC1", fe_method="demean", engine="duckdb")
-        assert m.vcov_spec.ssc.kfixef == 'nonnested'
-
-    def test_default_kadj_is_true(self, panel_data):
-        """Model should auto-select kadj=True."""
-        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    vcov="HC1", fe_method="demean", engine="duckdb")
-        assert m.vcov_spec.ssc.kadj is True
-
-    def test_nonclustered_gdf_is_conventional(self, panel_data):
-        """Non-clustered model gets Gdf='conventional'."""
-        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    vcov="HC1", fe_method="demean", engine="duckdb")
-        assert m.vcov_spec.ssc.Gdf == 'conventional'
-
-    def test_clustered_gdf_is_min(self, panel_data):
-        """Clustered model auto-selects Gdf='min' (matching pyfixest default)."""
-        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    vcov={"CRV1": "unit"}, fe_method="demean", engine="duckdb")
-        assert m.vcov_spec.ssc.Gdf == 'min'
-
-    def test_ssc_config_attr_reflects_auto_ssc(self, panel_data):
-        """model.ssc_config is derived from the auto-selected SSC (for introspection)."""
-        m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    vcov="HC1", fe_method="demean", engine="duckdb")
-        assert m.ssc_config == m.vcov_spec.ssc.to_dict()
 
 
 # ============================================================================

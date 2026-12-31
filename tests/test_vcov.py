@@ -4,12 +4,10 @@ Comprehensive VCOV test suite — covers every component.
 Structure
 ---------
 1.  Fixtures            — data generators (simple, weighted, clustered, het, FE, two-way)
-2.  TestSSCConfig       — dataclass defaults, from_dict, to_dict, round-trip
-2b. TestSSCConfigForFormula — SSCConfig.for_formula() auto-determination
-2c. TestVcovSpecBuild   — VcovSpec.build() auto-SSC, explicit ssc_config override
+2.  TestSSCConfig       — defaults and round-trip
+2c. TestVcovSpecBuild   — VcovSpec.build() with the default and an explicit ssc
 3.  TestVcovContext     — dataclass fields and defaults
 4.  TestVcovParsing     — parse_vcov_specification + parse_cluster_vars, all types + error paths
-5.  TestComputeSSC      — compute_ssc for every (k_fixef × vcov_type × G_df) combination vs pyfixest
 6.  TestComputeBread    — OLS bread, IV bread, missing-IV-matrices error
 8.  TestIIDVcov         — vcov_iid (legacy) + compute_iid_vcov (no FE, with FE, weighted)
 9.  TestHeteroVcov      — vcov_hetero (legacy) + compute_hetero_vcov (HC1/HC2/HC3/hetero, FE, weighted)
@@ -139,76 +137,16 @@ def two_way(rng):
 
 class TestSSCConfig:
 
-    def test_defaults(self):
-        cfg = SSCConfig()
-        assert cfg.kadj is True
-        assert cfg.kfixef == 'nonnested'
-        assert cfg.Gadj is True
-        assert cfg.Gdf == 'conventional'
-
-    def test_from_dict_full(self):
-        d = {'kadj': False, 'kfixef': 'none', 'Gadj': False, 'Gdf': 'min'}
-        cfg = SSCConfig.from_dict(d)
-        assert cfg.kadj is False
-        assert cfg.kfixef == 'none'
-        assert cfg.Gadj is False
-        assert cfg.Gdf == 'min'
-
-    def test_from_dict_partial(self):
-        cfg = SSCConfig.from_dict({'kfixef': 'full'})
-        assert cfg.kfixef == 'full'
-        assert cfg.kadj is True          # default preserved
+    def test_from_dict_fills_in_defaults(self):
+        cfg = SSCConfig.from_dict({'k_fixef': 'full', 'G_adj': False})
+        assert cfg == SSCConfig(k_adj=True, k_fixef='full', G_adj=False, G_df='min')
 
     def test_from_dict_none(self):
-        cfg = SSCConfig.from_dict(None)
-        assert cfg == SSCConfig()        # equals default
+        assert SSCConfig.from_dict(None) == SSCConfig()
 
     def test_to_dict_round_trip(self):
-        cfg = SSCConfig(kadj=False, kfixef='none', Gadj=False, Gdf='min')
+        cfg = SSCConfig(k_adj=False, k_fixef='none', G_adj=False, G_df='conventional')
         assert SSCConfig.from_dict(cfg.to_dict()) == cfg
-
-
-# ============================================================================
-# 2b. TestSSCConfigForFormula
-# ============================================================================
-
-class TestSSCConfigForFormula:
-    """Unit tests for SSCConfig.for_formula() auto-determination."""
-
-    def test_non_clustered_defaults(self):
-        """Non-clustered, no FE: conventional Gdf."""
-        cfg = SSCConfig.for_formula(has_fixef=False, is_clustered=False)
-        assert cfg.kadj is True
-        assert cfg.kfixef == 'nonnested'
-        assert cfg.Gadj is True
-        assert cfg.Gdf == 'conventional'
-
-    def test_clustered_gdf_is_min(self):
-        """Clustering present: Gdf='min' (matches pyfixest default)."""
-        cfg = SSCConfig.for_formula(is_clustered=True)
-        assert cfg.Gdf == 'min'
-
-    def test_fixef_only_keeps_conventional(self):
-        """FE without clustering: Gdf stays 'conventional'."""
-        cfg = SSCConfig.for_formula(has_fixef=True, is_clustered=False)
-        assert cfg.kfixef == 'nonnested'
-        assert cfg.Gdf == 'conventional'
-
-    def test_iv_clustered_gdf_is_min(self):
-        """IV + clustered: Gdf='min'."""
-        cfg = SSCConfig.for_formula(has_fixef=True, is_clustered=True, is_iv=True)
-        assert cfg.Gdf == 'min'
-        assert cfg.kadj is True
-
-    def test_kfixef_always_nonnested(self):
-        """kfixef is always 'nonnested' regardless of FE/cluster presence."""
-        for has_fixef in (True, False):
-            for is_clustered in (True, False):
-                cfg = SSCConfig.for_formula(has_fixef=has_fixef, is_clustered=is_clustered)
-                assert cfg.kfixef == 'nonnested', (
-                    f"Expected 'nonnested' for has_fixef={has_fixef}, "
-                    f"is_clustered={is_clustered}, got '{cfg.kfixef}'"
-                )
 
 
 # ============================================================================
@@ -216,31 +154,17 @@ class TestSSCConfigForFormula:
 # ============================================================================
 
 class TestVcovSpecBuild:
-    """Unit tests for VcovSpec.build() auto-SSC and explicit ssc_config override."""
+    """Unit tests for VcovSpec.build()."""
 
-    def test_auto_ssc_non_clustered(self):
-        spec = VcovSpec.build('HC1', has_fixef=True)
-        assert spec.ssc.kfixef == 'nonnested'
-        assert spec.ssc.Gdf == 'conventional'
-        assert spec.is_clustered is False
+    @pytest.mark.parametrize("vcov", ["iid", "HC1", {"CRV1": "unit"}])
+    def test_default_ssc(self, vcov):
+        spec = VcovSpec.build(vcov, has_fixef=True)
+        assert spec.ssc == SSCConfig()
+        assert spec.is_clustered is isinstance(vcov, dict)
 
-    def test_auto_ssc_clustered(self):
-        spec = VcovSpec.build({'CRV1': 'unit'})
-        assert spec.ssc.Gdf == 'min'
-        assert spec.is_clustered is True
-
-    def test_explicit_ssc_config_overrides_auto(self):
-        """Passing ssc_config bypasses for_formula() — used in component tests."""
-        spec = VcovSpec.build('HC1', ssc_config={'kadj': False, 'kfixef': 'full',
-                                                 'Gadj': False, 'Gdf': 'min'})
-        assert spec.ssc.kadj is False
-        assert spec.ssc.kfixef == 'full'
-        assert spec.ssc.Gadj is False
-
-    def test_build_iid_auto_ssc(self):
-        spec = VcovSpec.build('iid')
-        assert spec.vcov_type == 'iid'
-        assert spec.ssc.kfixef == 'nonnested'
+    def test_explicit_ssc(self):
+        spec = VcovSpec.build('HC1', ssc={'k_adj': False, 'k_fixef': 'full'})
+        assert spec.ssc == SSCConfig(k_adj=False, k_fixef='full')
 
     @pytest.mark.parametrize("bad_spec", [{"CRV3": "grp"}, "CRV3", "NW", "DK", "nid"])
     def test_build_unsupported_types_raise(self, bad_spec):
@@ -310,40 +234,6 @@ class TestVcovParsing:
     def test_invalid_type_raises(self):
         with pytest.raises((ValueError, VcovTypeNotSupportedError)):
             parse_vcov_specification("BOGUS")
-
-
-# ============================================================================
-# 5. TestComputeSSC
-# ============================================================================
-
-def _pyfixest_ssc(ssc_dict, N, k, kfe, kfenested, nfe, nfefullynested, G, vcov_sign, vcov_type):
-    pf = pytest.importorskip("pyfixest")
-    pf_utils = pytest.importorskip("pyfixest.utils")
-    # Translate omnireg-style dict keys to the pyfixest-style keys expected by get_ssc
-    pf_dict = {
-        'k_adj':   ssc_dict.get('kadj',   ssc_dict.get('k_adj',   True)),
-        'k_fixef': ssc_dict.get('kfixef', ssc_dict.get('k_fixef', 'nonnested')),
-        'G_adj':   ssc_dict.get('Gadj',   ssc_dict.get('G_adj',   True)),
-        'G_df':    ssc_dict.get('Gdf',    ssc_dict.get('G_df',    'conventional')),
-    }
-    counts_cls = getattr(pf_utils, "DegreesOfFreedomCounts", None)
-    if counts_cls is None:
-        from pyfixest.utils import utils as pf_utils_mod
-        counts_cls = getattr(pf_utils_mod, "DegreesOfFreedomCounts", None)
-    if counts_cls is not None:
-        ssc_opts = pf.ssc(**pf_dict)
-        counts = counts_cls(
-            N=N, k=k, k_fe=kfe, n_fe=nfe,
-            k_fe_nested=kfenested, n_fe_fully_nested=nfefullynested, G=G,
-        )
-        res = pf_utils.get_ssc(ssc_opts, counts, vcov_type=vcov_type)
-        return res.adj, res.df_k, res.df_t
-    return pf_utils.get_ssc(
-        ssc_dict=pf_dict, N=N, k=k, k_fe=kfe,
-        k_fe_nested=kfenested, n_fe=nfe,
-        n_fe_fully_nested=nfefullynested,
-        G=G, vcov_sign=vcov_sign, vcov_type=vcov_type,
-    )
 
 
 # ============================================================================

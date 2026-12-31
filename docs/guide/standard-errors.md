@@ -21,6 +21,27 @@ Clustering uses inclusion and exclusion over the remaining terms. The small-samp
 
 `NW`, `DK`, `conley`, `CRV3`, `jackknife`, `wild`, `near(...)`, and `dist(...)` are not supported yet and raise an error. `near` and `dist` without brackets are treated as column names.
 
+## Small-sample correction
+
+`ssc` changes the factors that multiply the variance. The defaults are those of `fixest` and `pyfixest`. In Python, pass a dictionary with the names of `pyfixest`. In R, pass a list with the names of `fixest`, or a call to `fixest::ssc()`:
+
+```python
+ols("y ~ x | firm", data=df, vcov="~ firm", ssc={"k_adj": False})
+```
+
+```r
+ols(y ~ x | firm, df, vcov = ~firm, ssc = list(K.adj = FALSE))
+```
+
+| Python | R | Default | Meaning |
+|---|---|---|---|
+| `k_adj` | `K.adj` | `True` | multiply by `(N-1) / (N-K)`, or by `N / (N-K)` for `HC1`, `HC2` and `HC3` |
+| `k_fixef` | `K.fixef` | `"nonnested"` | levels of the fixed effects that `K` counts: all but those nested in clusters or in another effect; `"full"`: all; `"none"`: none |
+| `G_adj` | `G.adj` | `True` | multiply clustered variances by `G / (G-1)` |
+| `G_df` | `G.df` | `"min"` | with several cluster terms, `G` is the smallest number of clusters; `"conventional"`: each term and each intersection has its own `G` |
+
+Without clusters, t-tests use `N - K` degrees of freedom, so `k_fixef` changes p-values and confidence intervals even with `k_adj=False`. With clusters they always use the smallest `G`, minus 1. The options `K.exact` and `t.df` of `fixest` are not supported.
+
 ## Tests
 
 After fitting a model, `fit.test(hypothesis, level=0.95)` in Python and `test_coef(fit, hypothesis = NULL, level = 0.95)` in R test linear or nonlinear restrictions on the coefficients. The formula states the null hypothesis and uses only the coefficients and covariance matrix.

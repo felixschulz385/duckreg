@@ -88,7 +88,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Driscoll-Kraay | ● | ● | – | Very good: scores per period, then a small matrix | S–M | planned |
 | Newey-West for panels | ● | ● | – | Good: self-join on lagged periods | M | planned |
 | Conley (spatial) | ● | – | – | Possible: pairs of nearby places. Cheap only if many rows share a location | L | planned |
-| Choice of small-sample correction | ● | ● | ◐ internal only | Expose what exists | S | planned |
+| Choice of small-sample correction | ● | ● | ● | Expose what exists | S | done |
 | New standard errors without a new fit | ● | ● | – | Good: compute several kinds in one fit | M | planned |
 | User-supplied variance function | ● | – | – | Needs row-level scores in memory | M | no |
 | Causal cluster variance | – | ● | – | Low demand | M | no |

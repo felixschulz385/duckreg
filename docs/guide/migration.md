@@ -9,7 +9,7 @@ What to check when you update. The full list of changes is in the [release histo
 - `x:x` and `x*x` raise an error. Before, `x:x` was the square of `x`, which `fixest` reads as `x`. Write `I(x^2)`.
 - `z*w` among the instruments now means `z + w + z:w`, as in `fixest`. Before, it was only the product. Run such models again.
 
-## Next release
+## 0.9.0
 
 - `engine="numpy"` is now `engine="memory"`, and `model.resolved_engine` says `"memory"`. The old name raises an error.
 - The core in Rust computes all fits. Results stay the same up to rounding.

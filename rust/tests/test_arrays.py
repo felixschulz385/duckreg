@@ -41,7 +41,7 @@ def compare_arrays(
     df: pd.DataFrame,
     formula: str,
     *,
-    se_method="HC1",
+    vcov="HC1",
     subset: str | None = None,
     singletons: str = "iterative",
     compression: tuple = ("auto", "auto"),
@@ -53,13 +53,13 @@ def compare_arrays(
     remove_singletons = singletons != "keep"
     # on a balanced panel Mundlak gives the numbers of demeaning
     ref = reference(
-        df, formula, se_method=se_method, subset=subset, remove_singletons=remove_singletons,
+        df, formula, vcov=vcov, subset=subset, remove_singletons=remove_singletons,
         engine="memory", compression=py_comp, demean_kwargs={"singleton_pruning": singletons},
     )
 
     cols = df_to_arrays(df)
     spec_json = build_spec_json(
-        formula, se_method=se_method, subset=subset, singletons=singletons
+        formula, vcov=vcov, subset=subset, singletons=singletons
     )
     opts_json = json.dumps({"compression": rust_comp, "mundlak": mundlak})
     rust_res = json.loads(omnireg_core.fit_arrays(cols, spec_json, opts_json))
@@ -76,7 +76,7 @@ def compare_arrays(
     )
     np.testing.assert_allclose(rust_coef, ref["coefficients"], rtol=rtol, atol=atol)
 
-    if se_method in ("none", None):
+    if vcov in ("none", None):
         assert rust_res["vcov"] is None
         assert rust_res["df_t"] is None
         assert rust_res["se_type"] == "none"
@@ -119,11 +119,11 @@ def test_se_types_and_intercept():
 
     for formula in ("y ~ x1 + x2 + d", "y ~ 0 + x1 + x2 + d"):
         for se in ("iid", "HC1", "hetero", "HC2", "HC3", {"CRV1": "a"}, {"CRV1": "a + b"}, "none"):
-            compare_arrays(df, formula, se_method=se, rtol=1e-7, atol=1e-10)
+            compare_arrays(df, formula, vcov=se, rtol=1e-7, atol=1e-10)
 
     # Intercept-only model
     for se in ("iid", "HC1", "HC2", "HC3"):
-        compare_arrays(df, "y ~ 1", se_method=se, rtol=1e-8)
+        compare_arrays(df, "y ~ 1", vcov=se, rtol=1e-8)
 
 
 def test_compression_options():
@@ -138,7 +138,7 @@ def test_compression_options():
     df["y"] = 0.7 * df.x + 1.3 * df.d + 0.2 * df.f + rng.normal(scale=0.5, size=n)
     for comp in (("never", -1), ("exact", None), ({"digits": 1}, 1), ({"digits": 0}, 0)):
         for formula in ("y ~ x + d", "y ~ x + d | f"):
-            compare_arrays(df, formula, se_method={"CRV1": "cl"}, compression=comp, rtol=1e-7)
+            compare_arrays(df, formula, vcov={"CRV1": "cl"}, compression=comp, rtol=1e-7)
 
 
 def test_key_types_and_merged_effect():
@@ -165,11 +165,11 @@ def test_key_types_and_merged_effect():
     df["y"] = 1.5 * df.x + 0.3 * (df.ki - big_base) + 0.4 * df.kb.astype(float) + rng.normal(scale=0.4, size=n)
 
     for key in ("ki", "kt", "kb", "kd", "kf"):
-        compare_arrays(df, f"y ~ x | {key}", se_method={"CRV1": key}, rtol=1e-7)
+        compare_arrays(df, f"y ~ x | {key}", vcov={"CRV1": key}, rtol=1e-7)
 
     # Merged effect a^b across different key types
-    compare_arrays(df, "y ~ x | ki^kt", se_method={"CRV1": "kd"}, rtol=1e-7)
-    compare_arrays(df, "y ~ x | kb^kd", se_method="HC1", rtol=1e-7)
+    compare_arrays(df, "y ~ x | ki^kt", vcov={"CRV1": "kd"}, rtol=1e-7)
+    compare_arrays(df, "y ~ x | kb^kd", vcov="HC1", rtol=1e-7)
 
     # Exact integer keys above 2^53 stay distinct even when float64 rounds them together
     df_exact_i64 = pd.DataFrame({
@@ -177,7 +177,7 @@ def test_key_types_and_merged_effect():
         "x": [1.0, 2.0, 1.0, 2.0, 1.0, 2.0],
         "k": np.array([2**53, 2**53, 2**53 + 1, 2**53 + 1, 2**53 + 2, 2**53 + 2], dtype=np.int64),
     })
-    res_i64 = compare_arrays(df_exact_i64, "y ~ x | k", se_method="HC1")
+    res_i64 = compare_arrays(df_exact_i64, "y ~ x | k", vcov="HC1")
     assert res_i64["k_fe"] == 3
 
 
@@ -225,28 +225,28 @@ def test_missing_values_every_type_and_three_valued_subset():
     df.loc[10:20, "flag2"] = np.nan
 
     for key in ("kf", "ki", "kt", "kb", "kd"):
-        compare_arrays(df, f"y ~ x + z | {key}", se_method="HC1", rtol=1e-7)
+        compare_arrays(df, f"y ~ x + z | {key}", vcov="HC1", rtol=1e-7)
 
     # Three-valued logic: (flag1 == 1) or (flag2 == 1) keeps rows where one is True and the other is NaN
     compare_arrays(
         df,
         "y ~ x + z",
         subset="(flag1 == 1) or (flag2 == 1)",
-        se_method="HC1",
+        vcov="HC1",
         rtol=1e-8,
     )
     compare_arrays(
         df,
         "y ~ x + z",
         subset="(flag1 == 1) and not (flag2 == 0)",
-        se_method="HC1",
+        vcov="HC1",
         rtol=1e-8,
     )
     compare_arrays(
         df,
         "y ~ x + z",
         subset="(kt == 'a') or (kt > 'b')",
-        se_method="HC1",
+        vcov="HC1",
         rtol=1e-8,
     )
 
@@ -267,9 +267,9 @@ def test_nonfinite_domain_results_and_singletons():
     y = 1.0 + 0.5 * np.log(np.maximum(x, 1e-3)) + rng.normal(scale=0.3, size=n)
 
     df = pd.DataFrame({"y": y, "x": x, "d": d, "fe1": fe1, "fe2": fe2})
-    compare_arrays(df, "y ~ log(x) + sqrt(x) + (x / d)", se_method="HC1", rtol=1e-8)
+    compare_arrays(df, "y ~ log(x) + sqrt(x) + (x / d)", vcov="HC1", rtol=1e-8)
     for mode in ("iterative", "one_pass", "keep"):
-        compare_arrays(df, "y ~ log(x) | fe1 + fe2", se_method="HC1", singletons=mode, rtol=1e-7)
+        compare_arrays(df, "y ~ log(x) | fe1 + fe2", vcov="HC1", singletons=mode, rtol=1e-7)
 
 
 def test_fixed_effects_topologies():
@@ -280,7 +280,7 @@ def test_fixed_effects_topologies():
     fe = rng.integers(0, 25, n1)
     x = rng.normal(size=n1) + 0.3 * fe
     df1 = pd.DataFrame({"y": 1.4 * x + 0.2 * fe + rng.normal(scale=0.4, size=n1), "x": x, "fe": fe})
-    res1 = compare_arrays(df1, "y ~ x | fe", se_method={"CRV1": "fe"}, rtol=1e-7)
+    res1 = compare_arrays(df1, "y ~ x | fe", vcov={"CRV1": "fe"}, rtol=1e-7)
     assert res1["method"] == "one-way"
 
     # 2. Balanced two-way
@@ -289,13 +289,13 @@ def test_fixed_effects_topologies():
     t = np.tile(np.arange(nt), ni)
     xb = rng.normal(size=ni * nt) + 0.1 * u
     df2 = pd.DataFrame({"y": 2.0 * xb + 0.3 * u - 0.2 * t + rng.normal(scale=0.3, size=ni * nt), "x": xb, "u": u, "t": t})
-    res2 = compare_arrays(df2, "y ~ x | u + t", se_method="HC1", rtol=1e-7)
+    res2 = compare_arrays(df2, "y ~ x | u + t", vcov="HC1", rtol=1e-7)
     assert res2["method"] == "balanced-panel"
 
     # 3. Unbalanced two-way
     keep_mask = rng.random(ni * nt) < 0.7
     df3 = df2.loc[keep_mask].reset_index(drop=True)
-    res3 = compare_arrays(df3, "y ~ x | u + t", se_method={"CRV1": "u"}, rtol=1e-7)
+    res3 = compare_arrays(df3, "y ~ x | u + t", vcov={"CRV1": "u"}, rtol=1e-7)
     assert res3["method"] == "direct"
 
     # 4. Nested FE inside another FE and inside cluster
@@ -310,15 +310,15 @@ def test_fixed_effects_topologies():
         "region": region,
         "year": year,
     })
-    compare_arrays(df4, "y ~ x | firm + region", se_method="HC1", rtol=1e-7)
-    compare_arrays(df4, "y ~ x | firm + year", se_method={"CRV1": "region"}, rtol=1e-7)
+    compare_arrays(df4, "y ~ x | firm + region", vcov="HC1", rtol=1e-7)
+    compare_arrays(df4, "y ~ x | firm + year", vcov={"CRV1": "region"}, rtol=1e-7)
 
     # 5. Disconnected bipartite graph
     w = np.concatenate([np.repeat(np.arange(0, 20), 4), np.repeat(np.arange(100, 120), 4)])
     f = np.concatenate([rng.integers(0, 8, 80), rng.integers(100, 108, 80)])
     xd = rng.normal(size=len(w))
     df5 = pd.DataFrame({"y": 1.7 * xd + 0.2 * (w % 4) + rng.normal(scale=0.3, size=len(w)), "x": xd, "w": w, "f": f})
-    compare_arrays(df5, "y ~ x | w + f", se_method={"CRV1": "f"}, rtol=1e-7)
+    compare_arrays(df5, "y ~ x | w + f", vcov={"CRV1": "f"}, rtol=1e-7)
 
     # 6. > 2,000 levels in smaller effect (PCG path)
     w_big = np.repeat(np.arange(4200), 4)
@@ -332,7 +332,7 @@ def test_fixed_effects_topologies():
         "w": w_big,
         "f": f_big,
     })
-    res6 = compare_arrays(df6, "y ~ x | w + f", se_method={"CRV1": "f"}, rtol=1e-7)
+    res6 = compare_arrays(df6, "y ~ x | w + f", vcov={"CRV1": "f"}, rtol=1e-7)
     assert res6["method"] == "pcg-memory"
 
 
@@ -345,7 +345,7 @@ def test_three_and_more_effects():
         y = 1.3 * x + 0.1 * (keys["f0"] % 11) + 0.2 * keys["f2"] + rng.normal(size=n)
         df = pd.DataFrame({"y": y, "x": x, "x2": rng.normal(size=n), **keys})
         fes = " + ".join(keys)
-        res = compare_arrays(df, f"y ~ x + x2 | {fes}", se_method={"CRV1": "f0"}, rtol=1e-6, atol=1e-9)
+        res = compare_arrays(df, f"y ~ x + x2 | {fes}", vcov={"CRV1": "f0"}, rtol=1e-6, atol=1e-9)
         assert res["method"] == method
 
     # effects that others already span: f3 in f0, f4 in f1, and the interaction above both f0 and f2
@@ -356,24 +356,24 @@ def test_three_and_more_effects():
         ("f0 + f3 + f0^f2", "one-way"),
     ):
         for se in ("iid", {"CRV1": "f1"}):
-            res = compare_arrays(df, f"y ~ x + x2 | {fes}", se_method=se, rtol=1e-6, atol=1e-9)
+            res = compare_arrays(df, f"y ~ x + x2 | {fes}", vcov=se, rtol=1e-6, atol=1e-9)
         assert res["method"] == method
 
     # complete grids, and one with as many rows as cells but a cell missing
     grid = pd.DataFrame(np.argwhere(np.ones((12, 9, 8, 3))), columns=["a", "b", "c", "d"])
     grid["x"] = 1e6 + rng.normal(size=len(grid)) + 0.1 * grid.a
     grid["y"] = 0.8 * grid.x + 0.3 * grid.b - 0.2 * grid.c + rng.normal(size=len(grid))
-    res = compare_arrays(grid, "y ~ x | a + b + c + d", se_method="HC1", rtol=1e-6, atol=1e-9)
+    res = compare_arrays(grid, "y ~ x | a + b + c + d", vcov="HC1", rtol=1e-6, atol=1e-9)
     assert res["method"] == "balanced-panel"
     grid.loc[0, "a"] = 1
-    res = compare_arrays(grid, "y ~ x | a + b + c + d", se_method="HC1", rtol=1e-6, atol=1e-9)
+    res = compare_arrays(grid, "y ~ x | a + b + c + d", vcov="HC1", rtol=1e-6, atol=1e-9)
     assert res["method"] == "direct"
 
 
 @pytest.mark.parametrize("formula", MUNDLAK_FORMULAS)
 def test_mundlak_in_memory(formula):
     for se in MUNDLAK_ERRORS:
-        res = compare_arrays(balanced_panel(), formula, se_method=se, mundlak=True, rtol=1e-8, atol=1e-11)
+        res = compare_arrays(balanced_panel(), formula, vcov=se, mundlak=True, rtol=1e-8, atol=1e-11)
         assert res["method"] == "mundlak"
     for compression in (("never", -1), ("exact", None)):
         compare_arrays(balanced_panel(), formula, compression=compression, mundlak=True, rtol=1e-8, atol=1e-11)
@@ -395,8 +395,8 @@ def test_large_mean_collinear_constant_and_empty():
     y = 1e8 + 0.7 * (x1 - 1e8) + 0.3 * fe_val + rng.normal(scale=1.0, size=n)
 
     df = pd.DataFrame({"y": y, "x1": x1, "x2": x2, "c": c, "fe": fe, "fe_val": fe_val})
-    compare_arrays(df, "y ~ x1 + x2 + c", se_method="HC1", rtol=1e-7, atol=1e-9)
-    compare_arrays(df, "y ~ x1 + x2 + c + fe_val | fe", se_method="HC1", rtol=1e-7, atol=1e-9)
+    compare_arrays(df, "y ~ x1 + x2 + c", vcov="HC1", rtol=1e-7, atol=1e-9)
+    compare_arrays(df, "y ~ x1 + x2 + c + fe_val | fe", vcov="HC1", rtol=1e-7, atol=1e-9)
 
     # No rows left
     cols = df_to_arrays(df)
@@ -417,7 +417,7 @@ def test_input_arrays_unchanged_and_validation_errors():
 
     y_orig, x_orig, fe_orig, cl_orig, dt_orig = y.copy(), x.copy(), fe.copy(), cl_codes.copy(), dt.copy()
     cols = {"y": y, "x": x, "fe": fe, "cl": (cl_codes, cl_levels), "dt": dt}
-    omnireg_core.fit_arrays(cols, build_spec_json("y ~ x | fe", se_method={"CRV1": "cl"}))
+    omnireg_core.fit_arrays(cols, build_spec_json("y ~ x | fe", vcov={"CRV1": "cl"}))
     np.testing.assert_array_equal(y, y_orig)
     np.testing.assert_array_equal(x, x_orig)
     np.testing.assert_array_equal(fe, fe_orig)
@@ -507,7 +507,7 @@ def test_200_random_small_models():
             compare_arrays(
                 df,
                 formula,
-                se_method=se,
+                vcov=se,
                 subset=subset,
                 singletons=singletons,
                 compression=comp,

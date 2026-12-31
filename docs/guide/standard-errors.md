@@ -1,12 +1,25 @@
 # Standard errors
 
-Supported `se_method` values:
+Pass `vcov` to `ols()` in Python (default `"HC1"`) or R (default `"HC1"`).
 
-- `"iid"` for homoskedastic standard errors,
-- `"HC1"` (default), `"HC2"`, `"HC3"` for heteroskedasticity-robust standard errors,
-- `{"CRV1": "cluster_var"}` for one-way cluster-robust standard errors,
-- `{"CRV1": "cluster_1 + cluster_2"}` for two-way Cameron–Gelbach–Miller cluster-robust standard errors,
-- `"none"` to skip variance estimation.
+| Input | Meaning |
+|---|---|
+| `"iid"` | homoskedastic standard errors |
+| `"HC1"` (default), `"hetero"` | heteroskedasticity-robust standard errors |
+| `"HC2"`, `"HC3"` | leverage-adjusted robust standard errors (without fixed effects or instruments) |
+| `"~ firm"`, `"cluster ~ firm"`, `"CRV1 ~ firm"`, `{"CRV1": "firm"}` (Python), `~ firm` (R) | one-way cluster-robust standard errors |
+| `"~ firm + year"`, `{"CRV1": "firm + year"}` (Python), `~ firm + year` (R) | two-way Cameron–Gelbach–Miller cluster-robust standard errors |
+| `"~ firm^year"` | cluster on combinations of `firm` and `year` |
+| `"~ firm^year + state"` | multi-way clustering (up to four terms after simplification) |
+| `"none"` | skip variance estimation |
+
+In Python, `vcov` accepts a string or a one-entry dictionary such as `{"CRV1": "firm + year"}`. In R, `vcov` accepts a string or a one- or two-sided formula such as `~ firm^year + state` or `cluster ~ firm + year`.
+
+Column names are the trimmed text between `+` and `^`. Backticks keep any name literally, including names with `+`, `^`, `~`, brackets, or outer spaces. Repeated variables within a term and repeated terms count once. A term that contains all variables of another term is dropped (`~ firm + firm^year` becomes `~ firm`), and rows with missing values in a dropped variable stay in the sample.
+
+Clustering uses inclusion and exclusion over the remaining terms. The small-sample factor `G / (G - 1)` and the `t`-test degrees of freedom `G - 1` use the smallest number of clusters `G` among the remaining terms (not the interaction products). `fixest` does the same.
+
+`NW`, `DK`, `conley`, `CRV3`, `jackknife`, `wild`, `near(...)`, and `dist(...)` are not supported yet and raise an error. `near` and `dist` without brackets are treated as column names.
 
 ## Tests
 

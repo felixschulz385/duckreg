@@ -26,7 +26,7 @@ from omnireg import ols
 model = ols(
     "y ~ x1 + x2",
     data="data/example.parquet",
-    se_method="HC1",
+    vcov="HC1",
 )
 
 summary = model.summary()
@@ -49,7 +49,7 @@ File-backed inputs are resolved into a DuckDB database path and scan expression 
 Pooled OLS:
 
 ```python
-model = ols("y ~ x1 + x2", data=df, se_method="iid")
+model = ols("y ~ x1 + x2", data=df, vcov="iid")
 ```
 
 Two-way fixed effects with iterative demeaning:
@@ -59,7 +59,7 @@ model = ols(
     "y ~ treatment + control | unit + year",
     data="panel.parquet",
     fe_method="demean",
-    se_method="HC1",
+    vcov="HC1",
     engine="duckdb",
 )
 ```
@@ -70,17 +70,17 @@ model = ols(
 model = ols(
     "y ~ x1 | firm_id + year | (price ~ cost_shifter)",
     data=df,
-    se_method="HC1",
+    vcov="HC1",
 )
 ```
 
-Cluster-robust specification (one-way or two-way):
+Cluster-robust specification (one-way, interacted, or up to four terms):
 
 ```python
 model = ols(
     "y ~ x1 + x2 | firm_id + year",
     data=df,
-    se_method={"CRV1": "firm_id + year"},
+    vcov="~ firm_id + year",
 )
 ```
 
@@ -91,7 +91,7 @@ model = ols(
     "y ~ x1 + x2 | unit + year",
     data="balanced_panel.parquet",
     fe_method="mundlak",
-    se_method={"CRV1": "unit"},
+    vcov="~ unit",
 )
 ```
 

@@ -175,32 +175,32 @@ class TestOlsPooledOLS:
     """Pooled OLS (no FE) via in-memory DataFrame."""
 
     def test_returns_estimator(self, small_df):
-        model = ols("y ~ x1 + x2", data=small_df, se_method="iid")
+        model = ols("y ~ x1 + x2", data=small_df, vcov="iid")
         assert model is not None
 
     def test_has_point_estimate(self, small_df):
-        model = ols("y ~ x1 + x2", data=small_df, se_method="iid")
+        model = ols("y ~ x1 + x2", data=small_df, vcov="iid")
         assert model.point_estimate is not None
         assert len(model.point_estimate) > 0
 
     def test_coef_names_present(self, small_df):
-        model = ols("y ~ x1 + x2", data=small_df, se_method="iid")
+        model = ols("y ~ x1 + x2", data=small_df, vcov="iid")
         assert model.coef_names_ is not None
         assert "x1" in model.coef_names_
         assert "x2" in model.coef_names_
 
     def test_n_obs_correct(self, small_df):
-        model = ols("y ~ x1 + x2", data=small_df, se_method="none")
+        model = ols("y ~ x1 + x2", data=small_df, vcov="none")
         assert model.n_obs == len(small_df)
 
-    def test_hc1_se_method(self, small_df):
-        model = ols("y ~ x1 + x2", data=small_df, se_method="HC1")
+    def test_hc1_vcov(self, small_df):
+        model = ols("y ~ x1 + x2", data=small_df, vcov="HC1")
         # HC1 should produce a vcov matrix
         assert model.vcov is not None
 
     def test_coefficient_values_plausible(self, small_df):
         """Regression on known DGP (y = 1 + 2*x1 - 0.5*x2 + noise)."""
-        model = ols("y ~ x1 + x2", data=small_df, se_method="none")
+        model = ols("y ~ x1 + x2", data=small_df, vcov="none")
         coefs = {name: val for name, val in zip(model.coef_names_, model.point_estimate.flatten())}
         assert abs(coefs["x1"] - 2.0) < 0.3
         assert abs(coefs["x2"] - (-0.5)) < 0.3
@@ -211,7 +211,7 @@ class TestOlsPooledOLS:
         y = 1.0 + 2.0 * x + 3.0 * (x ** 2) + rng.standard_normal(len(x)) * 0.1
         df = pd.DataFrame({"y": y, "x": x})
 
-        model = ols("y ~ x + x^2", data=df, se_method="none")
+        model = ols("y ~ x + x^2", data=df, vcov="none")
 
         coefs = {name: val for name, val in zip(model.coef_names_, model.point_estimate.flatten())}
         assert abs(coefs["x"] - 2.0) < 0.2
@@ -227,7 +227,7 @@ class TestOlsPooledOLS:
         model = ols(
             "y ~ log(ntl_harm + 0.01) + log(ntl_harm + 0.01)^2",
             data=df,
-            se_method="none",
+            vcov="none",
         )
 
         coefs = {name: val for name, val in zip(model.coef_names_, model.point_estimate.flatten())}
@@ -239,16 +239,16 @@ class TestOlsFE:
     """OLS with fixed effects via in-memory DataFrame."""
 
     def test_fe_model_runs(self, small_df):
-        model = ols("y ~ x1 + x2 | fe1", data=small_df, se_method="iid")
+        model = ols("y ~ x1 + x2 | fe1", data=small_df, vcov="iid")
         assert model is not None
 
     def test_fe_model_coef_names(self, small_df):
-        model = ols("y ~ x1 + x2 | fe1", data=small_df, se_method="iid")
+        model = ols("y ~ x1 + x2 | fe1", data=small_df, vcov="iid")
         assert "x1" in model.coef_names_
         assert "x2" in model.coef_names_
 
     def test_two_way_fe_runs(self, small_df):
-        model = ols("y ~ x1 | fe1 + fe2", data=small_df, se_method="none")
+        model = ols("y ~ x1 | fe1 + fe2", data=small_df, vcov="none")
         assert model.point_estimate is not None
 
     def test_fe_accepts_expression_outcome(self, small_df):
@@ -256,7 +256,7 @@ class TestOlsFE:
         model = ols(
             "(y_class == 1) ~ x1 | fe1 + fe2",
             data=df,
-            se_method="none",
+            vcov="none",
             fe_method="demean",
             engine="duckdb",
         )
@@ -266,19 +266,19 @@ class TestOlsFE:
     @pytest.mark.parametrize("bad_method", ["auto_fe", "unknown"])
     def test_invalid_fe_method_raises(self, small_df, bad_method):
         with pytest.raises(ValueError, match="fe_method"):
-            ols("y ~ x1 | fe1", data=small_df, fe_method=bad_method, se_method="none")
+            ols("y ~ x1 | fe1", data=small_df, fe_method=bad_method, vcov="none")
         with pytest.raises(ValueError, match="fe_method"):
             ols("y ~ x1 | fe1 | (x2 ~ z)", data=small_df.assign(z=small_df["x1"] + 0.1),
-                    fe_method=bad_method, se_method="none")
+                    fe_method=bad_method, vcov="none")
         with pytest.raises(ValueError, match="fe_method"):
-            ols("y ~ x1 + via(x2) | fe1", data=small_df, fe_method=bad_method, se_method="none")
+            ols("y ~ x1 + via(x2) | fe1", data=small_df, fe_method=bad_method, vcov="none")
 
     def test_mundlak_rejected_for_iv_and_mediation(self, small_df):
         with pytest.raises(ValueError, match="fe_method"):
             ols("y ~ x1 | fe1 | (x2 ~ z)", data=small_df.assign(z=small_df["x1"] + 0.1),
-                    fe_method="mundlak", se_method="none")
+                    fe_method="mundlak", vcov="none")
         with pytest.raises(ValueError, match="fe_method"):
-            ols("y ~ x1 + via(x2) | fe1", data=small_df, fe_method="mundlak", se_method="none")
+            ols("y ~ x1 + via(x2) | fe1", data=small_df, fe_method="mundlak", vcov="none")
 
 
 class TestOlsClusterSE:
@@ -286,7 +286,7 @@ class TestOlsClusterSE:
 
     def test_crv1_via_dict(self, small_df):
         model = ols("y ~ x1 + x2 | fe1", data=small_df,
-                        se_method={"CRV1": "fe1"})
+                        vcov={"CRV1": "fe1"})
         assert model.vcov is not None
 
 
@@ -309,7 +309,7 @@ class TestOlsBadInputs:
     )
     def test_removed_legacy_kwargs_raise(self, small_df, kwarg, value):
         with pytest.raises(TypeError, match="unsupported legacy keyword argument"):
-            ols("y ~ x1", data=small_df, se_method="none", **{kwarg: value})
+            ols("y ~ x1", data=small_df, vcov="none", **{kwarg: value})
 
     @pytest.mark.parametrize("kwarg", ["fitter", "demean_backend"])
     def test_old_engine_options_name_the_new_one(self, small_df, kwarg):
@@ -324,13 +324,13 @@ class TestOlsBadInputs:
         with pytest.raises(ValueError, match="engine must be"):
             DuckRegression(db_name=":memory:", table_name="d", seed=1, formula=FormulaParser().parse("y ~ x1"), engine="polars")
 
-    def test_bootstrap_se_method_raises(self, small_df):
+    def test_bootstrap_vcov_raises(self, small_df):
         with pytest.raises(ValueError, match="Bootstrap standard errors are no longer supported"):
-            ols("y ~ x1", data=small_df, se_method="BS")
+            ols("y ~ x1", data=small_df, vcov="BS")
 
     def test_fourth_pipe_cluster_segment_raises(self, small_df):
         with pytest.raises(ValueError, match="4th pipe segment"):
-            ols("y ~ x1 | fe1 | | fe2", data=small_df, se_method={"CRV1": "fe2"})
+            ols("y ~ x1 | fe1 | | fe2", data=small_df, vcov={"CRV1": "fe2"})
 
     def test_unsupported_data_type_raises(self):
         with pytest.raises(TypeError):
@@ -340,7 +340,7 @@ class TestOlsBadInputs:
         import inspect
         assert len(inspect.signature(ols).parameters) <= 16
         m = ols(
-            "y ~ x1 | fe1 + fe2", data=small_df, se_method="none",
+            "y ~ x1 | fe1 + fe2", data=small_df, vcov="none",
             demean_kwargs={"tolerance": 1e-6, "max_iterations": 200},
         )
         info = m.as_dict()["estimation_info"]
@@ -349,7 +349,7 @@ class TestOlsBadInputs:
         with pytest.raises(TypeError, match="unexpected demean_kwargs"):
             ols("y ~ x1 | fe1", data=small_df, demean_kwargs={"bad_key": 1})
         with pytest.warns(DeprecationWarning, match="demean_kwargs"):
-            m_dep = ols("y ~ x1 | fe1", data=small_df, se_method="none", tolerance=1e-6)
+            m_dep = ols("y ~ x1 | fe1", data=small_df, vcov="none", tolerance=1e-6)
             assert m_dep.as_dict()["estimation_info"]["tolerance"] == 1e-6
 
 
@@ -359,12 +359,12 @@ class TestOlsBadInputs:
 
 @pytest.fixture(scope="module")
 def fitted_model(small_df):
-    return ols("y ~ x1 + x2", data=small_df, se_method="HC1")
+    return ols("y ~ x1 + x2", data=small_df, vcov="HC1")
 
 
 @pytest.fixture(scope="module")
 def fitted_fe_model(small_df):
-    return ols("y ~ x1 + x2 | fe1", data=small_df, se_method="HC1")
+    return ols("y ~ x1 + x2 | fe1", data=small_df, vcov="HC1")
 
 
 class TestFormatModelSummary:

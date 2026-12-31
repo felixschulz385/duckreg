@@ -38,7 +38,7 @@ from omnireg import ols
 model = ols(
     "y ~ x1 + x2 | firm_id + year",
     data="data/panel.parquet",
-    se_method={"CRV1": "firm_id"},
+    vcov="~ firm_id",
 )
 print(model.summary())
 model.tidy()
@@ -54,7 +54,7 @@ model.tidy()
 - 2SLS / instrumental-variables regression and mediation models (`via(...)`),
 - automatic DuckDB memory/scratch resource planning (`resources="auto"`) alongside explicit `memory` and out-of-core `duckdb` engines,
 - collinearity and FE-absorbed regressor dropping with `UserWarning` (parity with `fixest`/`pyfixest`),
-- analytical `iid`, `HC1`, `HC2`, `HC3`, one-way `CRV1`, and two-way Cameron–Gelbach–Miller `CRV1` standard errors,
+- analytical `iid`, `HC1`, `HC2`, `HC3`, and multi-way `CRV1` cluster formulas (up to four terms, including interactions `a^b`),
 - tests, generated API docs, and reproducible benchmark suites.
 
 ## Documentation

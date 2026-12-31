@@ -52,7 +52,7 @@ Collinear columns are found as for OLS, with tolerance `1e-12`. The scale is tha
 | Second-stage regressors collinear, such as two endogenous variables with the same first stage | error |
 | Exogenous regressor collinear or absorbed | dropped from both stages |
 | HC2 or HC3 | error |
-| `se_method="none"` | no variance and no F |
+| `vcov="none"` | no variance and no F |
 | `method="mundlak"` | error |
 | Not enough memory in NumPy | the fit is repeated with DuckDB |
 

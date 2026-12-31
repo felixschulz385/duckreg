@@ -54,14 +54,17 @@ def gen(shape: str, rows: str, data_dir: str) -> None:
 
 def one(folder: str, engine: str, file: str, shape: str, model: str, gb: str) -> None:
     sys.path[0] = folder  # in place of this script's folder
+    import inspect
     import omnireg
 
     assert Path(omnireg.__file__).resolve().is_relative_to(Path(folder).resolve()), omnireg.__file__
-    formula, se_method = MODELS[model]
+    formula, vcov_arg = MODELS[model]
     formula = formula.replace("FE", "fe1 + fe2 + fe3" if shape == "threeway" else "fe1 + fe2")
+    vcov_kw = "vcov" if "vcov" in inspect.signature(omnireg.ols).parameters else "se_method"
     cpu, wall = time.process_time(), time.perf_counter()
-    m = omnireg.ols(formula, file, se_method=se_method, engine=engine, threads=4, resources="off",
-                    memory_limit=f"{int(float(gb) * 0.6 * 1024)}MB", max_temp_directory_size="600GB")
+    m = omnireg.ols(formula, file, engine=engine, threads=4, resources="off",
+                    memory_limit=f"{int(float(gb) * 0.6 * 1024)}MB", max_temp_directory_size="600GB",
+                    **{vcov_kw: vcov_arg})
     if model == "med":
         d = m.mediation_results.effects.to_tidy_df()
         names = (d.effect_type + ":" + d.mediator).tolist()

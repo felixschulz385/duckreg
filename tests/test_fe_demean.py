@@ -26,7 +26,7 @@ from tests.helpers import (
     assert_coef_se_close,
     assert_coef_near_true,
     omnireg_coef_se,
-    omnireg_se_method,
+    omnireg_vcov,
     make_fe_regression_panel,
     make_unbalanced_panel,
     pyfixest_coef_se,
@@ -106,7 +106,7 @@ def _fe_cols(depth: int):
 
 def _ols(formula, path, vcov, engine="memory", fe_method=_FE_METHOD):
     return ols(formula=formula, data=path, seed=42, compression=5,
-                   se_method=vcov, engine=engine, fe_method=fe_method)
+                   vcov=vcov, engine=engine, fe_method=fe_method)
 
 
 def check_fe(df, path, *, engine, has_iv, fe_depth, vcov, panel_balance):
@@ -121,7 +121,7 @@ def check_fe(df, path, *, engine, has_iv, fe_depth, vcov, panel_balance):
     else:
         f_dr = f"modis_median ~ ntl_harm + exog_control | {fe_part}"
 
-    m = _ols(f_dr, path, omnireg_se_method(vcov), engine)
+    m = _ols(f_dr, path, omnireg_vcov(vcov), engine)
     pf_coef, pf_se = pyfixest_coef_se(fit_pf, "ntl_harm", has_iv)
     dr_coef, dr_se = omnireg_coef_se(m)
 
@@ -149,7 +149,7 @@ def check_merged_fe(df, path, *, engine, dr_fe_part, pf_fe_part, vcov="HC1"):
     fit_pf = pf.feols(f_pf, df, vcov=pyfixest_vcov(vcov))
 
     f_dr = f"modis_median ~ ntl_harm + exog_control | {dr_fe_part}"
-    m = _ols(f_dr, path, omnireg_se_method(vcov), engine)
+    m = _ols(f_dr, path, omnireg_vcov(vcov), engine)
     pf_coef = float(fit_pf.coef().loc["ntl_harm"])
     pf_se   = float(fit_pf.se().loc["ntl_harm"])
     dr_coef, dr_se = omnireg_coef_se(m)
@@ -239,14 +239,14 @@ def test_nested_formula_matches_plain_absorption(balanced_df, balanced_path):
     nested = ols(
         "modis_median ~ ntl_harm + exog_control | pixel_id %in% country + country^year",
         data=balanced_path,
-        se_method="HC1",
+        vcov="HC1",
         fe_method="demean",
         engine="memory",
     )
     plain = ols(
         "modis_median ~ ntl_harm + exog_control | pixel_id + country^year",
         data=balanced_path,
-        se_method="HC1",
+        vcov="HC1",
         fe_method="demean",
         engine="memory",
     )
@@ -285,7 +285,7 @@ def test_crv1_cluster_not_a_fe_col_with_nested_formula(balanced_path, has_iv, en
     m = ols(
         formula,
         data=balanced_path,
-        se_method={"CRV1": "soil_type"},
+        vcov={"CRV1": "soil_type"},
         fe_method="demean",
         engine=engine,
     )
@@ -313,7 +313,7 @@ def test_fe_demean_raises_clear_error_when_singleton_pruning_removes_all_rows():
             data=df,
             engine="duckdb",
             fe_method="demean",
-            se_method="HC1",
+            vcov="HC1",
         )
 
 
@@ -326,7 +326,7 @@ class TestDuckFEVcovParams:
 
     def test_oneway_fe_params(self, panel_data):
         model = ols("y ~ x1 + x2 | unit", data=panel_data,
-                        se_method="HC1", fe_method="demean", engine="duckdb")
+                        vcov="HC1", fe_method="demean", engine="duckdb")
         kfe, nfe, kfenested, nfefullynested = model.get_vcov_fe_params()
         assert nfe == 1
         assert kfe == panel_data['unit'].nunique()  # 40 levels, no subtraction
@@ -335,7 +335,7 @@ class TestDuckFEVcovParams:
 
     def test_twoway_fe_params_crossed(self, panel_data):
         model = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                        se_method="HC1", fe_method="demean", engine="duckdb")
+                        vcov="HC1", fe_method="demean", engine="duckdb")
         kfe, nfe, kfenested, nfefullynested = model.get_vcov_fe_params()
         n_units = panel_data['unit'].nunique()   # 40
         n_years = panel_data['year'].nunique()   # 15
@@ -361,7 +361,7 @@ class TestDuckFEVcovParams:
         df = pd.DataFrame({'y': y, 'x1': x1, 'unit': unit, 'subunit': subunit})
 
         model = ols("y ~ x1 | unit + subunit", data=df,
-                        se_method="HC1", fe_method="demean", engine="duckdb")
+                        vcov="HC1", fe_method="demean", engine="duckdb")
         kfe, nfe, kfenested, nfefullynested = model.get_vcov_fe_params()
 
         assert nfe == 2
@@ -386,7 +386,7 @@ class TestEndToEndSEParity:
                                 data=panel_data, vcov="HC1")
         pf_coef = np.asarray(pf_fit.coef())
         dr_fit = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                         se_method="HC1", fe_method="demean", engine="duckdb")
+                         vcov="HC1", fe_method="demean", engine="duckdb")
         dr_coef = dr_fit.point_estimate
         np.testing.assert_allclose(dr_coef, pf_coef, rtol=1e-4,
             err_msg="Coefficients diverge before SE comparison is meaningful")
@@ -418,7 +418,7 @@ class TestEndToEndSEParity:
         pf_se = np.asarray(pf_fit.se())
 
         dr_fit = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                         se_method=dr_vcov, fe_method="demean", engine="duckdb")
+                         vcov=dr_vcov, fe_method="demean", engine="duckdb")
         dr_se = np.sqrt(np.diag(dr_fit.vcov))
 
         np.testing.assert_allclose(
@@ -433,36 +433,36 @@ class TestEndToEndSEParity:
 # ============================================================================
 
 class TestSSCAutoSelection:
-    """Verify SSC is automatically determined from formula/se_method properties."""
+    """Verify SSC is automatically determined from formula/vcov properties."""
 
     def test_default_kfixef_is_nonnested(self, panel_data):
         """Non-clustered model should auto-select kfixef='nonnested'."""
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="HC1", fe_method="demean", engine="duckdb")
+                    vcov="HC1", fe_method="demean", engine="duckdb")
         assert m.vcov_spec.ssc.kfixef == 'nonnested'
 
     def test_default_kadj_is_true(self, panel_data):
         """Model should auto-select kadj=True."""
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="HC1", fe_method="demean", engine="duckdb")
+                    vcov="HC1", fe_method="demean", engine="duckdb")
         assert m.vcov_spec.ssc.kadj is True
 
     def test_nonclustered_gdf_is_conventional(self, panel_data):
         """Non-clustered model gets Gdf='conventional'."""
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="HC1", fe_method="demean", engine="duckdb")
+                    vcov="HC1", fe_method="demean", engine="duckdb")
         assert m.vcov_spec.ssc.Gdf == 'conventional'
 
     def test_clustered_gdf_is_min(self, panel_data):
         """Clustered model auto-selects Gdf='min' (matching pyfixest default)."""
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method={"CRV1": "unit"}, fe_method="demean", engine="duckdb")
+                    vcov={"CRV1": "unit"}, fe_method="demean", engine="duckdb")
         assert m.vcov_spec.ssc.Gdf == 'min'
 
     def test_ssc_config_attr_reflects_auto_ssc(self, panel_data):
         """model.ssc_config is derived from the auto-selected SSC (for introspection)."""
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="HC1", fe_method="demean", engine="duckdb")
+                    vcov="HC1", fe_method="demean", engine="duckdb")
         assert m.ssc_config == m.vcov_spec.ssc.to_dict()
 
 
@@ -477,12 +477,12 @@ class TestCompressionCorrectness:
     def test_compression_se_stability(self, panel_data):
         dr_exact = ols(
             "y ~ x1 + x2 | unit + year", data=panel_data,
-            se_method="HC1", fe_method="demean", engine="duckdb",
+            vcov="HC1", fe_method="demean", engine="duckdb",
             compression=None,
         )
         dr_rounded = ols(
             "y ~ x1 + x2 | unit + year", data=panel_data,
-            se_method="HC1", fe_method="demean", engine="duckdb",
+            vcov="HC1", fe_method="demean", engine="duckdb",
             compression=5,
         )
         se_exact   = np.sqrt(np.diag(dr_exact.vcov))
@@ -500,7 +500,7 @@ class TestCompressionCorrectness:
     def test_df_compressed_structure(self, panel_data):
         """After fitting, df_compressed must contain the standard aggregation columns."""
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="iid", fe_method="demean", engine="memory",
+                    vcov="iid", fe_method="demean", engine="memory",
                     retain_compressed=True)
         for col in ("count", "sum_y", "sum_y_sq"):
             assert col in m.df_compressed.columns, f"Missing column: {col!r}"
@@ -512,7 +512,7 @@ class TestDuckDBMemoryBehavior:
 
     def test_fe_duckdb_does_not_eagerly_populate_df_compressed(self, panel_data):
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="HC1", fe_method="demean", engine="duckdb")
+                    vcov="HC1", fe_method="demean", engine="duckdb")
         assert m.point_estimate is not None
         assert m.vcov is not None
         assert m._data_fetched is False
@@ -524,7 +524,7 @@ class TestDuckDBMemoryBehavior:
             side_effect=AssertionError("DuckDB FE path should not fit in memory"),
         ):
             m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                        se_method="HC1", fe_method="demean", engine="duckdb")
+                        vcov="HC1", fe_method="demean", engine="duckdb")
         assert m.point_estimate is not None
         assert m.vcov is not None
         assert m._data_fetched is False
@@ -540,7 +540,7 @@ class TestDuckDBMemoryBehavior:
         )
         m.conn.register("panel_tbl", panel_data)
         try:
-            m.fit(se_method="HC1")
+            m.fit(vcov="HC1")
             assert m._data_fetched is False
             assert m._df_compressed is None
             assert len(m.df_compressed) > 0
@@ -549,7 +549,7 @@ class TestDuckDBMemoryBehavior:
 
     def test_df_compressed_property_fetches_on_demand(self, panel_data):
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="iid", fe_method="demean", engine="duckdb",
+                    vcov="iid", fe_method="demean", engine="duckdb",
                     retain_compressed=True)
         df = m.df_compressed
         assert df is not None
@@ -560,13 +560,13 @@ class TestDuckDBMemoryBehavior:
     def test_low_compression_warns_when_compression_unset(self, panel_data, caplog):
         with caplog.at_level(logging.WARNING):
             ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="none", fe_method="demean", engine="duckdb",
+                    vcov="none", fe_method="demean", engine="duckdb",
                     compression=None)
         assert any("consider setting compression" in r.message for r in caplog.records)
 
     def test_fe_tuning_knobs_reach_transformer(self, panel_data):
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="none", fe_method="demean", engine="duckdb",
+                    vcov="none", fe_method="demean", engine="duckdb",
                     demean_kwargs=dict(
                         max_iterations=123,
                         tolerance=1e-5,
@@ -583,7 +583,7 @@ class TestDuckDBMemoryBehavior:
 
     def test_compression_minus_one_disables_grouping(self, panel_data):
         m = ols("y ~ x1 + x2 | unit + year", data=panel_data,
-                    se_method="none", fe_method="demean", engine="duckdb",
+                    vcov="none", fe_method="demean", engine="duckdb",
                     compression=-1, retain_compressed=True)
         df = m.df_compressed
         assert m.n_compressed_rows == len(panel_data)
@@ -621,26 +621,26 @@ class TestSingletonRemovalDemean:
     def test_removes_singleton_by_default(self, singleton_path):
         path, total = singleton_path
         m = ols("y ~ x | unit", data=path, fe_method="demean",
-                    engine="memory", se_method="none")
+                    engine="memory", vcov="none")
         assert m.n_obs == total - 1
 
     def test_keeps_singletons_when_disabled(self, singleton_path):
         path, total = singleton_path
         m = ols("y ~ x | unit", data=path, fe_method="demean",
-                    engine="memory", se_method="none", remove_singletons=False)
+                    engine="memory", vcov="none", remove_singletons=False)
         assert m.n_obs == total
 
     def test_nrows_dropped_attribute_is_one(self, singleton_path):
         path, _ = singleton_path
         m = ols("y ~ x | unit", data=path, fe_method="demean",
-                    engine="memory", se_method="none")
+                    engine="memory", vcov="none")
         assert m.n_rows_dropped_singletons == 1
 
 
     def test_estimation_succeeds_after_removal(self, singleton_path):
         path, _ = singleton_path
         m = ols("y ~ x | unit", data=path, fe_method="demean",
-                    engine="memory", se_method="HC1")
+                    engine="memory", vcov="HC1")
         assert m.point_estimate is not None
         assert m.vcov is not None
 
@@ -653,7 +653,7 @@ class TestObservationCount:
     def test_nobs_is_observation_count_not_strata(self, panel_data):
         model = ols(
             "y ~ x1 + x2 | unit + year", data=panel_data,
-            se_method="iid", fe_method="demean", engine="duckdb",
+            vcov="iid", fe_method="demean", engine="duckdb",
         )
         assert model.nobs == len(panel_data), (
             f"model.nobs={model.nobs} but len(panel_data)={len(panel_data)}; "

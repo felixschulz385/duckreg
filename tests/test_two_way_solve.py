@@ -55,7 +55,7 @@ def test_staggered_panel_matches_pyfixest(backend, vcov):
 
     df = _staggered_df()
     ref = pf.feols("y ~ x1 + x2 | unit + year", data=df, vcov=vcov)
-    fit = ols("y ~ x1 + x2 | unit + year", data=df, se_method=vcov, engine=backend)
+    fit = ols("y ~ x1 + x2 | unit + year", data=df, vcov=vcov, engine=backend)
     assert fit.demean_method == "direct"
     np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-8)
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-8)
@@ -83,7 +83,7 @@ def test_three_fe_numpy_matches_pyfixest():
     df = _staggered_df(n_units=300)
     df["crop"] = np.random.default_rng(4).integers(0, 8, len(df))
     ref = pf.feols("y ~ x1 + x2 | unit + year + crop", data=df, vcov="HC1")
-    fit = ols("y ~ x1 + x2 | unit + year + crop", data=df, se_method="HC1", engine="memory")
+    fit = ols("y ~ x1 + x2 | unit + year + crop", data=df, vcov="HC1", engine="memory")
     assert fit.demean_method == "direct"
     np.testing.assert_allclose(fit.point_estimate, np.asarray(ref.coef()), rtol=1e-7)
     np.testing.assert_allclose(np.sqrt(np.diag(fit.vcov)), np.asarray(ref.se()), rtol=1e-7)

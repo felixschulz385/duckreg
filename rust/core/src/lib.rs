@@ -5,6 +5,7 @@
 
 mod absorb;
 mod arrays;
+mod dependence;
 mod engine;
 mod factor;
 mod formula;
@@ -19,6 +20,7 @@ mod vcov;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use arrays::{ArrayColumn, OwnedColumn};
+pub use dependence::parse_vcov;
 pub use formula::{model_spec, parse_formula};
 pub use host::{Column, Connection, Error, Interrupt, Result};
 pub use hypothesis::test_coef;
@@ -156,8 +158,48 @@ fn with_levels(
     fit
 }
 
+fn disambiguate_cluster_names(spec: &mut ModelSpec) {
+    let mut reserved: HashMap<String, Expr> = HashMap::new();
+    for t in spec
+        .outcomes
+        .iter()
+        .chain(spec.right_hand_side())
+        .chain(&spec.effects)
+        .chain(spec.nested.iter().map(|(_, p)| p))
+    {
+        reserved.entry(t.name.clone()).or_insert_with(|| t.expr.clone());
+    }
+    let mut used: HashSet<String> = reserved.keys().cloned().collect();
+    used.extend(spec.clusters.iter().map(|c| c.name.clone()));
+    let mut renamed: HashMap<String, String> = HashMap::new();
+    let mut next = 0usize;
+    for c in &mut spec.clusters {
+        if reserved.get(&c.name).is_some_and(|expr| expr != &c.expr) {
+            let fresh = loop {
+                let candidate = format!("__cluster_{next}__");
+                next += 1;
+                if used.insert(candidate.clone()) {
+                    break candidate;
+                }
+            };
+            renamed.insert(c.name.clone(), fresh.clone());
+            c.name = fresh;
+        }
+    }
+    if !renamed.is_empty() {
+        for term in &mut spec.dependence {
+            for name in term {
+                if let Some(fresh) = renamed.get(name) {
+                    *name = fresh.clone();
+                }
+            }
+        }
+    }
+}
+
 fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
     let mut spec = parse_and_validate_spec(spec_json)?;
+    disambiguate_cluster_names(&mut spec);
     if options.mundlak {
         if spec.is_iv() || spec.is_mediation() || options.controls.is_some() {
             return Err(Error::Message("fe_method='mundlak' supports neither instruments nor mediators".into()));

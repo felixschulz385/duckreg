@@ -102,7 +102,7 @@ def fit_mediation(
     fe_cols: list = None,
     fe_method: str = "demean",
     cluster_col: str = None,
-    se_method: str = "HC1",
+    vcov: str = "HC1",
     engine: str = "memory",
 ) -> DuckMediation:
     med = DuckMediation(
@@ -120,7 +120,7 @@ def fit_mediation(
     )
     # Register the data in the estimator's own connection
     med.conn.register("data", df)
-    med.fit(se_method=se_method)
+    med.fit(vcov=vcov)
     return med
 
 
@@ -218,7 +218,7 @@ class TestClusteredSE:
     def test_crv1_via_dict(self, df_basic):
         med = fit_mediation(
             df_basic, fe_cols=[], fe_method=None,
-            mediators=["m1"], se_method={"CRV1": "unit"}
+            mediators=["m1"], vcov={"CRV1": "unit"}
         )
         assert med.se == "CRV1"
         outcome_res = med.mediation_results.outcome_result
@@ -227,7 +227,7 @@ class TestClusteredSE:
     def test_crv1_via_cluster_col(self, df_basic):
         med = fit_mediation(
             df_basic, fe_cols=[], fe_method=None,
-            mediators=["m1"], cluster_col="unit", se_method="CRV1"
+            mediators=["m1"], cluster_col="unit", vcov="CRV1"
         )
         assert med.se == "CRV1"
 
@@ -554,25 +554,25 @@ class TestOutputFormats:
 class TestSETypes:
     def test_hc1_se_positive(self, df_no_fe):
         med = fit_mediation(df_no_fe, mediators=["m1"], fe_cols=[],
-                            fe_method=None, se_method="HC1")
+                            fe_method=None, vcov="HC1")
         se = med.mediation_results.outcome_result.std_errors
         assert se is not None and np.all(se > 0)
 
     def test_iid_se_positive(self, df_no_fe):
         med = fit_mediation(df_no_fe, mediators=["m1"], fe_cols=[],
-                            fe_method=None, se_method="iid")
+                            fe_method=None, vcov="iid")
         se = med.mediation_results.outcome_result.std_errors
         assert se is not None and np.all(se > 0)
 
     def test_se_type_stored(self, df_no_fe):
         med = fit_mediation(df_no_fe, mediators=["m1"], fe_cols=[],
-                            fe_method=None, se_method="HC1")
+                            fe_method=None, vcov="HC1")
         assert med.mediation_results.se_type is not None
 
     def test_indirect_se_delta_method_structure(self, df_no_fe):
         """IE_se^2 ≈ B^2 * Var(A) + A^2 * Var(B) for one mediator."""
         med = fit_mediation(df_no_fe, mediators=["m1"], fe_cols=[],
-                            fe_method=None, se_method="HC1")
+                            fe_method=None, vcov="HC1")
         eff  = med.mediation_results.effects
 
         m1_res  = med.mediation_results.mediator_results["m1"]
@@ -618,7 +618,7 @@ def _engine_core_panel(n=900, seed=77):
     return pd.DataFrame(dict(y=y, x=x, x_1e8=1e8 + x, m1=m1, m2=m2, m3=m3, f1=f1, f2=f2, g1=g1, g2=g2))
 
 
-def _stacked_influence_ses(df, mediators, se_method, fe_cols, model):
+def _stacked_influence_ses(df, mediators, vcov, fe_cols, model):
     """Exact stacked influence-function SEs for (indirect, total_indirect, total)."""
     cols = ["y", "x", *mediators]
     raw = df[cols].astype(float)
@@ -631,15 +631,15 @@ def _stacked_influence_ses(df, mediators, se_method, fe_cols, model):
         data = pd.DataFrame(proj, columns=cols)
         const = []
     else:
-        data = raw - raw.mean() if se_method != "iid" else raw
+        data = raw - raw.mean() if vcov != "iid" else raw
         const = [np.ones(len(df))]
 
     def cov_from_scores(psi, ssc_mat=None):
-        if se_method == "iid":
+        if vcov == "iid":
             raise AssertionError("handled explicitly")
-        if se_method == "HC1":
+        if vcov == "HC1":
             return psi.T @ psi
-        keys = [df[c] for c in ([se_method["CRV1"]] if "+" not in se_method["CRV1"] else [v.strip() for v in se_method["CRV1"].split("+")])]
+        keys = [df[c] for c in ([vcov["CRV1"]] if "+" not in vcov["CRV1"] else [v.strip() for v in vcov["CRV1"].split("+")])]
 
         def meat(k_list):
             S = pd.DataFrame(psi).groupby(k_list).sum().to_numpy()
@@ -658,7 +658,7 @@ def _stacked_influence_ses(df, mediators, se_method, fe_cols, model):
         beta = XtX_inv @ X.T @ data[dep].to_numpy()
         e = data[dep].to_numpy() - X @ beta
         psi = (X * e[:, None]) @ XtX_inv
-        if se_method == "iid":
+        if vcov == "iid":
             base_v = np.diag(XtX_inv) * (e @ e) / max(1, n - 1)
         else:
             base_v = np.diag(cov_from_scores(psi))
@@ -679,9 +679,9 @@ def _stacked_influence_ses(df, mediators, se_method, fe_cols, model):
     b = theta[1:]
     nm = len(mediators)
 
-    if se_method in ("iid", "HC1"):
+    if vcov in ("iid", "HC1"):
         # Unclustered: Cov(A, B) = 0 by convention; Cov(A_k, A_l) is nonzero for correlated mediators
-        if se_method == "iid":
+        if vcov == "iid":
             E = np.column_stack(e_a)
             cov_a = ssc_a_list[0] * bread_pp_list[0] * (E.T @ E) / max(1, n - 1)
             cov_b = res.outcome_result.vcov[k0:, k0:]
@@ -709,28 +709,28 @@ def _stacked_influence_ses(df, mediators, se_method, fe_cols, model):
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("fe_cols", [[], ["f1"], ["f1", "f2"]])
 @pytest.mark.parametrize("mediators", [["m1"], ["m1", "m2", "m3"]])
-@pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "g1"}, {"CRV1": "g1 + g2"}])
-def test_mediation_equations_and_stacked_ses(engine, fe_cols, mediators, se_method):
+@pytest.mark.parametrize("vcov", ["iid", "HC1", {"CRV1": "g1"}, {"CRV1": "g1 + g2"}])
+def test_mediation_equations_and_stacked_ses(engine, fe_cols, mediators, vcov):
     from omnireg import ols
 
     df = _engine_core_panel()
     fe_part = f" | {' + '.join(fe_cols)}" if fe_cols else ""
     med_part = ", ".join(mediators)
-    model = ols(f"y ~ x + via({med_part}){fe_part}", data=df, se_method=se_method, engine=engine)
+    model = ols(f"y ~ x + via({med_part}){fe_part}", data=df, vcov=vcov, engine=engine)
 
     # Every equation equals omnireg OLS/FE on the same sample
     for m in mediators:
-        ols_m = ols(f"{m} ~ x{fe_part}", data=df, se_method=se_method, engine=engine)
+        ols_m = ols(f"{m} ~ x{fe_part}", data=df, vcov=vcov, engine=engine)
         res_m = model.mediation_results.mediator_results[m]
         np.testing.assert_allclose(res_m.coefficients.ravel(), ols_m.results.coefficients.ravel(), rtol=1e-10)
         np.testing.assert_allclose(res_m.vcov, ols_m.vcov, rtol=1e-10)
-    ols_y = ols(f"y ~ x + {' + '.join(mediators)}{fe_part}", data=df, se_method=se_method, engine=engine)
+    ols_y = ols(f"y ~ x + {' + '.join(mediators)}{fe_part}", data=df, vcov=vcov, engine=engine)
     np.testing.assert_allclose(model.results.coefficients.ravel(), ols_y.results.coefficients.ravel(), rtol=1e-10)
     np.testing.assert_allclose(model.results.vcov, ols_y.vcov, rtol=1e-10)
 
     # Effect SEs match stacked influence-function calculation
     eff = model.mediation_results.effects
-    ie_se, tie_se, te_se = _stacked_influence_ses(df, mediators, se_method, fe_cols, model)
+    ie_se, tie_se, te_se = _stacked_influence_ses(df, mediators, vcov, fe_cols, model)
     np.testing.assert_allclose(np.ravel(eff.indirect_se), ie_se, rtol=1e-6)
     np.testing.assert_allclose(eff.total_indirect_se, [tie_se], rtol=1e-6)
     np.testing.assert_allclose(eff.total_se, [te_se], rtol=1e-6)
@@ -738,13 +738,13 @@ def test_mediation_equations_and_stacked_ses(engine, fe_cols, mediators, se_meth
 
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("fe_part", ["", " | f1"])
-@pytest.mark.parametrize("se_method", ["HC1", {"CRV1": "g1"}])
-def test_mediation_mean_1e8_exposure(engine, fe_part, se_method):
+@pytest.mark.parametrize("vcov", ["HC1", {"CRV1": "g1"}])
+def test_mediation_mean_1e8_exposure(engine, fe_part, vcov):
     from omnireg import ols
 
     df = _engine_core_panel()
-    ref = ols(f"y ~ x + via(m1, m2){fe_part}", data=df, se_method=se_method, engine=engine)
-    big = ols(f"y ~ x_1e8 + via(m1, m2){fe_part}", data=df, se_method=se_method, engine=engine)
+    ref = ols(f"y ~ x + via(m1, m2){fe_part}", data=df, vcov=vcov, engine=engine)
+    big = ols(f"y ~ x_1e8 + via(m1, m2){fe_part}", data=df, vcov=vcov, engine=engine)
 
     for attr in ("direct", "direct_se", "indirect", "indirect_se", "total_indirect", "total_indirect_se", "total", "total_se"):
         np.testing.assert_allclose(
@@ -763,7 +763,7 @@ def test_mediation_direct_class_expression_and_step_errors(engine):
         exposures=["(col == 190)"], mediators=["m1", "m2"], engine=engine, seed=1,
     )
     med.conn.register("data", df)
-    med.fit(se_method="HC1")
+    med.fit(vcov="HC1")
     assert med.mediation_results.outcome_result.coef_names == ["Intercept", "col_eq_190", "m1", "m2"]
     for method_name in ("prepare_data", "compress_data", "estimate", "fit_vcov"):
         with pytest.raises(NotImplementedError, match="Use fit\\(\\)"):
@@ -771,13 +771,13 @@ def test_mediation_direct_class_expression_and_step_errors(engine):
 
 
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
-@pytest.mark.parametrize("se_method", ["HC2", "HC3"])
-def test_mediation_multi_mediator_hc2_hc3(engine, se_method):
+@pytest.mark.parametrize("vcov", ["HC2", "HC3"])
+def test_mediation_multi_mediator_hc2_hc3(engine, vcov):
     from omnireg import ols
 
     df = _engine_core_panel(n=300, seed=19)
-    m_np = ols("y ~ x + via(m1, m2, m3)", data=df, se_method=se_method, engine="memory")
-    m_fit = ols("y ~ x + via(m1, m2, m3)", data=df, se_method=se_method, engine=engine)
+    m_np = ols("y ~ x + via(m1, m2, m3)", data=df, vcov=vcov, engine="memory")
+    m_fit = ols("y ~ x + via(m1, m2, m3)", data=df, vcov=vcov, engine=engine)
     for attr in ("direct_se", "indirect_se", "total_indirect_se", "total_se"):
         np.testing.assert_allclose(
             getattr(m_fit.mediation_results.effects, attr),
@@ -791,8 +791,8 @@ def test_mediation_case_insensitive_cluster_and_cell_cluster_col(engine):
     from omnireg import ols
 
     df = _engine_core_panel(n=300, seed=23)
-    m_dup = ols("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "g1 + G1"}, engine=engine)
-    m_one = ols("y ~ x + via(m1, m2)", data=df, se_method={"CRV1": "g1"}, engine=engine)
+    m_dup = ols("y ~ x + via(m1, m2)", data=df, vcov={"CRV1": "g1 + G1"}, engine=engine)
+    m_one = ols("y ~ x + via(m1, m2)", data=df, vcov={"CRV1": "g1"}, engine=engine)
     for attr in ("direct_se", "indirect_se", "total_indirect_se", "total_se"):
         np.testing.assert_allclose(
             getattr(m_dup.mediation_results.effects, attr),
@@ -805,9 +805,9 @@ def test_mediation_case_insensitive_cluster_and_cell_cluster_col(engine):
         mediators=["m1"], cluster_col="g1^g2", engine=engine, seed=1,
     )
     med_cell.conn.register("data", df)
-    med_cell.fit(se_method="CRV1")
+    med_cell.fit(vcov="CRV1")
     df_cell = df.assign(g1_g2=df["g1"].astype(str) + "_" + df["g2"].astype(str))
-    ref_cell = ols("y ~ x + via(m1)", data=df_cell, se_method={"CRV1": "g1_g2"}, engine=engine)
+    ref_cell = ols("y ~ x + via(m1)", data=df_cell, vcov={"CRV1": "g1_g2"}, engine=engine)
     np.testing.assert_allclose(
         med_cell.mediation_results.effects.total_se,
         ref_cell.mediation_results.effects.total_se,
@@ -825,7 +825,7 @@ def test_mediation_control_dropped_only_in_outcome_eq(engine):
     )
     med.conn.register("data", df)
     with pytest.warns(UserWarning, match="c_med_only"):
-        med.fit(se_method={"CRV1": "g1"})
+        med.fit(vcov={"CRV1": "g1"})
     assert med.mediation_results.mediator_results["m1"].dropped_collinear == []
     assert med.mediation_results.outcome_result.dropped_collinear == ["c_med_only"]
     assert med.dropped_collinear == ["c_med_only"]

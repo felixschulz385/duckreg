@@ -930,13 +930,15 @@ def prepare_fit(package: str, case: dict[str, Any]):
     """Import a package and build its formula outside the timed region."""
     duck_formula, fixest_formula = formulas(case)
     if package.startswith("omnireg"):
+        import inspect
         from omnireg import ols
 
-        se_method: str | dict[str, str] = case["vcov"]
+        vcov_arg: str | dict[str, str] = case["vcov"]
         if case["vcov"] == "CRV1":
-            se_method = {"CRV1": "fe1"}
+            vcov_arg = {"CRV1": "fe1"}
         elif case["vcov"] == "CRV1_2way":
-            se_method = {"CRV1": "fe1 + fe2"}
+            vcov_arg = {"CRV1": "fe1 + fe2"}
+        vcov_kw = "vcov" if "vcov" in inspect.signature(ols).parameters else "se_method"
         # two scenario fields, one option: renaming them would change every scenario id
         engine = case.get("fitter") or case.get("demean_backend") or "duckdb"
         engine = "memory" if engine == "numpy" else engine  # the suites keep the names of v0.7
@@ -948,8 +950,8 @@ def prepare_fit(package: str, case: dict[str, Any]):
             resources="off", memory_limit=f"{memory_mb}MB", max_temp_directory_size=f"{max(job_gb, 100)}GB")
         def fit(data: Any):
             return ols(
-                duck_formula, data, se_method=se_method, fe_method="demean",
-                engine=engine, threads=int(case["threads"]), **limits,
+                duck_formula, data, fe_method="demean",
+                engine=engine, threads=int(case["threads"]), **{vcov_kw: vcov_arg}, **limits,
             )
         return fit
 
@@ -976,15 +978,20 @@ def _run_diagnostic(case: dict[str, Any], frame: pd.DataFrame) -> dict[str, Any]
     name = case["diagnostic"]
     started = time.perf_counter()
     if name in {"map_numpy", "map_duckdb"}:
+        import inspect
         from omnireg import ols
+        vcov_kw = "vcov" if "vcov" in inspect.signature(ols).parameters else "se_method"
         model = ols(
-            formulas(dict(case, model="fe"))[0], frame, se_method="none",
-            engine="memory" if name == "map_numpy" else "duckdb", compression=-1, threads=case["threads"],
+            formulas(dict(case, model="fe"))[0], frame,
+            engine="memory" if name == "map_numpy" else "duckdb", compression=-1,
+            threads=case["threads"], **{vcov_kw: "none"},
         )
         extra = {"map_iterations": getattr(model, "map_iterations", None)}
     elif name == "automatic_compression":
+        import inspect
         from omnireg import ols
-        model = ols("y ~ x1", frame, se_method="none", threads=case["threads"])
+        vcov_kw = "vcov" if "vcov" in inspect.signature(ols).parameters else "se_method"
+        model = ols("y ~ x1", frame, threads=case["threads"], **{vcov_kw: "none"})
         extra = {"resolved_compression": getattr(model, "resolved_compression", None)}
     else:
         raise ValueError(f"Unknown diagnostic: {name}")

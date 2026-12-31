@@ -14,12 +14,15 @@ test_that("formulas reach the core in its notation", {
   expect_error(formula_text(y ~ x ~ z), "two")
 })
 
-test_that("standard errors are translated", {
-  expect_equal(se_options("hetero"), list(vcov = "HC1"))
-  expect_equal(se_options(~unit), list(vcov = "CRV1", clusters = list("unit")))
-  expect_equal(se_options(~ unit + year), list(vcov = "CRV1", clusters = list("unit", "year")))
-  expect_error(se_options("cluster"), "must be")
-  expect_error(se_options(y ~ x), "one-sided")
+test_that("standard errors reach the core as text", {
+  expect_equal(vcov_text("hetero"), "hetero")
+  expect_equal(vcov_text(~unit), "~unit")
+  expect_equal(vcov_text(~ unit^year + state), "~unit^year + state")
+  expect_equal(vcov_text(cluster ~ unit + year), "cluster ~ unit + year")
+  expect_equal(vcov_text("~ firm^year"), "~ firm^year")
+  expect_error(vcov_text(1), "must be")
+  expect_error(vcov_text(c("HC1", "iid")), "must be")
+  expect_error(vcov_text(NA_character_), "must be")
 })
 
 test_that("whole numbers reach the core as such", {

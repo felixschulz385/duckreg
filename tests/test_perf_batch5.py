@@ -12,7 +12,7 @@ from omnireg.estimators.Duck2SLS import Duck2SLS
 from omnireg.utils.formula_parser import FormulaParser
 
 
-def _manual_2sls(X_actual: np.ndarray, Z: np.ndarray, y: np.ndarray, se_method: str, clusters=None):
+def _manual_2sls(X_actual: np.ndarray, Z: np.ndarray, y: np.ndarray, vcov: str, clusters=None):
     """Exact closed-form 2SLS point estimates, SEs, and actual-X RSS."""
     n, k = X_actual.shape
     ZZ_inv = np.linalg.inv(Z.T @ Z)
@@ -21,26 +21,26 @@ def _manual_2sls(X_actual: np.ndarray, Z: np.ndarray, y: np.ndarray, se_method: 
     beta = bread @ (X_hat.T @ y)
     u = y - X_actual @ beta
     rss = float(u @ u)
-    if se_method == "none":
+    if vcov == "none":
         return beta, None, rss
     tXZ = X_hat.T @ Z
     tZX = tXZ.T
-    if se_method == "iid":
+    if vcov == "iid":
         sigma2 = rss / (n - 1)
         ssc = (n - 1) / (n - k)
         vcov = ssc * bread * sigma2
-    elif se_method in ("HC1", "HC2", "HC3"):
+    elif vcov in ("HC1", "HC2", "HC3"):
         ssc = n / (n - k)
-        if se_method == "HC1":
+        if vcov == "HC1":
             scale = np.ones(n)
         else:
             h = np.sum((X_hat @ bread) * X_hat, axis=1)
             denom = np.maximum(1.0 - h, 1e-10)
-            scale = 1.0 / (denom if se_method == "HC2" else denom ** 2)
+            scale = 1.0 / (denom if vcov == "HC2" else denom ** 2)
         Zw = Z * (u * np.sqrt(scale))[:, None]
         omega = Zw.T @ Zw
         vcov = ssc * (bread @ tXZ @ ZZ_inv @ omega @ ZZ_inv @ tZX @ bread)
-    elif isinstance(se_method, dict) and "CRV1" in se_method:
+    elif isinstance(vcov, dict) and "CRV1" in vcov:
         scores_z = Z * u[:, None]
         if len(clusters) == 1:
             S = pd.DataFrame(scores_z).groupby(pd.Series(clusters[0]), sort=False).sum().to_numpy()
@@ -60,7 +60,7 @@ def _manual_2sls(X_actual: np.ndarray, Z: np.ndarray, y: np.ndarray, se_method: 
         eigvals, eigvecs = np.linalg.eigh(vcov)
         vcov = eigvecs @ np.diag(np.maximum(eigvals, 0.0)) @ eigvecs.T
     else:
-        raise ValueError(f"Unsupported se_method: {se_method}")
+        raise ValueError(f"Unsupported vcov: {vcov}")
     return beta, np.sqrt(np.diag(vcov)), rss
 
 
@@ -104,7 +104,7 @@ def test_no_scratch_objects_after_fit(tmp_path, fe, engine):
         formula=FormulaParser().parse(f"y ~ x | {fe} | (d1 ~ z1)"),
         engine=engine, keep_connection_open=True, retain_compressed=True,
     )
-    m.fit(se_method="HC1")
+    m.fit(vcov="HC1")
     try:
         left = m.conn.execute(
             "SELECT table_name FROM duckdb_tables() UNION ALL "
@@ -127,11 +127,11 @@ def test_no_scratch_objects_after_fit(tmp_path, fe, engine):
     ("y ~ x | 0 | (d1 ~ z1 + z2)", True, ["x"], ["d1"], ["z1", "z2"]),
     ("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", True, ["x"], ["d1", "d2"], ["z1", "z2"]),
 ])
-@pytest.mark.parametrize("se_method", ["none", "iid", "HC1", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}])
-def test_nofe_parity_all_specs_and_vcov(formula, has_intercept, exog_cols, endog_cols, inst_cols, se_method):
+@pytest.mark.parametrize("vcov", ["none", "iid", "HC1", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}])
+def test_nofe_parity_all_specs_and_vcov(formula, has_intercept, exog_cols, endog_cols, inst_cols, vcov):
     df = _make_iv_df(n=300, seed=503)
-    m_duck = ols(formula, data=df, se_method=se_method, engine="duckdb")
-    m_np = ols(formula, data=df, se_method=se_method, engine="memory")
+    m_duck = ols(formula, data=df, vcov=vcov, engine="duckdb")
+    m_np = ols(formula, data=df, vcov=vcov, engine="memory")
 
     n = len(df)
     ones = [np.ones(n)] if has_intercept else []
@@ -139,17 +139,17 @@ def test_nofe_parity_all_specs_and_vcov(formula, has_intercept, exog_cols, endog
     Z = np.column_stack(ones + [df[c].to_numpy() for c in exog_cols + inst_cols])
     y = df["y"].to_numpy()
     clusters = None
-    if isinstance(se_method, dict):
-        clusters = [df["c1"].to_numpy()] if se_method["CRV1"] == "c1" else [df["c1"].to_numpy(), df["c2"].to_numpy()]
-    ref_beta, ref_se, ref_rss = _manual_2sls(X_actual, Z, y, se_method, clusters=clusters)
+    if isinstance(vcov, dict):
+        clusters = [df["c1"].to_numpy()] if vcov["CRV1"] == "c1" else [df["c1"].to_numpy(), df["c2"].to_numpy()]
+    ref_beta, ref_se, ref_rss = _manual_2sls(X_actual, Z, y, vcov, clusters=clusters)
 
     np.testing.assert_allclose(m_duck.point_estimate.flatten(), ref_beta, rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(m_np.point_estimate.flatten(), ref_beta, rtol=1e-10, atol=1e-12)
-    if se_method == "iid":
+    if vcov == "iid":
         np.testing.assert_allclose(_rss(m_duck), ref_rss, rtol=1e-10, atol=1e-12)
         np.testing.assert_allclose(_rss(m_np), ref_rss, rtol=1e-10, atol=1e-12)
 
-    if se_method == "none":
+    if vcov == "none":
         assert m_duck.vcov is None and m_np.vcov is None
     else:
         np.testing.assert_allclose(m_duck.se().to_numpy(), ref_se, rtol=1e-10, atol=1e-12)
@@ -168,8 +168,8 @@ def test_nofe_parity_all_specs_and_vcov(formula, has_intercept, exog_cols, endog
 
 @pytest.mark.parametrize("fe_formula", ["fe1", "fe1 + fe2"])
 @pytest.mark.parametrize("remove_singletons", [True, False])
-@pytest.mark.parametrize("se_method", ["none", "iid", "HC1", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}])
-def test_fe_parity_duckdb_vs_numpy(fe_formula, remove_singletons, se_method):
+@pytest.mark.parametrize("vcov", ["none", "iid", "HC1", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}])
+def test_fe_parity_duckdb_vs_numpy(fe_formula, remove_singletons, vcov):
     df = _make_iv_df(n=300, seed=504)
     if remove_singletons:
         # Inject one singleton observation in fe1 (and fe2)
@@ -180,19 +180,19 @@ def test_fe_parity_duckdb_vs_numpy(fe_formula, remove_singletons, se_method):
 
     formula = f"y ~ x | {fe_formula} | (d1 ~ z1 + z2)"
     m_duck = ols(
-        formula, data=df, se_method=se_method, engine="duckdb",
+        formula, data=df, vcov=vcov, engine="duckdb",
         remove_singletons=remove_singletons,
     )
     m_np = ols(
-        formula, data=df, se_method=se_method, engine="memory",
+        formula, data=df, vcov=vcov, engine="memory",
         remove_singletons=remove_singletons,
     )
 
     assert m_duck.n_obs == m_np.n_obs
     np.testing.assert_allclose(m_duck.point_estimate.flatten(), m_np.point_estimate.flatten(), rtol=1e-10, atol=1e-12)
-    if se_method == "iid":
+    if vcov == "iid":
         np.testing.assert_allclose(_rss(m_duck), _rss(m_np), rtol=1e-10, atol=1e-12)
-    if se_method != "none":
+    if vcov != "none":
         np.testing.assert_allclose(m_duck.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-10, atol=1e-12)
         np.testing.assert_allclose(
             m_duck.first_stage["d1"].f_statistic,
@@ -206,19 +206,19 @@ def test_fe_parity_duckdb_vs_numpy(fe_formula, remove_singletons, se_method):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize("engine", ["duckdb", "memory"])
-@pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "c1"}])
-def test_large_offset_all_variables_shifted(engine, se_method):
+@pytest.mark.parametrize("vcov", ["iid", "HC1", {"CRV1": "c1"}])
+def test_large_offset_all_variables_shifted(engine, vcov):
     df_ref = _make_iv_df(n=300, seed=505)
     df_sh = df_ref.copy()
     for col in ("y", "x", "d1", "z1", "z2"):
         df_sh[col] = 1e8 + df_ref[col]
 
-    m_ref = ols("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_ref, se_method=se_method, engine="memory")
-    m_sh = ols("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_sh, se_method=se_method, engine=engine)
+    m_ref = ols("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_ref, vcov=vcov, engine="memory")
+    m_sh = ols("y ~ x | 0 | (d1 ~ z1 + z2)", data=df_sh, vcov=vcov, engine=engine)
 
     np.testing.assert_allclose(m_sh.coef()[["x", "d1"]], m_ref.coef()[["x", "d1"]], rtol=1e-6)
     np.testing.assert_allclose(m_sh.se()[["x", "d1"]], m_ref.se()[["x", "d1"]], rtol=1e-5)
-    if se_method == "iid":
+    if vcov == "iid":
         np.testing.assert_allclose(_rss(m_sh), _rss(m_ref), rtol=1e-6)
     np.testing.assert_allclose(
         m_sh.first_stage["d1"].f_statistic, m_ref.first_stage["d1"].f_statistic, rtol=1e-5
@@ -235,8 +235,8 @@ def test_noiseless_and_shifted_no_intercept_rss_cancellation_fallback():
     y_exact = 2.5 + 1.7 * d - 0.9 * x
     df_exact = pd.DataFrame({"y": y_exact, "x": x, "d": d, "z": z})
 
-    m_exact_duck = ols("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", engine="duckdb")
-    m_exact_np = ols("y ~ x | 0 | (d ~ z)", data=df_exact, se_method="iid", engine="memory")
+    m_exact_duck = ols("y ~ x | 0 | (d ~ z)", data=df_exact, vcov="iid", engine="duckdb")
+    m_exact_np = ols("y ~ x | 0 | (d ~ z)", data=df_exact, vcov="iid", engine="memory")
     assert _rss(m_exact_duck) == pytest.approx(0.0, abs=1e-12)
     assert _rss(m_exact_np) == pytest.approx(0.0, abs=1e-12)
 
@@ -248,8 +248,8 @@ def test_noiseless_and_shifted_no_intercept_rss_cancellation_fallback():
         "d": d,
         "z": z,
     })
-    m_sh_duck = ols("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", engine="duckdb")
-    m_sh_np = ols("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, se_method="iid", engine="memory")
+    m_sh_duck = ols("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, vcov="iid", engine="duckdb")
+    m_sh_np = ols("y ~ 0 + const + x | 0 | (d ~ z)", data=df_sh, vcov="iid", engine="memory")
     np.testing.assert_allclose(_rss(m_sh_duck), _rss(m_sh_np), rtol=1e-7)
     np.testing.assert_allclose(m_sh_duck.point_estimate.flatten(), m_sh_np.point_estimate.flatten(), rtol=1e-6)
 
@@ -266,29 +266,29 @@ def test_overlapping_and_collinear_exog_inst_and_error_cases(engine):
 
     # Overlapping column across exog and inst (both dropped properly)
     with pytest.warns(UserWarning):
-        m_ov = ols("y ~ x | 0 | (d1 ~ x + z1)", data=df, se_method="HC1", engine=engine)
-    m_ref = ols("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine=engine)
+        m_ov = ols("y ~ x | 0 | (d1 ~ x + z1)", data=df, vcov="HC1", engine=engine)
+    m_ref = ols("y ~ x | 0 | (d1 ~ z1)", data=df, vcov="HC1", engine=engine)
     np.testing.assert_allclose(m_ov.point_estimate.flatten(), m_ref.point_estimate.flatten(), rtol=1e-10)
     np.testing.assert_allclose(m_ov.se().to_numpy(), m_ref.se().to_numpy(), rtol=1e-10)
 
     # Collinear exog and collinear inst
     with pytest.warns(UserWarning):
-        m_col = ols("y ~ x + x_dup | 0 | (d1 ~ z1 + z_dup)", data=df, se_method="HC1", engine=engine)
+        m_col = ols("y ~ x + x_dup | 0 | (d1 ~ z1 + z_dup)", data=df, vcov="HC1", engine=engine)
     np.testing.assert_allclose(m_col.point_estimate.flatten(), m_ref.point_estimate.flatten(), rtol=1e-10)
 
     # Underidentified after dropping collinear instrument
     with pytest.raises(ValueError, match="underidentified"):
-        ols("y ~ x | 0 | (d1 + d2 ~ z1 + z_dup)", data=df, se_method="HC1", engine=engine)
+        ols("y ~ x | 0 | (d1 + d2 ~ z1 + z_dup)", data=df, vcov="HC1", engine=engine)
 
     # FE-absorbed instrument
     df["fe_abs"] = df["fe1"].astype(float)
     with pytest.raises(ValueError, match="underidentified"):
-        ols("y ~ x | fe1 | (d1 ~ fe_abs)", data=df, se_method="HC1", engine=engine)
+        ols("y ~ x | fe1 | (d1 ~ fe_abs)", data=df, vcov="HC1", engine=engine)
 
     # Singular second stage (d2 = d1 identically)
     df["d_copy"] = df["d1"]
     with pytest.raises(ValueError, match="collinear"):
-        ols("y ~ x | 0 | (d1 + d_copy ~ z1 + z2)", data=df, se_method="HC1", engine=engine)
+        ols("y ~ x | 0 | (d1 + d_copy ~ z1 + z2)", data=df, vcov="HC1", engine=engine)
 
 
 # ---------------------------------------------------------------------------
@@ -298,11 +298,11 @@ def test_overlapping_and_collinear_exog_inst_and_error_cases(engine):
 def test_iid_first_stage_matches_across_engines():
     df = _make_iv_df(n=240, seed=508)
 
-    m_iid = ols("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, se_method="iid", engine="duckdb")
+    m_iid = ols("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, vcov="iid", engine="duckdb")
     assert np.all(np.isfinite(m_iid.se().to_numpy()))
 
     # Compare against numpy engine
-    m_np = ols("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, se_method="iid", engine="memory")
+    m_np = ols("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, vcov="iid", engine="memory")
     np.testing.assert_allclose(m_iid.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-10)
     for e in ("d1", "d2"):
         np.testing.assert_allclose(
@@ -326,7 +326,7 @@ def test_lazy_df_compressed_after_gc_and_retain_compressed(tmp_path):
         engine="duckdb",
         keep_connection_open=True,
     )
-    m_lazy.fit(se_method="HC1")
+    m_lazy.fit(vcov="HC1")
     try:
         assert m_lazy._df_compressed is None
         assert not m_lazy._data_fetched
@@ -341,7 +341,7 @@ def test_lazy_df_compressed_after_gc_and_retain_compressed(tmp_path):
     m_ret = ols(
         "y ~ x | fe1 | (d1 ~ z1)",
         data=df,
-        se_method="HC1",
+        vcov="HC1",
         engine="duckdb",
         retain_compressed=True,
     )
@@ -355,13 +355,13 @@ def test_lazy_df_compressed_after_gc_and_retain_compressed(tmp_path):
 
 def test_memory_error_fallback_numpy_to_duckdb(monkeypatch):
     df = _make_iv_df(n=200, seed=510)
-    ref = ols("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="HC1", engine="duckdb")
+    ref = ols("y ~ x | fe1 | (d1 ~ z1)", data=df, vcov="HC1", engine="duckdb")
 
-    ref_nofe = ols("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine="duckdb")
+    ref_nofe = ols("y ~ x | 0 | (d1 ~ z1)", data=df, vcov="HC1", engine="duckdb")
 
     for formula, expected in [("y ~ x | fe1 | (d1 ~ z1)", ref), ("y ~ x | 0 | (d1 ~ z1)", ref_nofe)]:
         with patch.object(_core, "fit_arrays", side_effect=MemoryError("oom")):
-            m = ols(formula, data=df, se_method="HC1", engine="auto")
+            m = ols(formula, data=df, vcov="HC1", engine="auto")
         assert m.resolved_engine == "duckdb"
         assert m.metadata.get("memory_fallback") is True
         np.testing.assert_allclose(m.point_estimate, expected.point_estimate, rtol=1e-10)
@@ -377,12 +377,12 @@ def test_auto_engine_uses_duckdb_when_2sls_exceeds_the_budget(tmp_path):
     y = 1.0 + 1.5 * d + 0.5 * x + rng.normal(0, 0.3, size=n)
     df = pd.DataFrame({"y": y, "x": x, "d": d, "z": z})
 
-    m_large = ols("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", engine="auto", memory_limit="10MB", resources="off")
+    m_large = ols("y ~ x | 0 | (d ~ z)", data=df, vcov="HC1", engine="auto", memory_limit="10MB", resources="off")
     assert m_large.resolved_engine == "duckdb"
 
     # Also works when compression=None
     m_comp_none = ols(
-        "y ~ x | 0 | (d ~ z)", data=df, se_method="none", engine="auto", compression=None, memory_limit="10MB", resources="off"
+        "y ~ x | 0 | (d ~ z)", data=df, vcov="none", engine="auto", compression=None, memory_limit="10MB", resources="off"
     )
     assert m_comp_none.resolved_engine == "duckdb"
 
@@ -395,10 +395,10 @@ def test_auto_engine_uses_duckdb_when_2sls_exceeds_the_budget(tmp_path):
         formula=FormulaParser().parse("y ~ x | 0 | (d ~ z)"),
         engine="auto",
     )
-    m_direct.fit(se_method="none")
+    m_direct.fit(vcov="none")
     assert m_direct.resolved_engine == "memory"
 
-    m_small = ols("y ~ x | 0 | (d ~ z)", data=df, se_method="HC1", engine="auto")
+    m_small = ols("y ~ x | 0 | (d ~ z)", data=df, vcov="HC1", engine="auto")
     assert m_small.resolved_engine == "memory"
 
 
@@ -409,12 +409,12 @@ def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
     db_file = str(tmp_path / "iv_scratch.duckdb")
 
     # File-backed DuckDB with registered DataFrame (no-FE)
-    m_df = ols("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine="duckdb", db_name=db_file)
-    m_df_ref = ols("y ~ x | 0 | (d1 ~ z1)", data=df, se_method="HC1", engine="memory")
+    m_df = ols("y ~ x | 0 | (d1 ~ z1)", data=df, vcov="HC1", engine="duckdb", db_name=db_file)
+    m_df_ref = ols("y ~ x | 0 | (d1 ~ z1)", data=df, vcov="HC1", engine="memory")
     np.testing.assert_allclose(m_df.point_estimate, m_df_ref.point_estimate, rtol=1e-10)
     np.testing.assert_allclose(m_df.vcov, m_df_ref.vcov, rtol=1e-10)
 
-    # File-backed DuckDB with Parquet + FE; a second fit() with another se_method
+    # File-backed DuckDB with Parquet + FE; a second fit() with another vcov
     m_fe = Duck2SLS(
         db_name=db_file,
         table_name=f"read_parquet('{pq_path}')",
@@ -423,11 +423,11 @@ def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
         keep_connection_open=True,
     )
     try:
-        m_fe.fit(se_method="HC1")
+        m_fe.fit(vcov="HC1")
         v_hc1 = m_fe.vcov.copy()
         with pytest.raises(NotImplementedError, match="Use fit"):
             m_fe.fit_vcov("iid")
-        m_fe_np = ols("y ~ x | fe1 | (d1 ~ z1)", data=df, se_method="iid", engine="memory")
+        m_fe_np = ols("y ~ x | fe1 | (d1 ~ z1)", data=df, vcov="iid", engine="memory")
         assert not np.allclose(v_hc1, m_fe_np.vcov)
     finally:
         m_fe.close()
@@ -435,6 +435,6 @@ def test_file_backed_db_and_step_methods_and_exact_first_stage(tmp_path):
     # Exact-fit (noiseless) first stage triggers fs_rss=None -> SQL fallback
     df_exact = df.copy()
     df_exact["d1"] = 2.0 * df_exact["z1"] + 0.5 * df_exact["x"] + 1.0
-    m_ex = ols("y ~ x | 0 | (d1 ~ z1)", data=df_exact, se_method="iid", engine="duckdb")
+    m_ex = ols("y ~ x | 0 | (d1 ~ z1)", data=df_exact, vcov="iid", engine="duckdb")
     assert m_ex.first_stage["d1"].results.vcov is not None
     assert np.allclose(m_ex.first_stage["d1"].results.vcov, 0.0, atol=1e-24)

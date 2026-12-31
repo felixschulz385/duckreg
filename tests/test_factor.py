@@ -80,9 +80,9 @@ def test_matches_columns_made_by_hand(case, effects, engine, path):
     term, col, levels, label, times = case
     data = DF.dropna(subset=[col])
     hand, columns, names = _by_hand(data, col, levels, label, times)
-    want = ols(f"y ~ x + {columns} + w{effects}", hand, se_method={"CRV1": "firm"})
+    want = ols(f"y ~ x + {columns} + w{effects}", hand, vcov={"CRV1": "firm"})
     for source in (DF, path):
-        got = ols(f"y ~ x + {term} + w{effects}", source, se_method={"CRV1": "firm"}, engine=engine)
+        got = ols(f"y ~ x + {term} + w{effects}", source, vcov={"CRV1": "firm"}, engine=engine)
         assert got.n_obs == len(data)
         _same(got, want, names)
         assert list(got.coef().index)[-1] == "w" and "x" in got.coef().index[:2]
@@ -149,7 +149,7 @@ def test_mundlak(engine):
 def test_matches_pyfixest(ours, theirs, engine):
     pf = pytest.importorskip("pyfixest")
     want = pf.feols(theirs or ours, DF, vcov={"CRV1": "firm"})
-    got = ols(ours, DF, se_method={"CRV1": "firm"}, engine=engine)
+    got = ols(ours, DF, vcov={"CRV1": "firm"}, engine=engine)
     # pyfixest may order and name the terms differently
     np.testing.assert_allclose(np.sort(got.coef()), np.sort(want.coef()), rtol=1e-6)
     np.testing.assert_allclose(np.sort(got.se()), np.sort(want.se()), rtol=1e-5)

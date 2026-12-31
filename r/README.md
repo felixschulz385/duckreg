@@ -46,7 +46,7 @@ The data can be a data frame, an Arrow table, a file or a folder of Parquet file
 
 ## Differences from `fixest`
 
-- Standard errors are robust to heteroskedasticity (`HC1`) unless you set `vcov`.
+- Standard errors are robust to heteroskedasticity (`HC1`) unless you set `vcov`. Cluster formulas accept up to four terms, including interactions such as `vcov = ~firm^year + state`, as a formula or string.
 - `subset` is SQL text: `subset = "year >= 2000"`.
 - R functions such as `poly()` do not work in formulas. Create the columns first.
 - Column names with spaces do not work, and neither do two columns whose names differ only in case, such as `x` and `X`.

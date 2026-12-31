@@ -67,8 +67,8 @@ def check(got, want):
 ])
 def test_matches_dense_regression(data, formula, args, engine):
     want = expected(data, **args)
-    for se_method in ("HC1", "none"):
-        check(ols(formula, data, se_method=se_method, engine=engine).results.fit_stats, want)
+    for vcov in ("HC1", "none"):
+        check(ols(formula, data, vcov=vcov, engine=engine).results.fit_stats, want)
 
 
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
@@ -96,7 +96,7 @@ def test_shown_in_the_summary_and_left_out_for_mundlak(data):
     model = ols("y ~ x | f", data)
     assert "Within R2: " in model.summary() and "Within R2: " in str(model.results.to_string())
     balanced = pd.DataFrame(dict(u=np.repeat(range(50), 4), y=data.y[:200], x=data.x[:200]))
-    mundlak = ols("y ~ x | u", balanced, fe_method="mundlak", se_method={"CRV1": "u"})
+    mundlak = ols("y ~ x | u", balanced, fe_method="mundlak", vcov={"CRV1": "u"})
     assert mundlak.results.fit_stats == {} and "RMSE" not in mundlak.summary()
 
 

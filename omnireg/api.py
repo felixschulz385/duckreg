@@ -47,7 +47,7 @@ _DEMEAN_DEFAULTS = {
 def ols(
     formula: str,
     data: Any,
-    se_method: Union[str, Dict] = SEMethod.HC1,
+    vcov: Union[str, Dict] = SEMethod.HC1,
     fe_method: str = FEMethod.AUTO,
     remove_singletons: bool = True,
     subset: Optional[str] = None,
@@ -86,12 +86,15 @@ def ols(
             .tsv, .json, .ndjson, .feather/.arrow file, a directory of .parquet
             files, an in-memory pandas/Polars/PyArrow DataFrame, or a DuckDB
             relation object.
-        se_method: Standard error method.  Either a string (``'iid'``, ``'HC1'``,
-            ``'HC2'``, ``'HC3'``, ``'none'``) or a dict specifying one-way or
-            two-way cluster-robust SEs::
+        vcov: Standard error method.  Either a string (``'iid'``, ``'HC1'``,
+            ``'HC2'``, ``'HC3'``, ``'none'``) or a formula with up to four
+            cluster terms::
 
-                se_method = {"CRV1": "state"}          # one-way clustering
-                se_method = {"CRV1": "state + year"}   # two-way clustering
+                vcov = "~ state"               # one-way clustering
+                vcov = "~ state + year"        # two-way clustering
+                vcov = "~ firm^year + state"   # firm-year cells, or states
+
+            ``{"CRV1": "state + year"}`` means ``"~ state + year"``.
 
             For ``'HC2'`` and ``'HC3'``, omnireg matches ``pyfixest`` by
             applying the ``N / (N - dfk)`` small-sample adjustment (unlike
@@ -147,10 +150,10 @@ def ols(
 
             ols("y ~ x1 + x2 | unit + year", data=df)
 
-        Cluster-robust SEs via *se_method* dict (no cluster in formula)::
+        Cluster-robust SEs via *vcov*::
 
             ols("y ~ x1 + x2 | unit + year", data=df,
-                se_method={"CRV1": "unit"})
+                vcov="~ unit")
 
         IV with fixest-style syntax::
 
@@ -163,6 +166,8 @@ def ols(
     """
     logger.debug("=== omnireg START ===")
 
+    if "se_method" in kwargs:
+        raise TypeError("ols() no longer accepts 'se_method'; the argument is now called 'vcov'.")
     if "fitter" in kwargs or "demean_backend" in kwargs:
         raise TypeError(
             "ols() no longer accepts 'fitter' and 'demean_backend'. "
@@ -173,10 +178,10 @@ def ols(
     if engine not in {"auto", "memory", "duckdb"}:
         raise ValueError("engine must be 'auto', 'memory', or 'duckdb'")
 
-    if isinstance(se_method, str) and se_method == "BS":
+    if isinstance(vcov, str) and vcov == "BS":
         raise ValueError(
             "Bootstrap standard errors are no longer supported. "
-            "Use 'iid', 'HC1', 'HC2', 'HC3', or cluster-robust se_method values instead."
+            "Use 'iid', 'HC1', 'HC2', 'HC3', or cluster-robust vcov values instead."
         )
 
     # ------------------------------------------------------------------
@@ -343,9 +348,9 @@ def ols(
     # ------------------------------------------------------------------
     # 6. Build VcovSpec (once at the API boundary)
     # ------------------------------------------------------------------
-    no_vcov = se_method in (SEMethod.NONE, "none")
+    no_vcov = isinstance(vcov, str) and vcov.strip() == "none"
     vcov_spec = None if no_vcov else VcovSpec.build(
-        se_method=se_method, has_fixef=bool(fe_cols), is_iv=has_iv,
+        vcov=vcov, has_fixef=bool(fe_cols), is_iv=has_iv,
     )
 
     # ------------------------------------------------------------------
@@ -426,7 +431,7 @@ def ols(
                 if resource_plan is not None:
                     estimator.metadata["resource_plan"] = resource_plan.reason
                     estimator._cleanup_temp_dir = resource_plan.temp_directory
-                estimator.fit(se_method=se_method)
+                estimator.fit(vcov=vcov)
             except Exception:
                 estimator.close()
                 raise
@@ -453,7 +458,7 @@ def ols(
             if resource_plan is not None:
                 estimator.metadata["resource_plan"] = resource_plan.reason
                 estimator._cleanup_temp_dir = resource_plan.temp_directory
-            estimator.fit(se_method=se_method)
+            estimator.fit(vcov=vcov)
         except Exception:
             estimator.close()
             raise

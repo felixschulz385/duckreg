@@ -28,8 +28,10 @@ Other R functions, such as \code{poly()}, are not available.}
 JSON or Feather file, or of a folder of Parquet files.}
 
 \item{vcov}{Standard errors: \code{"HC1"} (default, same as \code{"hetero"}), \code{"iid"},
-\code{"HC2"}, \code{"HC3"}, \code{"none"}, or a formula with one or two cluster
-variables, such as \code{~unit} or \code{~unit + year}.}
+\code{"HC2"}, \code{"HC3"}, \code{"none"}, or a cluster formula (as a one- or two-sided
+formula or a string) with up to four terms after simplification, such as
+\code{~unit}, \code{~unit + year}, \code{~firm^year + state}, or \code{cluster ~ firm + year}.
+Backticks keep names with operators or spaces literally.}
 
 \item{subset}{Condition that selects rows, as SQL text: \code{"year >= 2000"}.}
 

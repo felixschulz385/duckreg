@@ -19,7 +19,7 @@ def num(value):
 
 
 def test_formula_parts_and_names():
-    s = spec("y ~ x + log(x + 1) + x:z + 0 | f + a^b | (d ~ z1 + z2)", vcov="CRV1", clusters=["g", "a_b"])
+    s = spec("y ~ x + log(x + 1) + x:z + 0 | f + a^b | (d ~ z1 + z2)", vcov="CRV1 ~ g + a_b")
     assert [t.name for t in s.outcomes] == ["y"]
     assert [t.name for t in s.exogenous] == ["x", "log(x+1.0)", "x:z"]
     assert s.exogenous[1].expr == ("log", ("+", col("x"), num(1.0)))
@@ -27,15 +27,17 @@ def test_formula_parts_and_names():
     assert [t.name for t in s.endogenous] == ["d"]
     assert [t.name for t in s.instruments] == ["z1", "z2"]
     assert s.effects == (Term("f", col("f")), Term("a_b", ("cell", col("a"), col("b"))))
-    assert s.clusters == (Term("g", col("g")), s.effects[1])
+    assert s.clusters == (Term("g", col("g")), Term("a_b", col("a_b")))
+    assert s.dependence == (("g",), ("a_b",))
     assert not s.intercept and s.vcov == "CRV1"
 
 
 def test_merged_cluster_mediators_and_intercept():
-    s = spec("y ~ 1 + x + via(m)", clusters=["a^b"])
+    s = spec("y ~ 1 + x + via(m)", vcov="~ a^b")
     assert [t.name for t in s.exogenous] == ["x"] and s.intercept
     assert s.mediators == (Term("m", col("m")),)
-    assert s.clusters == (Term("a_b", ("cell", col("a"), col("b"))),)
+    assert s.clusters == (Term("a", col("a")), Term("b", col("b")))
+    assert s.dependence == (("a", "b"),)
 
 
 def test_names_equal_the_display_names():
@@ -105,7 +107,7 @@ def test_columns():
 
 def test_json_round_trip_is_exact():
     s = spec("y ~ log(x + 0.1) + I(c == 'ü \"') + I(x % 2 == 1) | city %in% state + a^b | (d ~ z)",
-             clusters=["g"], subset="x > 9007199254740993")
+             vcov="~ g", subset="x > 9007199254740993")
     s = dataclasses.replace(s, intercept=False, exogenous=(*s.exogenous, Term("t", num(0.1 + 0.2))))
     back = from_json(to_json(s))
     assert back == s and isinstance(back, ModelSpec)

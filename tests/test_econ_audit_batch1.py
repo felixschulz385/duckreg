@@ -29,13 +29,13 @@ def test_near_balanced_2fe_drops_absorbed_sum(engine):
         m = ols(
             "y ~ ab | u + t | (x ~ z)",
             data=df,
-            se_method="HC1",
+            vcov="HC1",
             engine=engine,
         )
     ref = ols(
         "y ~ 1 | u + t | (x ~ z)",
         data=df,
-        se_method="HC1",
+        vcov="HC1",
         engine=engine,
     )
     assert m.metadata["resolved_engine"] == engine
@@ -69,13 +69,13 @@ def test_3fe_pcg_drops_absorbed_sum(engine):
         m = ols(
             "y ~ x + abc | u + t + s",
             data=df,
-            se_method="HC1",
+            vcov="HC1",
             engine=engine,
         )
     ref = ols(
         "y ~ x | u + t + s",
         data=df,
-        se_method="HC1",
+        vcov="HC1",
         engine=engine,
     )
     assert m.metadata["resolved_engine"] == engine
@@ -107,13 +107,13 @@ def test_staggered_2fe_a_only_pre_probe_sd_does_not_trip_guard(engine, fe_formul
         m = ols(
             f"y ~ x + a_only | {fe_formula}",
             data=df,
-            se_method="HC1",
+            vcov="HC1",
             engine=engine,
         )
     ref = ols(
         f"y ~ x | {fe_formula}",
         data=df,
-        se_method="HC1",
+        vcov="HC1",
         engine=engine,
     )
     assert m.metadata["resolved_engine"] == engine
@@ -134,7 +134,7 @@ def test_mixed_scale_and_tiny_sole_regressor_kept(engine, with_fe):
     y_mix = 1.0 + 1e-13 * x_big + 2.0 * x_one + 0.3 * (fe % 5) + rng.normal(0, 0.1, size=n)
     df_mix = pd.DataFrame({"y": y_mix, "x_big": x_big, "x_one": x_one, "fe": fe})
     f_mix = "y ~ x_big + x_one | fe" if with_fe else "y ~ x_big + x_one"
-    m_mix = ols(f_mix, data=df_mix, se_method="HC1", engine=engine)
+    m_mix = ols(f_mix, data=df_mix, vcov="HC1", engine=engine)
     assert m_mix.results.dropped_collinear == []
     np.testing.assert_allclose(m_mix.coef()["x_big"], 1e-13, rtol=1e-1, atol=0.0)
     np.testing.assert_allclose(m_mix.coef()["x_one"], 2.0, rtol=1e-2)
@@ -143,7 +143,7 @@ def test_mixed_scale_and_tiny_sole_regressor_kept(engine, with_fe):
     y_tiny = 1.0 + 3e13 * x_tiny + (0.3 * (fe % 5) if with_fe else 0.0) + rng.normal(0, 0.1, size=n)
     df_tiny = pd.DataFrame({"y": y_tiny, "x_tiny": x_tiny, "fe": fe})
     f_tiny = "y ~ x_tiny | fe" if with_fe else "y ~ x_tiny"
-    m_tiny = ols(f_tiny, data=df_tiny, se_method="HC1", engine=engine)
+    m_tiny = ols(f_tiny, data=df_tiny, vcov="HC1", engine=engine)
     assert m_tiny.results.dropped_collinear == []
     np.testing.assert_allclose(m_tiny.coef()["x_tiny"], 3e13, rtol=1e-3)
 
@@ -189,7 +189,7 @@ def test_2sls_and_mediation_2fe_absorbed_variables(engine):
     )
     med.conn.register("data", df)
     with pytest.warns(UserWarning, match="ab"):
-        med.fit(se_method="HC1")
+        med.fit(vcov="HC1")
     assert med.as_dict()["model_spec"]["dropped_collinear"] == ["ab"]
 
 
@@ -230,7 +230,7 @@ def test_allowed_zero_and_minus_one_inside_parens_or_fe():
         "y": [1.0, 2.0, 3.0, 4.0, 5.0],
         "x": [1.0, 2.0, 3.0, 0.0, 5.0],
     })
-    m = ols("y ~ (x == 0)", data=df, se_method="iid")
+    m = ols("y ~ (x == 0)", data=df, vcov="iid")
     assert np.all(np.isfinite(m.coef().to_numpy()))
 
 
@@ -238,8 +238,8 @@ def test_allowed_zero_and_minus_one_inside_parens_or_fe():
 
 
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
-@pytest.mark.parametrize("se_method", ["iid", "HC1", {"CRV1": "g1 + g2"}])
-def test_saturated_n_le_dfk_warns_and_returns_nan_inference(engine, se_method):
+@pytest.mark.parametrize("vcov", ["iid", "HC1", {"CRV1": "g1 + g2"}])
+def test_saturated_n_le_dfk_warns_and_returns_nan_inference(engine, vcov):
     df = pd.DataFrame({
         "y": [1.0, 2.0, 3.0, 4.0],
         "x1": [1.0, 0.0, 0.0, 0.0],
@@ -249,7 +249,7 @@ def test_saturated_n_le_dfk_warns_and_returns_nan_inference(engine, se_method):
         "g2": [0, 1, 0, 1],
     })
     with pytest.warns(UserWarning, match="degrees of freedom"):
-        m = ols("y ~ x1 + x2 + x3", data=df, se_method=se_method, engine=engine)
+        m = ols("y ~ x1 + x2 + x3", data=df, vcov=vcov, engine=engine)
     assert np.all(np.isnan(m.se().to_numpy()))
     assert np.all(np.isnan(m.pvalue().to_numpy()))
     assert np.all(np.isnan(m.confint().to_numpy()))
@@ -269,7 +269,7 @@ def test_2sls_rss_uses_actual_x(engine, with_fe):
     df = pd.DataFrame({"y": y, "d": d, "w": w, "z": z, "fe": fe})
 
     formula = "y ~ w | fe | (d ~ z)" if with_fe else "y ~ w | 0 | (d ~ z)"
-    m = ols(formula, data=df, se_method="HC1", engine=engine)
+    m = ols(formula, data=df, vcov="HC1", engine=engine)
     beta = m.coef().to_numpy()
 
     if with_fe:
@@ -284,7 +284,7 @@ def test_2sls_rss_uses_actual_x(engine, with_fe):
         y_vec = df["y"].to_numpy()
 
     expected_rss = float(np.sum((y_vec - X_actual @ beta) ** 2))
-    m_iid = ols(formula, data=df, se_method="iid", engine=engine)
+    m_iid = ols(formula, data=df, vcov="iid", engine=engine)
     rss = m_iid.vcov_meta["sigma2"] * (m_iid.n_obs - 1)
     np.testing.assert_allclose(rss, expected_rss, rtol=1e-10)
 
@@ -298,9 +298,9 @@ def test_single_cluster_raises_value_error(engine):
         "g2": [1, 2, 1, 2],
     })
     with pytest.raises(ValueError, match="at least 2 clusters"):
-        ols("y ~ x", data=df, se_method={"CRV1": "g1"}, engine=engine)
+        ols("y ~ x", data=df, vcov={"CRV1": "g1"}, engine=engine)
     with pytest.raises(ValueError, match="at least 2 clusters"):
-        ols("y ~ x", data=df, se_method={"CRV1": "g1 + g2"}, engine=engine)
+        ols("y ~ x", data=df, vcov={"CRV1": "g1 + g2"}, engine=engine)
 
 
 def test_results_degenerate_df_guards():

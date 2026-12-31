@@ -32,7 +32,7 @@ def _sample_df(n: int = 300, seed: int = 7) -> pd.DataFrame:
 @pytest.mark.parametrize("engine", ["auto", "memory", "duckdb"])
 @pytest.mark.parametrize("formula", ["y ~ x1 + x2", "y ~ x1 + x2 | f1 + f2"])
 def test_engine_choice(engine, formula):
-    model = ols(formula, data=_sample_df(240), se_method="HC1", engine=engine)
+    model = ols(formula, data=_sample_df(240), vcov="HC1", engine=engine)
     expected = "memory" if engine == "auto" else engine
     assert model.resolved_engine == model.metadata["resolved_engine"] == expected
 
@@ -43,9 +43,9 @@ def test_auto_pooled_memory_budget():
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(_core, "fit_arrays", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not fit in memory")))
         for compression in (None, "auto", 2):
-            assert ols("y ~ x1", df, se_method="HC1", compression=compression, **tight).resolved_engine == "duckdb"
+            assert ols("y ~ x1", df, vcov="HC1", compression=compression, **tight).resolved_engine == "duckdb"
     for compression in (None, "auto", 2, -1):
-        assert ols("y ~ x1", df, se_method="HC1", compression=compression).resolved_engine == "memory"
+        assert ols("y ~ x1", df, vcov="HC1", compression=compression).resolved_engine == "memory"
 
 
 def test_auto_pooled_row_limit():
@@ -56,7 +56,7 @@ def test_auto_pooled_row_limit():
 
 def test_auto_fe_uses_duckdb_under_tight_memory():
     df = pd.concat([_sample_df(30_000, seed) for seed in range(8)])
-    kw = dict(data=df, se_method="HC1", resources="off")
+    kw = dict(data=df, vcov="HC1", resources="off")
     tight = ols("y ~ x1 + x2 | f1 + f2", memory_limit="64MB", **kw)
     assert tight.resolved_engine == "duckdb" and tight.estimated_memory == 3 * len(df) * 8 * 5
     # the filter decides, not the size of the source
@@ -76,7 +76,7 @@ def _oom(*args, **kwargs):
 ])
 @pytest.mark.parametrize("subset", [None, "x2 BETWEEN -9 AND 9"])  # with SQL text, DuckDB reads the source
 def test_memory_error_fallback(monkeypatch, subset, formula, fe_method):
-    kw = dict(data=_sample_df(240), se_method="HC1", fe_method=fe_method, subset=subset)
+    kw = dict(data=_sample_df(240), vcov="HC1", fe_method=fe_method, subset=subset)
     ref = ols(formula, engine="duckdb", **kw)
     fit = _core.fit
     monkeypatch.setattr(_core, "fit_arrays", _oom)
@@ -92,7 +92,7 @@ def test_explicit_numpy_does_not_fall_back(monkeypatch):
     df = _sample_df(120)
     monkeypatch.setattr(_core, "fit_arrays", _oom)
     with pytest.raises(MemoryError):
-        ols("y ~ x1 | f1", data=df, se_method="HC1", engine="memory")
+        ols("y ~ x1 | f1", data=df, vcov="HC1", engine="memory")
 
 
 # ---------------------------------------------------------------------------
@@ -136,7 +136,7 @@ def test_no_scratch_objects_left_in_user_db_on_success(tmp_path, formula, fe_met
         keep_connection_open=True,
         **extra,
     )
-    est.fit(se_method="HC1")
+    est.fit(vcov="HC1")
     if retain:
         assert _leftover_objects(est.conn) == []
         assert est.df_compressed is not None
@@ -187,7 +187,7 @@ def test_no_scratch_objects_left_after_error_at_any_statement(tmp_path, formula,
         connection = _FailingConnection(est.conn, fail_at)
         est.conn = connection
         try:
-            est.fit(se_method={"CRV1": "g"})
+            est.fit(vcov={"CRV1": "g"})
         except (RuntimeError, ValueError):
             failed += 1
             # a failing DROP cannot remove its object
@@ -259,7 +259,7 @@ def test_parquet_source_scans_per_fit(tmp_path):
         counter = _ScanCounter(est.conn)
         est.conn = counter
         try:
-            est.fit(se_method=se)
+            est.fit(vcov=se)
             scan_counts.append((formula, comp, counter.full_scans, counter.scans))
             assert 1 <= counter.full_scans <= max_full, (
                 f"{formula} (comp={comp}): expected 1..{max_full} full scans, got {counter.full_scans}"
@@ -288,8 +288,8 @@ def test_cluster_on_regressor_with_digits_compression_keeps_unrounded_clusters(e
     y = 1.0 + 1.5 * x - 0.8 * z + 0.2 * f + rng.normal(0, 0.3, size=n)
     df = pd.DataFrame({"y": y, "x": x, "z": z, "f": f})
 
-    m_comp = ols(formula, data=df, se_method={"CRV1": "x"}, engine=engine, compression=1)
-    m_raw = ols(formula, data=df, se_method={"CRV1": "x"}, engine=engine, compression=-1)
+    m_comp = ols(formula, data=df, vcov={"CRV1": "x"}, engine=engine, compression=1)
+    m_raw = ols(formula, data=df, vcov={"CRV1": "x"}, engine=engine, compression=-1)
     assert m_comp.vcov_meta["n_clusters"] == n
     assert m_comp.vcov_meta["dft"] == n - 1
     assert m_raw.vcov_meta["n_clusters"] == n
@@ -307,8 +307,8 @@ def test_fe_nested_in_both_finer_fe_and_cluster_is_not_double_counted(engine):
     y = 2.0 * x + 0.1 * firm + 0.2 * year + rng.normal(0, 0.3, size=len(firm))
     df = pd.DataFrame({"y": y, "x": x, "firm": firm, "industry": industry, "year": year, "cluster": cluster})
 
-    m = ols("y ~ x | firm + industry + year", data=df, se_method={"CRV1": "cluster"}, engine=engine)
-    m_no_ind = ols("y ~ x | firm + year", data=df, se_method={"CRV1": "cluster"}, engine=engine)
+    m = ols("y ~ x | firm + industry + year", data=df, vcov={"CRV1": "cluster"}, engine=engine)
+    m_no_ind = ols("y ~ x | firm + year", data=df, vcov={"CRV1": "cluster"}, engine=engine)
     assert m.get_vcov_fe_params() == (40 + 10 + 6, 3, 40 + 10, 2)
     assert m.vcov_meta["dfk"] == m_no_ind.vcov_meta["dfk"]
     np.testing.assert_allclose(m.se().to_numpy(), m_no_ind.se().to_numpy(), rtol=1e-10)
@@ -321,7 +321,7 @@ def test_mundlak_merged_effect_with_a_comma_in_its_type(tmp_path, fe):
     duckdb.execute(f"""COPY (SELECT t, (u % 4)::DECIMAL(10,2) AS d, u // 4 AS b,
         sin(u * 7.1 + t * 3.3) AS x, 2 * x + 0.3 * u + cos(u * t * 1.7) AS y
         FROM range(16) a(u), range(10) c(t)) TO '{path}' (FORMAT PARQUET)""")
-    a, b = (ols(f"y ~ x | {fe}", path, se_method="HC1", fe_method="mundlak", engine=f)
+    a, b = (ols(f"y ~ x | {fe}", path, vcov="HC1", fe_method="mundlak", engine=f)
             for f in ("memory", "duckdb"))
     np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-9)
     np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-8)
@@ -339,8 +339,8 @@ def test_omnireg_twoway_cluster_large_product_no_int32_overflow():
     y = 1.0 + 2.0 * x + rng.normal(size=n)
     df = pd.DataFrame({"y": y, "x": x, "a": a, "b": b})
 
-    m_np = ols("y ~ x", data=df, se_method={"CRV1": "a + b"}, engine="memory", compression=-1)
-    m_db = ols("y ~ x", data=df, se_method={"CRV1": "a + b"}, engine="duckdb", compression=-1)
+    m_np = ols("y ~ x", data=df, vcov={"CRV1": "a + b"}, engine="memory", compression=-1)
+    m_db = ols("y ~ x", data=df, vcov={"CRV1": "a + b"}, engine="duckdb", compression=-1)
     np.testing.assert_allclose(m_np.vcov, m_db.vcov, rtol=1e-10, atol=1e-12)
     np.testing.assert_allclose(m_np.se().to_numpy(), m_db.se().to_numpy(), rtol=1e-10, atol=1e-12)
 
@@ -358,8 +358,8 @@ def test_omnireg_fe_nesting_large_product_no_int32_overflow():
     y = 1.5 * x + 0.01 * (f1 % 10) + 0.01 * (f2 % 7) + rng.normal(0, 0.2, size=len(f1))
     df = pd.DataFrame({"y": y, "x": x, "f1": f1, "f2": f2})
 
-    m_np = ols("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, engine="memory")
-    m_db = ols("y ~ x | f1 + f2", data=df, se_method={"CRV1": "f2"}, engine="duckdb")
+    m_np = ols("y ~ x | f1 + f2", data=df, vcov={"CRV1": "f2"}, engine="memory")
+    m_db = ols("y ~ x | f1 + f2", data=df, vcov={"CRV1": "f2"}, engine="duckdb")
     assert m_np.get_vcov_fe_params() == m_db.get_vcov_fe_params()
     np.testing.assert_allclose(m_np.vcov, m_db.vcov, rtol=1e-7, atol=1e-9)
 

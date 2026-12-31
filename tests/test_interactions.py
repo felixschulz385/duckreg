@@ -85,7 +85,7 @@ def test_interactions_in_the_iv_part(engine):
 def test_matches_pyfixest(ours, theirs):
     pf = pytest.importorskip("pyfixest")
     want = pf.feols(theirs or ours, DF, vcov="HC1")
-    got = ols(ours, DF, se_method="HC1")
+    got = ols(ours, DF, vcov="HC1")
     # pyfixest may order the terms differently
     np.testing.assert_allclose(np.sort(got.coef()), np.sort(want.coef()), rtol=1e-6)
     np.testing.assert_allclose(np.sort(got.se()), np.sort(want.se()), rtol=1e-5)

@@ -82,7 +82,7 @@ def iv_parquet(iv_panel_data, tmp_path_factory):
 def fitted_numpy(iv_parquet):
     """Duck2SLS, numpy engine, no FE, fitted."""
     m = _build(iv_parquet, "y ~ x | | (endog ~ z)", engine="memory", remove_singletons=False)
-    m.fit(se_method="HC1")
+    m.fit(vcov="HC1")
     return m
 
 
@@ -96,7 +96,7 @@ def fitted_numpy_fe(iv_parquet):
         method="demean",
         remove_singletons=False,
     )
-    m.fit(se_method="HC1")
+    m.fit(vcov="HC1")
     return m
 
 
@@ -104,7 +104,7 @@ def fitted_numpy_fe(iv_parquet):
 def fitted_duckdb(iv_parquet):
     """Duck2SLS, duckdb engine, no FE, fitted."""
     m = _build(iv_parquet, "y ~ x | | (endog ~ z)", engine="duckdb", remove_singletons=False)
-    m.fit(se_method="HC1")
+    m.fit(vcov="HC1")
     return m
 
 
@@ -208,7 +208,7 @@ class TestFitOnly:
     def test_fitted_values_one_per_observation(self, iv_parquet, engine):
         m = _build(iv_parquet, "y ~ x | | (endog ~ z)", engine=engine,
                    remove_singletons=False, retain_compressed=True)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         df = m.df_compressed
         assert len(df) == m.n_obs == 80 * 8
         assert df["fitted_endog"].notna().all()
@@ -255,7 +255,7 @@ class TestFirstStage:
         try:
             m = _build(path, "y ~ x | | (endog ~ z_weak)", engine="memory",
                        remove_singletons=False)
-            m.fit(se_method="HC1")
+            m.fit(vcov="HC1")
             assert m.has_weak_instruments() is True
         finally:
             os.unlink(path)
@@ -351,7 +351,7 @@ class TestDemeanPath:
         """Duck2SLS, demean FE, one FE (firm_id), fitted."""
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    method="demean", engine="memory", remove_singletons=False)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         return m
 
     def test_demean_fit_produces_results(self, fitted_demean_fe):
@@ -447,7 +447,7 @@ class TestVCov:
         """Cluster-robust (CRV1) SEs must be positive for a clustered 2SLS model."""
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    engine="memory", remove_singletons=False)
-        m.fit(se_method={"CRV1": "firm_id"})
+        m.fit(vcov={"CRV1": "firm_id"})
         se = np.sqrt(np.diag(m.vcov))
         assert np.all(se > 0), "CRV1 SEs contain non-positive values"
 
@@ -550,7 +550,7 @@ class TestMultipleEndogenousVariables:
             "y ~ x | | (endog1 + endog2 ~ z1 + z2)",
             engine="memory", remove_singletons=False,
         )
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         assert set(m.first_stage.keys()) == {"endog1", "endog2"}
 
     def test_f_stats_for_both_endogenous(self, multi_endog_parquet):
@@ -559,7 +559,7 @@ class TestMultipleEndogenousVariables:
             "y ~ x | | (endog1 + endog2 ~ z1 + z2)",
             engine="memory", remove_singletons=False,
         )
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         fstats = m.get_first_stage_f_stats()
         for k, v in fstats.items():
             assert v is not None and v > 0, f"Expected positive F-stat for {k}"
@@ -570,7 +570,7 @@ class TestMultipleEndogenousVariables:
             "y ~ x | | (endog1 + endog2 ~ z1 + z2)",
             engine="memory", remove_singletons=False,
         )
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         assert "endog1" in m.coef_names_
         assert "endog2" in m.coef_names_
 
@@ -580,7 +580,7 @@ class TestMultipleEndogenousVariables:
             "y ~ x | | (endog1 + endog2 ~ z1 + z2)",
             engine="memory", remove_singletons=False, retain_compressed=True,
         )
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         fitted = [c for c in m.df_compressed.columns if c.startswith("fitted_")]
         assert fitted == ["fitted_endog1", "fitted_endog2"]
 
@@ -594,7 +594,7 @@ class TestMultipleEndogenousVariables:
                 "y ~ x | firm_id | (endog1 + endog2 ~ z1 + z2)",
                 engine="memory", method="demean", remove_singletons=False,
             )
-            m.fit(se_method="HC1")
+            m.fit(vcov="HC1")
             assert set(m.first_stage.keys()) == {"endog1", "endog2"}
             assert "endog1" in m.coef_names_
             assert "endog2" in m.coef_names_
@@ -614,7 +614,7 @@ class TestSubset:
             iv_parquet, "y ~ x | | (endog ~ z)",
             subset="year >= 2014", remove_singletons=False,
         )
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         assert m.n_obs < full_n
         assert m.n_obs > 0
 
@@ -646,14 +646,14 @@ class TestOveridentification:
         """Over-identified 2SLS (1 endog, 2 instruments) must fit without error."""
         m = _build(overid_parquet, "y ~ x | | (endog ~ z1 + z2)",
                    engine="memory", remove_singletons=False)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         assert m.results is not None
 
     def test_coef_near_true_value(self, overid_parquet):
         """endog coefficient should be near the DGP value of 2.0."""
         m = _build(overid_parquet, "y ~ x | | (endog ~ z1 + z2)",
                    engine="memory", remove_singletons=False)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         idx = m.coef_names_.index("endog")
         coef = m.point_estimate.flatten()[idx]
         assert abs(coef - 2.0) < 0.5, (
@@ -664,14 +664,14 @@ class TestOveridentification:
         """First-stage F-statistic using both instruments should exceed 10."""
         m = _build(overid_parquet, "y ~ x | | (endog ~ z1 + z2)",
                    engine="memory", remove_singletons=False)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         assert m.has_weak_instruments() is False
 
     def test_vcov_shape_matches_second_stage(self, overid_parquet):
         """VCov must be square with side equal to the number of second-stage coefs."""
         m = _build(overid_parquet, "y ~ x | | (endog ~ z1 + z2)",
                    engine="memory", remove_singletons=False)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         k = len(m.point_estimate.flatten())
         assert m.vcov.shape == (k, k)
 
@@ -707,7 +707,7 @@ class TestEndToEndSEParity2SLS:
 
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    method="demean", engine="memory", remove_singletons=False)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         idx     = m.coef_names_.index("endog")
         dr_coef = float(m.point_estimate.flatten()[idx])
 
@@ -747,7 +747,7 @@ class TestEndToEndSEParity2SLS:
 
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    method="demean", engine="memory", remove_singletons=False)
-        m.fit(se_method=dr_vcov)
+        m.fit(vcov=dr_vcov)
         idx   = m.coef_names_.index("endog")
         dr_se = float(np.sqrt(np.diag(m.vcov))[idx])
 
@@ -770,7 +770,7 @@ class TestEndToEndSEParity2SLS:
 
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    method="demean", engine="duckdb", remove_singletons=False)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         idx   = m.coef_names_.index("endog")
         dr_se = float(np.sqrt(np.diag(m.vcov))[idx])
 
@@ -788,16 +788,16 @@ class TestEndToEndSEParity2SLS:
 # ===========================================================================
 
 class TestSSCAutoSelection2SLS:
-    """Verify SSC is automatically determined from formula/se_method for Duck2SLS.
+    """Verify SSC is automatically determined from formula/vcov for Duck2SLS.
 
     Mirrors :class:`TestSSCAutoSelection` in *test_fe_demean.py* but exercises
     the 2SLS code path with demeaned FE absorption.
     """
 
-    def _fit(self, iv_parquet, se_method):
+    def _fit(self, iv_parquet, vcov):
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    engine="memory", remove_singletons=False)
-        m.fit(se_method=se_method)
+        m.fit(vcov=vcov)
         return m
 
     def test_default_kfixef_is_nonnested(self, iv_parquet):
@@ -840,7 +840,7 @@ class TestCompressionCorrectness2SLS:
         """m.n_obs must equal the number of observations, not compressed strata."""
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    engine="memory", remove_singletons=False)
-        m.fit(se_method="iid")
+        m.fit(vcov="iid")
         assert m.n_obs == len(iv_panel_data), (
             f"m.n_obs={m.n_obs} but len(iv_panel_data)={len(iv_panel_data)}; "
             "N reflects compressed row count instead of original observations"
@@ -850,19 +850,19 @@ class TestCompressionCorrectness2SLS:
         """vcov_meta['N'] must match the un-compressed observation count."""
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    engine="memory", remove_singletons=False)
-        m.fit(se_method="iid")
+        m.fit(vcov="iid")
         assert m.vcov_meta.get('N', m.n_obs) == len(iv_panel_data)
 
     def test_compression_se_stability(self, iv_parquet):
         """compression=5 must not shift SEs by more than 1 %."""
         m_exact = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    engine="memory", remove_singletons=False)
-        m_exact.fit(se_method="HC1")
+        m_exact.fit(vcov="HC1")
 
         m_rounded = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                            engine="memory", remove_singletons=False,
                            compression=5)
-        m_rounded.fit(se_method="HC1")
+        m_rounded.fit(vcov="HC1")
 
         se_exact   = np.sqrt(np.diag(m_exact.vcov))
         se_rounded = np.sqrt(np.diag(m_rounded.vcov))
@@ -880,7 +880,7 @@ class TestCompressionCorrectness2SLS:
         """After fitting, df_compressed must contain the standard aggregation columns."""
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    engine="duckdb", remove_singletons=False, retain_compressed=True)
-        m.fit(se_method="iid")
+        m.fit(vcov="iid")
         for col in ("count", "sum_y", "sum_y_sq"):
             assert col in m.df_compressed.columns, (
                 f"Missing column {col!r} in df_compressed"
@@ -891,7 +891,7 @@ class TestCompressionCorrectness2SLS:
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    engine="duckdb", remove_singletons=False, keep_connection_open=True)
         try:
-            m.fit(se_method="iid")
+            m.fit(vcov="iid")
             assert m._df_compressed is None
             assert not m._data_fetched
             assert m.df_compressed is not None
@@ -903,7 +903,7 @@ class TestCompressionCorrectness2SLS:
         m = _build(iv_parquet, "y ~ x | firm_id | (endog ~ z)",
                    engine="duckdb", remove_singletons=False, compression=-1,
                    retain_compressed=True)
-        m.fit(se_method="iid")
+        m.fit(vcov="iid")
         assert m.n_compressed_rows == len(iv_panel_data)
         assert np.all(m.df_compressed["count"].values == 1)
 
@@ -911,7 +911,7 @@ class TestCompressionCorrectness2SLS:
         """Even without FE, n_obs must equal total observations."""
         m = _build(iv_parquet, "y ~ x | | (endog ~ z)",
                    engine="memory", remove_singletons=False)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         assert m.n_obs == len(iv_panel_data)
 
 
@@ -955,19 +955,19 @@ class TestSingletonRemoval2SLS:
     def test_removes_singleton_by_default(self, singleton_iv_parquet):
         path, total = singleton_iv_parquet
         m = _build(path, "y ~ x | firm_id | (endog ~ z)", remove_singletons=True)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         assert m.n_obs == total - 1
 
     def test_keeps_singletons_when_disabled(self, singleton_iv_parquet):
         path, total = singleton_iv_parquet
         m = _build(path, "y ~ x | firm_id | (endog ~ z)", remove_singletons=False)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         assert m.n_obs == total
 
     def test_estimation_succeeds_after_removal(self, singleton_iv_parquet):
         path, _ = singleton_iv_parquet
         m = _build(path, "y ~ x | firm_id | (endog ~ z)", remove_singletons=True)
-        m.fit(se_method="HC1")
+        m.fit(vcov="HC1")
         assert m.results is not None
         assert m.vcov is not None
         se = np.sqrt(np.diag(m.vcov))
@@ -981,7 +981,7 @@ def test_no_first_stage_f_with_too_few_clusters(engine):
     df["d1"] = df.z1 + 0.5 * df.z2 + df.x + df.v
     df["y"] = df.d1 + df.v + rng.normal(size=300)
     df["g"] = np.arange(300) % 3  # three clusters: the covariance matrix has rank 2
-    kw = dict(data=df, se_method={"CRV1": "g"}, engine=engine)
+    kw = dict(data=df, vcov={"CRV1": "g"}, engine=engine)
     with pytest.warns(UserWarning, match="first-stage F of 'd1'"):
         model = ols("y ~ x | 0 | (d1 ~ z1 + z2 + z3)", **kw)
     assert model.first_stage["d1"].f_statistic is None

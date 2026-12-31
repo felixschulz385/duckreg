@@ -97,6 +97,35 @@ test_that("every small-sample correction matches fixest", {
   expect_error(ols(y ~ x, panel, ssc = fixest::ssc(t.df = "conventional")), "t.df")
 })
 
+test_that("analytic weights match fixest, frequency weights repeated rows", {
+  panel$w <- rexp(n) + 0.1
+  panel$k <- sample.int(3L, n, TRUE)
+  repeated <- panel[rep(seq_len(n), panel$k), ]
+  for (engine in c("memory", "duckdb")) {
+    for (vcov in list("iid", "hetero", ~t)) {
+      for (fml in list(y ~ x + d, y ~ x + d | f, y ~ x + d | f + t, y ~ x | f | d ~ z)) {
+        stats <- c("rmse", "r2", "adj_r2")
+        m <- ols(fml, panel, vcov = vcov, engine = engine, weights = ~w)
+        ref <- feols(fml, panel, vcov = vcov, weights = ~w)
+        expect_same(m, ref)
+        # with instruments, fixest compares unweighted residuals with the weighted outcome
+        if (m$estimator == "2SLS") stats <- "rmse"
+        expect_equal(unlist(m$fit_stats[stats]), unlist(fixest::fitstat(ref, c(rmse = "rmse", r2 = "r2", adj_r2 = "ar2")[stats])), ignore_attr = TRUE)
+        expect_equal(coef_table(ols(fml, panel, vcov = vcov, engine = engine, weights = ~k, weights_type = "fweights")),
+                     coef_table(ols(fml, repeated, vcov = vcov, engine = engine)), tolerance = 1e-7)
+      }
+    }
+  }
+  m <- ols(y ~ x + d, panel, weights = "~ log(1 + w)")
+  ref <- lm(y ~ x + d, panel, weights = log(1 + w))
+  expect_equal(as.numeric(logLik(m)), as.numeric(logLik(ref)))
+  expect_output(print(m), "Weights: log(1 + w) (aweights)", fixed = TRUE)
+  expect_null(ols(y ~ x, panel)$weights)
+  expect_warning(ols(y ~ x, transform(panel, w = replace(w, 1:4, 0)), weights = ~w), "Dropped 4 row")
+  expect_error(ols(y ~ x, panel, weights = panel$w), "one-sided formula")
+  expect_error(ols(y ~ x, panel, weights = ~w, weights_type = "fweights"), "whole numbers")
+})
+
 test_that("instruments match fixest, with and without fixed effects", {
   m <- ols(y ~ x | f | d ~ z, panel, vcov = ~f)
   expect_same(m, feols(y ~ x | f | d ~ z, panel, vcov = ~f))

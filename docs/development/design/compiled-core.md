@@ -224,7 +224,7 @@ A column name that differs from another only in case, such as `X` next to `x`, g
 
 ### Benchmarks before the release
 
-30 December 2026, on sciCORE. Every model tested at 100M rows with 2 GB finishes. In paired runs on the code for the release, no median time is more than 3% above v0.8.0. 2SLS and mediation with large fixed effects at 100M rows and 2 GB were not run in pairs, so the 10% limit is not confirmed for them. All numbers are in the [benchmark results](../benchmark-results.md#v090-the-rust-core-against-v080-at-10m-rows).
+30 December 2026, on sciCORE. Every model tested at 100M rows with 2 GB finishes. In paired runs on the code for the release, no median time is more than 3% above v0.8.0. 2SLS and mediation with large fixed effects at 100M rows and 2 GB take 11% and 7% less time (one pair each, 31 December 2026). OLS with large fixed effects has no paired run at 2 GB. All numbers are in the [benchmark results](../benchmark-results.md#v090-the-rust-core-against-v080-at-10m-rows).
 
 ## Risks
 

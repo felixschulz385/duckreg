@@ -2,7 +2,7 @@
 
 What to check when you update. The full list of changes is in the [release history](../development/release-history.md).
 
-## Next release
+## 0.9.0
 
 - `engine="numpy"` is now `engine="memory"`, and `model.resolved_engine` says `"memory"`. The old name raises an error.
 - The core in Rust computes all fits. Results stay the same up to rounding.

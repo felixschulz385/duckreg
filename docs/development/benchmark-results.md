@@ -41,7 +41,7 @@ v0.8.0 first tries up to eight rounds of alternating means, which do not help on
 
 ## v0.9.0: the Rust core against v0.8.0 at 100M rows
 
-**Every model tested at 2 GB finishes. Where both versions ran in pairs, the median time is between 61% lower and 3% higher than in v0.8.0.** This leaves out one 2SLS run on a crowded node with a larger gain. 2SLS and mediation with large fixed effects at 2 GB have no paired runs. They took 9 to 20% longer than earlier runs of v0.8.0 on other nodes, see [below](#large-fixed-effects-at-2-gb).
+**Every model tested at 2 GB finishes. Where both versions ran in pairs, the median time is between 61% lower and 3% higher than in v0.8.0.** This leaves out one 2SLS run on a crowded node with a larger gain. With large fixed effects at 2 GB, 2SLS and mediation take 11% and 7% less time (one pair each), see [below](#large-fixed-effects-at-2-gb). OLS has no paired run there.
 
 | Model, 100M rows | Memory limit | Pairs | v0.8.0 | Rust core | Ratio of times | Range over pairs | Ratio of processor times | Peak memory, v0.8.0 | Peak memory, Rust core |
 |---|---|---|---|---|---|---|---|---|---|
@@ -66,17 +66,18 @@ Elapsed times are rough. 2SLS and mediation with small fixed effects at 2 GB, an
 
 ### Large fixed effects at 2 GB
 
-The Rust core ran once per model with the fix, without v0.8.0 next to it. The v0.8.0 times come from other nodes with a different load, so the ratios of times are a weak comparison:
+2SLS and mediation ran as one pair each, v0.8.0 first and then the Rust core on the same node:
 
-| Model, 100M rows, 2 GB | v0.8.0 | Rust core | Ratio of times | Ratio of processor times | Peak memory, Rust core |
-|---|---|---|---|---|---|
-| OLS | 41,689 s | 29,539 s | 0.71 | 0.93 | 1.6 GB |
-| 2SLS | 25,564 s and 28,170 s | 30,741 s | 1.20 and 1.09 | 1.03 and 0.86 | 1.6 GB |
-| Mediation | 24,371 s and 22,467 s | 26,920 s | 1.10 and 1.20 | 0.99 and 0.91 | 1.5 GB |
+| Model, 100M rows, 2 GB | v0.8.0 | Rust core | Ratio of times | Ratio of processor times | Peak memory, v0.8.0 | Peak memory, Rust core |
+|---|---|---|---|---|---|---|
+| 2SLS | 21,079 s | 18,738 s | 0.89 | 0.92 | 1.7 GB | 1.6 GB |
+| Mediation | 16,312 s | 15,204 s | 0.93 | 0.92 | 1.6 GB | 1.5 GB |
 
-The three Rust fits ran at the same time on one node. The OLS run of v0.8.0 was on the crowded node. Processor times are about equal or lower, which suggests that load on the nodes explains the longer 2SLS and mediation times. Only paired runs can confirm this.
+Coefficients and standard errors agree to a relative difference of at most 3e-12.
 
-The Rust results at 2 GB agree with those of v0.8.0 at 8 GB to a relative difference of at most 7e-13.
+OLS has no pair. The Rust core took 29,539 s and 1.6 GB. An earlier run of v0.8.0 on a crowded node took 41,689 s, with 8% more processor time.
+
+In earlier unpaired runs, the Rust core took 30,741 s for 2SLS and 26,920 s for mediation. That was 9 to 20% longer than v0.8.0 on other nodes. All three Rust fits ran at the same time on one node then.
 
 Before the fix, OLS did not finish in the time left after the v0.8.0 run in the same 16-hour job. Panels with 5 periods per unit were not run at 2 GB with 100M rows; the lowest limit tested there was 4 GB, before the fix, and OLS finished.
 

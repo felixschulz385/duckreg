@@ -84,7 +84,7 @@ Julia follows later in the same way as R.
 - [x] `subset` as a formula, in addition to SQL text. (S)
 - [x] Small-sample correction as a public option. (S)
 - [x] Sort the Python tests by topic, before weights. (S)
-- [ ] Weights: analytic and frequency. Last in this release, because it touches the solvers and every variance. (M–L)
+- [x] [Weights](../guide/options.md#weights): analytic and frequency. (M–L)
 
 **Done when** a standard results table (controls, factors, weights, clustered errors, fit statistics) needs no other package for estimation.
 

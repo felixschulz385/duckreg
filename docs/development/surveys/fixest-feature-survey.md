@@ -33,8 +33,8 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | OLS | ● | ● | ● | | | done |
 | 2SLS | ● | ● | ● | | | done |
 | Several endogenous regressors | ● | – | ● | | | done |
-| Weighted least squares | ● | ● | – | Good: weighted sums per group. Touches all solvers and variances | M–L | planned |
-| Frequency weights | – | ● | – | Good: the compressed counts already work this way | S | planned |
+| Weighted least squares | ● | ● | ● | | | done |
+| Frequency weights | – | ● | ● | | | done |
 | Offset in OLS | ● | – | – | Trivial for users: subtract it from the outcome | S | no |
 | Poisson with fixed effects | ● | ● | – | Possible: repeats a weighted fixed-effects fit 10 to 25 times, each with full scans | L | planned |
 | Logit, probit | ● | ● | – | As Poisson, with less demand and the incidental-parameters problem | L | no |

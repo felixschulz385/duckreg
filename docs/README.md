@@ -40,6 +40,7 @@ Design documents:
 - [design/algorithm-specs.md](development/design/algorithm-specs.md): which algorithm definitions we will write, and the template
 - [design/compiled-core.md](development/design/compiled-core.md): the core in Rust, shared by all languages
 - [design/formula-syntax.md](development/design/formula-syntax.md): the plan for standard errors and tests written as formulas
+- [design/tables-and-plots.md](development/design/tables-and-plots.md): which packages make tables and plots, and what we add
 
 Archive:
 

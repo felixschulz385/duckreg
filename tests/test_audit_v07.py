@@ -565,15 +565,6 @@ def test_non_finite_fixed_effect_levels_are_dropped(formula):
     np.testing.assert_allclose(model.se(), hand.se(), rtol=1e-8)
 
 
-@pytest.mark.parametrize("formula", [
-    "y ~ x + i(t)", "y ~ i(t, x)", "y ~ i(t, ref=1)", "y ~ i (t)", "y ~ x*i(t)", "y ~ x:i(t)", "y ~ I(i(t))",
-    "y ~ x | i(g)", "y ~ 1 | g | (x ~ i(t))", "y ~ x + via(i(m))",
-])
-def test_factor_syntax_is_rejected_not_read_as_a_number(formula):
-    with pytest.raises(NotImplementedError, match="Factor variables"):
-        ols(formula, _fe_frame())
-
-
 def test_capital_i_and_names_ending_in_i_still_work():
     df = _fe_frame().assign(i=lambda d: d.x)
     np.testing.assert_allclose(ols("y ~ i + I(t > 2)", df).coef(), ols("y ~ x + I(t > 2)", df).coef())

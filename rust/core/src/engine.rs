@@ -298,7 +298,7 @@ fn reject_case_twin(name: &str, types: &HashMap<String, String>) -> Result<()> {
     }
 }
 
-fn is_numeric_type(dtype: &str) -> bool {
+pub fn is_numeric_type(dtype: &str) -> bool {
     let upper = dtype.trim().to_ascii_uppercase();
     matches!(
         upper.as_str(),
@@ -348,29 +348,21 @@ pub fn dedupe_terms(terms: Vec<Term>) -> Result<(Vec<String>, HashMap<String, Ex
     Ok((order, map))
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn prepare_frame(
-    conn: &mut dyn Connection,
-    cleanup: &mut TempCleanup,
-    relation: &str,
-    terms: Vec<Term>,
-    spec: &ModelSpec,
-    effects: &[String],
-    keys: &[String],
-    warnings: &mut Vec<String>,
-) -> Result<SqlFrame> {
-    let (term_order, by_name) = dedupe_terms(terms)?;
-    let mut group_keys_vec: Vec<String> = Vec::new();
-    let mut group_keys: HashSet<String> = HashSet::new();
-    for k in effects.iter().chain(keys.iter()) {
-        if group_keys.insert(k.clone()) {
-            if !by_name.contains_key(k) {
-                return Err(Error::Message(format!("no column '{k}' in terms")));
-            }
-            group_keys_vec.push(k.clone());
-        }
-    }
+/// The source as SQL, the condition for the rows of the model, and the types of its columns.
+pub struct FilteredSource {
+    pub sql: String,
+    /// Empty, or starts with ` WHERE `.
+    pub filter: String,
+    pub types: HashMap<String, String>,
+}
 
+/// Rows in the sample of `spec` without a missing value in the columns of `terms`.
+pub fn filtered_source<'e>(
+    conn: &mut dyn Connection,
+    relation: &str,
+    terms: impl Iterator<Item = &'e Expr>,
+    spec: &ModelSpec,
+) -> Result<FilteredSource> {
     let mut source = source_relation_sql(relation);
     let source_types_vec = describe_query(conn, &format!("SELECT * FROM {source}"))?;
     let source_types: HashMap<String, String> = source_types_vec.into_iter().collect();
@@ -382,9 +374,11 @@ pub fn prepare_frame(
 
     let mut term_cols: Vec<String> = Vec::new();
     let mut term_cols_set: HashSet<String> = HashSet::new();
-    for name in &term_order {
+    let mut terms_have_sql = false;
+    for expr in terms {
+        terms_have_sql |= expr.has_sql();
         let mut cols = Vec::new();
-        by_name[name].collect_columns(&mut cols);
+        expr.collect_columns(&mut cols);
         for c in cols {
             if term_cols_set.insert(c.to_string()) {
                 term_cols.push(c.to_string());
@@ -409,7 +403,7 @@ pub fn prepare_frame(
         .where_expr
         .as_ref()
         .is_some_and(Expr::has_sql)
-        || by_name.values().any(Expr::has_sql);
+        || terms_have_sql;
 
     let mut nullif_floats: Vec<String> = if has_sql {
         floats.iter().cloned().collect()
@@ -448,6 +442,35 @@ pub fn prepare_frame(
     } else {
         format!(" WHERE {}", where_parts.join(" AND "))
     };
+    Ok(FilteredSource { sql: source, filter: base_where, types: source_types })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_frame(
+    conn: &mut dyn Connection,
+    cleanup: &mut TempCleanup,
+    relation: &str,
+    terms: Vec<Term>,
+    spec: &ModelSpec,
+    effects: &[String],
+    keys: &[String],
+    warnings: &mut Vec<String>,
+) -> Result<SqlFrame> {
+    let (term_order, by_name) = dedupe_terms(terms)?;
+    let mut group_keys_vec: Vec<String> = Vec::new();
+    let mut group_keys: HashSet<String> = HashSet::new();
+    for k in effects.iter().chain(keys.iter()) {
+        if group_keys.insert(k.clone()) {
+            if !by_name.contains_key(k) {
+                return Err(Error::Message(format!("no column '{k}' in terms")));
+            }
+            group_keys_vec.push(k.clone());
+        }
+    }
+
+    let exprs = term_order.iter().map(|name| &by_name[name]);
+    let FilteredSource { sql: source, filter: base_where, types: source_types } =
+        filtered_source(conn, relation, exprs, spec)?;
 
     let position: HashMap<String, usize> = term_order
         .iter()

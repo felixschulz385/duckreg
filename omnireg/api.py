@@ -77,6 +77,8 @@ def ols(
             Fixed effects are the 2nd pipe segment.
             Instrumental variables use fixest-style ``(endog ~ instruments)``
             in the 3rd pipe segment.
+            ``i(f)``, ``i(f, x)`` and ``i(f, ref=2000)`` give one coefficient
+            per level of ``f``; text columns are read as ``i(f)``.
 
         data: Data source.  Accepts a file path (str/Path) to a .parquet, .csv,
             .tsv, .json, .ndjson, .feather/.arrow file, a directory of .parquet

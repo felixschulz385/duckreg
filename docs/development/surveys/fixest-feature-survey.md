@@ -53,8 +53,8 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Any function of the host language | ● | ● | ◐ fixed list, SQL in `I()` | By design: terms must translate to SQL | | no |
 | `a:b`, `a*b` with two variables | ● | ● | ● | | | done |
 | Interactions of three or more | ● | ● | – | Product of columns | S | planned |
-| Factor variables `i(f)`, `C(f)`, text columns | ● | ● | – raises an error | Good: one scan finds the levels, then one 0/1 column each | M | planned |
-| `i(f, x)`, reference levels, binning | ● | ● | – | Same mechanism | M | planned |
+| Factor variables `i(f)`, `C(f)`, text columns | ● | ● | ● | | | done |
+| `i(f, x)`, reference levels, binning | ● | ● | ◐ no binning, one reference level | | | done |
 | Lags, leads, differences `l()`, `f()`, `d()` | ● | – | – | Very good: window functions, with a check for gaps in time | M | planned |
 | Polynomials, splines | ● | ● | – | Splines need knots first, then fixed SQL | M | no |
 | No intercept | ● | ● | ● | | | done |
@@ -108,7 +108,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 
 | Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
-| Event study with `i(time, ref)` | ● | ● | – | Follows from factor variables | S | planned |
+| Event study with `i(time, ref)` | ● | ● | ● | | | done |
 | Sun-Abraham | ● | ● | – | Good: interactions, then weighted averages | M | planned |
 | Local projections | – | ● | – | Good once lags exist | M | planned |
 | Two-stage (Gardner) | – | ● | – | Needs estimated effects and a two-step variance | L | later |

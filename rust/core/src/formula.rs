@@ -3,6 +3,7 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize, Serializer};
 
+use crate::factor::whole_label;
 use crate::host::{Error, Result};
 
 const MAX_EXPR_DEPTH: usize = 256;
@@ -99,6 +100,9 @@ pub struct VariableRecord {
     pub transform: Transform,
     pub transform_shift: f64,
     pub is_expression: bool,
+    /// Set for `i()` and `C()`.
+    #[serde(skip)]
+    factor: Option<SpecExpr>,
 }
 
 impl VariableRecord {
@@ -598,6 +602,7 @@ fn make_variable(
         transform,
         transform_shift,
         is_expression,
+        factor: None,
     }
 }
 
@@ -637,7 +642,128 @@ fn match_transform_call(term: &str) -> Option<(&str, &str)> {
     }
 }
 
+/// The arguments of a term that is one call of `i()` or `C()`.
+fn match_factor_call(term: &str) -> Option<&str> {
+    let rest = term.strip_prefix(['i', 'C'])?;
+    let open = term.len() - rest.trim_start().len();
+    if !term[open..].starts_with('(') || find_matching_paren(term, open) != Some(term.len() - 1) {
+        return None;
+    }
+    Some(&term[open + 1..term.len() - 1])
+}
+
+/// Split at commas outside of brackets and quotes.
+fn split_arguments(text: &str) -> Vec<&str> {
+    let (mut parts, mut start, mut depth, mut quote) = (Vec::new(), 0, 0, None);
+    for (i, ch) in text.char_indices() {
+        match (quote, ch) {
+            (Some(q), _) if q == ch => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            (None, ',') if depth == 0 => {
+                parts.push(text[start..i].trim());
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(text[start..].trim());
+    parts
+}
+
+/// The value of `ref`, as the label of a level.
+fn reference_label(text: &str, term: &str) -> Result<String> {
+    for quote in ['\'', '"'] {
+        if let Some(inner) = text.strip_prefix(quote).and_then(|t| t.strip_suffix(quote)) {
+            return Ok(inner.replace(&format!("{quote}{quote}"), &quote.to_string()));
+        }
+    }
+    if text.eq_ignore_ascii_case("true") || text.eq_ignore_ascii_case("false") {
+        return Ok(text.to_ascii_lowercase());
+    }
+    let number: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    if let Ok(v) = number.parse::<f64>() {
+        return Ok(whole_label(v).unwrap_or(number));
+    }
+    Err(Error::Unsupported(format!(
+        "the reference level in {} must be one number, a text in quotes, or true or false",
+        py_repr(term)
+    )))
+}
+
+/// `i(f)`, `i(f, x)`, both also with `ref = level`.
+fn parse_factor(term: &str, inner: &str) -> Result<VariableRecord> {
+    let mut positional = Vec::new();
+    let mut reference = None;
+    for arg in split_arguments(inner) {
+        let named = arg.split_once('=').filter(|(name, value)| {
+            is_simple_identifier(name.trim()) && !value.starts_with('=')
+        });
+        match named {
+            Some((name, value)) if name.trim() == "ref" && reference.is_none() => {
+                reference = Some(reference_label(value.trim(), term)?);
+            }
+            Some((name, _)) => {
+                return Err(Error::Unsupported(format!(
+                    "the argument {} in {} is not supported; i() takes a factor, a numeric variable and one 'ref'",
+                    py_repr(name.trim()),
+                    py_repr(term)
+                )))
+            }
+            None => positional.push(arg),
+        }
+    }
+    if positional.len() > 2 || positional.iter().any(|arg| arg.is_empty()) {
+        return Err(Error::Message(format!(
+            "Factor variables are written i(f), i(f, x) or i(f, x, ref=level). Got: {}",
+            py_repr(term)
+        )));
+    }
+    let SpecExpr::Col(column) = parse_expr_text(positional[0], positional[0], false) else {
+        return Err(Error::Message(format!("the factor in {} must be the name of a column", py_repr(term))));
+    };
+    let by = match positional.get(1) {
+        None => None,
+        Some(x) if x.starts_with("i.") => {
+            return Err(Error::Unsupported(format!(
+                "two factors in one term ({}) are not supported; combine them in one column first",
+                py_repr(term)
+            )))
+        }
+        Some(x) => {
+            let by = parse_single_variable(x)?;
+            reject_factors(std::slice::from_ref(&by), "inside another factor")?;
+            Some(Box::new(variable_to_term(&by)?))
+        }
+    };
+    let mut out = make_expression_variable(term);
+    out.factor = Some(SpecExpr::Factor { column, reference, by });
+    Ok(out)
+}
+
+fn reject_factors(variables: &[VariableRecord], place: &str) -> Result<()> {
+    match variables.iter().find(|v| v.factor.is_some()) {
+        Some(v) => Err(Error::Unsupported(format!(
+            "Factor variables ({}) are not supported {place}. They can be covariates and instruments.",
+            v.name
+        ))),
+        None => Ok(()),
+    }
+}
+
 fn parse_single_variable(term: &str) -> Result<VariableRecord> {
+    if let Some(inner) = match_factor_call(term) {
+        return parse_factor(term, inner);
+    }
+    if contains_bare_i_call(term) {
+        return Err(Error::Unsupported(format!(
+            "Factor variables with i() cannot be part of an expression ({}). \
+             For arithmetic expressions use a capital I(), e.g. I(t > 2).",
+            py_repr(term)
+        )));
+    }
     if is_lag_lead(term) {
         return Err(Error::Unsupported(format!(
             "Lag/lead syntax ({}) is not supported. Pre-compute lagged or lead columns in your dataset before calling omnireg.",
@@ -809,6 +935,9 @@ fn parse_covariates_with_interactions(
             }
             let var1 = parse_single_variable(&parts[0])?;
             let var2 = parse_single_variable(&parts[1])?;
+            for var in [&var1, &var2] {
+                reject_factors(std::slice::from_ref(var), "in an interaction; write i(f, x) instead of i(f):x")?;
+            }
             if include_main {
                 add_var(var1.clone(), &mut covariates, &mut seen_terms);
                 add_var(var2.clone(), &mut covariates, &mut seen_terms);
@@ -929,7 +1058,10 @@ fn parse_instruments(iv_string: &str) -> Result<(Vec<VariableRecord>, Vec<Variab
             }
             let endogenous = parse_variable_list(endog_part)?;
             let instruments = parse_variable_list(inst_part)?;
-            if instruments.len() < endogenous.len() {
+            reject_factors(&endogenous, "as endogenous variables")?;
+            // the number of levels is not known yet
+            let has_factor = instruments.iter().any(|v| v.factor.is_some());
+            if instruments.len() < endogenous.len() && !has_factor {
                 return Err(Error::Message(format!(
                     "Number of instruments ({}) must be at least equal to number of endogenous variables ({})",
                     instruments.len(),
@@ -1042,17 +1174,10 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
             "Formula must contain '~' separator".to_string(),
         ));
     }
-    if contains_bare_i_call(formula) {
-        return Err(Error::Unsupported(
-            "Factor variables with i() are not supported yet. Create one 0/1 column per level, \
-             or absorb the variable as a fixed effect: 'y ~ x | t'. \
-             For arithmetic expressions use a capital I(), e.g. I(t > 2)."
-                .to_string(),
-        ));
-    }
 
     let (lhs, rhs) = formula.split_once('~').expect("checked '~'");
     let outcomes = parse_variable_list(lhs.trim())?;
+    reject_factors(&outcomes, "as the outcome")?;
 
     let parts: Vec<&str> = rhs.split('|').map(str::trim).collect();
     if parts.len() > 4 {
@@ -1072,12 +1197,20 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
+    if !mediators.is_empty() {
+        reject_factors(&mediators, "as mediators")?;
+        reject_factors(&covariates, "together with mediators")?;
+    }
 
     let (fixed_effects, merged_fes, nested_fes) = if parts.len() > 1 && parts[1] != "0" {
         parse_fixed_effects(parts[1])?
     } else {
         (Vec::new(), Vec::new(), Vec::new())
     };
+
+    for effects in merged_fes.iter().map(|m| &m.components).chain([&fixed_effects]) {
+        reject_factors(effects, "as fixed effects; write the name alone, as in 'y ~ x | f'")?;
+    }
 
     let (endogenous, instruments) = if parts.len() > 2 && !matches!(parts[2], "" | "0") {
         parse_instruments(parts[2])?
@@ -1466,6 +1599,7 @@ enum SpecExpr {
     Num(SpecNum),
     Sql(String, Vec<String>),
     Cell(Vec<SpecExpr>),
+    Factor { column: String, reference: Option<String>, by: Option<Box<SpecTerm>> },
     Unary(&'static str, Box<SpecExpr>),
     Binary(&'static str, Box<SpecExpr>, Box<SpecExpr>),
 }
@@ -1514,6 +1648,10 @@ impl Serialize for SpecExpr {
                     seq.serialize_element(a)?;
                 }
                 seq.end()
+            }
+            SpecExpr::Factor { column, reference, by } => {
+                let by = by.as_ref().map(|by| (&by.name, &by.expr));
+                ("factor", column, reference, by.map(|b| b.0), by.map(|b| b.1)).serialize(serializer)
             }
             SpecExpr::Unary(op, arg) => {
                 let mut seq = serializer.serialize_seq(Some(2))?;
@@ -2031,7 +2169,7 @@ impl Default for ModelSpecOptions {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, Serialize)]
 struct SpecTerm {
     name: String,
     expr: SpecExpr,
@@ -2060,7 +2198,9 @@ struct ModelSpecJson {
 }
 
 fn variable_to_term(var: &VariableRecord) -> Result<SpecTerm> {
-    let expr = if var.is_expr() {
+    let expr = if let Some(factor) = &var.factor {
+        factor.clone()
+    } else if var.is_expr() {
         let sql = var.sql_expression()?;
         let parsed = parse_expr_text(&var.name, &sql, false);
         match parsed {

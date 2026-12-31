@@ -19,6 +19,9 @@ ols(
 \verb{outcome ~ regressors | fixed effects | endogenous ~ instruments}.
 Mark mediators with \code{via()}, for example \code{y ~ x + via(m1, m2) | unit}.
 Transformations: \code{log()}, \code{log1p()}, \code{exp()}, \code{sqrt()}, powers and \code{I()}.
+Factors: \code{i(f)}, \code{i(f, x)} and \code{i(f, ref = 2000)} give one coefficient per
+level, as in \code{fixest}. Text and factor columns are read as \code{i(f)}, with
+their levels in alphabetical order.
 Other R functions, such as \code{poly()}, are not available.}
 
 \item{data}{A data frame, an Arrow table, or the path of a Parquet, CSV,

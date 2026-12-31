@@ -76,7 +76,7 @@ Julia follows later in the same way as R.
 
 ## v0.9.1: everyday regression
 
-- [ ] Factor variables: `i(f)`, `i(f, x)`, `C(f)`, text columns, reference level. Gives simple event studies. (M)
+- [x] Factor variables: `i(f)`, `i(f, x)`, `C(f)`, text columns, reference level. Gives simple event studies. (M)
 - [ ] Interactions of three or more variables; IV part without parentheses. (S)
 - [x] R², adjusted and within R², RMSE, information criteria, level of confidence intervals. (S)
 - [ ] [Tests written as formulas](design/formula-syntax.md#tests): `fit.test("x1 = x2")`, joint and nonlinear. (M)

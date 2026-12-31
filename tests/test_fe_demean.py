@@ -769,22 +769,13 @@ def test_iterative_demean_memory_guard_accounts_for_dense_matrix():
     # R = 1_500 <= 2_000, so R^2 * 16 = 36 MB; under memory_limit='64MB',
     # 0.45 * 64MB (~28.8MB) < 36MB -> must fall back to pcg-sql instead of a solve in memory.
     rng = np.random.default_rng(12)
-    n_u, n_t = 1_600, 1_500
-    rows = []
-    for u in range(n_u):
-        start = u % (n_t - 3)
-        for dt in range(3):
-            rows.append((u, start + dt))
+    # Random periods connect the units well, so that pcg-sql needs few iterations.
+    n_u, n_t = 3_000, 1_500
+    rows = [(u, t) for u in range(n_u) for t in rng.choice(n_t, 3, replace=False)]
     df = pd.DataFrame(rows, columns=["u", "t"])
     df["x"] = rng.normal(size=len(df))
     df["y"] = 2.0 * df["x"] + 0.01 * df["u"] + 0.02 * df["t"] + rng.normal(0, 0.2, size=len(df))
 
-    m = ols(
-        "y ~ x | u + t",
-        data=df,
-        vcov="HC1",
-        engine="duckdb",
-        memory_limit="64MB",
-        resources="off",
-    )
-    assert m.demean_method == "pcg-sql"
+    for memory_limit, method in (("64MB", "pcg-sql"), ("4GB", "direct")):
+        m = ols("y ~ x | u + t", data=df, vcov="HC1", engine="duckdb", memory_limit=memory_limit, resources="off")
+        assert m.demean_method == method

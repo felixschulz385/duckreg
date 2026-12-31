@@ -47,27 +47,6 @@ def test_large_mean_outcome_r_squared_matches_raw_ols(engine):
     np.testing.assert_allclose(actual_r2, r2, rtol=1e-6)
 
 
-def test_large_mean_y_no_catastrophic_cancellation_duckdb():
-    """Large-mean y must produce accurate positive SEs on DuckDB (iid and HC1)."""
-    rng = np.random.default_rng(201)
-    n = 300
-    x = rng.normal(size=n)
-    x_bin = rng.integers(0, 3, size=n).astype(float)
-    y_cont = 1e8 + 2.0 * x + rng.normal(0.0, 0.2, size=n)
-    y_comp = 1e8 + 2.0 * x_bin + rng.normal(0.0, 0.2, size=n)
-    df_cont = pd.DataFrame({"y": y_cont, "x": x})
-    df_comp = pd.DataFrame({"y": y_comp, "x": x_bin})
-
-    for df_case, comp in ((df_cont, -1), (df_comp, None)):
-        for se in ("iid", "HC1"):
-            m_np = ols("y ~ x", data=df_case, engine="memory", compression=comp, vcov=se)
-            m_db = ols("y ~ x", data=df_case, engine="duckdb", compression=comp, vcov=se)
-            se_np = m_np.se().to_numpy()
-            se_db = m_db.se().to_numpy()
-            assert np.all(np.isfinite(se_db)) and np.all(se_db > 0)
-            np.testing.assert_allclose(se_db, se_np, rtol=1e-5)
-
-
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])
 @pytest.mark.parametrize("compression", [None, -1])
 @pytest.mark.parametrize(

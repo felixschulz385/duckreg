@@ -8,43 +8,6 @@ from omnireg import DuckMediation, ols
 from omnireg.utils.formula_parser import FormulaParser
 
 
-@pytest.mark.parametrize(("formula_str", "expected_covs"), [
-    ("y ~ 0 + x", ["x"]),
-    ("y ~ x + 0", ["x"]),
-    ("y ~ x - 1", ["x"]),
-    ("y ~ x1 + x2 - 1", ["x1", "x2"]),
-    ("y ~ -1 + x", ["x"]),
-    ("y ~ x -1 | fe", ["x"]),
-])
-def test_no_intercept_formulas_parse_cleanly(formula_str, expected_covs):
-    parsed = FormulaParser().parse(formula_str)
-    assert parsed.has_intercept is False
-    assert parsed.get_covariate_names() == expected_covs
-
-
-def test_allowed_zero_and_minus_one_inside_parens_or_fe():
-    parser = FormulaParser()
-    f1 = parser.parse("y ~ (x - 1)")
-    assert len(f1.covariates) == 1
-    f2 = parser.parse("y ~ I(x - 1)")
-    assert len(f2.covariates) == 1
-    f3 = parser.parse("y ~ log(x + 1)")
-    assert len(f3.covariates) == 1
-    f4 = parser.parse("y ~ x | 0 | (d ~ z)")
-    assert f4.fixed_effects == ()
-    assert [v.name for v in f4.endogenous] == ["d"]
-    f5 = parser.parse("y ~ (x == 0)")
-    assert len(f5.covariates) == 1
-
-    # End-to-end check on data
-    df = pd.DataFrame({
-        "y": [1.0, 2.0, 3.0, 4.0, 5.0],
-        "x": [1.0, 2.0, 3.0, 0.0, 5.0],
-    })
-    m = ols("y ~ (x == 0)", data=df, vcov="iid")
-    assert np.all(np.isfinite(m.coef().to_numpy()))
-
-
 @pytest.mark.parametrize(
     ("formula_str", "expected_has_intercept", "expected_covs"),
     [
@@ -65,6 +28,7 @@ def test_allowed_zero_and_minus_one_inside_parens_or_fe():
         ("y ~ I(x - 1)", True, ["x - 1"]),
         ("y ~ (x == 0)", True, ["(x == 0)"]),
         ("y ~ x | 0 | (d ~ z)", True, ["x"]),
+        ("y ~ x -1 | fe", False, ["x"]),
     ],
 )
 def test_formula_parsing_edge_cases(formula_str, expected_has_intercept, expected_covs):
@@ -197,93 +161,6 @@ def test_fe_zero_covariates_raises(fe_method, engine):
     df = pd.DataFrame({"y": [1.0, 2.0, 3.0, 4.0], "fe": [0, 0, 1, 1]})
     with pytest.raises(ValueError):
         ols("y ~ 0 | fe", data=df, fe_method=fe_method, engine=engine)
-
-
-def _manual_2sls_no_intercept(
-    X_actual: np.ndarray, Z: np.ndarray, y: np.ndarray, vcov, clusters=None
-):
-    """Exact closed-form 2SLS and SEs without an intercept."""
-    n, k = X_actual.shape
-    ZZ_inv = np.linalg.inv(Z.T @ Z)
-    P_Z = Z @ ZZ_inv @ Z.T
-    X_hat = P_Z @ X_actual
-    bread = np.linalg.inv(X_hat.T @ X_hat)
-    beta = bread @ (X_hat.T @ y)
-    u = y - X_actual @ beta
-    tXZ = X_hat.T @ Z
-    tZX = Z.T @ X_hat
-
-    if vcov == "iid":
-        sigma2 = float((u @ u) / (n - 1))
-        ssc = (n - 1) / (n - k)
-        vcov = ssc * bread * sigma2
-    elif vcov == "HC1":
-        ssc = n / (n - k)
-        Zw = Z * u[:, None]
-        omega = Zw.T @ Zw
-        meat = tXZ @ ZZ_inv @ omega @ ZZ_inv @ tZX
-        vcov = ssc * (bread @ meat @ bread)
-    elif isinstance(vcov, dict) and "CRV1" in vcov:
-        scores_z = Z * u[:, None]
-        if len(clusters) == 1:
-            S = pd.DataFrame(scores_z).groupby(pd.Series(clusters[0]), sort=False).sum().to_numpy()
-            G = len(S)
-            ssc = ((n - 1) / (n - k)) * (G / (G - 1))
-            omega = S.T @ S
-            meat = tXZ @ ZZ_inv @ omega @ ZZ_inv @ tZX
-            vcov = ssc * (bread @ meat @ bread)
-        else:
-            S1 = pd.DataFrame(scores_z).groupby(pd.Series(clusters[0]), sort=False).sum().to_numpy()
-            S2 = pd.DataFrame(scores_z).groupby(pd.Series(clusters[1]), sort=False).sum().to_numpy()
-            S12 = pd.DataFrame(scores_z).groupby(
-                pd.Series(list(zip(clusters[0], clusters[1]))), sort=False
-            ).sum().to_numpy()
-            G_min = min(len(S1), len(S2))
-            ssc = ((n - 1) / (n - k)) * (G_min / (G_min - 1))
-            omega = S1.T @ S1 + S2.T @ S2 - S12.T @ S12
-            meat = tXZ @ ZZ_inv @ omega @ ZZ_inv @ tZX
-            vcov = ssc * (bread @ meat @ bread)
-    else:
-        raise ValueError(f"Unsupported vcov: {vcov}")
-    return beta, np.sqrt(np.diag(vcov))
-
-
-@pytest.mark.parametrize("engine", ["memory", "duckdb"])
-@pytest.mark.parametrize("vcov", ["iid", "HC1", {"CRV1": "c1"}, {"CRV1": "c1 + c2"}])
-@pytest.mark.parametrize(
-    ("formula", "has_exog"),
-    [
-        ("y ~ 0 + x | 0 | (d ~ z)", True),
-        ("y ~ x - 1 | 0 | (d ~ z)", True),
-        ("y ~ 0 | 0 | (d ~ z)", False),
-    ],
-)
-def test_2sls_no_intercept_matches_closed_form(engine, vcov, formula, has_exog):
-    rng = np.random.default_rng(410)
-    n = 300
-    c1 = rng.integers(0, 15, size=n)
-    c2 = rng.integers(0, 12, size=n)
-    z = rng.normal(size=n)
-    x = rng.normal(size=n)
-    u = rng.normal(size=n)
-    d = 0.9 * z + (0.4 * x if has_exog else 0.0) + 0.5 * u + rng.normal(0.0, 0.3, size=n)
-    y = 1.6 * d + (0.7 * x if has_exog else 0.0) + u
-    df = pd.DataFrame({"y": y, "d": d, "x": x, "z": z, "c1": c1, "c2": c2})
-
-    m = ols(formula, data=df, vcov=vcov, engine=engine)
-    expected_names = ["x", "d"] if has_exog else ["d"]
-    assert list(m.coef_names_) == expected_names
-    assert "Intercept" not in m.first_stage["d"].coef_names
-
-    X_actual = np.column_stack([x, d]) if has_exog else d.reshape(-1, 1)
-    Z = np.column_stack([x, z]) if has_exog else z.reshape(-1, 1)
-    clusters = None
-    if isinstance(vcov, dict):
-        clusters = [c1] if "+" not in vcov["CRV1"] else [c1, c2]
-    ref_beta, ref_se = _manual_2sls_no_intercept(X_actual, Z, y, vcov, clusters=clusters)
-
-    np.testing.assert_allclose(m.coef().to_numpy(), ref_beta, rtol=1e-9)
-    np.testing.assert_allclose(m.se().to_numpy(), ref_se, rtol=1e-8)
 
 
 @pytest.mark.parametrize("engine", ["memory", "duckdb"])

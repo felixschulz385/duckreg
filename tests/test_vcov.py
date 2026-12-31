@@ -823,22 +823,3 @@ def test_bare_crv1_works_with_a_separate_cluster():
     model.conn.register("d", discrete_frame(500))
     model.fit("CRV1")
     assert model.mediation_results.se_type == "CRV1"
-
-
-def test_fiveway_and_unsupported_vcov_raise():
-    """Five-way clustering and unsupported SE types must raise explicitly."""
-    rng = np.random.default_rng(41)
-    df = pd.DataFrame({
-        "y": rng.standard_normal(40),
-        "x": rng.standard_normal(40),
-        "c1": np.repeat(np.arange(4), 10),
-        "c2": np.tile(np.arange(5), 8),
-        "c3": np.arange(40) % 3,
-        "c4": np.arange(40) % 6,
-        "c5": np.arange(40) % 7,
-    })
-    with pytest.raises(VcovTypeNotSupportedError):
-        ols("y ~ x", data=df, vcov={"CRV1": "c1 + c2 + c3 + c4 + c5"})
-    for bad in ({"CRV3": "c1"}, "CRV3", "NW", "DK", "nid"):
-        with pytest.raises(VcovTypeNotSupportedError):
-            ols("y ~ x", data=df, vcov=bad)

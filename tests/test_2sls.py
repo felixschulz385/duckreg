@@ -1058,6 +1058,7 @@ def _rss(m):
 @pytest.mark.parametrize("formula,has_intercept,exog_cols,endog_cols,inst_cols", [
     ("y ~ x | 0 | (d1 ~ z1)", True, ["x"], ["d1"], ["z1"]),
     ("y ~ 0 + x | 0 | (d1 ~ z1)", False, ["x"], ["d1"], ["z1"]),
+    ("y ~ x - 1 | 0 | (d1 ~ z1)", False, ["x"], ["d1"], ["z1"]),
     ("y ~ 0 | 0 | (d1 ~ z1)", False, [], ["d1"], ["z1"]),
     ("y ~ 1 | 0 | (d1 ~ z1)", True, [], ["d1"], ["z1"]),
     ("y ~ x | 0 | (d1 ~ z1 + z2)", True, ["x"], ["d1"], ["z1", "z2"]),
@@ -1068,6 +1069,11 @@ def test_nofe_parity_all_specs_and_vcov(formula, has_intercept, exog_cols, endog
     df = _make_iv_df(n=300, seed=503)
     m_duck = ols(formula, data=df, vcov=vcov, engine="duckdb")
     m_np = ols(formula, data=df, vcov=vcov, engine="memory")
+
+    names = ["Intercept"] * has_intercept + exog_cols + endog_cols
+    for m in (m_duck, m_np):
+        assert list(m.coef_names_) == names
+        assert ("Intercept" in m.first_stage["d1"].coef_names) == has_intercept
 
     n = len(df)
     ones = [np.ones(n)] if has_intercept else []
@@ -1213,21 +1219,6 @@ def test_overlapping_and_collinear_exog_inst_and_error_cases(engine):
     df["d_copy"] = df["d1"]
     with pytest.raises(ValueError, match="collinear"):
         ols("y ~ x | 0 | (d1 + d_copy ~ z1 + z2)", data=df, vcov="HC1", engine=engine)
-
-
-def test_iid_first_stage_matches_across_engines():
-    df = _make_iv_df(n=240, seed=508)
-
-    m_iid = ols("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, vcov="iid", engine="duckdb")
-    assert np.all(np.isfinite(m_iid.se().to_numpy()))
-
-    # Compare against numpy engine
-    m_np = ols("y ~ x | 0 | (d1 + d2 ~ z1 + z2)", data=df, vcov="iid", engine="memory")
-    np.testing.assert_allclose(m_iid.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-10)
-    for e in ("d1", "d2"):
-        np.testing.assert_allclose(
-            m_iid.first_stage[e].f_statistic, m_np.first_stage[e].f_statistic, rtol=1e-10
-        )
 
 
 def test_lazy_df_compressed_after_gc_and_retain_compressed(tmp_path):

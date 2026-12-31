@@ -1,6 +1,6 @@
 Package: omnireg
 Title: Fast Least-Squares Regression for Data of Any Size
-Version: 0.9.0
+Version: 0.9.0.9000
 Authors@R: c(
     person("Felix", "Schulz", email = "felix@zoelch-schulz.de", role = c("aut", "cre")),
     person("Apoorva", "Lal", email = "lal.apoorva@gmail.com", role = "aut",

@@ -2313,6 +2313,8 @@ fn parse_subset(text: &str) -> Result<SpecExpr> {
 struct ModelSpecOptions {
     vcov: String,
     ssc: Option<serde_json::Value>,
+    weights: Option<String>,
+    weights_type: String,
     subset: Option<String>,
     singletons: String,
 }
@@ -2322,6 +2324,8 @@ impl Default for ModelSpecOptions {
         Self {
             vcov: "HC1".to_string(),
             ssc: None,
+            weights: None,
+            weights_type: "aweights".to_string(),
             subset: None,
             singletons: "iterative".to_string(),
         }
@@ -2332,6 +2336,13 @@ impl Default for ModelSpecOptions {
 struct SpecTerm {
     name: String,
     expr: SpecExpr,
+}
+
+#[derive(Serialize)]
+struct SpecWeights {
+    term: SpecTerm,
+    #[serde(rename = "type")]
+    kind: String,
 }
 
 #[derive(Serialize)]
@@ -2355,6 +2366,8 @@ struct ModelSpecJson {
     intercept: bool,
     vcov: String,
     ssc: crate::spec::Ssc,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    weights: Option<SpecWeights>,
     sample: SpecSample,
 }
 
@@ -2386,6 +2399,37 @@ fn variable_to_term(var: &VariableRecord) -> Result<SpecTerm> {
         name: var.display_name.clone(),
         expr,
     })
+}
+
+/// The term in `weights`, such as `~ pop`, `~ log(pop)` or `pop`.
+fn parse_weights(text: &str) -> Result<SpecTerm> {
+    let wrong = || {
+        Error::Message(format!(
+            "weights must be one numeric column or a transformation of one, such as '~ pop' or '~ log(pop)', got {}",
+            py_repr(text)
+        ))
+    };
+    let term = text.trim();
+    let term = term.strip_prefix('~').unwrap_or(term);
+    if term.contains('~') {
+        return Err(wrong());
+    }
+    let parsed = parse_formula_record(&format!("_weights_ ~ {term}")).map_err(|_| wrong())?;
+    let mut terms = parsed.covariates.iter().filter(|v| !v.is_intercept());
+    let (Some(var), None) = (terms.next(), terms.next()) else {
+        return Err(wrong());
+    };
+    let others = parsed.interactions.len()
+        + parsed.fixed_effects.len()
+        + parsed.merged_fes.len()
+        + parsed.endogenous.len()
+        + parsed.instruments.len()
+        + parsed.mediators.len();
+    let term = variable_to_term(var)?;
+    if others > 0 || !parsed.has_intercept || matches!(term.expr, SpecExpr::Factor { .. }) {
+        return Err(wrong());
+    }
+    Ok(term)
 }
 
 pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
@@ -2503,6 +2547,12 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         .map(parse_subset)
         .transpose()?;
 
+    crate::spec::analytic_weights(&options.weights_type)?;
+    let weights = match &options.weights {
+        Some(text) => Some(SpecWeights { term: parse_weights(text)?, kind: options.weights_type }),
+        None => None,
+    };
+
     let spec = ModelSpecJson {
         outcomes,
         exogenous,
@@ -2516,6 +2566,7 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         intercept: parsed.has_intercept,
         vcov: dep.method,
         ssc: crate::spec::Ssc::parse(options.ssc)?,
+        weights,
         sample: SpecSample {
             where_expr,
             singletons: options.singletons,

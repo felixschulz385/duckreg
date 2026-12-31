@@ -197,7 +197,21 @@ fn expand(
 
 fn all_terms(spec: &ModelSpec) -> impl Iterator<Item = &Term> {
     let keys = spec.effects.iter().chain(&spec.clusters).chain(spec.nested.iter().map(|(_, parent)| parent));
-    spec.outcomes.iter().chain(spec.right_hand_side()).chain(keys)
+    spec.numeric_terms().chain(keys)
+}
+
+/// The model on the rows that count: those with a weight of zero are left out.
+fn weighted_rows(spec: &ModelSpec) -> ModelSpec {
+    let mut out = spec.clone();
+    if let Some(w) = &spec.weights {
+        let binary = |op, left, right| Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+        let positive = binary(BinaryOp::Gt, w.term.expr.clone(), Expr::Num(0.0));
+        out.sample.where_expr = Some(match out.sample.where_expr.take() {
+            Some(condition) => binary(BinaryOp::And, condition, positive),
+            None => positive,
+        });
+    }
+    out
 }
 
 fn is_text_type(dtype: &str) -> bool {
@@ -214,7 +228,7 @@ pub fn expand_in_duckdb(
     if !has_factors(spec) && !spec.exogenous.iter().chain(&spec.instruments).any(plain) {
         return Ok(BTreeMap::new());
     }
-    let source = filtered_source(conn, relation, all_terms(spec).map(|t| &t.expr), spec)?;
+    let source = filtered_source(conn, relation, all_terms(spec).map(|t| &t.expr), &weighted_rows(spec))?;
     let types = &source.types;
     expand(spec, |c| types.get(c).is_some_and(|t| is_text_type(t)), |_, columns| {
         let mut out = Vec::with_capacity(columns.len());
@@ -282,7 +296,7 @@ pub fn expand_in_memory(
             term.expr.collect_columns(&mut found);
             used.extend(found.into_iter().filter(|c| seen.insert(c.to_string())).map(str::to_string));
         }
-        let keep = arrays::sample_rows(host, columns, &used, spec.sample.where_expr.as_ref())?;
+        let keep = arrays::sample_rows(host, columns, &used, weighted_rows(spec).sample.where_expr.as_ref())?;
         names.iter().map(|name| checked(arrays::distinct_levels(&columns[name], &keep, name)?, name)).collect()
     })
 }

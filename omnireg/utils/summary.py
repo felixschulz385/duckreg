@@ -156,6 +156,8 @@ def format_model_summary(
         cluster_col = model_spec.get('cluster_col')
         if cluster_col:
             lines.append(f"Clustering: {cluster_col}")
+        if 'weights' in model_spec:
+            lines.append(f"Weights: {model_spec['weights']} ({model_spec['weights_type']})")
     
     # Sample information
     sample_info = model_summary.get('sample_info', {})

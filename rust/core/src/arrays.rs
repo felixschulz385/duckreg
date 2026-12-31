@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::absorb::{check_balanced, group_mean_name};
-use crate::engine::{dedupe_terms, Engine, Gram, Meat, Scores};
+use crate::engine::{check_weights, dedupe_terms, weight_scale, Engine, Gram, Meat, Scores};
 use crate::factor::FactorLevels;
 use crate::host::{Error, Interrupt, Result};
 use crate::linalg::{
@@ -147,7 +147,13 @@ pub struct ArrayFrame<'a, 'h> {
     raw: HashMap<String, KeyData<'a>>,
     codes: HashMap<String, (Vec<u32>, usize)>,
     off: HashMap<String, f64>,
+    /// Sum of the logs of the scaled analytic weights.
+    pub log_weights: f64,
+    /// Weight of each row in sums and cross-products: the observations it stands for times `analytic`.
     weight: Option<Vec<f64>>,
+    /// Analytic weight of the observations in each row, scaled to a mean of 1 by `weight_scale`.
+    analytic: Option<Vec<f64>>,
+    weight_scale: f64,
     within: Option<Vec<f64>>,
     within_cols: Vec<String>,
 }
@@ -249,18 +255,25 @@ impl ArrayFrame<'_, '_> {
             KeyData::Dense { codes, .. } => OwnedColumn::Integer(codes.iter().map(|&c| i64::from(c)).collect()),
         }));
         let rows = self.rows();
-        out.push(OwnedColumn::Integer(match &self.weight {
-            Some(n) => n.iter().map(|&n| n as i64).collect(),
-            None => vec![1; rows],
+        out.push(OwnedColumn::Integer(match (&self.weight, &self.analytic) {
+            (Some(n), None) => n.iter().map(|&n| n as i64).collect(),
+            (Some(n), Some(w)) => n.iter().zip(w).map(|(n, w)| (n / w).round() as i64).collect(),
+            (None, _) => vec![1; rows],
         }));
         out.push(value(&outcome.to_string()));
         // an outcome that is also a regressor does not vary within a row
         let q = self.within_cols.len();
         let at = self.within_cols.iter().position(|c| c == outcome);
         out.push(OwnedColumn::Float(match (&self.within, at) {
-            (Some(w), Some(i)) => (0..rows).map(|row| w[row * q * q + i * q + i]).collect(),
+            (Some(w), Some(i)) => {
+                let one = |row: usize| self.analytic.as_ref().map_or(1.0, |a| a[row]);
+                (0..rows).map(|row| w[row * q * q + i * q + i] / one(row)).collect()
+            }
             _ => vec![0.0; rows],
         }));
+        if let Some(w) = &self.analytic {
+            out.push(OwnedColumn::Float(w.iter().map(|w| w / self.weight_scale).collect()));
+        }
         out
     }
 }
@@ -615,6 +628,7 @@ impl Engine for ArrayFrame<'_, '_> {
                         }
                     }
 
+                    let analytic = self.analytic.as_ref().map(|a| &a[start..end]);
                     // Leverage adjustment for HC2 / HC3
                     if let Some((bread, power)) = scores.leverage {
                         let exp_neg2p = -2.0 * power;
@@ -629,6 +643,9 @@ impl Engine for ArrayFrame<'_, '_> {
                                 }
                                 h += si * sum;
                             }
+                            if let Some(a) = analytic {
+                                h *= a[t];
+                            }
                             let one_minus_h = (1.0 - h).max(1e-10);
                             let factor = if power == 0.5 {
                                 1.0 / one_minus_h
@@ -638,6 +655,13 @@ impl Engine for ArrayFrame<'_, '_> {
                                 one_minus_h.powf(exp_neg2p)
                             };
                             q_buf[t] *= factor;
+                        }
+                    }
+
+                    // the weight is in `q_buf` once already
+                    if let (Some(a), true) = (analytic, scores.robust) {
+                        for (qv, &av) in q_buf[..len].iter_mut().zip(a) {
+                            *qv *= av;
                         }
                     }
 
@@ -1224,8 +1248,7 @@ pub fn prepare<'a, 'h>(
         }
     }
 
-    // Outcome and right-hand side must be numeric.
-    for t in spec.outcomes.iter().chain(spec.right_hand_side()) {
+    for t in spec.numeric_terms() {
         if !numeric.contains(&t.name) {
             return Err(Error::Message(format!(
                 "column '{}' must be numeric",
@@ -1265,6 +1288,31 @@ pub fn prepare<'a, 'h>(
         }
     }
 
+    let mut weight: Option<Vec<f64>> = None;
+    if let Some(w) = &spec.weights {
+        let name = &w.term.name;
+        let mut values = match x.get(name) {
+            Some(v) => v.to_vec(),
+            None => raw[name].to_f64_vec()?,
+        };
+        let count = |test: &dyn Fn(f64) -> bool| values.iter().filter(|&&v| test(v)).count();
+        let zero = count(&|v| v == 0.0);
+        check_weights(w, zero, count(&|v| v < 0.0), count(&|v| v.fract() != 0.0), warnings)?;
+        if zero > 0 {
+            let positive: Vec<bool> = values.iter().map(|&v| v > 0.0).collect();
+            n_obs -= zero;
+            for val in x.values_mut() {
+                *val = Cow::Owned(filter_slice(val, &positive, n_obs));
+            }
+            for key in raw.values_mut() {
+                *key = key.filter(&positive, n_obs);
+            }
+            values = filter_slice(&values, &positive, n_obs);
+        }
+        weight = Some(values);
+    }
+    let frequency = weight.as_deref().filter(|_| spec.weights.as_ref().is_some_and(|w| !w.analytic));
+
     // Drop singletons of `effects`.
     let mut singletons_dropped = 0usize;
     let mut codes_map: HashMap<String, (Vec<u32>, usize)> = HashMap::new();
@@ -1300,7 +1348,8 @@ pub fn prepare<'a, 'h>(
                 }
                 for (i, &c) in code.iter().enumerate() {
                     if first_pass || s_keep[i] {
-                        counts[f][c as usize] += 1;
+                        // a row with a larger frequency weight is several observations
+                        counts[f][c as usize] += if frequency.is_some_and(|w| w[i] > 1.0) { 2 } else { 1 };
                     }
                 }
             }
@@ -1330,6 +1379,7 @@ pub fn prepare<'a, 'h>(
             for key in raw.values_mut() {
                 *key = key.filter(&s_keep, active_n);
             }
+            weight = weight.map(|w| filter_slice(&w, &s_keep, active_n));
             for (e, (c, nl)) in uniq_effects.iter().zip(fe_codes.into_iter().zip(max_levels)) {
                 let filtered = filter_slice(&c, &s_keep, active_n);
                 let compacted = compact_u32(&filtered, nl);
@@ -1340,6 +1390,18 @@ pub fn prepare<'a, 'h>(
             for (e, (c, nl)) in uniq_effects.into_iter().zip(fe_codes.into_iter().zip(max_levels)) {
                 codes_map.insert(e, (c, nl));
             }
+        }
+    }
+
+    let (mut analytic, mut scale, mut log_weights) = (None, 1.0, 0.0);
+    if let (Some(w), Some(values)) = (&spec.weights, &mut weight) {
+        let sum: f64 = values.iter().sum();
+        if !w.analytic {
+            n_obs = sum as usize;
+        } else if n_obs > 0 {
+            (scale, log_weights) = weight_scale(n_obs as f64, sum, values.iter().map(|w| w.ln()).sum());
+            values.iter_mut().for_each(|w| *w *= scale);
+            analytic = Some(values.clone());
         }
     }
 
@@ -1362,7 +1424,10 @@ pub fn prepare<'a, 'h>(
         raw,
         codes: codes_map,
         off: HashMap::new(),
-        weight: None,
+        log_weights,
+        weight,
+        analytic,
+        weight_scale: scale,
         within: None,
         within_cols: Vec::new(),
     })
@@ -1374,7 +1439,7 @@ pub fn distinct_ratio(
     identity_keys: &[String],
     seed: i64,
 ) -> Result<f64> {
-    if value_keys.is_empty() && identity_keys.is_empty() {
+    if value_keys.is_empty() && identity_keys.is_empty() && frame.weight.is_none() {
         return Ok(0.0);
     }
     let rows = frame.rows();
@@ -1388,7 +1453,8 @@ pub fn distinct_ratio(
         frame.need_group(k)?;
     }
 
-    let val_slices: Vec<&[f64]> = value_keys.iter().map(|k| frame.x[k].as_ref()).collect();
+    let mut val_slices: Vec<&[f64]> = value_keys.iter().map(|k| frame.x[k].as_ref()).collect();
+    val_slices.extend(frame.weight.as_deref());
     let id_keys: Vec<&KeyData<'_>> = identity_keys.iter().map(|k| &frame.raw[k]).collect();
 
     let mut timer = InterruptTimer::new();
@@ -1466,11 +1532,11 @@ pub fn compress<'a, 'h>(
     }
     uniq_cols.sort_by_key(|c| frame.position.get(c).copied().unwrap_or(usize::MAX));
 
-    let n_obs = frame.n_obs;
+    let n_rows = frame.rows();
     let q = uniq_cols.len();
     let mut timer = InterruptTimer::new();
 
-    if n_obs == 0 {
+    if n_rows == 0 {
         let mut out_x = HashMap::new();
         for k in uniq_keys.iter().chain(uniq_cols.iter()) {
             out_x.insert(k.clone(), Cow::Owned(Vec::new()));
@@ -1500,7 +1566,10 @@ pub fn compress<'a, 'h>(
             raw: out_raw,
             codes: out_codes,
             off: HashMap::new(),
+            log_weights: 0.0,
             weight: Some(Vec::new()),
+            analytic: None,
+            weight_scale: 1.0,
             within: Some(Vec::new()),
             within_cols: uniq_cols,
         });
@@ -1513,7 +1582,7 @@ pub fn compress<'a, 'h>(
             let mut out = Vec::with_capacity(uniq_keys.len());
             for k in &uniq_keys {
                 let src = frame.x[k].as_ref();
-                let mut vec = Vec::with_capacity(n_obs);
+                let mut vec = Vec::with_capacity(n_rows);
                 for (i, &v) in src.iter().enumerate() {
                     if i & 65535 == 0 {
                         timer.poll(frame.host)?;
@@ -1530,17 +1599,19 @@ pub fn compress<'a, 'h>(
             .collect(),
     };
 
-    let key_slices: Vec<&[f64]> = rounded_keys.iter().map(Cow::as_ref).collect();
+    let mut key_slices: Vec<&[f64]> = rounded_keys.iter().map(Cow::as_ref).collect();
+    // The rows of a pattern have the same weight, so everything below only scales with it.
+    key_slices.extend(frame.weight.as_deref());
     let by_refs: Vec<&KeyData<'_>> = uniq_by.iter().map(|b| &frame.raw[b]).collect();
 
     // Group rows into patterns.
     let (ids, first_row): (Vec<u32>, Vec<u32>) = if key_slices.is_empty() && by_refs.is_empty() {
-        (vec![0u32; n_obs], vec![0u32])
+        (vec![0u32; n_rows], vec![0u32])
     } else if key_slices.len() == 1 && by_refs.is_empty() {
         let s = key_slices[0];
         let mut map = U64IdMap::with_capacity(1024);
         let mut first = Vec::new();
-        let mut ids = Vec::with_capacity(n_obs);
+        let mut ids = Vec::with_capacity(n_rows);
         for (r, &v) in s.iter().enumerate() {
             if r & 16383 == 0 {
                 timer.poll(frame.host)?;
@@ -1555,8 +1626,8 @@ pub fn compress<'a, 'h>(
         (ids, first)
     } else {
         let mut map = RowGroupMap::with_capacity(1024);
-        let mut ids = Vec::with_capacity(n_obs);
-        for r in 0..n_obs {
+        let mut ids = Vec::with_capacity(n_rows);
+        for r in 0..n_rows {
             if r & 8191 == 0 {
                 timer.poll(frame.host)?;
             }
@@ -1580,12 +1651,12 @@ pub fn compress<'a, 'h>(
     let mut off_local = vec![0.0f64; q];
     for (j, &s) in col_slices.iter().enumerate() {
         let mut sum = 0.0f64;
-        for start in (0..n_obs).step_by(BLOCK_ROWS) {
+        for start in (0..n_rows).step_by(BLOCK_ROWS) {
             timer.poll(frame.host)?;
-            let end = (start + BLOCK_ROWS).min(n_obs);
+            let end = (start + BLOCK_ROWS).min(n_rows);
             sum += sum_unrolled8(&s[start..end]);
         }
-        off_local[j] = sum / (n_obs as f64);
+        off_local[j] = sum / (n_rows as f64);
     }
 
     // Pattern means of centred values.
@@ -1647,6 +1718,14 @@ pub fn compress<'a, 'h>(
         }
     }
 
+    if let Some(w) = &frame.weight {
+        for (p, &r) in first_row.iter().enumerate() {
+            let wp = w[r as usize];
+            n_pat[p] *= wp;
+            within[p * q * q..(p + 1) * q * q].iter_mut().for_each(|v| *v *= wp);
+        }
+    }
+
     let mut out_x: HashMap<String, Cow<'a, [f64]>> = HashMap::new();
     for (k, ks) in uniq_keys.iter().zip(key_slices.iter()) {
         out_x.insert(
@@ -1690,14 +1769,17 @@ pub fn compress<'a, 'h>(
         numeric: out_numeric,
         group_keys: seen_by,
         keys: Some(uniq_keys),
-        n_obs,
+        n_obs: frame.n_obs,
         dropped_nonfinite: frame.dropped_nonfinite,
         dropped_singletons: frame.dropped_singletons,
         x: out_x,
         raw: out_raw,
         codes: out_codes,
         off: total_off,
+        log_weights: frame.log_weights,
         weight: Some(n_pat),
+        analytic: frame.analytic.map(|a| first_row.iter().map(|&r| a[r as usize]).collect()),
+        weight_scale: frame.weight_scale,
         within: Some(within),
         within_cols: uniq_cols,
     })
@@ -1713,9 +1795,24 @@ fn column_mean(host: &mut dyn Interrupt, values: &[f64]) -> Result<f64> {
     Ok(sum / values.len() as f64)
 }
 
-fn count_levels(host: &mut dyn Interrupt, codes: &[u32], n_levels: usize) -> Result<Vec<f64>> {
+/// Rows per level, or the sums of their weights.
+fn count_levels(
+    host: &mut dyn Interrupt,
+    codes: &[u32],
+    n_levels: usize,
+    weight: Option<&[f64]>,
+) -> Result<Vec<f64>> {
     let mut timer = InterruptTimer::new();
     let mut counts = vec![0.0f64; n_levels];
+    if let Some(weight) = weight {
+        for (codes, weights) in codes.chunks(65536).zip(weight.chunks(65536)) {
+            timer.poll(host)?;
+            for (&c, w) in codes.iter().zip(weights) {
+                counts[c as usize] += w;
+            }
+        }
+        return Ok(counts);
+    }
     for block in codes.chunks(65536) {
         timer.poll(host)?;
         for &c in block {
@@ -1740,10 +1837,10 @@ pub fn add_group_means(
     for fe in effects {
         frame.ensure_codes(fe)?;
         let (codes, n_levels) = &frame.codes[fe];
-        counts.push(count_levels(frame.host, codes, *n_levels)?);
+        counts.push(count_levels(frame.host, codes, *n_levels, None)?);
     }
     let levels = effects.iter().cloned().zip(counts.iter().map(Vec::len)).collect();
-    let all = Levels::new(effects.iter().zip(&counts).map(|(fe, n)| (frame.codes[fe].0.as_slice(), n.as_slice())));
+    let all = Levels::new(None, effects.iter().zip(&counts).map(|(fe, n)| (frame.codes[fe].0.as_slice(), n.as_slice())));
     let equal = frame.n_obs > 0 && counts.iter().all(|c| c[0] >= 2.0 && c.iter().all(|&n| n == c[0]));
     let balanced = equal && (effects.len() == 1 || is_complete_grid(frame.host, &all, frame.n_obs)?);
     check_balanced(balanced, effects.len())?;
@@ -1809,8 +1906,8 @@ pub fn absorb<'a, 'h>(
         v
     };
 
-    let n_obs = frame.n_obs;
-    if n_obs == 0 {
+    let n_rows = frame.rows();
+    if n_rows == 0 {
         return Err(Error::Message(
             "No observations remain for estimation after filtering/compression.".into(),
         ));
@@ -1821,7 +1918,8 @@ pub fn absorb<'a, 'h>(
     }
 
     let mut timer = InterruptTimer::new();
-    let n_dbl = n_obs as f64;
+    let n_dbl = frame.n_obs as f64;
+    let weight = frame.weight.as_deref();
 
     // 1. Pre-demean sum of squares and SDs.
     let mut ss_before = HashMap::new();
@@ -1829,12 +1927,19 @@ pub fn absorb<'a, 'h>(
     let mut means_all = Vec::with_capacity(uniq_cols.len());
     for c in &uniq_cols {
         let s = frame.x[c].as_ref();
-        let m = column_mean(frame.host, s)?;
+        let m = match weight {
+            Some(w) => dot_unrolled8(s, w) / n_dbl,
+            None => column_mean(frame.host, s)?,
+        };
         means_all.push(m);
         let mut ss = 0.0f64;
-        for start in (0..n_obs).step_by(BLOCK_ROWS) {
+        for start in (0..n_rows).step_by(BLOCK_ROWS) {
             timer.poll(frame.host)?;
-            let end = (start + BLOCK_ROWS).min(n_obs);
+            let end = (start + BLOCK_ROWS).min(n_rows);
+            if let Some(w) = weight {
+                ss += s[start..end].iter().zip(&w[start..end]).map(|(v, w)| w * (v - m) * (v - m)).sum::<f64>();
+                continue;
+            }
             let mut acc = [0.0f64; 4];
             let (chunks, rem) = s[start..end].as_chunks::<4>();
             for ch in chunks {
@@ -1867,7 +1972,7 @@ pub fn absorb<'a, 'h>(
     let mut counts_list: Vec<Vec<f64>> = Vec::with_capacity(uniq_effects.len());
     for e in &uniq_effects {
         let (ref code, n_lv) = frame.codes[e];
-        let cnt = count_levels(frame.host, code, n_lv)?;
+        let cnt = count_levels(frame.host, code, n_lv, weight)?;
         levels.insert(e.clone(), n_lv);
         counts_list.push(cnt);
     }
@@ -1914,7 +2019,7 @@ pub fn absorb<'a, 'h>(
         ));
     }
     let number = |effects: &[usize]| {
-        Levels::new(effects.iter().map(|&i| (frame.codes[&uniq_effects[i]].0.as_slice(), counts_list[i].as_slice())))
+        Levels::new(weight, effects.iter().map(|&i| (frame.codes[&uniq_effects[i]].0.as_slice(), counts_list[i].as_slice())))
     };
 
     // Centre first: totals of values far from zero would cancel.
@@ -1928,7 +2033,7 @@ pub fn absorb<'a, 'h>(
     let all = number(&active);
     let method = if out.is_empty() {
         "probe"
-    } else if active.len() == 1 || is_complete_grid(host, &all, n_obs)? {
+    } else if active.len() == 1 || weight.is_none() && is_complete_grid(host, &all, n_rows)? {
         // Group means are exact here.
         let means = all.means(all.pass(host, &mut out, None)?);
         subtract(host, &mut out, &all, &means)?;
@@ -1958,14 +2063,15 @@ pub fn absorb<'a, 'h>(
 struct Levels<'a> {
     /// Codes per row and the number of the first level, per effect.
     codes: Vec<(&'a [u32], usize)>,
-    /// Rows per level.
+    /// Rows per level, or the sums of their weights.
     counts: Vec<f64>,
+    weight: Option<&'a [f64]>,
 }
 
 impl<'a> Levels<'a> {
     /// From the codes and the rows per level of each effect.
-    fn new<'c>(effects: impl Iterator<Item = (&'a [u32], &'c [f64])>) -> Self {
-        let mut out = Self { codes: Vec::new(), counts: Vec::new() };
+    fn new<'c>(weight: Option<&'a [f64]>, effects: impl Iterator<Item = (&'a [u32], &'c [f64])>) -> Self {
+        let mut out = Self { codes: Vec::new(), counts: Vec::new(), weight };
         for (codes, counts) in effects {
             out.codes.push((codes, out.counts.len()));
             out.counts.extend_from_slice(counts);
@@ -1973,8 +2079,8 @@ impl<'a> Levels<'a> {
         out
     }
 
-    /// Subtract the level effects in `minus` from every row, then sum the rows per level of `self`
-    /// (levels x columns).
+    /// Subtract the level effects in `minus` from every row, then the (weighted) sums of the rows per
+    /// level of `self` (levels x columns).
     fn pass(
         &self,
         host: &mut dyn Interrupt,
@@ -1998,8 +2104,10 @@ impl<'a> Levels<'a> {
             }
             for &(code, first) in &self.codes {
                 let l = first + code[row] as usize;
-                for (x, s) in out.iter().zip(&mut sums[l * k..(l + 1) * k]) {
-                    *s += x[row];
+                let sums = &mut sums[l * k..(l + 1) * k];
+                match self.weight {
+                    None => out.iter().zip(sums).for_each(|(x, s)| *s += x[row]),
+                    Some(w) => out.iter().zip(sums).for_each(|(x, s)| *s += w[row] * x[row]),
                 }
             }
         }
@@ -2021,7 +2129,7 @@ impl<'a> Levels<'a> {
 }
 
 fn subtract(host: &mut dyn Interrupt, out: &mut [Vec<f64>], levels: &Levels<'_>, effects: &[f64]) -> Result<()> {
-    let none = Levels { codes: Vec::new(), counts: Vec::new() };
+    let none = Levels { codes: Vec::new(), counts: Vec::new(), weight: None };
     none.pass(host, out, Some((levels, effects))).map(drop)
 }
 
@@ -2064,10 +2172,10 @@ fn solve_levels(
     let mut n_parts = Vec::with_capacity(rest.codes.len());
     let mut g_parts = Vec::new();
     for (i, &(code, first)) in rest.codes.iter().enumerate() {
-        n_parts.push((0, first, build_csr_from_pair(host, code_a, &a.counts, code, rest.size(i))?));
+        n_parts.push((0, first, count_pairs(host, a.weight, code_a, &a.counts, code, rest.size(i))?));
         let counts = &rest.counts[first..first + rest.size(i)];
         for (h, &(other, other_first)) in rest.codes.iter().enumerate().skip(i + 1) {
-            let g = build_csr_from_pair(host, code, counts, other, rest.size(h))?;
+            let g = count_pairs(host, a.weight, code, counts, other, rest.size(h))?;
             g_parts.push((other_first, first, g.transpose()));
             g_parts.push((first, other_first, g));
         }
@@ -3185,6 +3293,29 @@ fn filter_slice<T: Copy>(src: &[T], keep: &[bool], n_keep: usize) -> Vec<T> {
         }
     }
     out
+}
+
+/// Rows per pair of levels, or the sums of their weights. `n_a` are those per level of `code_a`.
+fn count_pairs(
+    host: &mut dyn Interrupt,
+    weight: Option<&[f64]>,
+    code_a: &[u32],
+    n_a: &[f64],
+    code_b: &[u32],
+    r: usize,
+) -> Result<CsrMatrix> {
+    let Some(weight) = weight else {
+        return build_csr_from_pair(host, code_a, n_a, code_b, r);
+    };
+    let (ids, n_pairs) = factorize_pair(host, code_a, n_a.len(), code_b, r)?;
+    let (mut rows, mut cols, mut sums) = (vec![0.0; n_pairs], vec![0.0; n_pairs], vec![0.0; n_pairs]);
+    for (((&id, &a), &b), w) in ids.iter().zip(code_a).zip(code_b).zip(weight) {
+        let id = id as usize;
+        rows[id] = f64::from(a);
+        cols[id] = f64::from(b);
+        sums[id] += w;
+    }
+    Ok(CsrMatrix::from_cells(n_a.len(), r, &rows, &cols, &sums))
 }
 
 fn build_csr_from_pair(

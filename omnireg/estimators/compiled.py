@@ -22,8 +22,12 @@ _NUMERIC = ("outcomes", "exogenous", "endogenous", "instruments", "mediators")
 _TERMS = (*_NUMERIC, "effects", "clusters")
 
 
+def _weight_terms(spec: ModelSpec) -> list:
+    return [spec.weights.term] if spec.weights else []
+
+
 def _all_terms(spec: ModelSpec) -> list:
-    return [t for field in _TERMS for t in getattr(spec, field)] + [p for _, p in spec.nested]
+    return [t for field in _TERMS for t in getattr(spec, field)] + [p for _, p in spec.nested] + _weight_terms(spec)
 
 
 def _column(data):
@@ -64,7 +68,8 @@ def core_columns(relation, spec: ModelSpec):
     in_terms = {c for t in terms for c in columns(t.expr)}
     # a plain grouping column only needs equal codes for equal values
     keys = {t.expr[1] for t in (*spec.effects, *spec.clusters) if t.expr[0] == "col"}
-    numbers = {c for field in _NUMERIC for t in getattr(spec, field) for c in columns(t.expr)}
+    numeric = [t for field in _NUMERIC for t in getattr(spec, field)] + _weight_terms(spec)
+    numbers = {c for t in numeric for c in columns(t.expr)}
     out, levels, lost = {}, {}, None
     for name in relation:
         data = relation[name]
@@ -109,7 +114,8 @@ def core_columns(relation, spec: ModelSpec):
 class _RetainedRows:
     """Rows of the regression, for ``_build_df_compressed``; a table in DuckDB or arrays."""
 
-    def __init__(self, outcome, regressors, clusters, arrays=None, conn=None, table=None):
+    def __init__(self, outcome, regressors, clusters, weighted, arrays=None, conn=None, table=None):
+        self.weighted = weighted  # the last column holds analytic weights
         self.names, self.arrays, self.conn, self.table = (outcome, regressors, clusters), arrays, conn, table
 
     def patterns(self) -> Dict[str, Any]:
@@ -118,10 +124,13 @@ class _RetainedRows:
         if arrays is None:
             found = self.conn.execute(f"SELECT * FROM {quote_identifier(self.table)}").fetchnumpy()
             arrays = [np.asarray(a) for a in found.values()]
+        extra = {}
+        if self.weighted:
+            *arrays, extra["weight"] = arrays
         *_, n, mean, within = arrays
         by = dict(zip(clusters, arrays[len(regressors):]))
         return {"n": n, "values": {**dict(zip(regressors, arrays)), outcome: mean}, "by": by,
-                "within": {outcome: within}}
+                "within": {outcome: within}, **extra}
 
     def drop(self) -> None:
         self.arrays = None
@@ -226,7 +235,7 @@ class CoreEstimator(_LinearEstimator):
 
         outcome, clusters = spec.outcomes[0].name, [t.name for t in spec.clusters]
         if self.retain_compressed or self.keep_connection_open:
-            retained = _RetainedRows(outcome, fit["regressors"], clusters, **rows)
+            retained = _RetainedRows(outcome, fit["regressors"], clusters, self._analytic, **rows)
             self._finalize_retention(retained, outcome, fit["regressors"], clusters)
 
         return self._linear_result(fit)

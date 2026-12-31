@@ -79,6 +79,8 @@ class _LinearEstimator(DuckEstimator):
         engine: str = "memory",
         remove_singletons: bool = True,
         vcov_spec: Optional[VcovSpec] = None,
+        weights: Optional[str] = None,
+        weights_type: str = "aweights",
         **kwargs,
     ):
         if formula is None and not self._allows_no_formula:
@@ -98,6 +100,9 @@ class _LinearEstimator(DuckEstimator):
         self.formula = formula
         self.subset = subset
         self.vcov_spec = vcov_spec
+        self.weights = weights
+        self.weights_type = weights_type
+        self._analytic = weights is not None and weights_type == "aweights"
         self.ssc_config = vcov_spec.ssc.to_dict() if vcov_spec is not None else None
 
         if formula is not None:
@@ -138,6 +143,17 @@ class _LinearEstimator(DuckEstimator):
     def get_vcov_fe_params(self) -> Tuple[int, int, int, int]:
         """Return (k_fe, n_fe, k_fe_nested, n_fe_fully_nested)."""
         return (self._k_fe, len(self.fe_cols), *self._fe_nesting_cache)
+
+    def _weights_info(self) -> Dict[str, str]:
+        """Entries of ``as_dict()["model_spec"]``; none without weights."""
+        if self.weights is None:
+            return {}
+        return {"weights": self.weights.strip().removeprefix("~").strip(), "weights_type": self.weights_type}
+
+    def as_dict(self) -> Dict[str, Any]:
+        result = super().as_dict()
+        result["model_spec"].update(self._weights_info())
+        return result
 
     @property
     def nobs(self) -> int:
@@ -248,6 +264,8 @@ class _LinearEstimator(DuckEstimator):
                 data[c_sql] = p["by"][c]
 
         data[self._weight_col] = n
+        if "weight" in p:
+            data["__omnireg_weight__" if "weight" in data else "weight"] = p["weight"]
         y_sql = self.formula.outcomes[0].sql_name if self.formula is not None else outcome
         mean_y = np.asarray(p["values"][outcome], dtype=np.float64)
         wss_y = np.asarray(p["within"][outcome], dtype=np.float64)
@@ -337,6 +355,8 @@ class _LinearEstimator(DuckEstimator):
             vcov=vcov_text,
             subset=subset_clean,
             singletons=singleton_mode,
+            weights=self.weights,
+            weights_type=self.weights_type,
         )
 
     def fit(self, vcov: str = SEMethod.IID):
@@ -391,6 +411,7 @@ class _LinearEstimator(DuckEstimator):
             *spec.effects,
             *spec.clusters,
             *(parent for _, parent in spec.nested),
+            *([spec.weights.term] if spec.weights else []),
         ])
         initial_compression = self.compression
 

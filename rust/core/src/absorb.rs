@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::engine::{
-    as_numbers, as_texts, query_scalar_usize, SqlFrame, TempCleanup, TempKind,
+    as_numbers, as_texts, query_scalar_usize, SqlFrame, TempCleanup, TempKind, WEIGHT_COLUMN,
 };
 use crate::host::{Column, Connection, Error, Result};
 use crate::linalg::{build_reduced_matrix, pcg, solve_pcg, solve_reduced, CsrMatrix};
@@ -174,19 +174,27 @@ pub fn absorb(
 
     materialize(conn, cleanup, &mut frame)?;
     let qwork = quote_ident(&frame.table);
+    let weight = frame.weight();
+    let weighted = weight != "1";
 
     // 1. Pre-demean sum of squares and SDs
     let mut ss_before = HashMap::new();
     let mut sd_vec = Vec::with_capacity(cols.len());
     {
-        let ss_exprs = cols
-            .iter()
-            .map(|c| {
-                let v = frame.v(c)?;
-                Ok(format!("CAST(COUNT(*) * VAR_POP({v}) AS DOUBLE)"))
-            })
-            .collect::<Result<Vec<_>>>()?
-            .join(", ");
+        let list = |f: &dyn Fn(usize, String) -> String| -> Result<String> {
+            let parts = cols.iter().enumerate().map(|(i, c)| Ok(f(i, frame.v(c)?)));
+            Ok(parts.collect::<Result<Vec<_>>>()?.join(", "))
+        };
+        let ss_exprs = if weighted {
+            let means = conn.query(&format!(
+                "SELECT {} FROM {qwork}",
+                list(&|_, v| format!("CAST(SUM({weight} * {v}) / SUM({weight}) AS DOUBLE)"))?
+            ))?;
+            let means = means.iter().map(|m| Ok(literal_f64(as_numbers(m)?[0]))).collect::<Result<Vec<_>>>()?;
+            list(&|i, v| format!("CAST(SUM({weight} * ({v} - {0}) * ({v} - {0})) AS DOUBLE)", means[i]))?
+        } else {
+            list(&|_, v| format!("CAST(COUNT(*) * VAR_POP({v}) AS DOUBLE)"))?
+        };
         let row = conn.query(&format!("SELECT {ss_exprs} FROM {qwork}"))?;
         let n_dbl = n_obs as f64;
         for (i, c) in cols.iter().enumerate() {
@@ -285,6 +293,10 @@ pub fn absorb(
         }
     }
 
+    if weighted {
+        passthrough_cols.push((WEIGHT_COLUMN.into(), format!("src.{WEIGHT_COLUMN}")));
+    }
+
     let out_table = cleanup.name("dem");
     cleanup.track(TempKind::Table, out_table.clone());
     let qout = quote_ident(&out_table);
@@ -308,12 +320,13 @@ pub fn absorb(
         .collect();
 
     let one_way = active_fes.len() == 1;
-    let method = if one_way || is_complete_cartesian_panel(conn, &frame, &active_fes, &levels, n_obs)? {
+    let balanced = one_way || !weighted && is_complete_cartesian_panel(conn, &frame, &active_fes, &levels, n_obs)?;
+    let method = if balanced {
         // Group means are exact here: subtract each and add back the overall mean.
         for (v, rn) in values.iter().zip(&resid_names) {
             let means = active_fes
                 .iter()
-                .map(|fe| Ok(format!("AVG({v}) OVER (PARTITION BY src.{})", frame.k(fe)?)))
+                .map(|fe| Ok(group_mean(&weight, v, &format!("src.{}", frame.k(fe)?))))
                 .collect::<Result<Vec<_>>>()?
                 .join(" + ");
             let back = if one_way {
@@ -336,8 +349,9 @@ pub fn absorb(
             keys: ordered.iter().map(|fe| Ok(frame.k(fe)?.to_string())).collect::<Result<_>>()?,
             levels: ordered.iter().map(|fe| levels[fe]).collect(),
             values,
+            weight,
             sd: sd_vec,
-            n_obs,
+            n_rows: frame.query_n_rows(conn)?,
         };
         problem.absorb(conn, cleanup, &qwork, &qout, select_parts, &resid_names, options)?
     }
@@ -359,6 +373,9 @@ pub fn absorb(
         group_keys: frame.group_keys,
         keys: None,
         off: HashMap::new(),
+        count: frame.count,
+        analytic: frame.analytic,
+        log_weights: frame.log_weights,
         n_obs: Some(n_obs),
         dropped_nonfinite: frame.dropped_nonfinite,
         dropped_singletons: frame.dropped_singletons,
@@ -373,6 +390,16 @@ pub fn absorb(
     })
 }
 
+/// Mean of `x` in the group of each row.
+fn group_mean(weight: &str, x: &str, group: &str) -> String {
+    let over = format!("OVER (PARTITION BY {group})");
+    if weight == "1" {
+        format!("AVG({x}) {over}")
+    } else {
+        format!("(SUM({weight} * {x}) {over} / SUM({weight}) {over})")
+    }
+}
+
 /// Two or more effects: eliminate the first and solve for the levels of the others, which are
 /// numbered through (`R` in total).
 struct Reduced {
@@ -381,8 +408,10 @@ struct Reduced {
     levels: Vec<usize>,
     /// One expression per column to absorb, on the table alias `src`.
     values: Vec<String>,
+    /// `SqlFrame::weight`; the sums of weights take the place of the rows per level.
+    weight: String,
     sd: Vec<f64>,
-    n_obs: usize,
+    n_rows: usize,
 }
 
 impl Reduced {
@@ -392,7 +421,7 @@ impl Reduced {
         let mut cells = 0.0;
         for (i, &a) in self.levels.iter().enumerate() {
             for &b in &self.levels[i + 1..] {
-                cells += (self.n_obs as f64).min(a as f64 * b as f64);
+                cells += (self.n_rows as f64).min(a as f64 * b as f64);
             }
         }
         64.0 * cells + 16.0 * if exact { r * r } else { self.levels[0] as f64 * k }
@@ -410,6 +439,8 @@ impl Reduced {
         options: &Options,
     ) -> Result<&'static str> {
         let (m, k) = (self.levels.len() - 1, self.values.len());
+        let w = self.weight.as_str();
+        let weighted = w != "1";
         let mut offsets = vec![0usize];
         for l in &self.levels[1..] {
             offsets.push(offsets[offsets.len() - 1] + l);
@@ -445,10 +476,11 @@ impl Reduced {
         let cells_tbl = cleanup.name("cells");
         cleanup.track(TempKind::Table, cells_tbl.clone());
         let qcells = quote_ident(&cells_tbl);
+        let rows = if weighted { format!("SUM({w})") } else { "COUNT(*)".into() };
         // sorted, so that the many scans of the solve in SQL group by `ca` cheaply
         let order = if fits { "" } else { " ORDER BY ca" };
         conn.execute(&format!(
-            "CREATE TEMP TABLE {qcells} AS SELECT d0.code AS ca, {level_select}, COUNT(*)::DOUBLE AS c FROM {qwork} src{joins} GROUP BY ALL{order}"
+            "CREATE TEMP TABLE {qcells} AS SELECT d0.code AS ca, {level_select}, {rows}::DOUBLE AS c FROM {qwork} src{joins} GROUP BY ALL{order}"
         ))?;
 
         // Centre first: totals of values far from zero would cancel.
@@ -470,20 +502,21 @@ impl Reduced {
         let inner = centered
             .iter()
             .enumerate()
-            .map(|(j, x)| format!("{x} - AVG({x}) OVER (PARTITION BY d0.code) AS v{j}"))
+            .map(|(j, x)| format!("{x} - {} AS v{j}", group_mean(w, x, "d0.code")))
             .collect::<Vec<_>>()
             .join(", ");
         let sums = (0..k)
-            .map(|j| format!("CAST(SUM(v{j}) AS DOUBLE)"))
+            .map(|j| format!("CAST(SUM({}v{j}) AS DOUBLE)", if weighted { "w * " } else { "" }))
             .collect::<Vec<_>>()
             .join(", ");
         let per_effect = (0..m)
             .map(|i| format!("SELECT CAST(l{i} AS DOUBLE), {sums} FROM t GROUP BY l{i}"))
             .collect::<Vec<_>>()
             .join(" UNION ALL ");
+        let row_weight = if weighted { format!(", {w} AS w") } else { String::new() };
         let materialized = if m > 1 { "MATERIALIZED " } else { "" };
         let rows = conn.query(&format!(
-            "WITH t AS {materialized}(SELECT {level_select}, {inner} FROM {qwork} src{joins}) {per_effect}"
+            "WITH t AS {materialized}(SELECT {level_select}, {inner}{row_weight} FROM {qwork} src{joins}) {per_effect}"
         ))?;
         let b = by_level(&rows, r, k)?;
 
@@ -514,7 +547,7 @@ impl Reduced {
         }
         for (j, rn) in resid_names.iter().enumerate() {
             let e = format!("({} - ({}))", centered[j], effect_sum(m, j));
-            select_parts.push(format!("{e} - AVG({e}) OVER (PARTITION BY d0.code) AS {rn}"));
+            select_parts.push(format!("{e} - {} AS {rn}", group_mean(w, &e, "d0.code")));
         }
         conn.execute(&format!(
             "CREATE TEMP TABLE {qout} AS SELECT {} FROM {qwork} src{joins}",
@@ -577,7 +610,12 @@ impl Reduced {
     ) -> Result<()> {
         let k = resid_names.len();
         let list = |f: &dyn Fn(usize) -> String, sep: &str| (0..k).map(f).collect::<Vec<_>>().join(sep);
-        let averages = list(&|j| format!("AVG({}) AS a{j}", resid_names[j]), ", ");
+        let w = &self.weight;
+        let averages = if w == "1" {
+            list(&|j| format!("AVG({}) AS a{j}", resid_names[j]), ", ")
+        } else {
+            list(&|j| format!("SUM({w} * {}) / SUM({w}) AS a{j}", resid_names[j]), ", ")
+        };
         let largest = list(&|j| format!("CAST(MAX(ABS(a{j})) AS DOUBLE)"), ", ");
         let bad = list(&|j| format!("NOT isfinite(a{j})"), " OR ");
         for key in &self.keys[1..] {

@@ -1739,12 +1739,33 @@ enum Tok {
     And,
     Or,
     Not,
+    /// `%in%`
+    In,
     Eof,
 }
 
 struct Unsupported;
 
-fn tokenize_expr(text: &str) -> std::result::Result<Vec<Tok>, Unsupported> {
+/// The text after the quote at `open`, and the position behind the closing quote. `\\` escapes a quote or itself.
+fn quoted(source: &str, open: usize) -> std::result::Result<(String, usize), Unsupported> {
+    let quote = source.as_bytes()[open] as char;
+    let mut out = String::new();
+    let mut chars = source[open + 1..].char_indices();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            _ if c == quote => return Ok((out, open + 1 + at + 1)),
+            '\\' => match chars.next() {
+                Some((_, c @ ('\\' | '\'' | '"' | '`'))) => out.push(c),
+                _ => return Err(Unsupported),
+            },
+            _ => out.push(c),
+        }
+    }
+    Err(Unsupported)
+}
+
+/// `formula`: the operators, quotes and names of R in a subset formula, and any word as a column name.
+fn tokenize_expr(text: &str, formula: bool) -> std::result::Result<Vec<Tok>, Unsupported> {
     let source = text.trim();
     if source.is_empty() {
         return Err(Unsupported);
@@ -1758,7 +1779,7 @@ fn tokenize_expr(text: &str) -> std::result::Result<Vec<Tok>, Unsupported> {
     while i < n {
         let ch = source[i..].chars().next().expect("char");
         if ch == '\n' || ch == '\r' {
-            if paren_depth == 0 {
+            if paren_depth == 0 && !formula {
                 return Err(Unsupported);
             }
             i += ch.len_utf8();
@@ -1770,6 +1791,27 @@ fn tokenize_expr(text: &str) -> std::result::Result<Vec<Tok>, Unsupported> {
         }
 
         match bytes[i] {
+            b'&' if formula => {
+                toks.push(Tok::And);
+                i += 1;
+            }
+            b'|' if formula => {
+                toks.push(Tok::Or);
+                i += 1;
+            }
+            b'!' if formula && bytes.get(i + 1) != Some(&b'=') => {
+                toks.push(Tok::Not);
+                i += 1;
+            }
+            b'%' if formula && source[i..].starts_with("%in%") => {
+                toks.push(Tok::In);
+                i += 4;
+            }
+            quote @ (b'\'' | b'"' | b'`') if formula => {
+                let (value, end) = quoted(source, i)?;
+                toks.push(if quote == b'`' { Tok::Ident(value) } else { Tok::Str(value) });
+                i = end;
+            }
             b'(' => {
                 paren_depth += 1;
                 toks.push(Tok::LParen);
@@ -1955,7 +1997,7 @@ fn tokenize_expr(text: &str) -> std::result::Result<Vec<Tok>, Unsupported> {
                 i += ch.len_utf8();
                 while i < n {
                     let c = source[i..].chars().next().expect("char");
-                    if c.is_alphanumeric() || c == '_' {
+                    if c.is_alphanumeric() || c == '_' || (formula && c == '.') {
                         i += c.len_utf8();
                     } else {
                         break;
@@ -1970,6 +2012,9 @@ fn tokenize_expr(text: &str) -> std::result::Result<Vec<Tok>, Unsupported> {
                     "and" => toks.push(Tok::And),
                     "or" => toks.push(Tok::Or),
                     "not" => toks.push(Tok::Not),
+                    "TRUE" | "True" if formula => toks.push(Tok::Int(1)),
+                    "FALSE" | "False" if formula => toks.push(Tok::Int(0)),
+                    _ if formula => toks.push(Tok::Ident(ident.to_string())),
                     _ => {
                         if PYTHON_KEYWORDS.contains(&ident) || is_spec_keyword(ident) {
                             return Err(Unsupported);
@@ -2081,7 +2126,7 @@ impl<'a> ExprParser<'a> {
     }
 
     fn parse_mul(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
-        let mut left = self.parse_unary(depth)?;
+        let mut left = self.parse_in(depth)?;
         loop {
             let op = match self.peek() {
                 Tok::Star => "*",
@@ -2089,10 +2134,58 @@ impl<'a> ExprParser<'a> {
                 _ => break,
             };
             self.bump();
-            let right = self.parse_unary(depth)?;
+            let right = self.parse_in(depth)?;
             left = SpecExpr::Binary(op, Box::new(left), Box::new(right));
         }
         Ok(left)
+    }
+
+    /// `x %in% c(1, 2)` as `x == 1 or x == 2`
+    fn parse_in(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
+        let left = self.parse_unary(depth)?;
+        if !matches!(self.peek(), Tok::In) {
+            return Ok(left);
+        }
+        self.bump();
+        let mut tests = Vec::new();
+        let list = matches!(self.peek(), Tok::Ident(name) if name == "c");
+        if list {
+            self.bump();
+            if !matches!(self.bump(), Tok::LParen) {
+                return Err(Unsupported);
+            }
+        }
+        loop {
+            let value = self.parse_unary(depth + 1)?;
+            let literal = match &value {
+                SpecExpr::Unary("neg", arg) => matches!(**arg, SpecExpr::Num(_)),
+                other => matches!(other, SpecExpr::Num(_) | SpecExpr::Str(_)),
+            };
+            if !literal {
+                return Err(Unsupported);
+            }
+            tests.push(SpecExpr::Binary("==", Box::new(left.clone()), Box::new(value)));
+            if !list {
+                break;
+            }
+            match self.bump() {
+                Tok::Comma => {}
+                Tok::RParen => break,
+                _ => return Err(Unsupported),
+            }
+        }
+        // in pairs, so that a long list does not become a deeply nested expression
+        while tests.len() > 1 {
+            let mut rest = tests.into_iter();
+            tests = Vec::new();
+            while let Some(a) = rest.next() {
+                tests.push(match rest.next() {
+                    Some(b) => SpecExpr::Binary("or", Box::new(a), Box::new(b)),
+                    None => a,
+                });
+            }
+        }
+        tests.pop().ok_or(Unsupported)
     }
 
     fn parse_unary(&mut self, depth: usize) -> std::result::Result<SpecExpr, Unsupported> {
@@ -2177,7 +2270,7 @@ fn parse_expr_text(text: &str, sql: &str, is_subset: bool) -> SpecExpr {
     if text.contains('#') || text.contains("--") {
         return SpecExpr::Sql(sql.to_string(), Vec::new());
     }
-    let Ok(toks) = tokenize_expr(text) else {
+    let Ok(toks) = tokenize_expr(text, false) else {
         return SpecExpr::Sql(sql.to_string(), Vec::new());
     };
     let mut parser = ExprParser {
@@ -2189,6 +2282,26 @@ fn parse_expr_text(text: &str, sql: &str, is_subset: bool) -> SpecExpr {
         Ok(expr) if matches!(parser.peek(), Tok::Eof) => expr,
         _ => SpecExpr::Sql(sql.to_string(), Vec::new()),
     }
+}
+
+/// The condition in `subset`: a formula such as `~ year >= 2000 & state != "CA"`, or SQL text.
+fn parse_subset(text: &str) -> Result<SpecExpr> {
+    let Some(formula) = text.trim_start().strip_prefix('~') else {
+        return Ok(parse_expr_text(text, text, true));
+    };
+    let parsed = tokenize_expr(formula, true).and_then(|toks| {
+        let mut parser = ExprParser { toks: &toks, pos: 0, is_subset: false };
+        let expr = parser.parse_or(0)?;
+        if matches!(parser.peek(), Tok::Eof) { Ok(expr) } else { Err(Unsupported) }
+    });
+    parsed.map_err(|Unsupported| {
+        Error::Message(format!(
+            "cannot read the subset formula {}. It can contain columns, numbers, text in quotes, == != < <= > >=, \
+             & | !, %in% c(1, 2), + - * / ^, log(), log1p(), exp() and sqrt(). \
+             Write any other condition as SQL text, without '~'",
+            py_repr(text)
+        ))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2384,7 +2497,8 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         .subset
         .as_deref()
         .filter(|s| !s.is_empty())
-        .map(|s| parse_expr_text(s, s, true));
+        .map(parse_subset)
+        .transpose()?;
 
     let spec = ModelSpecJson {
         outcomes,

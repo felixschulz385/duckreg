@@ -151,10 +151,24 @@ test_that("files, Arrow tables and subset work", {
   ref <- feols(y ~ x | f, panel[panel$t > 3 & panel$text == "g1", ], vcov = "hetero")
   for (data in list(path, feather, arrow::as_arrow_table(panel), panel)) {
     expect_same(ols(y ~ x | f, data, subset = "t > 3 AND text = 'g1'"), ref)
+    expect_same(ols(y ~ x | f, data, subset = ~ t > 3 & text %in% c("g1", "none")), ref)
   }
   panel$g1 <- +(panel$text == "g1")
   expect_equal(unname(coef(ols(y ~ x + I(text == "g1"), path))), unname(coef(feols(y ~ x + g1, panel))),
                tolerance = 1e-6)
+})
+
+test_that("subset formulas select the same rows as fixest", {
+  data <- panel
+  data$my.var <- data$t
+  data$quoted <- ifelse(data$t > 4, "say \"it's\"", "no")
+  for (rows in list(~ t > 3 & x < 1 | text == "g1", ~ !(t %in% c(1L, 2L)), ~ my.var >= 2, ~ quoted == "say \"it's\"",
+                    ~ -x^2 > -1)) {
+    expect_same(ols(y ~ x | f, data, subset = rows), feols(y ~ x | f, data, subset = rows, vcov = "hetero"))
+  }
+  expect_error(ols(y ~ x, data, subset = y ~ t), "one-sided formula")
+  expect_error(ols(y ~ x, data, subset = data$t > 3), "one-sided formula")
+  expect_error(ols(y ~ x, data, subset = ~ is.na(x)), "cannot read the subset formula")
 })
 
 test_that("labelled columns from haven are read as plain numbers", {

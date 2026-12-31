@@ -81,7 +81,7 @@ Julia follows later in the same way as R.
 - [x] R², adjusted and within R², RMSE, information criteria, level of confidence intervals. (S)
 - [x] [Tests written as formulas](design/formula-syntax.md#tests): `fit.test("x1 = x2")`, joint and nonlinear. (M)
 - [x] [Clusters written as a formula](design/formula-syntax.md#standard-errors): `vcov="~ firm^year + state"`, up to four terms. Renames `se_method` to `vcov`. (M)
-- [ ] `subset` as a formula, in addition to SQL text. (S)
+- [x] `subset` as a formula, in addition to SQL text. (S)
 - [ ] Small-sample correction as a public option. (S)
 - [ ] Sort the Python tests, after the open pull requests for this release and before weights. (S)
   - Move the eight files named after past reviews (`test_audit_*`, `test_econ_audit_*`, `test_perf_batch*`, `test_v05_audit_fixes.py`) into files by topic, and update the links in the [algorithm definitions](../algorithms/).

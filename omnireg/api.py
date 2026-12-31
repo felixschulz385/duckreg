@@ -106,7 +106,12 @@ def ols(
             ``'mundlak'`` supports 1-way and 2-way verified balanced panels.
         remove_singletons: Remove observations from singleton FE groups
             (default ``True``).
-        subset: SQL ``WHERE`` clause to filter data before estimation.
+        subset: Condition that selects rows, as a formula or as SQL text::
+
+                subset = "~ year >= 2000 & state %in% c('CA', 'NY')"
+                subset = "year BETWEEN 2000 AND 2010"
+
+            ``log()`` is the natural logarithm in a formula and has base 10 in SQL.
         cache_dir: Directory for DuckDB cache files.  Also accepts
             ``memory_limit`` and ``max_temp_directory_size`` as top-level
             keyword arguments.

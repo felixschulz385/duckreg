@@ -9,7 +9,7 @@
 - `vcov`: inference specification (default `"HC1"`). Accepts `"iid"`, `"hetero"`, `"HC1"`, `"HC2"`, `"HC3"`, `"none"`, a cluster formula string such as `"~ firm^year + state"`, or a one-entry dict such as `{"CRV1": "firm + year"}`.
 - `fe_method`: `"auto"` (default, selects `"demean"`), `"demean"` (general multi-way FE), or `"mundlak"` (strictly validated 1-way/2-way balanced panels only).
 - `remove_singletons`: drop singleton FE groups before estimation (default `True`).
-- `subset`: SQL `WHERE` filter applied before estimation.
+- `subset`: condition that selects rows before estimation, as a formula such as `"~ year >= 2000"` or as SQL text. See [selecting rows](#selecting-rows).
 - `cache_dir`: location for DuckDB cache files for file-backed inputs.
 - `db_name`: DuckDB database path. A missing file is created and kept; an existing file is never opened or changed (the fit uses a temporary database next to it, deleted afterwards).
 - `engine`: `"auto"` (default), `"memory"`, or `"duckdb"`. See [engines](#engines).
@@ -19,6 +19,28 @@
 - `collin_tol`: relative variance tolerance for dropping collinear or FE-absorbed regressors with a `UserWarning` (default `1e-12`; dropped names are recorded on `model.results.dropped_collinear`).
 - `demean_kwargs`: optional dict of low-level FE solver knobs (`max_iterations`, `tolerance`, `singleton_pruning`, `fe_order`, `drop_constant_variables`). The last two have no effect any more.
 - DuckDB session `**kwargs`: `threads`, `memory_limit`, `max_temp_directory_size`, `seed`.
+
+## Selecting rows
+
+A `subset` that starts with `~` is a formula. The same formula works in R, without the quotes around it:
+
+```python
+ols("y ~ x | firm", data=df, subset="~ year >= 2000 & state %in% c('CA', 'NY')")
+```
+
+| Part | Notation |
+|---|---|
+| Comparisons | `==`, `!=`, `<`, `<=`, `>`, `>=`, `%in% c(1, 2)` |
+| And, or, not | `&`, `\|`, `!`, or the words `and`, `or`, `not` |
+| Arithmetic | `+`, `-`, `*`, `/`, `^`, `log()` (natural), `log1p()`, `exp()`, `sqrt()` |
+| Values | numbers, text in single or double quotes, `TRUE` and `FALSE` |
+| Column names with other characters | in backticks: `` `my column` > 0 `` |
+
+- The condition can use columns of the data only, no variables from Python or R.
+- A comparison with a missing value is missing, and rows whose condition is missing are left out. This also holds for `%in%`, so `!(x %in% c(1, 2))` leaves out rows without `x`. In R, `%in%` itself gives `FALSE` for them.
+- Anything else, such as `x = 1`, `1 < x < 2`, `2000:2005` or `is.na(x)`, raises an error in a formula.
+
+Without `~`, `subset` is the text of an SQL `WHERE` clause: `subset="year BETWEEN 2000 AND 2010 AND x IS NOT NULL"`. `log()` has base 10 there.
 
 ## Compression behavior
 
@@ -46,7 +68,7 @@ The automatic choice is `"memory"` if the estimated memory fits the budget, whic
 **Reading the data.** With `"memory"`, the package reads pandas, Polars and Arrow tables and Parquet files itself, without opening DuckDB. For Parquet and Polars this needs `pyarrow`. DuckDB still reads the data for a fit in memory, with the same results, if
 
 - the source is a CSV or JSON file, or a Parquet folder with partitions (`year=2020/`) or files with different columns,
-- `subset` or a formula term is SQL that the core cannot evaluate, such as `i = 3`, `IN` or an upper-case `AND`. `i == 3` and a lower-case `and` work without DuckDB,
+- `subset` (as SQL text) or a formula term is SQL that the core cannot evaluate, such as `i = 3`, `IN` or an upper-case `AND`. `i == 3` and a lower-case `and` work without DuckDB,
 - a needed column holds dates, times, decimals or other less common types, or its name differs from the formula in case,
 - `db_name` or `cache_dir` is given, or `fe_method="mundlak"`.
 

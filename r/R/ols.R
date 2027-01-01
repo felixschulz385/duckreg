@@ -18,6 +18,11 @@
 #'   formula or a string) with up to four terms after simplification, such as
 #'   `~unit`, `~unit + year`, `~firm^year + state`, or `cluster ~ firm + year`.
 #'   Backticks keep names with operators or spaces literally.
+#'   `near(year, 3)` allows errors to be correlated if the years are at most 3
+#'   apart: `~firm^near(year, 3)`, or `NW(3) ~ firm + year`, is Newey-West for
+#'   panels, and `~near(year, 3)`, or `DK(3) ~ year`, is Driscoll-Kraay. With
+#'   `panel`, `"NW(3)"` and `"DK(3)"` are enough. Without a lag, as in `"NW"`
+#'   and `"DK"`, it is `floor(T^0.25)` for `T` periods. Not for mediation.
 #' @param subset Condition that selects rows, as a formula:
 #'   `~ year >= 2000 & state %in% c("CA", "NY")`. It can use the columns of
 #'   `data`, but no other R objects. A comparison with a missing value is
@@ -49,14 +54,16 @@
 #'   then use lags `l(x, k)`, leads `f(x, k)` and differences `d(x, k)`, as in
 #'   `fixest`. A lag is the value at time `t - k`, not `k` rows earlier, and it
 #'   sees all rows of `data`, also those that `subset` removes. The time must be
-#'   whole numbers and counts in steps of 1.
+#'   whole numbers and counts in steps of 1. The `vcov` shorthands `"NW"` and
+#'   `"DK"` also take their columns from here.
 #'
 #' @return A list of class `omnireg` with `coefficients`, `vcov`, `nobs`,
 #'   `df.residual`, `estimator`, `formula`, `se_type`, `fixef_vars`, `dropped`
 #'   (collinear terms), `fit_stats` (RMSE, R2, adjusted and within R2,
 #'   log-likelihood, AIC and BIC), `first_stage` (instruments), `equations` and
 #'   `effects` (mediation), `weights` and `weights_type` (only with weights),
-#'   `panel` (only with a panel) and `core_version`. For mediation, `coefficients` are those
+#'   `panel` (only with a panel), `n_periods` (only with `near()`, `NW` or `DK`)
+#'   and `core_version`. For mediation, `coefficients` are those
 #'   of the outcome equation, and `effects` has the direct, indirect and total
 #'   effects.
 #' @examples
@@ -343,7 +350,9 @@ new_omnireg <- function(fit, spec, text) {
     estimator = if (length(spec$endogenous)) "2SLS" else if (length(spec$mediators)) "mediation" else "OLS",
     formula = text,
     fixef_vars = as.character(labels(spec$effects)),
-    cluster = if (length(spec$dependence)) {
+    cluster = if (!is.null(fit$vcov_meta$formula)) {
+      fit$vcov_meta$formula # near(), with the lag that was used
+    } else if (length(spec$dependence)) {
       paste(vapply(spec$dependence, function(t) paste(t, collapse = "^"), ""), collapse = " + ")
     },
     dropped = unique(as.character(unname(dropped))),
@@ -357,6 +366,8 @@ new_omnireg <- function(fit, spec, text) {
     core_version = as.character(utils::packageVersion("omnireg"))
   ), if (!is.null(spec$weights)) {
     list(weights = spec$weights$term$name, weights_type = spec$weights$type)
+  }, if (!is.null(fit$vcov_meta$n_periods)) {
+    list(n_periods = fit$vcov_meta$n_periods)
   }, if (!is.null(spec$panel)) {
     list(panel = paste(spec$panel$unit, spec$panel$time, sep = " + "))
   }), class = "omnireg")

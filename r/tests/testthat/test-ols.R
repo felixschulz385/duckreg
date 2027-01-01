@@ -74,7 +74,7 @@ test_that("cluster formulas match fixest for interactions and up to four terms",
   m2 <- ols(y ~ x + d, panel, vcov = cluster ~ a + b)
   expect_equal(vcov(m2), vcov(ols(y ~ x + d, panel, vcov = ~ a + b)))
   expect_error(ols(y ~ x, panel, vcov = "a"), "~ a")
-  expect_error(ols(y ~ x, panel, vcov = NW(3) ~ t), "NW\\(3\\)")
+  expect_error(ols(y ~ x, panel, vcov = NW(3) ~ t), "NW needs the unit")
   expect_error(ols(y ~ x, panel, vcov = HC1 ~ a), "HC1")
 })
 
@@ -312,4 +312,56 @@ test_that("lags, leads and differences match fixest with panel.id", {
   expect_output(print(m), "Panel: firm \\+ year")
   expect_error(ols(y ~ l(x), long), "panel")
   expect_error(ols(y ~ l(x), long, panel = y ~ firm + year), "one-sided")
+})
+
+test_that("near(), NW and DK match fixest", {
+  set.seed(3)
+  long <- expand.grid(firm = 1:50, year = 2000:2017)
+  long$x <- rnorm(nrow(long)) + rnorm(18)[long$year - 1999]
+  long$z <- rnorm(nrow(long))
+  long$d <- long$z + rnorm(nrow(long))
+  long$y <- long$x + long$d + rnorm(18)[long$year - 1999] + rnorm(nrow(long))
+  long <- long[sample(nrow(long), 700), ] # unbalanced, in any order, no year missing everywhere
+  ids <- ~ firm + year
+  models <- list(y ~ x, y ~ x | firm, y ~ x | firm + year, y ~ x | firm | d ~ z)
+  for (engine in c("memory", "duckdb")) {
+    for (fml in models) {
+      for (pair in list(
+        list(NW(2) ~ firm + year, fixest::NW(2)),
+        list(DK(2) ~ year, fixest::DK(2)),
+        list("NW", "NW"),
+        list("DK", "DK"),
+        list(~ firm^near(year, 3), fixest::NW(3)),
+        list(~ near(year, 3), fixest::DK(3))
+      )) {
+        m <- ols(fml, long, vcov = pair[[1]], panel = ids, engine = engine)
+        expect_same(m, feols(fml, long, vcov = pair[[2]], panel.id = ids))
+      }
+    }
+  }
+  m <- ols(y ~ x, long, vcov = "NW", panel = ids)
+  expect_equal(m$cluster, "~ firm^near(year, 2)")
+  expect_equal(m$n_periods, 18)
+  expect_output(print(m), "~ firm^near(year, 2), 18 periods", fixed = TRUE)
+  expect_null(ols(y ~ x, long, vcov = ~firm)$n_periods)
+  expect_error(ols(y ~ x, long, vcov = "NW"), "panel=")
+  expect_error(ols(y ~ x + via(d), long, vcov = DK ~ year), "not supported yet")
+})
+
+test_that("with a period missing everywhere, near() uses the values of time, unlike fixest", {
+  set.seed(4)
+  long <- expand.grid(firm = 1:20, year = c(2000:2004, 2006:2010))
+  long$x <- rnorm(nrow(long))
+  long$y <- long$x + rnorm(10)[as.integer(factor(long$year))] + rnorm(nrow(long))
+  X <- cbind(1, long$x)
+  bread <- solve(crossprod(X))
+  scores <- X * drop(long$y - X %*% (bread %*% crossprod(X, long$y)))
+  weights <- pmax(1 - abs(outer(long$year, long$year, "-")) / 3, 0)
+  expected <- bread %*% t(scores) %*% weights %*% scores %*% bread * (199 / 198) * (10 / 9)
+  for (engine in c("memory", "duckdb")) {
+    m <- ols(y ~ x, long, vcov = DK(2) ~ year, engine = engine)
+    expect_equal(unname(vcov(m)), unname(expected), tolerance = 1e-8)
+  }
+  ref <- feols(y ~ x, long, vcov = fixest::DK(2), panel.id = ~ firm + year)
+  expect_false(isTRUE(all.equal(unname(vcov(m)), unname(vcov(ref)), tolerance = 1e-8, check.attributes = FALSE)))
 })

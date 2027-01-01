@@ -85,6 +85,10 @@ def ols(
             themselves; both take more than two.
             ``i(f)``, ``i(f, x)`` and ``i(f, ref=2000)`` give one coefficient
             per level of ``f``; text columns are read as ``i(f)``.
+            ``sunab(cohort, year)`` is the event study of Sun and Abraham (2021)
+            for staggered treatment, with one coefficient per period relative to
+            the treatment. ``fit.aggregate("att")`` gives the average effect on
+            the treated.
 
         data: Data source.  Accepts a file path (str/Path) to a .parquet, .csv,
             .tsv, .json, .ndjson, .feather/.arrow file, a directory of .parquet

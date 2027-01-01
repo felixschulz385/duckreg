@@ -266,4 +266,5 @@ class CoreEstimator(_LinearEstimator):
             fit["se_type"], fit["n_obs"],
             {name: np.nan if value is None else value for name, value in fit["fit_stats"].items()},
             {k: list(v) for k, v in (fit.get("factor_terms") or {}).items()},
+            fit.get("aggregates") or {},
         )

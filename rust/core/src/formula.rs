@@ -111,7 +111,11 @@ impl VariableRecord {
     }
 
     fn is_factor(&self) -> bool {
-        matches!(self.expr, Some(SpecExpr::Factor { .. }))
+        matches!(self.expr, Some(SpecExpr::Factor { .. } | SpecExpr::Sunab { .. }))
+    }
+
+    fn is_sunab(&self) -> bool {
+        matches!(self.expr, Some(SpecExpr::Sunab { .. }))
     }
 
     fn is_expr(&self) -> bool {
@@ -746,7 +750,65 @@ fn parse_factor(term: &str, inner: &str) -> Result<VariableRecord> {
     Ok(out)
 }
 
+/// `sunab(cohort, time)`, also with `ref.p = period` and `ref.c = cohort`.
+fn parse_sunab(term: &str, inner: &str) -> Result<VariableRecord> {
+    let wrong = || {
+        Error::Message(format!(
+            "Sun-Abraham is written sunab(cohort, time), with the names of two columns. Got: {}",
+            py_repr(term)
+        ))
+    };
+    let mut columns = Vec::new();
+    let (mut ref_p, mut ref_c) = (None, None);
+    for arg in split_arguments(inner) {
+        let Some((name, value)) = arg.split_once('=').filter(|(name, _)| is_simple_identifier(name.trim())) else {
+            match parse_expr_text(arg, arg, false) {
+                SpecExpr::Col(column) if !arg.is_empty() => columns.push(column),
+                _ => return Err(wrong()),
+            }
+            continue;
+        };
+        let name = name.trim();
+        let slot = match name {
+            "ref.p" => &mut ref_p,
+            "ref.c" => &mut ref_c,
+            _ => {
+                let hint = match name {
+                    "att" | "no_agg" => "; the other averages come from aggregate() after the fit",
+                    _ if name.starts_with("bin") => "; combine the values in the data first",
+                    _ => "",
+                };
+                return Err(Error::Unsupported(format!(
+                    "the argument {} in {} is not supported; sunab() takes the cohort, the time, 'ref.p' and 'ref.c'{hint}",
+                    py_repr(name),
+                    py_repr(term)
+                )));
+            }
+        };
+        let number: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+        let number = number.parse::<f64>().ok().and_then(whole_label).and_then(|label| label.parse::<i64>().ok());
+        let (Some(number), None) = (number, &slot) else {
+            return Err(Error::Message(format!("{name} in {} must be one whole number", py_repr(term))));
+        };
+        *slot = Some(number);
+    }
+    let Ok([cohort, time]) = <[String; 2]>::try_from(columns) else {
+        return Err(wrong());
+    };
+    let mut out = make_expression_variable(term);
+    out.expr = Some(SpecExpr::Sunab { cohort, time, ref_p: ref_p.unwrap_or(-1), ref_c });
+    Ok(out)
+}
+
+fn reject_sunab(variables: &[VariableRecord], place: &str) -> Result<()> {
+    match variables.iter().find(|v| v.is_sunab()) {
+        Some(v) => Err(Error::Unsupported(format!("{} is not supported {place}", v.name))),
+        None => Ok(()),
+    }
+}
+
 fn reject_factors(variables: &[VariableRecord], place: &str) -> Result<()> {
+    reject_sunab(variables, place.split(';').next().unwrap_or(place))?;
     match variables.iter().find(|v| v.is_factor()) {
         Some(v) => Err(Error::Unsupported(format!(
             "Factor variables ({}) are not supported {place}. They can be covariates and instruments.",
@@ -759,6 +821,9 @@ fn reject_factors(variables: &[VariableRecord], place: &str) -> Result<()> {
 fn parse_single_variable(term: &str) -> Result<VariableRecord> {
     if let Some(inner) = match_factor_call(term) {
         return parse_factor(term, inner);
+    }
+    if let Some(("sunab", inner)) = match_transform_call(term) {
+        return parse_sunab(term, inner);
     }
     if contains_bare_i_call(term) {
         return Err(Error::Unsupported(format!(
@@ -1415,6 +1480,13 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
     } else {
         (Vec::new(), Vec::new())
     };
+    reject_sunab(&instruments, "as an instrument")?;
+    if !endogenous.is_empty() {
+        reject_sunab(&covariates, "in a model with instruments")?;
+    }
+    if covariates.iter().filter(|v| v.is_sunab()).count() > 1 {
+        return Err(Error::Unsupported("a model can have one sunab() only".into()));
+    }
     // an endogenous interaction is no control, as for single variables in model_spec
     fn variables(name: &str) -> BTreeSet<&str> {
         name.split(':').collect()
@@ -1805,6 +1877,7 @@ enum SpecExpr {
     /// The column `k` periods earlier.
     Shift(String, i64),
     Factor { column: String, reference: Option<String>, by: Option<Box<SpecTerm>> },
+    Sunab { cohort: String, time: String, ref_p: i64, ref_c: Option<i64> },
     Unary(&'static str, Box<SpecExpr>),
     Binary(&'static str, Box<SpecExpr>, Box<SpecExpr>),
 }
@@ -1868,6 +1941,9 @@ impl Serialize for SpecExpr {
             SpecExpr::Factor { column, reference, by } => {
                 let by = by.as_ref().map(|by| (&by.name, &by.expr));
                 ("factor", column, reference, by.map(|b| b.0), by.map(|b| b.1)).serialize(serializer)
+            }
+            SpecExpr::Sunab { cohort, time, ref_p, ref_c } => {
+                ("sunab", cohort, time, ref_p, ref_c).serialize(serializer)
             }
             SpecExpr::Unary(op, arg) => {
                 let mut seq = serializer.serialize_seq(Some(2))?;
@@ -2605,7 +2681,7 @@ fn parse_weights(text: &str) -> Result<SpecTerm> {
         + parsed.instruments.len()
         + parsed.mediators.len();
     let term = variable_to_term(var)?;
-    if others > 0 || !parsed.has_intercept || matches!(term.expr, SpecExpr::Factor { .. }) {
+    if others > 0 || !parsed.has_intercept || var.is_factor() {
         return Err(wrong());
     }
     Ok(term)

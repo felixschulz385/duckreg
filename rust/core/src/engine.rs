@@ -228,6 +228,8 @@ pub struct Near {
 /// What estimation needs from a prepared (absorbed, compressed) frame, whatever holds the rows.
 /// The specification is `omnireg/core/engines/contract.py`.
 pub trait Engine {
+    /// The weighted sum of each column.
+    fn sums(&mut self, cols: &[String]) -> Result<Vec<f64>>;
     fn gram(&mut self, cols: &[String]) -> Result<Gram>;
     fn count_groups(&mut self, keys: &[String]) -> Result<usize>;
     /// One meat per grouping, in the order of `by`; an empty grouping sums over observations.
@@ -246,6 +248,14 @@ pub struct SqlEngine<'a> {
 }
 
 impl Engine for SqlEngine<'_> {
+    fn sums(&mut self, cols: &[String]) -> Result<Vec<f64>> {
+        let weight = self.frame.weight();
+        let sums = cols.iter().map(|c| Ok(format!("CAST(SUM({weight} * {}) AS DOUBLE)", self.frame.v(c)?)));
+        let sums = sums.collect::<Result<Vec<_>>>()?.join(", ");
+        let found = self.conn.query(&format!("SELECT {sums} FROM {}", quote_ident(&self.frame.table)))?;
+        found.iter().map(|column| Ok(as_numbers(column)?[0])).collect()
+    }
+
     fn gram(&mut self, cols: &[String]) -> Result<Gram> {
         gram(self.conn, &mut self.frame, cols)
     }

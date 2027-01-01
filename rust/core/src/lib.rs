@@ -30,6 +30,7 @@ use engine::{
     compress_frame, describe_query, prepare_frame, query_scalar_usize, retain_rows, sample_distinct_ratio,
     sample_filter_for_source, Engine, SqlEngine, TempCleanup, WEIGHT_COLUMN,
 };
+use factor::Expanded;
 use spec::{parse_and_validate_spec, source_relation_sql, Expr, ModelSpec, Term};
 pub use spec::{Compression, EngineChoice, Options};
 use vcov::{check_nested, compute_fe_nesting_stats, fit_iv, fit_linear, fit_mediation, FitResultJson, Sizes};
@@ -152,10 +153,13 @@ fn filter_factor_terms(
 fn with_levels(
     mut fit: FitResultJson,
     spec: &ModelSpec,
-    factor_terms: BTreeMap<String, Vec<String>>,
+    Expanded { terms: factor_terms, sunab }: Expanded,
 ) -> FitResultJson {
     let names = |terms: &[Term]| terms.iter().map(|t| t.name.clone()).collect();
     fit.expanded = (!factor_terms.is_empty()).then(|| (names(&spec.exogenous), names(&spec.instruments)));
+    if let Some(sunab) = sunab {
+        sunab.average(&mut fit);
+    }
     if !factor_terms.is_empty() {
         for (_, fs) in &mut fit.first_stages {
             fs.factor_terms = filter_factor_terms(&factor_terms, &fs.coef_names, &fs.dropped_collinear);
@@ -217,6 +221,9 @@ fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
                 spec.effects.len()
             )));
         }
+        if spec.exogenous.iter().any(|t| matches!(t.expr, Expr::Sunab { .. })) {
+            return Err(Error::Unsupported("fe_method='mundlak' does not support sunab(); use fe_method='demean'.".into()));
+        }
         if spec.weights.is_some() {
             return Err(Error::Message("fe_method='mundlak' does not support weights; use fe_method='demean'.".into()));
         }
@@ -253,12 +260,12 @@ pub fn fit(
     let mut cleanup = TempCleanup::new();
     let res = panel::shift_in_duckdb(conn, &mut cleanup, relation, &mut spec).and_then(|lagged| {
         let relation = lagged.as_deref().unwrap_or(relation);
-        let factor_terms = factor::expand_in_duckdb(conn, relation, &mut spec)?;
+        let expanded = factor::expand_in_duckdb(conn, relation, &mut spec)?;
         let fit = match options.engine {
             EngineChoice::Duckdb => fit_in_duckdb(conn, &mut cleanup, relation, &spec, options),
             _ => fit_chosen(conn, &mut cleanup, relation, &spec, options),
         }?;
-        to_json(&with_levels(fit, &spec, factor_terms))
+        to_json(&with_levels(fit, &spec, expanded))
     });
     if let (Ok(_), Some(table)) = (&res, &options.retain) {
         cleanup.release(table);
@@ -362,9 +369,9 @@ pub fn fit_arrays(
         lagged.extend(added.iter().map(|(name, values)| (name.clone(), ArrayColumn::Float(values))));
         &lagged
     };
-    let factor_terms = factor::expand_in_memory(host, columns, &mut spec)?;
+    let expanded = factor::expand_in_memory(host, columns, &mut spec)?;
     let fit = fit_in_memory(host, columns, &spec, options, retained, Vec::new())?;
-    to_json(&with_levels(fit, &spec, factor_terms))
+    to_json(&with_levels(fit, &spec, expanded))
 }
 
 fn fit_in_memory(
@@ -398,6 +405,7 @@ fn fit_in_memory(
         .is_fe
         .then(|| memory::effects_estimate(&layout, frame.rows() + frame.dropped_singletons, key_bytes));
 
+    let cell_rows = if spec.cells.is_empty() { Vec::new() } else { frame.sums(&spec.cells)? };
     let mut levels_map: HashMap<String, usize> = HashMap::new();
     let mut redundant: HashSet<String> = HashSet::new();
     let mut pre_demean_ss: Option<HashMap<String, f64>> = None;
@@ -483,6 +491,7 @@ fn fit_in_memory(
         &mut warnings,
     )?;
     out.engine = "memory";
+    out.cell_rows = cell_rows;
     out.estimated_memory = estimate;
     if let Some(columns) = retained {
         *columns = frame.retain_rows(&regressors, &layout.outcome_name, &layout.clusters);
@@ -566,6 +575,12 @@ fn fit_in_duckdb(
         ));
     }
 
+    let mut cell_rows = Vec::new();
+    if !spec.cells.is_empty() {
+        let mut engine = SqlEngine { conn: &mut *conn, frame };
+        cell_rows = engine.sums(&spec.cells)?;
+        frame = engine.frame;
+    }
     let mut levels_map: HashMap<String, usize> = HashMap::new();
     let mut redundant: HashSet<String> = HashSet::new();
     let mut pre_demean_ss: Option<HashMap<String, f64>> = None;
@@ -685,5 +700,6 @@ fn fit_in_duckdb(
         &mut warnings,
     )?;
     out.engine = "duckdb";
+    out.cell_rows = cell_rows;
     Ok(out)
 }

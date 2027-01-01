@@ -52,6 +52,20 @@ pub struct FitResultJson {
     /// Factor terms: canonical name (`i(f)` or `i(f, x)`) to its expanded coefficient names.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub factor_terms: BTreeMap<String, Vec<String>>,
+    /// Sun-Abraham: the averages `att` and `cohort`, next to those by period in `coefficients`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub aggregates: BTreeMap<&'static str, Averages>,
+    /// Rows, or their weight, in each of the `cells` of the model.
+    #[serde(skip)]
+    pub cell_rows: Vec<f64>,
+}
+
+/// Averages of coefficients. The standard errors are `None` without a variance.
+#[derive(Serialize)]
+pub struct Averages {
+    pub names: Vec<String>,
+    pub coefficients: Vec<Option<f64>>,
+    pub std_errors: Option<Vec<Option<f64>>>,
 }
 
 /// Fit statistics by name; `None` where one is not defined.

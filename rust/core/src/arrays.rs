@@ -280,6 +280,16 @@ impl ArrayFrame<'_, '_> {
 }
 
 impl Engine for ArrayFrame<'_, '_> {
+    fn sums(&mut self, cols: &[String]) -> Result<Vec<f64>> {
+        cols.iter()
+            .map(|c| {
+                self.ensure_x(c)?;
+                let x = self.x[c].as_ref();
+                Ok(self.weight.as_deref().map_or_else(|| x.iter().sum(), |w| dot_unrolled8(x, w)))
+            })
+            .collect()
+    }
+
     fn gram(&mut self, cols: &[String]) -> Result<Gram> {
         for c in cols {
             self.ensure_x(c)?;
@@ -1129,6 +1139,22 @@ pub fn sample_rows(
     }
     let canonical_factors = canonical_factors(host, columns)?;
     keep_rows(host, columns, &canonical_factors, term_cols, where_expr, n)
+}
+
+/// The distinct pairs of two numeric columns in the kept rows.
+pub fn distinct_pairs(
+    a: &ArrayColumn<'_>,
+    b: &ArrayColumn<'_>,
+    keep: &[bool],
+    names: [&str; 2],
+) -> Result<HashSet<(u64, u64)>> {
+    let value = |column: &ArrayColumn<'_>, i: usize, name: &str| match column {
+        // -0.0 and 0.0 are one value
+        ArrayColumn::Float(s) => Ok((s[i] + 0.0).to_bits()),
+        ArrayColumn::Integer(s) => Ok((s[i] as f64).to_bits()),
+        _ => Err(crate::factor::not_whole(name)),
+    };
+    (0..keep.len()).filter(|&i| keep[i]).map(|i| Ok((value(a, i, names[0])?, value(b, i, names[1])?))).collect()
 }
 
 /// The distinct values of `column` in the kept rows.
@@ -2445,7 +2471,7 @@ fn eval_expr<'a>(
         },
         Expr::Num(v) => Ok((EvalCol::ScalarNum(*v), None)),
         Expr::Str(s) => Ok((EvalCol::ScalarStr(s.clone()), None)),
-        Expr::Factor { .. } => unreachable!("factors are expanded first"),
+        Expr::Factor { .. } | Expr::Sunab { .. } => unreachable!("factors are expanded first"),
         Expr::Shift(..) => unreachable!("shifts are replaced first"),
         Expr::Sql(text, _) => Err(Error::Unsupported(format!(
             "this engine cannot evaluate SQL text: {text:?}"

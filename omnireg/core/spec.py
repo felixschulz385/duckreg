@@ -9,7 +9,7 @@ from .vcov import SSCConfig
 
 Expr = tuple  # nested, e.g. ("log", ("+", ("col", "x"), ("num", 1.0)))
 
-_LEAVES = {"col": str, "str": str, "sql": str, "num": (int, float), "shift": str}
+_LEAVES = {"col": str, "str": str, "sql": str, "num": (int, float), "shift": str, "sunab": str}
 _ARITY = {
     **dict.fromkeys(["+", "-", "*", "/", "^", "==", "!=", "<", "<=", ">", ">=", "and", "or"], 2),
     **dict.fromkeys(["neg", "not", "log", "log1p", "exp", "sqrt"], 1),
@@ -26,6 +26,12 @@ def _check(expr) -> Expr:
         return tuple(expr)
     if op == "shift":  # the column this many periods earlier
         if len(args) != 2 or not isinstance(args[0], str) or type(args[1]) is not int:
+            raise ValueError(f"bad {op!r} node: {expr!r}")
+        return tuple(expr)
+    if op == "sunab":  # cohort, time, reference period, reference cohort or None
+        cohort, time, ref_p, ref_c = args
+        if not (isinstance(cohort, str) and isinstance(time, str) and type(ref_p) is int
+                and (ref_c is None or type(ref_c) is int)):
             raise ValueError(f"bad {op!r} node: {expr!r}")
         return tuple(expr)
     if op == "factor":  # column, reference level, name and expression of the numeric variable
@@ -47,6 +53,8 @@ def columns(expr):
     """Source columns an expression reads. Those inside ``sql`` text are only the listed ones."""
     if expr[0] in ("col", "shift"):
         yield expr[1]
+    elif expr[0] == "sunab":
+        yield from expr[1:3]
     elif expr[0] == "sql":
         yield from expr[2:]
     elif expr[0] == "factor":

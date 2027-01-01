@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::dependence::NearSpec;
 use crate::host::{Error, Result};
 
 pub const INTERCEPT_MARKER: &str = "_intercept";
@@ -40,8 +41,12 @@ pub enum Expr {
     Num(f64),
     Sql(String, Vec<String>),
     Cell(Vec<Expr>),
+    /// The column `k` periods earlier. `panel` replaces it before anything is evaluated.
+    Shift(String, i64),
     /// `i(column, by, ref = reference)`. `factor` replaces it before anything is evaluated.
     Factor { column: String, reference: Option<String>, by: Option<Box<Term>> },
+    /// `sunab(cohort, time)`, one variable per cohort and relative period. `factor` replaces it as well.
+    Sunab { cohort: String, time: String, ref_p: i64, ref_c: Option<i64> },
     Unary { op: UnaryOp, arg: Box<Expr> },
     Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
 }
@@ -115,6 +120,14 @@ pub fn analytic_weights(kind: &str) -> Result<bool> {
     }
 }
 
+/// The columns that say which unit and which time a row belongs to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Panel {
+    pub unit: String,
+    pub time: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelSpec {
     pub outcomes: Vec<Term>,
@@ -131,6 +144,8 @@ pub struct ModelSpec {
     pub clusters: Vec<Term>,
     /// Cluster terms as lists of names in `clusters`; one single-column term per cluster when omitted in JSON.
     pub dependence: Vec<Vec<String>>,
+    /// `near()` in some of these terms; its time is one of `clusters`.
+    pub near: Option<NearSpec>,
     /// Effects that the user declares to be nested in another variable, which is only checked.
     pub nested: Vec<(String, Term)>,
     pub intercept: bool,
@@ -138,6 +153,9 @@ pub struct ModelSpec {
     pub ssc: Ssc,
     pub weights: Option<Weights>,
     pub sample: SampleSpec,
+    pub panel: Option<Panel>,
+    /// Names of the 0/1 variables of sunab(), whose rows the fit counts.
+    pub cells: Vec<String>,
 }
 
 impl ModelSpec {
@@ -279,6 +297,8 @@ struct RawModelSpec {
     #[serde(default)]
     dependence: Option<Vec<Vec<String>>>,
     #[serde(default)]
+    near: Option<NearSpec>,
+    #[serde(default)]
     nested: Vec<(String, RawTerm)>,
     #[serde(default = "default_true")]
     intercept: bool,
@@ -290,6 +310,8 @@ struct RawModelSpec {
     weights: Option<RawWeights>,
     #[serde(default = "default_sample")]
     sample: RawSampleSpec,
+    #[serde(default)]
+    panel: Option<Panel>,
 }
 
 fn default_true() -> bool {
@@ -374,6 +396,13 @@ fn parse_expr(val: &Value) -> Result<Expr> {
             }
             Ok(Expr::Cell(parsed))
         }
+        "shift" => {
+            let shift = match args {
+                [Value::String(column), k] => k.as_i64().map(|k| Expr::Shift(column.clone(), k)),
+                _ => None,
+            };
+            shift.ok_or_else(|| Error::Message("bad 'shift' node".into()))
+        }
         "factor" => {
             let [Value::String(column), reference, name, by] = args else {
                 return Err(Error::Message("bad 'factor' node".into()));
@@ -383,6 +412,13 @@ fn parse_expr(val: &Value) -> Result<Expr> {
                 _ => None,
             };
             Ok(Expr::Factor { column: column.clone(), reference: reference.as_str().map(str::to_string), by })
+        }
+        "sunab" => {
+            let [Value::String(cohort), Value::String(time), ref_p, ref_c] = args else {
+                return Err(Error::Message("bad 'sunab' node".into()));
+            };
+            let ref_p = ref_p.as_i64().ok_or_else(|| Error::Message("bad 'sunab' node".into()))?;
+            Ok(Expr::Sunab { cohort: cohort.clone(), time: time.clone(), ref_p, ref_c: ref_c.as_i64() })
         }
         "neg" | "not" | "log" | "log1p" | "exp" | "sqrt" => {
             if args.len() != 1 {
@@ -542,8 +578,8 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
                     dep.len()
                 )));
             }
-            for term in &dep {
-                if term.is_empty() {
+            for (i, term) in dep.iter().enumerate() {
+                if term.is_empty() && !raw.near.as_ref().is_some_and(|n| n.terms.contains(&i)) {
                     return Err(Error::Message("dependence term cannot be empty".into()));
                 }
                 for name in term {
@@ -561,6 +597,16 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         }
         None => clusters.iter().map(|t| vec![t.name.clone()]).collect(),
     };
+    if let Some(near) = &raw.near {
+        if !clusters.iter().any(|c| c.name == near.time) || near.terms.iter().any(|&i| i >= dependence.len()) {
+            return Err(Error::Message("near references an unknown cluster or term".into()));
+        }
+        if !mediators.is_empty() && vcov != "none" {
+            return Err(Error::Unsupported(
+                "near(), NW and DK standard errors are not supported yet for mediation models.".into(),
+            ));
+        }
+    }
     let (children, parents): (Vec<String>, Vec<RawTerm>) = raw.nested.into_iter().unzip();
     let nested = children.into_iter().zip(parse_terms(parents)?).collect();
     let where_expr = raw.sample.where_expr.as_ref().map(parse_expr).transpose()?;
@@ -584,7 +630,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         ));
     }
 
-    Ok(ModelSpec {
+    let spec = ModelSpec {
         outcomes,
         exogenous,
         endogenous,
@@ -594,6 +640,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         effects,
         clusters,
         dependence,
+        near: raw.near,
         nested,
         intercept: raw.intercept,
         vcov,
@@ -603,7 +650,11 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
             where_expr,
             singletons,
         },
-    })
+        panel: raw.panel,
+        cells: Vec::new(),
+    };
+    crate::panel::check(&spec)?;
+    Ok(spec)
 }
 
 pub fn quote_ident(name: &str) -> String {
@@ -643,7 +694,7 @@ pub fn literal_f64(v: f64) -> String {
 impl Expr {
     pub fn collect_columns<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
-            Expr::Col(c) => out.push(c.as_str()),
+            Expr::Col(c) | Expr::Shift(c, _) => out.push(c.as_str()),
             Expr::Sql(_, cols) => {
                 for c in cols {
                     out.push(c.as_str());
@@ -661,6 +712,7 @@ impl Expr {
                     by.expr.collect_columns(out);
                 }
             }
+            Expr::Sunab { cohort, time, .. } => out.extend([cohort.as_str(), time.as_str()]),
             Expr::Unary { arg, .. } => arg.collect_columns(out),
             Expr::Binary { left, right, .. } => {
                 left.collect_columns(out);
@@ -672,7 +724,7 @@ impl Expr {
     pub fn has_sql(&self) -> bool {
         match self {
             Expr::Sql(_, _) => true,
-            Expr::Col(_) | Expr::Num(_) | Expr::Str(_) => false,
+            Expr::Col(_) | Expr::Num(_) | Expr::Str(_) | Expr::Shift(..) | Expr::Sunab { .. } => false,
             Expr::Cell(args) => args.iter().any(Expr::has_sql),
             Expr::Factor { by, .. } => by.as_ref().is_some_and(|by| by.expr.has_sql()),
             Expr::Unary { arg, .. } => arg.has_sql(),
@@ -709,7 +761,8 @@ impl Expr {
                     .join(", ");
                 format!("CASE WHEN {any_null} THEN NULL ELSE struct_pack({fields}) END")
             }
-            Expr::Factor { .. } => unreachable!("factors are expanded first"),
+            Expr::Factor { .. } | Expr::Sunab { .. } => unreachable!("factors are expanded first"),
+            Expr::Shift(..) => unreachable!("shifts are replaced first"),
             Expr::Unary { op, arg } => {
                 let p = arg.to_sql();
                 if *op == UnaryOp::Not {

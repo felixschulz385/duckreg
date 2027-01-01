@@ -1,11 +1,12 @@
 //! Factor variables: `i(f)`, `i(f, x)` and text columns become one regressor per level.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::arrays;
 use crate::engine::{as_numbers, as_texts, filtered_source, is_numeric_type};
 use crate::host::{Column, Connection, Error, Interrupt, Result};
 use crate::spec::{quote_ident, BinaryOp, Expr, ModelSpec, Term};
+use crate::vcov::{Averages, FitResultJson};
 
 /// Most coefficients from factors in one model. With 400, DuckDB ran out of 13 GB at 1M rows.
 pub const MAX_TERMS: usize = 200;
@@ -72,7 +73,232 @@ fn too_many() -> Error {
 }
 
 pub fn has_factors(spec: &ModelSpec) -> bool {
-    spec.right_hand_side().any(|t| matches!(t.expr, Expr::Factor { .. }))
+    spec.right_hand_side().any(|t| matches!(t.expr, Expr::Factor { .. } | Expr::Sunab { .. }))
+}
+
+pub fn not_whole(column: &str) -> Error {
+    Error::Message(format!("sunab() needs whole numbers, but '{column}' has other values"))
+}
+
+fn eq(column: &str, value: i64) -> Expr {
+    Expr::Binary { op: BinaryOp::Eq, left: Box::new(Expr::Col(column.into())), right: Box::new(Expr::Num(value as f64)) }
+}
+
+/// Replace `sunab(cohort, time)` by one 0/1 variable per cohort and relative period, and leave out the
+/// cohorts without an untreated row. `find_pairs` returns the distinct values of both columns, as the
+/// bits of numbers, in the rows of the model.
+fn expand_sunab(
+    spec: &mut ModelSpec,
+    find_pairs: impl FnOnce(&ModelSpec, &str, &str) -> Result<HashSet<(u64, u64)>>,
+) -> Result<Option<Sunab>> {
+    let Some(at) = spec.exogenous.iter().position(|t| matches!(t.expr, Expr::Sunab { .. })) else {
+        return Ok(None);
+    };
+    let Expr::Sunab { cohort, time, ref_p, ref_c } = spec.exogenous[at].expr.clone() else { unreachable!() };
+    let whole = |bits: u64, column: &str| {
+        let v = f64::from_bits(bits);
+        whole_label(v).map(|_| v as i64).ok_or_else(|| not_whole(column))
+    };
+    let mut cohorts: BTreeMap<i64, BTreeSet<i64>> = BTreeMap::new();
+    for (c, t) in find_pairs(spec, &cohort, &time)? {
+        let (c, t) = (whole(c, &cohort)?, whole(t, &time)?);
+        cohorts.entry(c).or_default().insert(t - c);
+    }
+    if cohorts.is_empty() {
+        return Err(Error::Message("No observations remain for estimation after filtering/compression.".into()));
+    }
+    if let Some(c) = ref_c.filter(|c| !cohorts.contains_key(c)) {
+        return Err(Error::Message(format!("ref.c={c} is not a value of '{cohort}' in the rows of the model")));
+    }
+
+    let mut always = Vec::new();
+    let mut treated = BTreeMap::new();
+    let mut has_control = false;
+    for (c, periods) in cohorts {
+        if Some(c) == ref_c || periods.iter().all(|&e| e < 0) {
+            has_control = true;
+        } else if periods.iter().all(|&e| e >= 0) {
+            always.push(c);
+        } else {
+            treated.insert(c, periods);
+        }
+    }
+    let mut warnings = Vec::new();
+    if !always.is_empty() {
+        if always.len() > MAX_TERMS {
+            return Err(Error::Message(format!(
+                "{} values of '{cohort}' are treated in every row; it must hold the time of the first treatment",
+                always.len()
+            )));
+        }
+        let shown: Vec<String> = always.iter().take(5).map(i64::to_string).collect();
+        let more = if always.len() > 5 { ", ..." } else { "" };
+        warnings.push(format!(
+            "sunab() left out the rows of the cohorts {}{more}: they are treated in every period, so there is nothing to \
+             compare them with. If a value stands for units that are never treated, name it with ref.c=",
+            shown.join(", ")
+        ));
+        for &c in &always {
+            let Expr::Binary { left, right, .. } = eq(&cohort, c) else { unreachable!() };
+            let other = Expr::Binary { op: BinaryOp::Ne, left, right };
+            spec.sample.where_expr = Some(match spec.sample.where_expr.take() {
+                Some(w) => Expr::Binary { op: BinaryOp::And, left: Box::new(w), right: Box::new(other) },
+                None => other,
+            });
+        }
+    }
+    let Some(&last) = treated.keys().last() else {
+        return Err(Error::Message(format!(
+            "no cohort in '{cohort}' has rows before and after its treatment; '{time}' must be calendar time, such as the \
+             year, and not the time relative to the treatment"
+        )));
+    };
+    if !has_control {
+        return Err(Error::Message(format!(
+            "every cohort in '{cohort}' is treated at some time, so there is no comparison group. Use the last cohort as \
+             one and end the sample before its treatment, for example with subset=\"~ {time} < {last}\""
+        )));
+    }
+    if !treated.values().any(|periods| periods.contains(&ref_p)) {
+        return Err(Error::Message(format!(
+            "the reference period {ref_p} is not among the relative periods of the treated cohorts; choose another one \
+             with ref.p="
+        )));
+    }
+
+    let mut cells = Vec::new();
+    for (&c, periods) in &treated {
+        cells.extend(periods.iter().filter(|&&e| e != ref_p).map(|&e| (e, c)));
+    }
+    cells.sort_unstable();
+    if cells.len() > MAX_TERMS {
+        return Err(Error::Message(format!(
+            "sunab() would need {} coefficients, one per cohort and relative period, but {MAX_TERMS} are the limit; use \
+             fewer periods with subset, or combine cohorts",
+            cells.len()
+        )));
+    }
+    let terms = cells.iter().map(|&(e, c)| Term {
+        name: format!("{time}::{e}:cohort::{c}"),
+        expr: Expr::Binary { op: BinaryOp::Mul, left: Box::new(eq(&cohort, c)), right: Box::new(eq(&time, c + e)) },
+    });
+    let terms: Vec<Term> = terms.collect();
+    let names = terms.iter().map(|t| t.name.clone());
+    let found = Sunab { key: format!("sunab({cohort}, {time})"), time, cells: names.zip(cells).collect(), warnings };
+    spec.cells = terms.iter().map(|t| t.name.clone()).collect();
+    spec.exogenous.splice(at..=at, terms);
+    Ok(Some(found))
+}
+
+/// A Sun-Abraham term after its expansion.
+pub struct Sunab {
+    key: String,
+    time: String,
+    /// The name of each variable with its relative period and cohort.
+    cells: Vec<(String, (i64, i64))>,
+    warnings: Vec<String>,
+}
+
+impl Sunab {
+    /// The names of the averages by period.
+    fn periods(&self) -> BTreeMap<i64, String> {
+        self.cells.iter().map(|(_, (e, _))| (*e, format!("{}::{e}", self.time))).collect()
+    }
+
+    fn check_names(&self, spec: &ModelSpec) -> Result<()> {
+        match self.periods().into_values().find(|name| spec.exogenous.iter().any(|t| t.name == *name)) {
+            Some(name) => Err(Error::Message(format!("two terms of the model have a coefficient '{name}'"))),
+            None => Ok(()),
+        }
+    }
+
+    /// Replace the coefficients of the cohorts and periods by their averages over the rows of each period.
+    pub fn average(&self, fit: &mut FitResultJson) {
+        let cells: HashMap<&String, (i64, i64, f64)> =
+            self.cells.iter().zip(&fit.cell_rows).map(|((name, (e, c)), n)| (name, (*e, *c, *n))).collect();
+        // position in the fit, rows, period and cohort of each cell that was estimated
+        let mut kept = Vec::new();
+        let mut plain = Vec::new();
+        for (i, name) in fit.coef_names.iter().enumerate() {
+            match cells.get(name) {
+                Some(&(e, c, rows)) => kept.push((i, rows, e, c)),
+                None => plain.push((name.clone(), vec![(i, 1.0)])),
+            }
+        }
+        let first = kept.first().map_or(fit.coef_names.len(), |k| k.0);
+        let mean = |keep: &dyn Fn(i64, i64) -> bool| -> Vec<(usize, f64)> {
+            let found: Vec<(usize, f64)> = kept.iter().filter(|k| keep(k.2, k.3)).map(|k| (k.0, k.1)).collect();
+            let total: f64 = found.iter().map(|f| f.1).sum();
+            found.into_iter().map(|(i, n)| (i, n / total)).collect()
+        };
+
+        let estimated: BTreeSet<i64> = kept.iter().map(|k| k.2).collect();
+        let (by_period, lost): (Vec<_>, Vec<_>) = self.periods().into_iter().partition(|(e, _)| estimated.contains(e));
+        let by_period = by_period.into_iter().map(|(e, name)| (name, mean(&|p, _| p == e)));
+        plain.splice(first..first, by_period);
+        let cohorts: BTreeSet<i64> = kept.iter().filter(|k| k.2 >= 0).map(|k| k.3).collect();
+        let by_cohort: Vec<_> =
+            cohorts.iter().map(|&c| (format!("cohort::{c}"), mean(&|e, k| e >= 0 && k == c))).collect();
+        let att = if cohorts.is_empty() { Vec::new() } else { vec![("ATT".to_string(), mean(&|e, _| e >= 0))] };
+
+        let coefficient = |row: &[(usize, f64)]| -> Option<f64> {
+            row.iter().map(|&(i, a)| fit.coefficients[i].map(|b| a * b)).sum()
+        };
+        let covariance = |v: &[Vec<Option<f64>>], left: &[(usize, f64)], right: &[(usize, f64)]| -> Option<f64> {
+            left.iter().flat_map(|&(i, a)| right.iter().map(move |&(j, b)| v[i][j].map(|v| a * b * v))).sum()
+        };
+        let averages = |rows: &[(String, Vec<(usize, f64)>)]| Averages {
+            names: rows.iter().map(|r| r.0.clone()).collect(),
+            coefficients: rows.iter().map(|r| coefficient(&r.1)).collect(),
+            std_errors: fit.vcov.as_ref().map(|v| {
+                rows.iter().map(|r| covariance(v, &r.1, &r.1).map(|v| v.max(0.0).sqrt())).collect()
+            }),
+        };
+        let aggregates = BTreeMap::from([("att", averages(&att)), ("cohort", averages(&by_cohort))]);
+        let coefficients = plain.iter().map(|r| coefficient(&r.1)).collect();
+        let vcov = fit.vcov.as_ref().map(|v| {
+            plain.iter().map(|a| plain.iter().map(|b| covariance(v, &a.1, &b.1)).collect()).collect()
+        });
+
+        fit.warnings.extend(self.warnings.iter().cloned());
+        let dropped: Vec<&str> =
+            fit.dropped_collinear.iter().filter(|name| cells.contains_key(name)).map(String::as_str).collect();
+        if !dropped.is_empty() {
+            fit.warnings.push(format!("the averages of {} leave out the dropped {}", self.key, dropped.join(", ")));
+        }
+        fit.dropped_collinear.extend(lost.into_iter().map(|(_, name)| name));
+        if let Some((exogenous, _)) = &mut fit.expanded {
+            let at = exogenous.iter().position(|name| cells.contains_key(name)).unwrap_or(0);
+            exogenous.retain(|name| !cells.contains_key(name));
+            exogenous.insert(at, self.key.clone());
+        }
+        fit.coef_names = plain.into_iter().map(|r| r.0).collect();
+        fit.coefficients = coefficients;
+        fit.vcov = vcov;
+        fit.aggregates = aggregates;
+    }
+}
+
+/// What the terms of a model were expanded to.
+pub struct Expanded {
+    /// Each factor term (`i(f)`, `i(f, x)` or `sunab(c, t)`) with the names of its coefficients.
+    pub terms: BTreeMap<String, Vec<String>>,
+    pub sunab: Option<Sunab>,
+}
+
+impl Expanded {
+    fn new(spec: &ModelSpec, mut terms: BTreeMap<String, Vec<String>>, sunab: Option<Sunab>) -> Result<Self> {
+        if let Some(sunab) = &sunab {
+            sunab.check_names(spec)?;
+            let periods = sunab.periods();
+            let before: Vec<String> = periods.range(..0).map(|(_, name)| name.clone()).collect();
+            if !before.is_empty() {
+                terms.insert("pretrends".into(), before);
+            }
+            terms.insert(sunab.key.clone(), periods.into_values().collect());
+        }
+        Ok(Self { terms, sunab })
+    }
 }
 
 /// Replace every factor by its levels. `is_text` tells whether a source column is text, and
@@ -80,6 +306,7 @@ pub fn has_factors(spec: &ModelSpec) -> bool {
 /// coefficient names of each factor term (`i(f)` or `i(f, x)`).
 fn expand(
     spec: &mut ModelSpec,
+    sunab: Option<&Sunab>,
     is_text: impl Fn(&str) -> bool,
     find_levels: impl FnOnce(&ModelSpec, &[String]) -> Result<Vec<FactorLevels>>,
 ) -> Result<BTreeMap<String, Vec<String>>> {
@@ -124,7 +351,7 @@ fn expand(
 
     // without a constant, one factor keeps all levels
     let mut has_constant = spec.intercept || !spec.effects.is_empty();
-    let mut n_terms = 0;
+    let mut n_terms = sunab.map_or(0, |s| s.cells.len());
     let mut factor_terms: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for terms in [&mut spec.exogenous, &mut spec.instruments] {
         let mut out: Vec<Term> = Vec::with_capacity(terms.len());
@@ -223,14 +450,29 @@ pub fn expand_in_duckdb(
     conn: &mut dyn Connection,
     relation: &str,
     spec: &mut ModelSpec,
-) -> Result<BTreeMap<String, Vec<String>>> {
+) -> Result<Expanded> {
     let plain = |t: &Term| matches!(t.expr, Expr::Col(_));
     if !has_factors(spec) && !spec.exogenous.iter().chain(&spec.instruments).any(plain) {
-        return Ok(BTreeMap::new());
+        return Expanded::new(spec, BTreeMap::new(), None);
     }
+    let sunab = expand_sunab(spec, |spec, cohort, time| {
+        let source = filtered_source(conn, relation, all_terms(spec).map(|t| &t.expr), &weighted_rows(spec))?;
+        for column in [cohort, time] {
+            let dtype = source.types.get(column).ok_or_else(|| Error::Message(format!("no column '{column}' in the data")))?;
+            if !is_numeric_type(dtype) || dtype.trim().eq_ignore_ascii_case("BOOLEAN") {
+                return Err(not_whole(column));
+            }
+        }
+        let [c, t] = [cohort, time].map(|column| format!("CAST({} AS DOUBLE)", quote_ident(column)));
+        let found =
+            conn.query(&format!("SELECT DISTINCT {c} AS c, {t} AS t FROM {}{}", source.sql, source.filter))?;
+        let [c, t] = found.as_slice() else { return Ok(HashSet::new()) };
+        let bits = |v: &f64| (v + 0.0).to_bits();
+        Ok(as_numbers(c)?.iter().map(bits).zip(as_numbers(t)?.iter().map(bits)).collect())
+    })?;
     let source = filtered_source(conn, relation, all_terms(spec).map(|t| &t.expr), &weighted_rows(spec))?;
     let types = &source.types;
-    expand(spec, |c| types.get(c).is_some_and(|t| is_text_type(t)), |_, columns| {
+    let terms = expand(spec, sunab.as_ref(), |c| types.get(c).is_some_and(|t| is_text_type(t)), |_, columns| {
         let mut out = Vec::with_capacity(columns.len());
         for column in columns {
             let quoted = quote_ident(column);
@@ -261,7 +503,8 @@ pub fn expand_in_duckdb(
             out.push(checked(levels, column)?);
         }
         Ok(out)
-    })
+    })?;
+    Expanded::new(spec, terms, sunab)
 }
 
 fn is_timestamp(dtype: &str) -> bool {
@@ -286,17 +529,31 @@ pub fn expand_in_memory(
     host: &mut dyn Interrupt,
     columns: &HashMap<String, arrays::ArrayColumn<'_>>,
     spec: &mut ModelSpec,
-) -> Result<BTreeMap<String, Vec<String>>> {
+) -> Result<Expanded> {
+    let sunab = expand_sunab(spec, |spec, cohort, time| {
+        let keep = model_rows(host, columns, spec)?;
+        arrays::distinct_pairs(&columns[cohort], &columns[time], &keep, [cohort, time])
+    })?;
     let is_text = |c: &str| matches!(columns.get(c), Some(arrays::ArrayColumn::Factor { .. }));
-    expand(spec, is_text, |spec, names| {
-        let mut seen = HashSet::new();
-        let mut used = Vec::new();
-        for term in all_terms(spec) {
-            let mut found = Vec::new();
-            term.expr.collect_columns(&mut found);
-            used.extend(found.into_iter().filter(|c| seen.insert(c.to_string())).map(str::to_string));
-        }
-        let keep = arrays::sample_rows(host, columns, &used, weighted_rows(spec).sample.where_expr.as_ref())?;
+    let terms = expand(spec, sunab.as_ref(), is_text, |spec, names| {
+        let keep = model_rows(host, columns, spec)?;
         names.iter().map(|name| checked(arrays::distinct_levels(&columns[name], &keep, name)?, name)).collect()
-    })
+    })?;
+    Expanded::new(spec, terms, sunab)
+}
+
+/// Which rows the model can use, before singletons.
+fn model_rows(
+    host: &mut dyn Interrupt,
+    columns: &HashMap<String, arrays::ArrayColumn<'_>>,
+    spec: &ModelSpec,
+) -> Result<Vec<bool>> {
+    let mut seen = HashSet::new();
+    let mut used = Vec::new();
+    for term in all_terms(spec) {
+        let mut found = Vec::new();
+        term.expr.collect_columns(&mut found);
+        used.extend(found.into_iter().filter(|c| seen.insert(c.to_string())).map(str::to_string));
+    }
+    arrays::sample_rows(host, columns, &used, weighted_rows(spec).sample.where_expr.as_ref())
 }

@@ -324,8 +324,8 @@ def test_python_vcov_input_validation():
     with pytest.raises(ValueError, match="iid"):
         ols("y ~ x1", data=df, vcov="a")
     for unsupported in (
-        "conley(50) ~ a + b", "CRV3", "CRV3 ~ a",
-        "jackknife ~ a", "wild ~ a", "~ dist(a, b, 50)",
+        "CRV3", "CRV3 ~ a",
+        "jackknife ~ a", "wild ~ a",
         "HC1 ~ a", "HC2 ~ a", "HC3 ~ a", "iid ~ a", "hetero ~ a", "none ~ a",
     ):
         with pytest.raises(VcovTypeNotSupportedError):

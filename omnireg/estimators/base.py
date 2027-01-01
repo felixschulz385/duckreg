@@ -154,7 +154,7 @@ class DuckEstimator(ABC):
     def _effective_cluster_cols(self) -> List[str]:
         """Cluster columns resolved from vcov_spec.cluster_vars or explicit cluster_col."""
         meta = getattr(self, "vcov_meta", None) or {}
-        if "formula" in meta:  # with near(), the formula with the lag that was used
+        if "formula" in meta:  # with near() or dist(), the formula with the lag that was used
             return [meta["formula"]]
         vcov_spec = getattr(self, "vcov_spec", None)
         if (

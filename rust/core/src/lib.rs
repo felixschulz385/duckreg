@@ -15,6 +15,7 @@ mod linalg;
 mod memory;
 mod panel;
 mod resources;
+mod spatial;
 mod spec;
 mod vcov;
 
@@ -200,7 +201,8 @@ fn disambiguate_cluster_names(spec: &mut ModelSpec) {
     }
     if !renamed.is_empty() {
         let time = spec.near.iter_mut().map(|near| &mut near.time);
-        for name in spec.dependence.iter_mut().flatten().chain(time) {
+        let place = spec.dist.iter_mut().flat_map(|dist| [&mut dist.lat, &mut dist.lon]);
+        for name in spec.dependence.iter_mut().flatten().chain(time).chain(place) {
             if let Some(fresh) = renamed.get(name) {
                 *name = fresh.clone();
             }
@@ -295,12 +297,19 @@ pub fn machine_limits(machine_json: &str) -> Result<(u64, u64)> {
     Ok((machine.memory_cap(), machine.threads()))
 }
 
-/// The time of near() must be whole numbers; checked before DuckDB hands the values on.
-fn check_near_time(conn: &mut dyn Connection, spec: &ModelSpec, frame: &engine::SqlFrame) -> Result<()> {
-    match spec.near.as_ref().filter(|_| spec.vcov != "none") {
-        Some(near) => panel::check_near_time(conn, &frame.table, frame.k(&near.time)?, &near.time),
-        None => Ok(()),
+/// The time of near() must be whole numbers and the places of dist() degrees; checked before DuckDB
+/// hands the values on.
+fn check_near_and_dist(conn: &mut dyn Connection, spec: &ModelSpec, frame: &engine::SqlFrame) -> Result<()> {
+    if spec.vcov == "none" {
+        return Ok(());
     }
+    if let Some(near) = &spec.near {
+        panel::check_near_time(conn, &frame.table, frame.k(&near.time)?, &near.time)?;
+    }
+    if let Some(dist) = &spec.dist {
+        engine::check_places(conn, frame, &dist.lat, &dist.lon)?;
+    }
+    Ok(())
 }
 
 /// Fit in memory if asked to or if the data are small enough, else in DuckDB.
@@ -325,7 +334,7 @@ fn fit_chosen(
         let terms = layout.all_terms.clone();
         let mut frame =
             prepare_frame(conn, cleanup, relation, terms, &all_rows, &[], &layout.all_keys, &mut warnings)?;
-        check_near_time(conn, spec, &frame)?;
+        check_near_and_dist(conn, spec, &frame)?;
         if auto && layout.is_fe {
             choice = Some(memory::choose_effects(conn, &mut frame, &layout)?);
         }
@@ -567,7 +576,7 @@ fn fit_in_duckdb(
         &mut warnings,
     )?;
 
-    check_near_time(conn, spec, &frame)?;
+    check_near_and_dist(conn, spec, &frame)?;
 
     if layout.is_fe && spec.sample.singletons != "keep" && frame.query_n_obs(conn)? == 0 {
         return Err(Error::Message(

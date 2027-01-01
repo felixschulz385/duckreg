@@ -366,6 +366,35 @@ test_that("with a period missing everywhere, near() uses the values of time, unl
   expect_false(isTRUE(all.equal(unname(vcov(m)), unname(vcov(ref)), tolerance = 1e-8, check.attributes = FALSE)))
 })
 
+test_that("conley and dist() match fixest", {
+  set.seed(5)
+  long <- expand.grid(firm = 1:60, year = 2000:2009)
+  place <- data.frame(lat = runif(60, 44, 50), lon = runif(60, 5, 14))
+  place[2, ] <- place[1, ]
+  long <- cbind(long, place[long$firm, ])
+  long$x <- rnorm(nrow(long)) + long$lat / 5
+  long$z <- rnorm(nrow(long))
+  long$d <- long$z + rnorm(nrow(long))
+  long$y <- long$x + long$d + rnorm(60)[long$firm] + rnorm(nrow(long))
+  long <- long[sample(nrow(long), 500), ]
+  for (engine in c("memory", "duckdb")) {
+    for (fml in list(y ~ x, y ~ x | firm, y ~ x | firm + year, y ~ x | firm | d ~ z)) {
+      for (km in c(60, 250)) {
+        text <- sprintf("conley(%s) ~ lat + lon", km)
+        ref <- suppressMessages(feols(fml, long, vcov = fixest::conley(km, distance = "spherical")))
+        m <- suppressWarnings(ols(fml, long, vcov = text, engine = engine))
+        expect_same(m, ref)
+      }
+    }
+  }
+  m <- suppressWarnings(ols(y ~ x, long, vcov = conley(60) ~ lat + lon))
+  expect_equal(vcov(m), vcov(suppressWarnings(ols(y ~ x, long, vcov = ~ dist(lat, lon, 60)))))
+  expect_equal(m$cluster, "~ dist(lat, lon, 60)")
+  expect_output(print(m), "~ dist(lat, lon, 60)", fixed = TRUE)
+  expect_error(ols(y ~ x, long, vcov = conley(60) ~ lon + year), "the order is dist(lat, lon, km)", fixed = TRUE)
+  expect_error(ols(y ~ x + via(d), long, vcov = conley(60) ~ lat + lon), "not supported yet")
+})
+
 test_that("sunab() matches fixest", {
   data("base_stagg", package = "fixest", envir = environment())
   did <- base_stagg

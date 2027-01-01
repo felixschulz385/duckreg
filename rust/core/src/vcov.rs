@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
-use crate::dependence::format_terms;
-use crate::engine::{Engine, Gram, Group, Meat, Near, Scores};
+use crate::dependence::{format_terms, DistSpec};
+use crate::engine::{Dist, Engine, Gram, Group, Meat, Near, Scores};
 use crate::host::{Error, Result};
 use crate::linalg::{collinear_columns, eigh, matmul, safe_inv, safe_solve, symmetrize};
 use crate::spec::{GDf, KFixef, ModelSpec, Term, INTERCEPT_MARKER};
@@ -135,7 +135,7 @@ pub struct VcovMeta {
     pub n_clusters: Option<usize>,
     pub n_clusters_by_var: Option<Vec<usize>>,
     pub n_clusters_intersection: Option<usize>,
-    /// With near(): the terms as a formula, with the lag used, and the number of periods.
+    /// With near() or dist(): the terms as a formula, with the lag used. With near(): the periods.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub formula: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -203,8 +203,10 @@ pub fn compute_fe_nesting_stats(
         }
         let fe_lvl = levels_map.get(&fe.name).copied().unwrap_or(0);
         for (i, term) in spec.dependence.iter().enumerate() {
-            // pairs with near() can differ in any effect
-            if spec.near.as_ref().is_some_and(|near| near.terms.contains(&i)) {
+            // pairs with near() or dist() can differ in any effect
+            if spec.near.as_ref().is_some_and(|near| near.terms.contains(&i))
+                || spec.dist.as_ref().is_some_and(|dist| dist.terms.contains(&i))
+            {
                 continue;
             }
             if term.len() == 1 && term[0] == fe.name {
@@ -1117,7 +1119,7 @@ fn at_least_zero(v: f64) -> f64 {
 }
 
 fn plain_groups(terms: &[Vec<String>]) -> Vec<Group> {
-    terms.iter().map(|cols| Group { cols: cols.clone(), near: None }).collect()
+    terms.iter().map(|cols| Group { cols: cols.clone(), ..Group::default() }).collect()
 }
 
 /// The largest `l` with `l^4 <= periods`, the default lag of `fixest`.
@@ -1133,6 +1135,11 @@ fn dependence_terms(
     warnings: &mut Vec<String>,
 ) -> Result<(Vec<Group>, Option<usize>)> {
     let mut terms = plain_groups(&spec.dependence);
+    if let Some(DistSpec { lat, lon, km, terms: with_dist }) = &spec.dist {
+        for &i in with_dist {
+            terms[i].dist = Some(Dist { lat: lat.clone(), lon: lon.clone(), km: *km });
+        }
+    }
     let Some(near) = &spec.near else { return Ok((terms, None)) };
     let periods = engine.periods(&near.time)?;
     let lag = near.lag.unwrap_or_else(|| default_lag(periods.len()));
@@ -1164,29 +1171,29 @@ fn cluster_terms(terms: &[Group]) -> (Vec<Group>, Vec<i64>) {
     let k = terms.len();
     let mut subsets: Vec<usize> = (1usize..1usize << k).collect();
     subsets.sort_by_key(|m| (m.count_ones(), m.trailing_zeros()));
-    let mut acc: Vec<(std::collections::BTreeSet<String>, Option<Near>, i64)> = Vec::new();
+    let mut acc: Vec<(Group, i64)> = Vec::new();
     for mask in subsets {
         let size = mask.count_ones();
         let sign = if size % 2 == 1 { 1i64 } else { -1i64 };
         let mut union = std::collections::BTreeSet::new();
-        let mut near = None;
+        let (mut near, mut dist) = (None, None);
         for (i, term) in terms.iter().enumerate() {
             if (mask >> i) & 1 == 1 {
                 union.extend(term.cols.iter().cloned());
                 near = near.or_else(|| term.near.clone()); // one weight, however many terms have it
+                dist = dist.or_else(|| term.dist.clone());
             }
         }
         let near = near.filter(|n| !union.contains(&n.time));
-        if let Some((_, _, w)) = acc.iter_mut().find(|(s, n, _)| *s == union && *n == near) {
+        let dist = dist.filter(|d: &Dist| !(union.contains(&d.lat) && union.contains(&d.lon)));
+        let group = Group { cols: union.into_iter().collect(), near, dist };
+        if let Some((_, w)) = acc.iter_mut().find(|(g, _)| *g == group) {
             *w += sign;
         } else {
-            acc.push((union, near, sign));
+            acc.push((group, sign));
         }
     }
-    acc.into_iter()
-        .filter(|(_, _, w)| *w != 0)
-        .map(|(set, near, w)| (Group { cols: set.into_iter().collect(), near }, w))
-        .unzip()
+    acc.into_iter().filter(|(_, w)| *w != 0).unzip()
 }
 
 fn weighted_sum(parts: &[Vec<f64>], weights: &[f64]) -> Vec<f64> {
@@ -1310,18 +1317,20 @@ fn variance(
             fn key_set(g: &Group) -> (std::collections::BTreeSet<&str>, bool) {
                 (g.cols.iter().map(String::as_str).collect(), g.near.is_some())
             }
+            // a term with dist() has no clusters to count
             let counts: Vec<usize> = terms
                 .iter()
+                .filter(|term| term.dist.is_none())
                 .map(|term| {
                     let target = key_set(term);
                     by.iter()
                         .zip(&parts)
-                        .find(|(group, _)| key_set(group) == target)
+                        .find(|(group, _)| group.dist.is_none() && key_set(group) == target)
                         .map_or(0, |(_, m)| m.n_groups)
                 })
                 .collect();
-            let g_min = counts.iter().copied().min().unwrap_or(0);
-            if g_min < 2 {
+            let g_min = counts.iter().copied().min();
+            if g_min.is_some_and(|g| g < 2) {
                 let msg = match n_terms {
                     1 => "Cluster-robust standard errors require at least 2 clusters.",
                     2 => "Two-way cluster-robust standard errors require at least 2 clusters in each dimension.",
@@ -1332,28 +1341,31 @@ fn variance(
             let cluster_adj = |g: usize| if spec.ssc.g_adj { g as f64 / (g - 1) as f64 } else { 1.0 };
             // by default all terms use the smallest number of clusters, as in fixest
             let own_adj = n_terms >= 2 && spec.ssc.g_df == GDf::Conventional;
-            let ssc = if own_adj { adj_value } else { adj_value * cluster_adj(g_min) };
+            let ssc = if own_adj { adj_value } else { adj_value * g_min.map_or(1.0, cluster_adj) };
             meta.weights = weights
                 .iter()
-                .zip(&parts)
-                .map(|(&w, m)| w as f64 * if own_adj { cluster_adj(m.n_groups) } else { 1.0 })
+                .zip(by.iter().zip(&parts))
+                .map(|(&w, (g, m))| w as f64 * if own_adj && g.dist.is_none() { cluster_adj(m.n_groups) } else { 1.0 })
                 .collect();
             meta.vcov_type = "cluster";
             meta.ssc = opt_f64(ssc);
-            meta.dft = (g_min as i64) - 1;
-            meta.n_clusters = Some(g_min);
+            if let Some(g) = g_min {
+                meta.dft = (g as i64) - 1;
+            }
+            meta.n_clusters = g_min;
             if n_terms >= 2 {
                 meta.n_clusters_by_var = Some(counts);
             }
             if n_terms == 2 {
                 // the product of both terms comes last
-                meta.n_clusters_intersection = parts.get(2).map(|m| m.n_groups);
+                meta.n_clusters_intersection =
+                    parts.get(2).filter(|_| by[2].dist.is_none()).map(|m| m.n_groups);
             }
-            if periods.is_some() {
+            if periods.is_some() || spec.dist.is_some() {
                 meta.formula = Some(format_terms(&terms));
                 meta.n_periods = periods;
             }
-            if n_terms == 1 {
+            if n_terms == 1 && spec.dist.is_none() {
                 sandwich(ssc, &parts[0].matrix)
             } else {
                 let matrices: Vec<Vec<f64>> = parts.into_iter().map(|m| m.matrix).collect();
@@ -1439,9 +1451,13 @@ fn clamp_negative(
     // unit-free: judge negativity after scaling out the units of each regressor
     let unit: Vec<f64> = (0..k * k).map(|i| vcov[i] / (d2[i / k] * d2[i % k]).sqrt()).collect();
     if eigh(&unit, k).0.iter().any(|&w| w < -1e-10) {
-        let label = if n_terms >= 3 { "Multi-way" } else { "Two-way" };
+        let label = match n_terms {
+            1 => "Conley",
+            2 => "Two-way cluster",
+            _ => "Multi-way cluster",
+        };
         warnings.push(format!(
-            "{label} cluster variance-covariance matrix is not positive semi-definite; negative eigenvalues have been clamped to zero."
+            "{label} variance-covariance matrix is not positive semi-definite; negative eigenvalues have been clamped to zero."
         ));
     }
     let (values, vectors) = eigh(&vcov, k);
@@ -1475,9 +1491,11 @@ fn ssc_adj_value(n_obs: usize, dfk: usize, spec: &ModelSpec, warnings: &mut Vec<
         ));
         return f64::NAN;
     }
+    // only terms with dist(): as for robust errors, like `fixest`
+    let no_clusters = spec.dist.as_ref().is_some_and(|dist| dist.terms.len() == spec.dependence.len());
     if !spec.ssc.k_adj {
         1.0
-    } else if matches!(spec.vcov.as_str(), "HC1" | "HC2" | "HC3" | "hetero") {
+    } else if matches!(spec.vcov.as_str(), "HC1" | "HC2" | "HC3" | "hetero") || no_clusters {
         (n_obs as f64) / ((n_obs - dfk) as f64)
     } else {
         ((n_obs - 1) as f64) / ((n_obs - dfk) as f64)
@@ -1542,6 +1560,7 @@ mod tests {
         let near = |cols: &[&str]| Group {
             cols: cols.iter().map(|s| s.to_string()).collect(),
             near: Some(Near { time: "t".into(), lag: 3 }),
+            dist: None,
         };
         let plain = |cols: &[&str]| to_terms(&[cols]).remove(0);
         // the weight of near() once, also in the intersection

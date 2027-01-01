@@ -46,6 +46,7 @@ The data can be a data frame, an Arrow table, a file or a folder of Parquet file
 | Extended two-way fixed effects | `y ~ etwfe(cohort, year) \| unit + year`, then `aggregate(m, "att")` |
 | Local projections | `lp(y, 0:5) ~ x \| unit + year`, with `panel = ~ unit + year` |
 | Newey-West, Driscoll-Kraay | `vcov = NW(3) ~ unit + year`, `vcov = DK(3) ~ year` |
+| Conley | `vcov = conley(50) ~ lat + lon`, `vcov = ~dist(lat, lon, 50)^year + unit` |
 
 `coef()`, `vcov()`, `confint()`, `test_coef()`, `nobs()`, `logLik()`, `AIC()`, `BIC()`, `tidy()` and `glance()` work on the result. `glance()` includes R², adjusted and within R², and RMSE. Models with instruments have no log-likelihood. `modelsummary` also needs the package `broom`. You can save the result with `saveRDS()`.
 

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::dependence::NearSpec;
+use crate::dependence::{DistSpec, NearSpec};
 use crate::host::{Error, Result};
 
 pub const INTERCEPT_MARKER: &str = "_intercept";
@@ -158,6 +158,8 @@ pub struct ModelSpec {
     pub dependence: Vec<Vec<String>>,
     /// `near()` in some of these terms; its time is one of `clusters`.
     pub near: Option<NearSpec>,
+    /// `dist()` in some of these terms; its columns are among `clusters`.
+    pub dist: Option<DistSpec>,
     /// Effects that the user declares to be nested in another variable, which is only checked.
     pub nested: Vec<(String, Term)>,
     pub intercept: bool,
@@ -311,6 +313,8 @@ struct RawModelSpec {
     dependence: Option<Vec<Vec<String>>>,
     #[serde(default)]
     near: Option<NearSpec>,
+    #[serde(default)]
+    dist: Option<DistSpec>,
     #[serde(default)]
     nested: Vec<(String, RawTerm)>,
     #[serde(default = "default_true")]
@@ -593,7 +597,8 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
                 )));
             }
             for (i, term) in dep.iter().enumerate() {
-                if term.is_empty() && !raw.near.as_ref().is_some_and(|n| n.terms.contains(&i)) {
+                let near = raw.near.as_ref().is_some_and(|n| n.terms.contains(&i));
+                if term.is_empty() && !near && !raw.dist.as_ref().is_some_and(|d| d.terms.contains(&i)) {
                     return Err(Error::Message("dependence term cannot be empty".into()));
                 }
                 for name in term {
@@ -618,6 +623,17 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         if !mediators.is_empty() && vcov != "none" {
             return Err(Error::Unsupported(
                 "near(), NW and DK standard errors are not supported yet for mediation models.".into(),
+            ));
+        }
+    }
+    if let Some(dist) = &raw.dist {
+        let known = |name: &String| clusters.iter().any(|c| c.name == *name);
+        if !known(&dist.lat) || !known(&dist.lon) || dist.terms.iter().any(|&i| i >= dependence.len()) {
+            return Err(Error::Message("dist references an unknown cluster or term".into()));
+        }
+        if !mediators.is_empty() && vcov != "none" {
+            return Err(Error::Unsupported(
+                "dist() and conley standard errors are not supported yet for mediation models.".into(),
             ));
         }
     }
@@ -655,6 +671,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         clusters,
         dependence,
         near: raw.near,
+        dist: raw.dist,
         nested,
         intercept: raw.intercept,
         vcov,

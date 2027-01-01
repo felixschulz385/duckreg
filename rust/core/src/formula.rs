@@ -2680,6 +2680,8 @@ struct ModelSpecJson {
     dependence: Vec<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     near: Option<crate::dependence::NearSpec>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    dist: Option<crate::dependence::DistSpec>,
     nested: Vec<(String, SpecTerm)>,
     intercept: bool,
     vcov: String,
@@ -2916,6 +2918,7 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         clusters,
         dependence: dep.terms,
         near: dep.near,
+        dist: dep.dist,
         nested,
         intercept: parsed.has_intercept,
         vcov: dep.method,

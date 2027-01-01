@@ -95,7 +95,7 @@ Julia follows later in the same way as R.
 - [x] [Sun-Abraham](../guide/formulas.md#staggered-treatment-sun-abraham) event studies, `sunab()`. (M)
 - [x] [Local projections](../guide/formulas.md#local-projections), `lp()`, including difference-in-differences with clean controls: treated units are compared with units that are still untreated. This also largely covers stacked difference-in-differences. (M)
 - [x] [Extended two-way fixed effects](../guide/formulas.md#extended-two-way-fixed-effects) (Wooldridge), `etwfe()`: the effects by cohort and period of `sunab()`, with all untreated periods as the comparison. (S–M)
-- [ ] Conley (spatial) standard errors through `dist()`, also combined with the others. Sum the scores per location first, then pair nearby locations. (L)
+- [x] [Conley (spatial) standard errors](../guide/standard-errors.md#spatial-correlation-conley) through `dist()`, also combined with the others. (L)
 
 ## v0.9.3: many models, tables and plots
 

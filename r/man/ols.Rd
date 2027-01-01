@@ -52,7 +52,11 @@ Backticks keep names with operators or spaces literally.
 apart: \code{~firm^near(year, 3)}, or \code{NW(3) ~ firm + year}, is Newey-West for
 panels, and \code{~near(year, 3)}, or \code{DK(3) ~ year}, is Driscoll-Kraay. With
 \code{panel}, \code{"NW(3)"} and \code{"DK(3)"} are enough. Without a lag, as in \code{"NW"}
-and \code{"DK"}, it is \code{floor(T^0.25)} for \code{T} periods. Not for mediation.}
+and \code{"DK"}, it is \code{floor(T^0.25)} for \code{T} periods.
+\code{dist(lat, lon, 50)} allows errors to be correlated if the places are at
+most 50 km apart: \code{~dist(lat, lon, 50)} is \code{conley(50) ~ lat + lon}, and
+\code{~dist(lat, lon, 50)^year + firm} combines it with others. \code{near()} and
+\code{dist()} are not for mediation.}
 
 \item{subset}{Condition that selects rows, as a formula:
 \code{~ year >= 2000 & state \%in\% c("CA", "NY")}. It can use the columns of

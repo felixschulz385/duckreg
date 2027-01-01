@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::absorb::{check_balanced, group_mean_name};
-use crate::engine::{check_weights, dedupe_terms, weight_scale, Engine, Gram, Meat, Scores, Group, Near};
+use crate::engine::{check_weights, dedupe_terms, weight_scale, Engine, Gram, Meat, Scores, Dist, Group, Near};
 use crate::panel::bad_near_time;
+use crate::spatial;
 use crate::factor::FactorLevels;
 use crate::host::{Error, Interrupt, Result};
 use crate::linalg::{
@@ -498,8 +499,8 @@ impl Engine for ArrayFrame<'_, '_> {
         }
         let grouped_ids: Vec<Option<(Vec<u32>, usize)>> = by
             .iter()
-            .map(|Group { cols: g, near }| {
-                if g.len() <= 1 || near.is_some() {
+            .map(|Group { cols: g, near, dist }| {
+                if g.len() <= 1 || near.is_some() || dist.is_some() {
                     Ok(None)
                 } else if g.len() == 2 {
                     let (ref ca, na) = self.codes[&g[0]];
@@ -513,8 +514,16 @@ impl Engine for ArrayFrame<'_, '_> {
             .collect::<Result<_>>()?;
         let cells: Vec<Option<Cells>> = by
             .iter()
-            .map(|g| g.near.as_ref().map(|near| self.cells(&g.cols, near)).transpose())
+            .map(|g| match (&g.near, &g.dist) {
+                (Some(near), None) => self.cells(&g.cols, near).map(Some),
+                _ => Ok(None),
+            })
             .collect::<Result<_>>()?;
+        let mut places = by
+            .iter()
+            .filter_map(|g| g.dist.as_ref().map(|dist| self.places(&g.cols, g.near.as_ref(), dist)))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter();
 
         let k = scores.cols.len();
         let rows = self.rows();
@@ -551,6 +560,15 @@ impl Engine for ArrayFrame<'_, '_> {
                     self.host, &score_sources, &resid_sources, self.weight.as_deref(), rows, &cells.ids, cells.key.len(),
                 )?;
                 out.push(near_meat(self.host, &sums, k, cells)?);
+            } else if let Some(dist) = &group.dist {
+                let Some((ids, mut cells)) = places.next() else {
+                    return Err(Error::Message("missing places for dist()".into()));
+                };
+                cells.sums = sum_scores(
+                    self.host, &score_sources, &resid_sources, self.weight.as_deref(), rows, &ids, cells.key.len(),
+                )?;
+                let lag = group.near.as_ref().map_or(0, |near| near.lag);
+                out.push(Meat { matrix: spatial::meat(self.host, &cells, k, dist.km, lag)?, n_groups: 0 });
             } else if g.is_empty() {
                 let mut mat = vec![0.0f64; k * k];
                 if rows == 0 {
@@ -847,6 +865,40 @@ impl ArrayFrame<'_, '_> {
             key[cell as usize] = (groups[row], times[row]);
         }
         Ok(Cells { ids, key, lag: near.lag })
+    }
+
+    /// The values of a column of dist().
+    fn degrees(&self, name: &str, is_lat: bool) -> Result<Vec<f64>> {
+        self.need_group(name)?;
+        let values: Vec<f64> = match self.raw.get(name) {
+            Some(KeyData::Float(s)) => s.to_vec(),
+            Some(KeyData::Integer(s)) => s.iter().map(|&v| v as f64).collect(),
+            _ => return Err(spatial::bad_place(name, is_lat, "holds no numbers")),
+        };
+        let limit = if is_lat { 90.0 } else { 360.0 };
+        match values.iter().find(|v| !(-limit..=limit).contains(*v)) {
+            Some(v) => Err(spatial::bad_place(name, is_lat, &format!("has the value {v}"))),
+            None => Ok(values),
+        }
+    }
+
+    /// The combinations of the columns, the time of near() and the place: that of each row, and their
+    /// keys. The scores are still missing.
+    fn places(&mut self, cols: &[String], near: Option<&Near>, dist: &Dist) -> Result<(Vec<u32>, spatial::Cells)> {
+        let (lat, lon) = (self.degrees(&dist.lat, true)?, self.degrees(&dist.lon, false)?);
+        let times = near.map(|near| self.times(&near.time)).transpose()?;
+        let mut names: Vec<&String> = cols.iter().collect();
+        let (groups, _) = self.group_ids(&names)?;
+        names.extend(near.map(|near| &near.time));
+        names.extend([&dist.lat, &dist.lon]);
+        let (ids, n_cells) = self.group_ids(&names)?;
+        let mut first = vec![usize::MAX; n_cells];
+        for (row, &cell) in ids.iter().enumerate() {
+            first[cell as usize] = row;
+        }
+        let key = first.iter().map(|&row| (groups[row], times.as_ref().map_or(0, |t| t[row]))).collect();
+        let place = first.iter().map(|&row| spatial::point(lat[row], lon[row])).collect();
+        Ok((ids, spatial::Cells { key, place, sums: Vec::new() }))
     }
 }
 

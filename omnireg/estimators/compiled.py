@@ -72,6 +72,8 @@ def core_columns(relation, spec: ModelSpec):
     numbers = {c for t in numeric for c in columns(t.expr)}
     if spec.near:  # its values count, not only which rows share them
         numbers.add(spec.near.time)
+    if spec.dist:
+        numbers |= {spec.dist.lat, spec.dist.lon}
     # a row may be the source of another row's lag, so none is removed here
     lags = bool(shifts(spec))
     out, levels, lost = {}, {}, None

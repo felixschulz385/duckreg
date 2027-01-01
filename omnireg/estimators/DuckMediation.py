@@ -177,8 +177,9 @@ class DuckMediation(CoreEstimator):
             if (self.fe_cols and self.fe_method == "demean")
             else ()
         )
-        if self.vcov_spec is not None and self.vcov_spec.near_text:  # there is no formula to hand on
-            raise NotImplementedError("near(), NW and DK standard errors are not supported yet for mediation models.")
+        if self.vcov_spec is not None and self.vcov_spec.raw_text:  # there is no formula to hand on
+            raise NotImplementedError(
+                "near(), NW, DK, dist() and conley standard errors are not supported yet for mediation models.")
         dep_terms = self.vcov_spec.terms if self.vcov_spec is not None else ()
         cluster_cols = dict.fromkeys(c for term in dep_terms for c in term)
         vcov_label = self.vcov_spec.vcov_detail if self.vcov_spec is not None else "HC1"

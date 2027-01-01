@@ -134,9 +134,10 @@ pub fn fetch(
     retain: bool,
 ) -> Result<Fetched> {
     let types = types(conn, frame)?;
-    // the time of near() is a key whose value counts, not only which rows share it
+    // the columns of near() and dist() are keys whose values count, not only which rows share them
     let time = spec.near.iter().map(|near| near.time.as_str());
-    let values: HashSet<&str> = spec.numeric_terms().map(|t| t.name.as_str()).chain(time).collect();
+    let place = spec.dist.iter().flat_map(|dist| [dist.lat.as_str(), dist.lon.as_str()]);
+    let values: HashSet<&str> = spec.numeric_terms().map(|t| t.name.as_str()).chain(time).chain(place).collect();
     let table = quote_ident(&frame.table);
     let (mut select, mut joins, mut keys) = (Vec::new(), String::new(), HashMap::new());
     let mut wide = HashSet::new();

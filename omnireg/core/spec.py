@@ -129,6 +129,14 @@ class NearSpec:
 
 
 @dataclass(frozen=True)
+class DistSpec:
+    lat: str
+    lon: str
+    km: float
+    terms: tuple  # indices of the terms in ``dependence`` with dist()
+
+
+@dataclass(frozen=True)
 class LpSpec:
     horizons: tuple  # of the outcome ``lp(y, horizons)``, one per outcome
     clean: str | None  # 0/1 column of ``clean=``
@@ -155,6 +163,7 @@ class ModelSpec:
     sample: SampleSpec = SampleSpec()
     panel: PanelSpec | None = None
     near: NearSpec | None = None
+    dist: DistSpec | None = None
     lp: LpSpec | None = None
 
     def __post_init__(self):
@@ -163,9 +172,9 @@ class ModelSpec:
             if not all(isinstance(t, Term) for t in terms):
                 raise ValueError(f"{field} must hold Term objects")
             object.__setattr__(self, field, terms)
-        with_near = self.near.terms if self.near else ()
+        may_be_empty = {i for weight in (self.near, self.dist) if weight for i in weight.terms}
         if not all(
-            isinstance(t, (tuple, list)) and (t or i in with_near) and all(isinstance(c, str) for c in t)
+            isinstance(t, (tuple, list)) and (t or i in may_be_empty) and all(isinstance(c, str) for c in t)
             for i, t in enumerate(self.dependence)
         ):
             raise ValueError("dependence must hold non-empty sequences of cluster names")
@@ -196,6 +205,8 @@ def from_json(text: str) -> ModelSpec:
     data["sample"] = SampleSpec(**data["sample"])
     if data.get("panel"):
         data["panel"] = PanelSpec(**data["panel"])
+    if data.get("dist"):
+        data["dist"] = DistSpec(**data["dist"] | {"terms": tuple(data["dist"]["terms"])})
     if data.get("near"):
         data["near"] = NearSpec(data["near"]["time"], data["near"]["lag"], tuple(data["near"]["terms"]))
     if data.get("lp"):

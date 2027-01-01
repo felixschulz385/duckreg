@@ -61,6 +61,7 @@ model.tidy()
 - collinearity and FE-absorbed regressor dropping with `UserWarning` (parity with `fixest`/`pyfixest`),
 - analytical `iid`, `HC1`, `HC2`, `HC3`, and multi-way `CRV1` cluster formulas (up to four terms, including interactions `a^b`),
 - Newey-West and Driscoll-Kraay standard errors (`vcov="NW(3) ~ firm + year"`, `near(year, 3)`),
+- Conley standard errors (`vcov="conley(50) ~ lat + lon"`, `dist(lat, lon, 50)`), alone or with clusters and time lags,
 - tests, generated API docs, and reproducible benchmark suites.
 
 ## Documentation

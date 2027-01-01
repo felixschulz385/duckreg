@@ -120,7 +120,16 @@ def ols(
 
             With ``panel="~ firm + year"``, ``"NW(3)"`` and ``"DK(3)"`` are
             enough. Without a lag, as in ``"NW"`` and ``"DK"``, it is
-            ``floor(T**0.25)`` for ``T`` periods. Not for mediation.
+            ``floor(T**0.25)`` for ``T`` periods.
+
+            ``dist(lat, lon, 50)`` allows errors to be correlated if the
+            places are at most 50 km apart::
+
+                vcov = "~ dist(lat, lon, 50)"  # Conley
+                vcov = "conley(50) ~ lat + lon"  # the same
+                vcov = "~ dist(lat, lon, 50)^year + firm"  # with other terms
+
+            ``near()`` and ``dist()`` are not for mediation.
 
             For ``'HC2'`` and ``'HC3'``, omnireg matches ``pyfixest`` by
             applying the ``N / (N - dfk)`` small-sample adjustment (unlike

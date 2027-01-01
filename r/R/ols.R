@@ -34,7 +34,11 @@
 #'   apart: `~firm^near(year, 3)`, or `NW(3) ~ firm + year`, is Newey-West for
 #'   panels, and `~near(year, 3)`, or `DK(3) ~ year`, is Driscoll-Kraay. With
 #'   `panel`, `"NW(3)"` and `"DK(3)"` are enough. Without a lag, as in `"NW"`
-#'   and `"DK"`, it is `floor(T^0.25)` for `T` periods. Not for mediation.
+#'   and `"DK"`, it is `floor(T^0.25)` for `T` periods.
+#'   `dist(lat, lon, 50)` allows errors to be correlated if the places are at
+#'   most 50 km apart: `~dist(lat, lon, 50)` is `conley(50) ~ lat + lon`, and
+#'   `~dist(lat, lon, 50)^year + firm` combines it with others. `near()` and
+#'   `dist()` are not for mediation.
 #' @param subset Condition that selects rows, as a formula:
 #'   `~ year >= 2000 & state %in% c("CA", "NY")`. It can use the columns of
 #'   `data`, but no other R objects. A comparison with a missing value is
@@ -378,7 +382,7 @@ new_omnireg <- function(fit, spec, text) {
     formula = text,
     fixef_vars = as.character(labels(spec$effects)),
     cluster = if (!is.null(fit$vcov_meta$formula)) {
-      fit$vcov_meta$formula # near(), with the lag that was used
+      fit$vcov_meta$formula # near() with the lag that was used, or dist()
     } else if (length(spec$dependence)) {
       paste(vapply(spec$dependence, function(t) paste(t, collapse = "^"), ""), collapse = " + ")
     },

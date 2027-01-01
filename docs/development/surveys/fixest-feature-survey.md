@@ -87,7 +87,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Wild cluster bootstrap | – | ● extra package | – | Very good: needs only sums per cluster | M | planned |
 | Driscoll-Kraay | ● | ● | ● | Very good: scores per period, then a small matrix | S–M | done |
 | Newey-West for panels | ● | ● | ● | Good: window sums over the lagged periods | M | done |
-| Conley (spatial) | ● | – | – | Possible: pairs of nearby places. Cheap only if many rows share a location | L | planned |
+| Conley (spatial) | ● | – | ● | Good: sums per place, then pairs of nearby places | L | done |
 | Choice of small-sample correction | ● | ● | ● | Expose what exists | S | done |
 | New standard errors without a new fit | ● | ● | – | Good: compute several kinds in one fit | M | planned |
 | User-supplied variance function | ● | – | – | Needs row-level scores in memory | M | no |

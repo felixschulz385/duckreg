@@ -2,7 +2,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::absorb::{check_balanced, group_mean_name};
-use crate::engine::{check_weights, dedupe_terms, weight_scale, Engine, Gram, Meat, Scores};
+use crate::engine::{check_weights, dedupe_terms, weight_scale, Engine, Gram, Meat, Scores, Group, Near};
+use crate::panel::bad_near_time;
 use crate::factor::FactorLevels;
 use crate::host::{Error, Interrupt, Result};
 use crate::linalg::{
@@ -38,7 +39,7 @@ pub enum OwnedColumn {
 }
 
 impl ArrayColumn<'_> {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Float(s) => s.len(),
             Self::Integer(s) => s.len(),
@@ -467,20 +468,28 @@ impl Engine for ArrayFrame<'_, '_> {
         Ok(n_groups)
     }
 
-    fn meat(&mut self, scores: &Scores, by: &[Vec<String>]) -> Result<Vec<Meat>> {
-        if scores.leverage.is_some() && by.iter().any(|g| !g.is_empty()) {
+    fn periods(&mut self, time: &str) -> Result<Vec<i64>> {
+        let mut times = self.times(time)?;
+        times.sort_unstable();
+        times.dedup();
+        self.host.check_interrupt()?;
+        Ok(times)
+    }
+
+    fn meat(&mut self, scores: &Scores, by: &[Group]) -> Result<Vec<Meat>> {
+        if scores.leverage.is_some() && by.iter().any(|g| *g != Group::default()) {
             return Err(Error::Message(
                 "leverage is not defined for grouped scores".into(),
             ));
         }
         self.check_scores(scores)?;
-        for key in by.iter().flatten() {
+        for key in by.iter().flat_map(|g| &g.cols) {
             self.ensure_codes(key)?;
         }
         let grouped_ids: Vec<Option<(Vec<u32>, usize)>> = by
             .iter()
-            .map(|g| {
-                if g.len() <= 1 {
+            .map(|Group { cols: g, near }| {
+                if g.len() <= 1 || near.is_some() {
                     Ok(None)
                 } else if g.len() == 2 {
                     let (ref ca, na) = self.codes[&g[0]];
@@ -491,6 +500,10 @@ impl Engine for ArrayFrame<'_, '_> {
                     Ok(Some(group_many_u32(self.host, &coded)?))
                 }
             })
+            .collect::<Result<_>>()?;
+        let cells: Vec<Option<Cells>> = by
+            .iter()
+            .map(|g| g.near.as_ref().map(|near| self.cells(&g.cols, near)).transpose())
             .collect::<Result<_>>()?;
 
         let k = scores.cols.len();
@@ -521,8 +534,14 @@ impl Engine for ArrayFrame<'_, '_> {
         let mut s_buf: Vec<Vec<f64>> = (0..k).map(|_| vec![0.0f64; BLOCK_ROWS]).collect();
         let mut ws_buf: Vec<Vec<f64>> = (0..k).map(|_| vec![0.0f64; BLOCK_ROWS]).collect();
 
-        for (g, precomputed) in by.iter().zip(grouped_ids.iter()) {
-            if g.is_empty() {
+        for ((group, precomputed), cells) in by.iter().zip(grouped_ids.iter()).zip(&cells) {
+            let g = &group.cols;
+            if let Some(cells) = cells {
+                let sums = sum_scores(
+                    self.host, &score_sources, &resid_sources, self.weight.as_deref(), rows, &cells.ids, cells.key.len(),
+                )?;
+                out.push(near_meat(self.host, &sums, k, cells)?);
+            } else if g.is_empty() {
                 let mut mat = vec![0.0f64; k * k];
                 if rows == 0 {
                     out.push(Meat {
@@ -774,6 +793,95 @@ impl Engine for ArrayFrame<'_, '_> {
     }
 }
 
+impl ArrayFrame<'_, '_> {
+    /// The values of the time column of near().
+    fn times(&self, name: &str) -> Result<Vec<i64>> {
+        self.need_group(name)?;
+        let bad = |found: String| Err(bad_near_time(name, &found));
+        match self.raw.get(name) {
+            Some(KeyData::Integer(s)) => Ok(s.to_vec()),
+            Some(KeyData::Float(s)) => match s.iter().find(|v| !(v.abs() < 1e15 && v.fract() == 0.0)) {
+                Some(v) => bad(format!("has the value {v}")),
+                None => Ok(s.iter().map(|&v| v as i64).collect()),
+            },
+            Some(KeyData::Bool(_)) => bad("is true or false".into()),
+            Some(KeyData::Time(_)) => bad("holds dates".into()),
+            Some(KeyData::Factor { .. } | KeyData::Dense { .. }) => bad("is text".into()),
+            None => Err(Error::Message(format!("missing key column for '{name}'"))),
+        }
+    }
+
+    /// Codes of the combinations of the columns, and their number.
+    fn group_ids(&mut self, cols: &[&String]) -> Result<(Vec<u32>, usize)> {
+        for key in cols {
+            self.ensure_codes(key)?;
+        }
+        match cols {
+            [] => Ok((vec![0; self.rows()], 1)),
+            [key] => Ok(self.codes[*key].clone()),
+            _ => {
+                let coded: Vec<&[u32]> = cols.iter().map(|k| self.codes[*k].0.as_slice()).collect();
+                group_many_u32(self.host, &coded)
+            }
+        }
+    }
+
+    fn cells(&mut self, cols: &[String], near: &Near) -> Result<Cells> {
+        let times = self.times(&near.time)?;
+        let mut names: Vec<&String> = cols.iter().collect();
+        let (groups, _) = self.group_ids(&names)?;
+        names.push(&near.time);
+        let (ids, n_cells) = self.group_ids(&names)?;
+        let mut key = vec![(0u32, 0i64); n_cells];
+        for (row, &cell) in ids.iter().enumerate() {
+            key[cell as usize] = (groups[row], times[row]);
+        }
+        Ok(Cells { ids, key, lag: near.lag })
+    }
+}
+
+/// The combinations of the columns and the time of a group with near().
+struct Cells {
+    /// The cell of each row.
+    ids: Vec<u32>,
+    /// The group of the columns and the time of each cell.
+    key: Vec<(u32, i64)>,
+    lag: u32,
+}
+
+/// The meat of a group with near() from the scores summed by cell: sorted by group and time, each sum
+/// is weighted with those of at most `lag` times before it. `n_groups` is left at 0.
+fn near_meat(host: &mut dyn Interrupt, sums: &[f64], k: usize, cells: &Cells) -> Result<Meat> {
+    let key = &cells.key;
+    let mut order: Vec<usize> = (0..key.len()).collect();
+    order.sort_unstable_by_key(|&cell| key[cell]);
+
+    let mut timer = InterruptTimer::new();
+    let mut matrix = vec![0.0f64; k * k];
+    let (lag, width) = (u64::from(cells.lag), f64::from(cells.lag) + 1.0);
+    let mut earlier = vec![0.0f64; k];
+    for (at, &cell) in order.iter().enumerate() {
+        timer.poll(host)?;
+        let ((group, time), row) = (key[cell], &sums[cell * k..][..k]);
+        earlier.fill(0.0);
+        for &before in order[..at].iter().rev() {
+            let (other, past) = key[before];
+            let d = time.abs_diff(past);
+            if other != group || d > lag {
+                break;
+            }
+            let weight = 1.0 - d as f64 / width;
+            earlier.iter_mut().zip(&sums[before * k..][..k]).for_each(|(e, s)| *e += weight * s);
+        }
+        for i in 0..k {
+            for j in 0..k {
+                matrix[i * k + j] += row[i] * (row[j] + earlier[j]) + earlier[i] * row[j];
+            }
+        }
+    }
+    Ok(Meat { matrix, n_groups: 0 })
+}
+
 /// A score or residual column with the shift to subtract from it.
 enum ScoreSource<'a> {
     Const(f64),
@@ -890,7 +998,7 @@ fn sum_scores(
 }
 
 /// Check the codes of factors, and give duplicate levels the code of their first occurrence.
-fn canonical_factors(
+pub(crate) fn canonical_factors(
     host: &mut dyn Interrupt,
     columns: &HashMap<String, ArrayColumn<'_>>,
 ) -> Result<HashMap<String, Vec<i32>>> {
@@ -2338,6 +2446,7 @@ fn eval_expr<'a>(
         Expr::Num(v) => Ok((EvalCol::ScalarNum(*v), None)),
         Expr::Str(s) => Ok((EvalCol::ScalarStr(s.clone()), None)),
         Expr::Factor { .. } => unreachable!("factors are expanded first"),
+        Expr::Shift(..) => unreachable!("shifts are replaced first"),
         Expr::Sql(text, _) => Err(Error::Unsupported(format!(
             "this engine cannot evaluate SQL text: {text:?}"
         ))),

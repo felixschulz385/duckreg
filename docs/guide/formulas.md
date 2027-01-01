@@ -38,7 +38,7 @@ Supported formula features in the parser include:
 - factor variables, see below,
 - boolean expressions inside parentheses where supported by the parser.
 
-Not supported yet: varying slopes (`fe[x]`), lags and leads, stepwise formulas and several outcomes. Create the columns in your data first. The [roadmap](../development/roadmap.md) says when each is planned.
+Not supported yet: varying slopes (`fe[x]`), stepwise formulas and several outcomes. Create the columns in your data first. The [roadmap](../development/roadmap.md) says when each is planned.
 
 ## Interactions
 
@@ -53,6 +53,35 @@ Not supported yet: varying slopes (`fe[x]`), lags and leads, stepwise formulas a
 - `x:z` and `z:x` are the same term. The first one in the formula counts.
 - `x:x` raises an error. Write `I(x^2)` for the square.
 - `*` can join up to 10 variables.
+
+## Lags, leads and differences
+
+```python
+ols("y ~ l(x, 1:2) + d(z) | firm", data=df, panel="~ firm + year")
+```
+
+In R, the formula for the panel has no quotes: `panel = ~ firm + year`. `panel` names the unit and then the time.
+
+| Term | Value | Coefficient names |
+|---|---|---|
+| `l(x)` | `x` at time `t - 1` | `l(x)` |
+| `l(x, 2)` | `x` at time `t - 2` | `l(x, 2)` |
+| `l(x, 1:3)`, `l(x, c(1, 3))` | one term per shift | `l(x, 1)`, `l(x, 2)`, ... |
+| `f(x, k)` | `x` at time `t + k`, the same as `l(x, -k)` | `f(x, 1)` |
+| `d(x, k)` | `x - l(x, k)`, by default `k = 1` | `d(x)` |
+
+**A lag goes by time, not by row.** The order of the rows does not matter. If a unit has no row at time `t - k`, the lag is missing, and the row leaves the sample without a warning, like any row with a missing value.
+
+**Lags see all rows of the data,** also those that `subset` removes. With `subset="~ year >= 2000"`, the lag in 2000 is the value of 1999. If you filter the data yourself before the call, that value is gone.
+
+**The time must be whole numbers,** and one step is always 1. Turn dates or text into whole numbers first. `fixest` takes the smallest step in the data instead, so for data every two years its `l(x)` is two years back. Here, write `l(x, 2)`.
+
+- The unit can be a number or text. Rows without a unit or time have no lags and are no source of one.
+- Two rows with the same unit and time are an error.
+- Inside `l()`, `f()` and `d()` goes a numeric column or an expression of one or more columns, such as `l(log(x))`, `l(x^2)` or `l(I(x*z))`. Factors, SQL functions and `l(l(x))` are not possible, and neither is `log(l(x))`: write `l(log(x))`.
+- They work for the outcome, regressors, endogenous variables, instruments and mediators, in `:` and `*`, and as `i(f, l(x))`. The outcome and each mediator take one shift, and so does each variable in `:` and `*`.
+- They do not work in fixed effects, clusters, `weights` or `subset`.
+- Tests use the names: `fit.test("l(x, 1) = 0, l(x, 2) = 0")`.
 
 ## Factor variables
 

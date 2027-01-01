@@ -9,7 +9,7 @@ from .vcov import SSCConfig
 
 Expr = tuple  # nested, e.g. ("log", ("+", ("col", "x"), ("num", 1.0)))
 
-_LEAVES = {"col": str, "str": str, "sql": str, "num": (int, float)}
+_LEAVES = {"col": str, "str": str, "sql": str, "num": (int, float), "shift": str}
 _ARITY = {
     **dict.fromkeys(["+", "-", "*", "/", "^", "==", "!=", "<", "<=", ">", ">=", "and", "or"], 2),
     **dict.fromkeys(["neg", "not", "log", "log1p", "exp", "sqrt"], 1),
@@ -22,6 +22,10 @@ def _check(expr) -> Expr:
     op, *args = expr
     if op == "sql":
         if not args or not all(isinstance(a, str) for a in args):
+            raise ValueError(f"bad {op!r} node: {expr!r}")
+        return tuple(expr)
+    if op == "shift":  # the column this many periods earlier
+        if len(args) != 2 or not isinstance(args[0], str) or type(args[1]) is not int:
             raise ValueError(f"bad {op!r} node: {expr!r}")
         return tuple(expr)
     if op == "factor":  # column, reference level, name and expression of the numeric variable
@@ -41,7 +45,7 @@ def _check(expr) -> Expr:
 
 def columns(expr):
     """Source columns an expression reads. Those inside ``sql`` text are only the listed ones."""
-    if expr[0] == "col":
+    if expr[0] in ("col", "shift"):
         yield expr[1]
     elif expr[0] == "sql":
         yield from expr[2:]
@@ -52,6 +56,22 @@ def columns(expr):
     elif expr[0] not in _LEAVES:
         for arg in expr[1:]:
             yield from columns(arg)
+
+
+def shifts(spec: "ModelSpec") -> set:
+    """The distinct (column, k) lags and leads of a model."""
+    def walk(expr):
+        if expr[0] == "shift":
+            yield expr[1:]
+        elif expr[0] == "factor":
+            if expr[4] is not None:
+                yield from walk(expr[4])
+        elif expr[0] not in _LEAVES:
+            for arg in expr[1:]:
+                yield from walk(arg)
+
+    numeric = (*spec.outcomes, *spec.exogenous, *spec.endogenous, *spec.instruments, *spec.mediators)
+    return {s for t in numeric for s in walk(t.expr) if s[1]}
 
 
 def has_sql(expr) -> bool:
@@ -87,6 +107,19 @@ class WeightSpec:
     type: str  # "aweights" (analytic) or "fweights" (frequency)
 
 
+@dataclass(frozen=True)
+class PanelSpec:
+    unit: str
+    time: str
+
+
+@dataclass(frozen=True)
+class NearSpec:
+    time: str
+    lag: int | None  # None: the default, from the number of periods
+    terms: tuple  # indices of the terms in ``dependence`` with near()
+
+
 _TERM_FIELDS = ("outcomes", "exogenous", "endogenous", "instruments", "mediators", "effects", "clusters")
 
 
@@ -106,6 +139,8 @@ class ModelSpec:
     ssc: SSCConfig = SSCConfig()
     weights: WeightSpec | None = None
     sample: SampleSpec = SampleSpec()
+    panel: PanelSpec | None = None
+    near: NearSpec | None = None
 
     def __post_init__(self):
         for field in _TERM_FIELDS:
@@ -113,9 +148,10 @@ class ModelSpec:
             if not all(isinstance(t, Term) for t in terms):
                 raise ValueError(f"{field} must hold Term objects")
             object.__setattr__(self, field, terms)
+        with_near = self.near.terms if self.near else ()
         if not all(
-            isinstance(t, (tuple, list)) and t and all(isinstance(c, str) for c in t)
-            for t in self.dependence
+            isinstance(t, (tuple, list)) and (t or i in with_near) and all(isinstance(c, str) for c in t)
+            for i, t in enumerate(self.dependence)
         ):
             raise ValueError("dependence must hold non-empty sequences of cluster names")
         object.__setattr__(self, "dependence", tuple(tuple(t) for t in self.dependence))
@@ -143,12 +179,16 @@ def from_json(text: str) -> ModelSpec:
     if data.get("weights"):
         data["weights"] = WeightSpec(Term(**data["weights"]["term"]), data["weights"]["type"])
     data["sample"] = SampleSpec(**data["sample"])
+    if data.get("panel"):
+        data["panel"] = PanelSpec(**data["panel"])
+    if data.get("near"):
+        data["near"] = NearSpec(data["near"]["time"], data["near"]["lag"], tuple(data["near"]["terms"]))
     return ModelSpec(**data)
 
 
 def from_formula(formula, *, vcov: str, subset: str | None = None,
                  singletons: str = "iterative", weights: str | None = None,
-                 weights_type: str = "aweights") -> ModelSpec:
+                 weights_type: str = "aweights", panel: str | None = None) -> ModelSpec:
     """Build a ModelSpec from a parsed ``Formula``."""
     options = json.dumps({
         "vcov": vcov,
@@ -156,5 +196,6 @@ def from_formula(formula, *, vcov: str, subset: str | None = None,
         "singletons": singletons,
         "weights": weights,
         "weights_type": weights_type,
+        "panel": panel,
     })
     return from_json(_core.model_spec(formula.raw_formula, options))

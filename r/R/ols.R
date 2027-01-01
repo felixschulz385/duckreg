@@ -18,6 +18,11 @@
 #'   formula or a string) with up to four terms after simplification, such as
 #'   `~unit`, `~unit + year`, `~firm^year + state`, or `cluster ~ firm + year`.
 #'   Backticks keep names with operators or spaces literally.
+#'   `near(year, 3)` allows errors to be correlated if the years are at most 3
+#'   apart: `~firm^near(year, 3)`, or `NW(3) ~ firm + year`, is Newey-West for
+#'   panels, and `~near(year, 3)`, or `DK(3) ~ year`, is Driscoll-Kraay. With
+#'   `panel`, `"NW(3)"` and `"DK(3)"` are enough. Without a lag, as in `"NW"`
+#'   and `"DK"`, it is `floor(T^0.25)` for `T` periods. Not for mediation.
 #' @param subset Condition that selects rows, as a formula:
 #'   `~ year >= 2000 & state %in% c("CA", "NY")`. It can use the columns of
 #'   `data`, but no other R objects. A comparison with a missing value is
@@ -45,12 +50,20 @@
 #'   frequency weights, whole numbers; a row with weight 3 counts as three equal
 #'   rows.
 #'
+#' @param panel The unit and then the time, `~ firm + year`. The formula can
+#'   then use lags `l(x, k)`, leads `f(x, k)` and differences `d(x, k)`, as in
+#'   `fixest`. A lag is the value at time `t - k`, not `k` rows earlier, and it
+#'   sees all rows of `data`, also those that `subset` removes. The time must be
+#'   whole numbers and counts in steps of 1. The `vcov` shorthands `"NW"` and
+#'   `"DK"` also take their columns from here.
+#'
 #' @return A list of class `omnireg` with `coefficients`, `vcov`, `nobs`,
 #'   `df.residual`, `estimator`, `formula`, `se_type`, `fixef_vars`, `dropped`
 #'   (collinear terms), `fit_stats` (RMSE, R2, adjusted and within R2,
 #'   log-likelihood, AIC and BIC), `first_stage` (instruments), `equations` and
-#'   `effects` (mediation), `weights` and `weights_type` (only with weights), and
-#'   `core_version`. For mediation, `coefficients` are those
+#'   `effects` (mediation), `weights` and `weights_type` (only with weights),
+#'   `panel` (only with a panel), `n_periods` (only with `near()`, `NW` or `DK`)
+#'   and `core_version`. For mediation, `coefficients` are those
 #'   of the outcome equation, and `effects` has the direct, indirect and total
 #'   effects.
 #' @examples
@@ -63,7 +76,7 @@
 #' @export
 ols <- function(fml, data, vcov = "HC1", subset = NULL, engine = "auto",
                 threads = NULL, memory_limit = NULL, ssc = NULL,
-                weights = NULL, weights_type = "aweights") {
+                weights = NULL, weights_type = "aweights", panel = NULL) {
   text <- formula_text(fml)
   if (!is.character(engine) || length(engine) != 1 || !engine %in% c("auto", "memory", "duckdb")) {
     stop("`engine` must be \"auto\", \"memory\" or \"duckdb\"", call. = FALSE)
@@ -73,7 +86,8 @@ ols <- function(fml, data, vcov = "HC1", subset = NULL, engine = "auto",
   }
   options <- list(
     vcov = enc2utf8(vcov_text(vcov)), subset = subset_text(subset), ssc = ssc_options(ssc),
-    weights = weights_text(weights), weights_type = weights_type
+    weights = weights_text(weights), weights_type = weights_type,
+    panel = panel_text(panel)
   )
   json <- .unwrap_result(.Call(C_model_spec, enc2utf8(text), to_json(options)))
   spec <- jsonlite::fromJSON(json, simplifyVector = FALSE)
@@ -123,13 +137,26 @@ plan_resources <- function(con, rows, spec, threads, memory_limit) {
   columns <- c("outcomes", "exogenous", "endogenous", "instruments", "mediators")
   request <- list(
     machine = list(physical = whole(physical_memory(con)), env = as.list(env[startsWith(names(env), "SLURM_")])),
-    n_rows = whole(rows), n_effects = length(spec$effects), n_columns = sum(lengths(spec[columns])) + !is.null(spec$weights),
+    n_rows = whole(rows), n_effects = length(spec$effects), n_columns = plan_columns(spec, sum(lengths(spec[columns])) + !is.null(spec$weights)),
     memory_limit = memory_limit, threads = if (!is.null(threads)) as.integer(threads),
     max_temp_directory_size = NULL,
     scratch = lapply(unname(scratch[dir.exists(scratch)]), function(d) list(d, NULL)) # free space: unknown to R
   )
   if (!length(request$machine$env)) request$machine$env <- NULL
   from_core(.Call(C_plan, enc2utf8(to_json(request))))
+}
+
+# With lags, DuckDB also holds a table of the model's columns, unit, time and lags.
+plan_columns <- function(spec, n) {
+  shifts <- list()
+  walk <- function(node) {
+    if (!is.list(node)) return(invisible())
+    if (identical(node[[1]], "shift")) shifts[[length(shifts) + 1]] <<- node else lapply(node, walk)
+  }
+  lapply(spec[c("outcomes", "exogenous", "endogenous", "instruments", "mediators")], function(terms) {
+    lapply(terms, function(t) walk(t$expr))
+  })
+  if (length(shifts)) 2 * n + length(unique(shifts)) + 2 else n
 }
 
 physical_memory <- function(con) {
@@ -201,6 +228,13 @@ subset_text <- function(subset) {
   if (inherits(subset, "formula") && length(subset) == 2L) return(enc2utf8(deparse_line(subset)))
   if (is.character(subset) && length(subset) == 1L && !is.na(subset)) return(enc2utf8(subset))
   stop("`subset` must be a one-sided formula such as ~ year >= 2000 or SQL text", call. = FALSE)
+}
+
+panel_text <- function(panel) {
+  if (is.null(panel)) return(NULL)
+  if (inherits(panel, "formula") && length(panel) == 2L) return(enc2utf8(deparse_line(panel)))
+  if (is.character(panel) && length(panel) == 1L && !is.na(panel)) return(enc2utf8(panel))
+  stop("`panel` must be a one-sided formula such as ~ firm + year", call. = FALSE)
 }
 
 # The table expression that DuckDB reads, and how to make it known to a connection.
@@ -316,7 +350,9 @@ new_omnireg <- function(fit, spec, text) {
     estimator = if (length(spec$endogenous)) "2SLS" else if (length(spec$mediators)) "mediation" else "OLS",
     formula = text,
     fixef_vars = as.character(labels(spec$effects)),
-    cluster = if (length(spec$dependence)) {
+    cluster = if (!is.null(fit$vcov_meta$formula)) {
+      fit$vcov_meta$formula # near(), with the lag that was used
+    } else if (length(spec$dependence)) {
       paste(vapply(spec$dependence, function(t) paste(t, collapse = "^"), ""), collapse = " + ")
     },
     dropped = unique(as.character(unname(dropped))),
@@ -330,5 +366,9 @@ new_omnireg <- function(fit, spec, text) {
     core_version = as.character(utils::packageVersion("omnireg"))
   ), if (!is.null(spec$weights)) {
     list(weights = spec$weights$term$name, weights_type = spec$weights$type)
+  }, if (!is.null(fit$vcov_meta$n_periods)) {
+    list(n_periods = fit$vcov_meta$n_periods)
+  }, if (!is.null(spec$panel)) {
+    list(panel = paste(spec$panel$unit, spec$panel$time, sep = " + "))
   }), class = "omnireg")
 }

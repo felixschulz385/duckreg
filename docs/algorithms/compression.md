@@ -1,7 +1,7 @@
 # Compression and sufficient statistics
 
 Status: built (on the engine core since v0.8.0).
-Last checked against the code: 2026-12-26.
+Last checked against the code: 2026-12-31.
 Reference: Wong, Forsell, Lewis, Mao and Wardrop (2021), "You Only Compress Once: Optimal Data Compression for Estimating Linear Models".
 
 ## 1. Purpose
@@ -30,6 +30,8 @@ sum of e_i in p         = n_p r_p                clustered: a pattern lies in on
 
 The leverage is the same for all observations of a pattern, so HC2 and HC3 are exact too.
 
+[Weights](variance.md#weights) are part of the pattern, so all rows of a pattern have the same weight `v_p`, and it only multiplies the sums. A frequency weight goes into the count: `n_p` is the number of rows times `v_p`. An analytic weight stays separate: `n_p v_p` replaces `n_p` in the cross-products and in the scores of clusters, `v_p w_p` replaces `w_p`, and the robust variances multiply the squares by `v_p` once more. Weights with many different values leave little to compress.
+
 ## 3. Sample
 
 The estimation sample. With fixed effects, compression comes after [absorption](absorption.md), on the demeaned regressors.
@@ -39,7 +41,7 @@ The estimation sample. With fixed effects, compression comes after [absorption](
 | `compression` | What happens |
 |---|---|
 | `None` | group by the exact values |
-| integer d >= 0 | round the regressors to d decimals, then group. An approximation |
+| integer d >= 0 | round the regressors to d decimals, then group. An approximation. Weights are never rounded |
 | `-1` | no grouping |
 | `"auto"` (default) | choose between `None` and `-1`, never round |
 
@@ -75,6 +77,7 @@ The estimation sample. With fixed effects, compression comes after [absorption](
 
 - Same answers with and without grouping, both engines: `rust/tests/test_arrays.py::test_compression_options`, `rust/tests/test_trial.py::test_compression_options`, `test_vcov.py::test_e2e_pooled_ols_twoway_matches_oracle`
 - HC2 and HC3: `test_compression.py::test_hc23_compressed_equals_raw_without_warning`
+- Weights: `test_weights.py::test_analytic_weights_match_the_closed_form`, `::test_compressed_rows`
 - Rounding: the same two tests, and `test_linear_engines.py::test_rounding_of_ties_is_the_same_in_both_engines`
 - Automatic choice: `test_compression.py::test_discrete_transforms_are_compressed`, `::test_continuous_transforms_are_not_compressed`
 

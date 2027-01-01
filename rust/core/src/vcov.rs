@@ -82,7 +82,7 @@ pub struct Equation {
 
 impl Equation {
     fn scores(&self) -> Scores<'_> {
-        Scores { cols: &self.cols, resid: &self.resid, centers: &self.centers, leverage: None }
+        Scores { cols: &self.cols, resid: &self.resid, centers: &self.centers, leverage: None, robust: true }
     }
 }
 
@@ -99,6 +99,9 @@ pub struct Sizes {
     pub n_fe_fully_nested: usize,
     /// Share of distinct rows in the sample that decided on compression.
     pub distinct_ratio: Option<f64>,
+    /// Sum of the logs of the analytic weights, scaled to a mean of 1; 0 without them.
+    #[serde(skip)]
+    pub log_weights: f64,
 }
 
 /// How the variance was computed; the fields of `vcov_meta` in the Python package.
@@ -213,16 +216,17 @@ fn ssr(g: &Gram, coefs: &[f64], intercept: bool) -> f64 {
 /// in `fixest`, except that without an intercept `fixest` multiplies 1 - R² by n / (n - 1).
 ///
 /// The outcome is the first column of `g`, `k` the number of coefficients, and `tss` the outcome's
-/// sum of squares around its mean before the effects were absorbed.
-fn fit_stats(g: &Gram, ssr: f64, intercept: bool, k: usize, n_fe: usize, k_fe: usize, tss: Option<f64>) -> FitStats {
+/// sum of squares around its mean before the effects were absorbed. With analytic weights the
+/// log-likelihood is that of `lm` in R, with weighted residuals; `fixest` leaves them unweighted.
+fn fit_stats(g: &Gram, ssr: f64, intercept: bool, k: usize, n_fe: usize, sizes: Sizes, tss: Option<f64>) -> FitStats {
     let n = g.n as f64;
     let ratio = |a: f64, b: f64| if b > 0.0 { a / b } else { f64::NAN };
     let r2 = |null: f64, adjust: f64| opt_f64(1.0 - ratio(ssr, null) * adjust);
     let has_fe = n_fe > 0;
     let tss = if has_fe { tss.unwrap_or(f64::NAN) } else { g.cross[0] };
-    let k_all = if has_fe { (k + k_fe + 1 - n_fe) as f64 } else { k as f64 };
+    let k_all = if has_fe { (k + sizes.k_fe + 1 - n_fe) as f64 } else { k as f64 };
     let df_null = if has_fe || intercept { n - 1.0 } else { n };
-    let loglik = -n / 2.0 * ((2.0 * std::f64::consts::PI * ssr / n).ln() + 1.0);
+    let loglik = (sizes.log_weights - n * ((2.0 * std::f64::consts::PI * ssr / n).ln() + 1.0)) / 2.0;
     let mut out = BTreeMap::from([
         ("rmse", opt_f64((ssr / n).sqrt())),
         ("r2", r2(tss, 1.0)),
@@ -500,7 +504,7 @@ pub fn fit_linear(
         let coefs: Vec<f64> = std::iter::once(1.0).chain(regressors.iter().map(slope)).collect();
         let tss = pre_demean_ss.and_then(|ss| ss.get(outcome).copied());
         let ssr = ssr(&g, &coefs, shift.is_some());
-        fit_stats(&g, ssr, shift.is_some(), theta.len(), spec.effects.len(), sizes.k_fe, tss)
+        fit_stats(&g, ssr, shift.is_some(), theta.len(), spec.effects.len(), sizes, tss)
     };
 
     let equation = Equation { bread, cols: score_cols, resid, centers };
@@ -691,7 +695,7 @@ pub fn fit_iv(
     let (gram_z, ssr_second) = residual_ss(&z, &on_z)?;
     let (_, ssr_actual) = residual_ss(&regressors, &beta)?;
     let tss = pre_demean_ss.and_then(|ss| ss.get(outcome).copied());
-    let mut stats = fit_stats(&gram_z, ssr_second, intercept, dim, spec.effects.len(), sizes.k_fe, tss);
+    let mut stats = fit_stats(&gram_z, ssr_second, intercept, dim, spec.effects.len(), sizes, tss);
     stats.retain(|name, _| !matches!(*name, "loglik" | "aic" | "bic"));
     stats.insert("rmse", opt_f64((ssr_actual / n).sqrt()));
 
@@ -706,7 +710,7 @@ pub fn fit_iv(
         // residuals use the actual endogenous values
         let mut resid = vec![(outcome.clone(), 1.0)];
         resid.extend(regressors.iter().cloned().zip(beta.iter().map(|b| -b)));
-        let scores = Scores { cols: &score_cols, resid: &resid, centers: &centers, leverage: None };
+        let scores = Scores { cols: &score_cols, resid: &resid, centers: &centers, leverage: None, robust: true };
         let shift = intercept.then_some(x_means.as_slice());
         let (v, m) = variance(
             engine, spec, sizes, n_obs, &bread, dim, 0, &scores, Some(&l), shift, warnings,
@@ -1010,7 +1014,7 @@ pub fn fit_mediation(
                 let scale = ssc(&med_fits[0]);
                 let v = if spec.vcov == "iid" {
                     let only_e = [INTERCEPT_MARKER.to_string()];
-                    let rss = one(engine.meat(&Scores { cols: &only_e, ..scores }, &[vec![]])?)?.matrix[0];
+                    let rss = one(engine.meat(&Scores { cols: &only_e, robust: false, ..scores }, &[vec![]])?)?.matrix[0];
                     let sigma2 = rss / (n_obs.saturating_sub(1).max(1) as f64);
                     state.bread.iter().map(|b| b * sigma2).collect()
                 } else {
@@ -1294,7 +1298,7 @@ fn variance(
         }
         "iid" => {
             let only_e = [INTERCEPT_MARKER.to_string()];
-            let rss = one(engine.meat(&Scores { cols: &only_e, ..*scores }, &[vec![]])?)?.matrix[0];
+            let rss = one(engine.meat(&Scores { cols: &only_e, robust: false, ..*scores }, &[vec![]])?)?.matrix[0];
             let sigma2 = rss / (n_obs.saturating_sub(1).max(1) as f64);
             meta.vcov_type = "iid";
             meta.sigma2 = opt_f64(sigma2);

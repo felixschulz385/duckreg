@@ -34,9 +34,33 @@ The option `ssc` changes `c`, with the definitions of `fixest`:
 
 `h_i = x_i' B x_i` is the leverage, `G` the number of clusters, `gh` the combinations of both variables that occur, and `K` the number of parameters from section 5. For `iid` the two factors give the usual `e'e / (N-K)`. `fixest` uses the same smallest `G`.
 
+### Weights
+
+Frequency weights `w_i` give the results of the data with row i repeated `w_i` times, so `N = sum_i w_i`.
+
+Analytic weights `w_i` change the definitions as follows. `W` is the diagonal matrix of the weights, and `N` still counts rows.
+
+| | With analytic weights |
+|---|---|
+| Bread | `B = (X'WX)^-1` |
+| Coefficients | `b = B X'Wy` |
+| M for `iid` | `sum_i w_i e_i^2 / (N-1) * X'WX` |
+| M for `HC1`, `HC2`, `HC3` | `w_i^2 e_i^2` in place of `e_i^2`, with `h_i = w_i x_i' B x_i` |
+| M with clusters | `s_g = sum_(i in g) w_i e_i x_i` |
+
+The code first multiplies the analytic weights by a constant so that their mean is 1. Coefficients, variances and fit statistics therefore do not depend on the unit of the weights, and `sum_i w_i = N`. `sigma2` in `vcov_meta` is on this scale: the error variance of a row with average weight.
+
+[2SLS](2sls.md) uses weighted cross-products in both stages (`Z'WZ`, `Z'WD`, `Z'Wy`), and [mediation](mediation.md) weights every equation.
+
+**Fit statistics.** R² and its variants use weighted sums of squares around weighted means. RMSE is `sqrt(sum_i w_i e_i^2 / sum_i w_i)`. The log-likelihood is that of `lm()` in R:
+
+```
+(sum_i log w_i - N (log(2 pi) + 1 - log N + log(sum_i w_i e_i^2))) / 2
+```
+
 ## 3. Sample
 
-The estimation sample. Rows with a missing value in any variable that remains after simplifying the `vcov` formula are dropped. `N` counts observations, also when the data are [compressed](compression.md).
+The estimation sample. Rows with a missing value in any variable that remains after simplifying the `vcov` formula are dropped. `N` counts observations, also when the data are [compressed](compression.md). A row with a missing weight or a weight of zero is not in the sample.
 
 ## 4. Algorithm
 
@@ -73,6 +97,7 @@ t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `
 | Cluster is also a regressor | grouped by the original value, never by a rounded or demeaned one |
 | Leverage of 1 | `1 - h_i` is set to at least 1e-10 |
 | Multi-way matrix with negative eigenvalues | set to zero, with a warning ("Two-way" for two terms, "Multi-way" for three or more) if they exceed rounding error. Scale uses the absolute inclusion-exclusion weights. The warning does not depend on the units of the regressors. A coefficient whose variance is negative and would become zero gets `NaN` |
+| Negative weight, or a frequency weight with decimals | error |
 | `vcov="none"` | no variance is computed |
 
 ## 7. Differences
@@ -80,8 +105,12 @@ t-tests and confidence intervals use `N - K` degrees of freedom, with clusters `
 - HC2 and HC3 keep the factor `N / (N-K)`, as in `pyfixest`. R `sandwich` and `statsmodels` leave it out.
 - More than two effects: `K` subtracts one level per additional effect, as `fixest` does. The exact number can be smaller when the effects fall into separate groups.
 
+- Log-likelihood, AIC and BIC with analytic weights: `fixest` leaves the residuals unweighted there, so its values differ. The log-likelihood of `lm()` in R equals that of `omnireg`.
+- R² of 2SLS with analytic weights: `fixest` 0.14.2 divides the unweighted sum of squared residuals of the second stage by the weighted sum of squares of the outcome. `omnireg` weights both.
+
 ## 8. Checks
 
+- Weights: `test_weights.py`, analytic ones against closed forms and `pyfixest`, frequency ones against repeated rows and `pyfixest`; against `fixest` and `lm()` in `r/tests/testthat/test-ols.R`
 - `pyfixest`: `test_vcov.py`, `test_pooled_ols.py`, `test_fe_demean.py`, `test_two_way_solve.py::test_staggered_panel_matches_pyfixest`
 - `ssc`: `test_ssc.py`, all 24 choices against `pyfixest`, and against `fixest` in `r/tests/testthat/test-ols.R`
 - Closed form, both engines: `test_no_intercept.py::test_pooled_ols_no_intercept_matches_closed_form`

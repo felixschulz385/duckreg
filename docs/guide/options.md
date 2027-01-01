@@ -19,6 +19,7 @@
 - `collin_tol`: relative variance tolerance for dropping collinear or FE-absorbed regressors with a `UserWarning` (default `1e-12`; dropped names are recorded on `model.results.dropped_collinear`).
 - `demean_kwargs`: optional dict of low-level FE solver knobs (`max_iterations`, `tolerance`, `singleton_pruning`, `fe_order`, `drop_constant_variables`). The last two have no effect any more.
 - `ssc`: small-sample correction, a dict such as `{"k_adj": False}`. See [standard errors](standard-errors.md#small-sample-correction).
+- `weights`, `weights_type`: a weight for each row, such as `weights="~ population"`. See [weights](#weights).
 - DuckDB session `**kwargs`: `threads`, `memory_limit`, `max_temp_directory_size`, `seed`.
 
 ## Selecting rows
@@ -42,6 +43,29 @@ ols("y ~ x | firm", data=df, subset="~ year >= 2000 & state %in% c('CA', 'NY')")
 - Anything else, such as `x = 1`, `1 < x < 2`, `2000:2005` or `is.na(x)`, raises an error in a formula.
 
 Without `~`, `subset` is the text of an SQL `WHERE` clause: `subset="year BETWEEN 2000 AND 2010 AND x IS NOT NULL"`. `log()` has base 10 there.
+
+## Weights
+
+```python
+ols("y ~ x | firm", data=df, weights="~ population")
+ols("y ~ x | firm", data=df, weights="~ copies", weights_type="fweights")
+```
+
+In R, the formula has no quotes: `weights = ~population`.
+
+| `weights_type` | Use it when | `N` counts |
+|---|---|---|
+| `"aweights"` (default), analytic | the error variance of a row is proportional to `1 / weight`, for example if the row is a mean over `weight` people | rows |
+| `"fweights"`, frequency | the row stands for `weight` identical rows | the sum of the weights |
+
+- The coefficients are the same with both types. Standard errors and fit statistics differ.
+- Only the relative size of analytic weights matters: `population` and `population / 1000` give the same results. Frequency weights must be whole numbers.
+- The formula takes one numeric column or a transformation of one, such as `"~ log(population)"`.
+- Rows with a missing weight are dropped, as for any other variable. Rows with a weight of zero are dropped with a warning. A negative weight is an error.
+- Weights work with all models, standard errors and engines, except `fe_method="mundlak"`.
+- `df_compressed` has a column `weight` with the analytic weight. Its sums of the outcome are unweighted. Frequency weights are already part of the counts.
+
+The formulas are in [variance](../algorithms/variance.md#weights).
 
 ## Compression behavior
 

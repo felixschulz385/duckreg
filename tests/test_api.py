@@ -340,7 +340,7 @@ class TestOlsBadInputs:
 
     def test_omnireg_signature_is_slim_and_demean_kwargs_work(self, small_df):
         import inspect
-        assert len(inspect.signature(ols).parameters) <= 16
+        assert len(inspect.signature(ols).parameters) <= 18
         m = ols(
             "y ~ x1 | fe1 + fe2", data=small_df, vcov="none",
             demean_kwargs={"tolerance": 1e-6, "max_iterations": 200},

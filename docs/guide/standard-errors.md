@@ -42,6 +42,10 @@ ols(y ~ x | firm, df, vcov = ~firm, ssc = list(K.adj = FALSE))
 
 Without clusters, t-tests use `N - K` degrees of freedom, so `k_fixef` changes p-values and confidence intervals even with `k_adj=False`. With clusters they always use the smallest `G`, minus 1. The options `K.exact` and `t.df` of `fixest` are not supported.
 
+## Weights
+
+With analytic weights `w`, the scores are `w e x`, and `N` counts rows. With frequency weights, all standard errors equal those of the data with repeated rows. See [options](options.md#weights) for the two types.
+
 ## Tests
 
 After fitting a model, `fit.test(hypothesis, level=0.95)` in Python and `test_coef(fit, hypothesis = NULL, level = 0.95)` in R test linear or nonlinear restrictions on the coefficients. The formula states the null hypothesis and uses only the coefficients and covariance matrix.

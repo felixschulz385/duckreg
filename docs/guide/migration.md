@@ -7,6 +7,7 @@ What to check when you update. The full list of changes is in the [release histo
 - In Python, `se_method` is renamed to `vcov`. Passing `se_method=` to `ols()` raises a `TypeError` that names `vcov`. There is no transition period.
 - `vcov` accepts cluster formulas such as `"~ firm^year + state"` (up to four terms after simplification). `{"CRV1": "a^b"}` always groups by the columns `a` and `b`, without replacing `^` by `_` or emitting a warning. `{"CRV1": "a_b"}` always means the column `a_b`, even when the model has the fixed effect `a^b`.
 - `SSCConfig` in `omnireg.core.vcov` and `model.ssc_config` use the names of `pyfixest`: `k_adj`, `k_fixef`, `G_adj` and `G_df`. `G_df` is always `"min"` by default. `VcovSpec.build(ssc_config=...)` is now `ssc=`. Results do not change.
+- New: `weights` and `weights_type`, see [weights](options.md#weights).
 - `x:x` and `x*x` raise an error. Before, `x:x` was the square of `x`, which `fixest` reads as `x`. Write `I(x^2)`.
 - `z*w` among the instruments now means `z + w + z:w`, as in `fixest`. Before, it was only the product. Run such models again.
 
@@ -43,7 +44,7 @@ What to check when you update. The full list of changes is in the [release histo
 - With two-way clustering, standard errors change where negative eigenvalues of the variance matrix are set to zero. The adjustment now uses centred regressors.
 - With two-way clustering and very few clusters, a negative variance now gives a standard error of `NaN`. Before, it was reported as zero.
 - HC3 and HC2 on DuckDB work with 40 and more regressors. Before, they stopped with an error.
-- These names are gone, without a deprecation period: `wls`, `wls_duckdb`, `NumpyFitter`, `DuckDBFitter`, `get_fitter` and `FitterResult`. Use `ols()` with `engine="numpy"` or `engine="duckdb"`. `ols()` has no weights yet.
+- These names are gone, without a deprecation period: `wls`, `wls_duckdb`, `NumpyFitter`, `DuckDBFitter`, `get_fitter` and `FitterResult`. Use `ols()` with `engine="numpy"` or `engine="duckdb"`. `ols()` has weights since 0.9.1.
 - `ridge_closed_form` and `ridge_closed_form_batch` are gone. There is no replacement for ridge regression.
 - `EquationSpec` is gone. No estimator used it.
 - The helper modules behind these functions are gone too: `omnireg.core.fitters`, `suffstats`, `residual_aggregates`, `sql_builders` and `transformers.fe_prep`, and `NumpyDemeanTransformer`.

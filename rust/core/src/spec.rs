@@ -99,6 +99,22 @@ impl Ssc {
     }
 }
 
+/// Observation weights: `analytic` ones say how precise a row is, the others how many rows it stands for.
+#[derive(Debug, Clone)]
+pub struct Weights {
+    pub term: Term,
+    pub analytic: bool,
+}
+
+/// Whether the type of weights is the analytic one.
+pub fn analytic_weights(kind: &str) -> Result<bool> {
+    match kind {
+        "aweights" => Ok(true),
+        "fweights" => Ok(false),
+        _ => Err(Error::Message(format!("weights_type must be 'aweights' or 'fweights', got '{kind}'"))),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelSpec {
     pub outcomes: Vec<Term>,
@@ -120,6 +136,7 @@ pub struct ModelSpec {
     pub intercept: bool,
     pub vcov: String,
     pub ssc: Ssc,
+    pub weights: Option<Weights>,
     pub sample: SampleSpec,
 }
 
@@ -132,7 +149,12 @@ impl ModelSpec {
         self.n_controls.is_some()
     }
 
-    /// Every numeric term but the outcome.
+    /// The terms that must be numbers.
+    pub fn numeric_terms(&self) -> impl Iterator<Item = &Term> {
+        self.outcomes.iter().chain(self.right_hand_side()).chain(self.weights.iter().map(|w| &w.term))
+    }
+
+    /// Every numeric term but the outcome and the weights.
     pub fn right_hand_side(&self) -> impl Iterator<Item = &Term> {
         self.exogenous.iter().chain(&self.endogenous).chain(&self.instruments).chain(&self.mediators)
     }
@@ -221,6 +243,13 @@ struct RawTerm {
 }
 
 #[derive(Deserialize)]
+struct RawWeights {
+    term: RawTerm,
+    #[serde(rename = "type")]
+    kind: String,
+}
+
+#[derive(Deserialize)]
 struct RawSampleSpec {
     #[serde(rename = "where")]
     where_expr: Option<Value>,
@@ -257,6 +286,8 @@ struct RawModelSpec {
     vcov: String,
     #[serde(default)]
     ssc: Option<Value>,
+    #[serde(default)]
+    weights: Option<RawWeights>,
     #[serde(default = "default_sample")]
     sample: RawSampleSpec,
 }
@@ -533,6 +564,13 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
     let (children, parents): (Vec<String>, Vec<RawTerm>) = raw.nested.into_iter().unzip();
     let nested = children.into_iter().zip(parse_terms(parents)?).collect();
     let where_expr = raw.sample.where_expr.as_ref().map(parse_expr).transpose()?;
+    let weights = match raw.weights {
+        Some(w) => Some(Weights {
+            term: Term { name: w.term.name, expr: parse_expr(&w.term.expr)? },
+            analytic: analytic_weights(&w.kind)?,
+        }),
+        None => None,
+    };
 
     let no_regressor = exogenous.is_empty() && endogenous.is_empty() && mediators.is_empty();
     if no_regressor && !effects.is_empty() {
@@ -560,6 +598,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         intercept: raw.intercept,
         vcov,
         ssc: Ssc::parse(raw.ssc)?,
+        weights,
         sample: SampleSpec {
             where_expr,
             singletons,

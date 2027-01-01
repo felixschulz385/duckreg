@@ -1,7 +1,7 @@
 # Absorbing fixed effects
 
 Status: built (v0.6.0, tuned in v0.7.0, on the engine core since v0.8.0). Three or more effects are solved exactly since v0.8.0.
-Last checked against the code: 2026-12-27.
+Last checked against the code: 2026-12-31.
 
 ## 1. Purpose
 
@@ -17,16 +17,20 @@ V* = V - D (D'D)^- D'V          ^- is any generalized inverse
 
 `V*` is unique, the coefficients on `D` are not. Equivalent statement, used as the check: every group mean of `V*` is zero, for every effect.
 
+With [weights](variance.md#weights) `W`, the regression on the dummies is weighted: `V* = V - D (D'WD)^- D'WV`. Group means become weighted means, and every number of rows below (`n1`, the cell counts, the rows in a level) becomes a sum of weights.
+
 ## 3. Sample
 
 Rows are dropped in this order:
 
 1. Rows where `subset` is not true, or where a column used by the model is missing or not finite. This includes clusters and the parent named in `child %in% parent`.
 2. Rows where a computed term is not finite, such as `log` of zero. A warning gives the number.
-3. Singletons: rows that are alone in a level of any effect.
+3. Rows with a weight of zero. A warning gives the number.
+4. Singletons: rows that are alone in a level of any effect.
    - `iterative` (default): repeat until none is left, because dropping a row can create a new singleton.
    - `one_pass`: check all effects once.
    - `remove_singletons=False`: keep them.
+   - A row with a frequency weight of 2 or more is several observations and stays. Analytic weights make no difference.
 
 A declared nesting `child %in% parent` is then checked. If a child level has more than one parent level, the fit stops with an error.
 
@@ -39,7 +43,7 @@ Then the first case that applies is used:
 | Case | Method | Engine |
 |---|---|---|
 | One effect left | subtract group means, exact | both |
-| Complete balanced panel | closed form, exact | both |
+| Complete balanced panel, no weights | closed form, exact | both |
 | At most 2,000 levels outside the largest effect, solve fits in memory | exact: eliminate the largest effect, solve the rest by pivoted Cholesky | both |
 | More levels, solve fits in memory | eliminate the largest effect, solve the rest by conjugate gradients with a diagonal preconditioner | both |
 | Solve does not fit in memory | conjugate gradients in SQL, out of core | DuckDB |
@@ -102,6 +106,7 @@ The sum of squares of each regressor before absorption is kept. A regressor whos
 ## 8. Checks
 
 - Regression on dummies: `test_two_way_solve.py::test_matches_dummy_regression`, six difficult graphs in memory and on DuckDB
+- Weights: `test_weights.py`, on dense and sparse dummies and with every solver
 - `pyfixest`: `::test_staggered_panel_matches_pyfixest`, `::test_three_fe_numpy_matches_pyfixest`
 - Conjugate gradients in SQL against the exact solve: `rust/tests/test_trial.py::test_solve_in_sql_when_memory_is_short`
 - Saved results of the earlier Python version, for each solver: `rust/tests/`

@@ -36,12 +36,21 @@
 #'   `G.df` says which `G` several cluster terms use: `"min"` (default, the
 #'   smallest) or `"conventional"` (each its own). `K.exact` and `t.df` can only
 #'   have their defaults.
+#' @param weights Column with the weight of each row, as a formula: `~pop`, or a
+#'   transformation of one, such as `~log(pop)`. Rows with a missing weight or a
+#'   weight of zero are dropped, the latter with a warning.
+#' @param weights_type `"aweights"` (default): analytic weights as in `lm()` and
+#'   `fixest`, inverse to the variance of the error, for example the number of
+#'   people behind a mean. Only their relative size matters. `"fweights"`:
+#'   frequency weights, whole numbers; a row with weight 3 counts as three equal
+#'   rows.
 #'
 #' @return A list of class `omnireg` with `coefficients`, `vcov`, `nobs`,
 #'   `df.residual`, `estimator`, `formula`, `se_type`, `fixef_vars`, `dropped`
 #'   (collinear terms), `fit_stats` (RMSE, R2, adjusted and within R2,
 #'   log-likelihood, AIC and BIC), `first_stage` (instruments), `equations` and
-#'   `effects` (mediation), and `core_version`. For mediation, `coefficients` are those
+#'   `effects` (mediation), `weights` and `weights_type` (only with weights), and
+#'   `core_version`. For mediation, `coefficients` are those
 #'   of the outcome equation, and `effects` has the direct, indirect and total
 #'   effects.
 #' @examples
@@ -53,7 +62,8 @@
 #' @useDynLib omnireg, .registration = TRUE
 #' @export
 ols <- function(fml, data, vcov = "HC1", subset = NULL, engine = "auto",
-                threads = NULL, memory_limit = NULL, ssc = NULL) {
+                threads = NULL, memory_limit = NULL, ssc = NULL,
+                weights = NULL, weights_type = "aweights") {
   text <- formula_text(fml)
   if (!is.character(engine) || length(engine) != 1 || !engine %in% c("auto", "memory", "duckdb")) {
     stop("`engine` must be \"auto\", \"memory\" or \"duckdb\"", call. = FALSE)
@@ -61,7 +71,10 @@ ols <- function(fml, data, vcov = "HC1", subset = NULL, engine = "auto",
   if (!is.null(threads) && !(is.numeric(threads) && length(threads) == 1 && threads >= 1)) {
     stop("`threads` must be a positive number", call. = FALSE)
   }
-  options <- list(vcov = enc2utf8(vcov_text(vcov)), subset = subset_text(subset), ssc = ssc_options(ssc))
+  options <- list(
+    vcov = enc2utf8(vcov_text(vcov)), subset = subset_text(subset), ssc = ssc_options(ssc),
+    weights = weights_text(weights), weights_type = weights_type
+  )
   json <- .unwrap_result(.Call(C_model_spec, enc2utf8(text), to_json(options)))
   spec <- jsonlite::fromJSON(json, simplifyVector = FALSE)
 
@@ -110,7 +123,7 @@ plan_resources <- function(con, rows, spec, threads, memory_limit) {
   columns <- c("outcomes", "exogenous", "endogenous", "instruments", "mediators")
   request <- list(
     machine = list(physical = whole(physical_memory(con)), env = as.list(env[startsWith(names(env), "SLURM_")])),
-    n_rows = whole(rows), n_effects = length(spec$effects), n_columns = sum(lengths(spec[columns])),
+    n_rows = whole(rows), n_effects = length(spec$effects), n_columns = sum(lengths(spec[columns])) + !is.null(spec$weights),
     memory_limit = memory_limit, threads = if (!is.null(threads)) as.integer(threads),
     max_temp_directory_size = NULL,
     scratch = lapply(unname(scratch[dir.exists(scratch)]), function(d) list(d, NULL)) # free space: unknown to R
@@ -174,6 +187,13 @@ ssc_options <- function(ssc) {
   }
   ssc <- unclass(ssc)[intersect(names(ssc), known)]
   stats::setNames(ssc, sub("^K_", "k_", sub(".", "_", names(ssc), fixed = TRUE)))
+}
+
+weights_text <- function(weights) {
+  if (is.null(weights)) return(NULL)
+  if (inherits(weights, "formula") && length(weights) == 2L) return(enc2utf8(deparse_line(weights)))
+  if (is.character(weights) && length(weights) == 1L && !is.na(weights)) return(enc2utf8(weights))
+  stop("`weights` must be a one-sided formula such as ~pop", call. = FALSE)
 }
 
 subset_text <- function(subset) {
@@ -308,5 +328,7 @@ new_omnireg <- function(fit, spec, text) {
       effects_table(fit$effects, labels(spec$exogenous), labels(spec$mediators))
     },
     core_version = as.character(utils::packageVersion("omnireg"))
-  )), class = "omnireg")
+  ), if (!is.null(spec$weights)) {
+    list(weights = spec$weights$term$name, weights_type = spec$weights$type)
+  }), class = "omnireg")
 }

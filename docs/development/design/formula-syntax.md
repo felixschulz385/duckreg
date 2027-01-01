@@ -109,7 +109,7 @@ The wild cluster bootstrap in v0.9.4 takes its null hypothesis from the same for
 
 ## Other formulas
 
-- `weights = ~pop`, with the weights in v0.9.1.
+- `weights = ~pop`, in v0.9.1 (built, see [weights](../../guide/options.md#weights)).
 - `subset = ~ year >= 2000`, in addition to SQL text, in v0.9.1 (built, see [selecting rows](../../guide/options.md#selecting-rows)).
 - `panel = ~ firm + year`, declared once for lags, `NW(3)` and `DK(3)`, in v0.9.2.
 - Later, if there is demand: several equations with tests across them. Mediation already computes the covariance between equations.

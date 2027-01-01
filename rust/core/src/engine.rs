@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use crate::host::{Column, Connection, Error, Result};
 use crate::spec::{
-    literal_f64, quote_ident, source_relation_sql, Expr, ModelSpec, Term, INTERCEPT_MARKER,
+    literal_f64, quote_ident, source_relation_sql, Expr, ModelSpec, Term, Weights, INTERCEPT_MARKER,
     NAN_SQL,
 };
 
@@ -69,6 +69,9 @@ fn drop_one(conn: &mut dyn Connection, kind: TempKind, name: &str) -> Result<()>
     }
 }
 
+/// Holds the weight of each row as the user gave it.
+pub const WEIGHT_COLUMN: &str = "wt";
+
 pub struct SqlFrame {
     pub table: String,
     pub is_view: bool,
@@ -80,6 +83,13 @@ pub struct SqlFrame {
     pub group_keys: HashSet<String>,
     pub keys: Option<Vec<String>>,
     pub off: HashMap<String, f64>,
+    /// Column with the observations in each row; `None` if every row is one.
+    pub count: Option<&'static str>,
+    /// Analytic weight of the observations in a row, scaled to a mean of 1, so that the weights sum
+    /// to the number of observations and nothing depends on their unit.
+    pub analytic: Option<String>,
+    /// Sum of the logs of the scaled analytic weights.
+    pub log_weights: f64,
     pub n_obs: Option<usize>,
     pub dropped_nonfinite: usize,
     pub dropped_singletons: usize,
@@ -120,11 +130,20 @@ impl SqlFrame {
         }
     }
 
-    pub fn weight(&self) -> &str {
-        if self.keys.is_none() {
-            "1"
-        } else {
-            "n"
+    /// Weight of a row in sums and cross-products; `1` if all rows are equal.
+    pub fn weight(&self) -> String {
+        match (self.count, &self.analytic) {
+            (None, None) => "1".into(),
+            (Some(n), None) => n.into(),
+            (None, Some(w)) => w.clone(),
+            (Some(n), Some(w)) => format!("({n} * {w})"),
+        }
+    }
+
+    fn count_sql(&self) -> String {
+        match self.count {
+            Some(n) => format!("CAST(COALESCE(SUM({n}), 0) AS DOUBLE)"),
+            None => "CAST(COUNT(*) AS DOUBLE)".into(),
         }
     }
 
@@ -143,22 +162,14 @@ impl SqlFrame {
         if let Some(n) = self.n_obs {
             return Ok(n);
         }
-        let q = if self.keys.is_some() {
-            format!(
-                "SELECT CAST(COALESCE(SUM(n), 0) AS DOUBLE) FROM {}",
-                quote_ident(&self.table)
-            )
-        } else {
-            format!("SELECT CAST(COUNT(*) AS DOUBLE) FROM {}", quote_ident(&self.table))
-        };
-        let n = query_scalar_usize(conn, &q)?;
+        let n = query_scalar_usize(conn, &format!("SELECT {} FROM {}", self.count_sql(), quote_ident(&self.table)))?;
         self.n_obs = Some(n);
         Ok(n)
     }
 
-    /// Rows of the frame; fewer than `query_n_obs` once it is compressed.
-    pub fn query_n_patterns(&mut self, conn: &mut dyn Connection) -> Result<usize> {
-        if self.keys.is_none() {
+    /// Rows of the frame; fewer than `query_n_obs` once it is compressed or with frequency weights.
+    pub fn query_n_rows(&mut self, conn: &mut dyn Connection) -> Result<usize> {
+        if self.count.is_none() {
             return self.query_n_obs(conn);
         }
         query_scalar_usize(
@@ -195,6 +206,9 @@ pub struct Scores<'a> {
     pub resid: &'a [(String, f64)],
     pub centers: &'a HashMap<String, f64>,
     pub leverage: Option<(&'a [f64], f64)>,
+    /// Without groups: whether the products are those of a robust variance, with squared analytic
+    /// weights, or those of a sum of squares.
+    pub robust: bool,
 }
 
 /// What estimation needs from a prepared (absorbed, compressed) frame, whatever holds the rows.
@@ -487,7 +501,8 @@ pub fn prepare_frame(
     let mut v_col = HashMap::new();
     let mut numeric = HashSet::new();
     let nonfinite: usize;
-    let query: String;
+    let mut query: String;
+    let weight = spec.weights.as_ref();
 
     if all_plain {
         let mut proj_parts = Vec::with_capacity(term_order.len());
@@ -514,6 +529,9 @@ pub fn prepare_frame(
                 k_col.insert(name.clone(), kn.clone());
                 proj_parts.push(format!("{qcol} AS {kn}"));
             }
+        }
+        if let Some(Expr::Col(c)) = weight.map(|w| &by_name[&w.term.name]) {
+            proj_parts.push(format!("CAST({} AS DOUBLE) AS {WEIGHT_COLUMN}", quote_ident(c)));
         }
         nonfinite = 0;
         query = format!("SELECT {} FROM {source}{base_where}", proj_parts.join(", "));
@@ -559,6 +577,10 @@ pub fn prepare_frame(
             }
         }
 
+        if let Some(w) = weight {
+            proj_parts.push(format!("CAST(c{} AS DOUBLE) AS {WEIGHT_COLUMN}", position[&w.term.name]));
+        }
+
         let expr_terms: Vec<&String> = term_order
             .iter()
             .filter(|name| {
@@ -601,8 +623,7 @@ pub fn prepare_frame(
         query = format!("SELECT {proj} FROM ({evaluated}) _e{keep_sql}");
     }
 
-    // Outcome and right-hand side must be numeric.
-    for t in spec.outcomes.iter().chain(spec.right_hand_side()) {
+    for t in spec.numeric_terms() {
         if !numeric.contains(&t.name) {
             return Err(Error::Message(format!(
                 "column '{}' must be numeric",
@@ -617,6 +638,19 @@ pub fn prepare_frame(
         ));
     }
 
+    if let Some(w) = weight {
+        let found = conn.query(&format!(
+            "SELECT CAST(COUNT(*) FILTER (WHERE wt = 0) AS DOUBLE), CAST(COUNT(*) FILTER (WHERE wt < 0) AS DOUBLE), \
+             CAST(COUNT(*) FILTER (WHERE wt <> trunc(wt)) AS DOUBLE) FROM ({query}) _w"
+        ))?;
+        let [zero, negative, fractional] = [0, 1, 2].map(|i| as_numbers(&found[i]).map_or(0.0, |v| v[0]) as usize);
+        check_weights(w, zero, negative, fractional, warnings)?;
+        if zero > 0 {
+            query = format!("SELECT * FROM ({query}) _w WHERE wt > 0");
+        }
+    }
+    let count = weight.filter(|w| !w.analytic).map(|_| WEIGHT_COLUMN);
+
     let obj_name = cleanup.name("prep");
     let has_singletons = !effects.is_empty() && spec.sample.singletons != "keep";
     let mut singletons_dropped = 0usize;
@@ -627,7 +661,7 @@ pub fn prepare_frame(
             "CREATE TEMP VIEW {} AS {query}",
             quote_ident(&obj_name)
         ))?;
-        return Ok(SqlFrame {
+        let mut frame = SqlFrame {
             table: obj_name,
             is_view: true,
             cols: term_order,
@@ -638,21 +672,28 @@ pub fn prepare_frame(
             group_keys,
             keys: None,
             off: HashMap::new(),
+            count,
+            analytic: None,
+            log_weights: 0.0,
             n_obs: None,
             dropped_nonfinite: nonfinite,
             dropped_singletons: 0,
-        });
+        };
+        scale_weights(conn, &mut frame, spec)?;
+        return Ok(frame);
     }
 
     cleanup.track(TempKind::Table, obj_name.clone());
     let qobj = quote_ident(&obj_name);
     conn.execute(&format!("CREATE TEMP TABLE {qobj} AS {query}"))?;
 
+    // rows with frequency weights are several observations
+    let size = if count.is_some() { "SUM(wt)" } else { "COUNT(*)" };
     let cond = effects
         .iter()
         .map(|e| {
             let kc = &k_col[e];
-            format!("{kc} IN (SELECT {kc} FROM {qobj} GROUP BY {kc} HAVING COUNT(*) < 2)")
+            format!("{kc} IN (SELECT {kc} FROM {qobj} GROUP BY {kc} HAVING {size} < 2)")
         })
         .collect::<Vec<_>>()
         .join(" OR ");
@@ -675,7 +716,7 @@ pub fn prepare_frame(
         }
     }
 
-    Ok(SqlFrame {
+    let mut frame = SqlFrame {
         table: obj_name,
         is_view: false,
         cols: term_order,
@@ -686,10 +727,64 @@ pub fn prepare_frame(
         group_keys,
         keys: None,
         off: HashMap::new(),
-        n_obs: Some(current_n),
+        count,
+        analytic: None,
+        log_weights: 0.0,
+        n_obs: count.is_none().then_some(current_n),
         dropped_nonfinite: nonfinite,
         dropped_singletons: singletons_dropped,
-    })
+    };
+    scale_weights(conn, &mut frame, spec)?;
+    Ok(frame)
+}
+
+/// Errors and the warning for the weights in the sample, from the number of rows with such weights.
+pub fn check_weights(
+    weights: &Weights,
+    zero: usize,
+    negative: usize,
+    fractional: usize,
+    warnings: &mut Vec<String>,
+) -> Result<()> {
+    let name = &weights.term.name;
+    if negative > 0 {
+        return Err(Error::Message(format!("the weights '{name}' are negative in {negative} row(s)")));
+    }
+    if !weights.analytic && fractional > 0 {
+        return Err(Error::Message(format!(
+            "frequency weights must be whole numbers, but '{name}' has decimals in {fractional} row(s); \
+             use weights_type='aweights' for analytic weights"
+        )));
+    }
+    if zero > 0 {
+        warnings.push(format!("Dropped {zero} row(s) with a weight of zero."));
+    }
+    Ok(())
+}
+
+/// The factor that gives analytic weights a mean of 1, and the sum of the logs of the scaled weights.
+pub fn weight_scale(rows: f64, sum: f64, log_sum: f64) -> (f64, f64) {
+    let scale = rows / sum;
+    (scale, log_sum + rows * scale.ln())
+}
+
+fn scale_weights(conn: &mut dyn Connection, frame: &mut SqlFrame, spec: &ModelSpec) -> Result<()> {
+    if !spec.weights.as_ref().is_some_and(|w| w.analytic) {
+        return Ok(());
+    }
+    let found = conn.query(&format!(
+        "SELECT CAST(COUNT(*) AS DOUBLE), CAST(COALESCE(SUM(wt), 0) AS DOUBLE), \
+         CAST(COALESCE(SUM(LN(wt)), 0) AS DOUBLE) FROM {}",
+        quote_ident(&frame.table)
+    ))?;
+    let rows = as_numbers(&found[0])?[0];
+    frame.n_obs = Some(rows as usize);
+    let mut scale = 1.0;
+    if rows > 0.0 {
+        (scale, frame.log_weights) = weight_scale(rows, as_numbers(&found[1])?[0], as_numbers(&found[2])?[0]);
+    }
+    frame.analytic = Some(format!("({WEIGHT_COLUMN} * {})", literal_f64(scale)));
+    Ok(())
 }
 
 pub fn sample_distinct_ratio(
@@ -803,6 +898,7 @@ pub fn sample_filter_for_source(
         .iter()
         .chain(spec.right_hand_side())
         .chain(spec.clusters.iter())
+        .chain(spec.weights.iter().map(|w| &w.term))
     {
         let mut cvec = Vec::new();
         t.expr.collect_columns(&mut cvec);
@@ -824,7 +920,7 @@ pub fn sample_filter_for_source(
         })
         .collect();
 
-    for t in spec.outcomes.iter().chain(spec.right_hand_side()) {
+    for t in spec.numeric_terms() {
         if !matches!(t.expr, Expr::Col(_)) {
             parts.push(format!("isfinite(CAST({} AS DOUBLE))", t.expr.to_sql()));
         }
@@ -921,7 +1017,17 @@ pub fn compress_frame(
         select.push(format!("{kv} AS {vn}"));
     }
 
-    select.push("CAST(COUNT(*) AS DOUBLE) AS n".to_string());
+    // The rows of a pattern have the same weight, so everything below only scales with it.
+    let mut size = "COUNT(*)".to_string();
+    if frame.count.is_some() || frame.analytic.is_some() {
+        group_exprs.push(WEIGHT_COLUMN.to_string());
+        size = format!("COUNT(*) * {}", frame.weight());
+    }
+    if frame.analytic.is_some() {
+        select.push(WEIGHT_COLUMN.to_string());
+    }
+    let count = frame.count.map_or(String::new(), |n| format!(" * {n}"));
+    select.push(format!("CAST(COUNT(*){count} AS DOUBLE) AS n"));
 
     for c in &uniq_cols {
         let pos = frame.position[c];
@@ -942,7 +1048,7 @@ pub fn compress_frame(
             } else {
                 format!("COVAR_POP({za}, {zb})")
             };
-            select.push(format!("CAST(COUNT(*) * {cov} AS DOUBLE) AS w{i}_{j}"));
+            select.push(format!("CAST({size} * {cov} AS DOUBLE) AS w{i}_{j}"));
         }
     }
 
@@ -1005,6 +1111,9 @@ pub fn compress_frame(
         group_keys: seen_by,
         keys: Some(uniq_keys),
         off: total_off,
+        count: Some("n"),
+        analytic: frame.analytic,
+        log_weights: frame.log_weights,
         n_obs: Some(n_obs),
         dropped_nonfinite: frame.dropped_nonfinite,
         dropped_singletons: frame.dropped_singletons,
@@ -1013,7 +1122,7 @@ pub fn compress_frame(
 
 /// Copy the rows of the regression to `table`: columns `x0`, `x1`, ... (regressors), `g0`, ...
 /// (clusters), `n` (rows of the data in each row), `mean` and `wss` (mean and sum of squares around
-/// it of the outcome).
+/// it of the outcome), and `weight` with analytic weights.
 pub fn retain_rows(
     conn: &mut dyn Connection,
     cleanup: &mut TempCleanup,
@@ -1030,12 +1139,14 @@ pub fn retain_rows(
     for (i, g) in clusters.iter().enumerate() {
         select.push(format!("{} AS g{i}", frame.k(g)?));
     }
-    select.push(format!("CAST({} AS BIGINT) AS n", frame.weight()));
+    select.push(format!("CAST({} AS BIGINT) AS n", frame.count.unwrap_or("1")));
     select.push(format!("CAST({} AS DOUBLE) AS mean", frame.centred(outcome, 0.0)?));
-    select.push(format!(
-        "CAST({} AS DOUBLE) AS wss",
-        frame.within(outcome, outcome).unwrap_or_else(|| "0".into())
-    ));
+    let within = frame.within(outcome, outcome).unwrap_or_else(|| "0".into());
+    let unweighted = frame.analytic.as_ref().map_or(String::new(), |w| format!(" / {w}"));
+    select.push(format!("CAST({within}{unweighted} AS DOUBLE) AS wss"));
+    if frame.analytic.is_some() {
+        select.push(format!("{WEIGHT_COLUMN} AS weight"));
+    }
     cleanup.track(TempKind::Table, table.to_string());
     conn.execute(&format!(
         "CREATE TEMP TABLE {} AS SELECT {} FROM {}",
@@ -1056,16 +1167,11 @@ fn gram(conn: &mut dyn Connection, frame: &mut SqlFrame, cols: &[String]) -> Res
         });
     }
 
-    let w = frame.weight().to_string();
+    let w = frame.weight();
     let v: Vec<String> = cols
         .iter()
         .map(|c| frame.v(c))
         .collect::<Result<Vec<_>>>()?;
-    let n_expr = if frame.keys.is_none() {
-        "CAST(COUNT(*) AS DOUBLE)"
-    } else {
-        "CAST(COALESCE(SUM(n), 0) AS DOUBLE)"
-    };
     let mut pairs = Vec::with_capacity(k * (k + 1) / 2);
     for i in 0..k {
         for j in i..k {
@@ -1077,7 +1183,7 @@ fn gram(conn: &mut dyn Connection, frame: &mut SqlFrame, cols: &[String]) -> Res
         .collect();
 
     let mut select = Vec::new();
-    select.push(n_expr.to_string());
+    select.push(frame.count_sql());
     for x in &v {
         select.push(format!("CAST(SUM({w} * {x}) AS DOUBLE)"));
     }
@@ -1435,9 +1541,13 @@ fn ungrouped_meat(
         .map(|(i, sc)| format!("{sc} AS a{i}"))
         .collect::<Vec<_>>()
         .join(", ");
+    // the observations of a row have the same analytic weight: once in `q`, once more here
+    let aw = frame.analytic.as_deref();
+    let squared = aw.filter(|_| scores.robust).map_or(String::new(), |aw| format!(" * {aw}"));
     let mut source = format!(
-        "SELECT {inner}, ({}) AS q FROM {}",
+        "SELECT {inner}, ({}){squared} AS q{} FROM {}",
         q_parts.join(" + "),
+        aw.map_or(String::new(), |aw| format!(", {aw} AS aw")),
         quote_ident(&frame.table)
     );
     if let Some((bread, power)) = scores.leverage {
@@ -1452,6 +1562,7 @@ fn ungrouped_meat(
             })
             .collect::<Vec<_>>()
             .join(" + ");
+        let h = if aw.is_some() { format!("aw * ({h})") } else { h };
         // both scores of a pair carry the factor (1 - h)^(-power)
         source = format!(
             "SELECT * REPLACE (q * pow(greatest(1 - ({h}), {}), {}) AS q) FROM ({source})",

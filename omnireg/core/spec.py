@@ -81,6 +81,12 @@ class SampleSpec:
             object.__setattr__(self, "where", _check(self.where))
 
 
+@dataclass(frozen=True)
+class WeightSpec:
+    term: Term
+    type: str  # "aweights" (analytic) or "fweights" (frequency)
+
+
 _TERM_FIELDS = ("outcomes", "exogenous", "endogenous", "instruments", "mediators", "effects", "clusters")
 
 
@@ -98,6 +104,7 @@ class ModelSpec:
     intercept: bool = True
     vcov: str = "HC1"
     ssc: SSCConfig = SSCConfig()
+    weights: WeightSpec | None = None
     sample: SampleSpec = SampleSpec()
 
     def __post_init__(self):
@@ -133,16 +140,21 @@ def from_json(text: str) -> ModelSpec:
         data["dependence"] = [(t.name,) for t in data["clusters"]]
     data["nested"] = [(c, Term(**p)) for c, p in data.get("nested", ())]
     data["ssc"] = SSCConfig(**data.get("ssc", {}))
+    if data.get("weights"):
+        data["weights"] = WeightSpec(Term(**data["weights"]["term"]), data["weights"]["type"])
     data["sample"] = SampleSpec(**data["sample"])
     return ModelSpec(**data)
 
 
 def from_formula(formula, *, vcov: str, subset: str | None = None,
-                 singletons: str = "iterative") -> ModelSpec:
+                 singletons: str = "iterative", weights: str | None = None,
+                 weights_type: str = "aweights") -> ModelSpec:
     """Build a ModelSpec from a parsed ``Formula``."""
     options = json.dumps({
         "vcov": vcov,
         "subset": subset,
         "singletons": singletons,
+        "weights": weights,
+        "weights_type": weights_type,
     })
     return from_json(_core.model_spec(formula.raw_formula, options))

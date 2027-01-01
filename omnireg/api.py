@@ -60,6 +60,8 @@ def ols(
     collin_tol: float = 1e-12,
     demean_kwargs: Optional[Dict[str, Any]] = None,
     ssc: Optional[Dict[str, Any]] = None,
+    weights: Optional[str] = None,
+    weights_type: str = "aweights",
     **kwargs,
 ) -> object:
     """Fit a least-squares model; the formula decides between OLS, 2SLS and mediation.
@@ -151,6 +153,15 @@ def ols(
             * ``G_adj`` (``True``) – multiply clustered variances by ``G/(G-1)``.
             * ``G_df`` (``"min"``) – with several cluster terms, ``G`` is the
               smallest number of clusters; ``"conventional"``: each its own.
+        weights: Column with the weight of each row, ``"~ pop"``, or a
+            transformation of one, ``"~ log(pop)"``. Rows with a missing weight
+            or a weight of zero are dropped, the latter with a warning.
+            ``fe_method='mundlak'`` does not support weights.
+        weights_type: ``'aweights'`` (default): analytic weights, inverse to the
+            variance of the error, for example the number of people behind a
+            mean; only their relative size matters. ``'fweights'``: frequency
+            weights, whole numbers; a row with weight 3 counts as three equal
+            rows.
         **kwargs: DuckDB session and reproducibility settings:
 
             * ``threads`` (int) – number of DuckDB threads.
@@ -181,6 +192,9 @@ def ols(
 
     """
     logger.debug("=== omnireg START ===")
+
+    if weights is not None and not isinstance(weights, str):
+        raise TypeError(f"weights must be text such as '~ pop', got {type(weights).__name__}")
 
     if "se_method" in kwargs:
         raise TypeError("ols() no longer accepts 'se_method'; the argument is now called 'vcov'.")
@@ -334,6 +348,7 @@ def ols(
                     if has_iv
                     else 0
                 )
+                + (weights is not None)
             )
             resource_plan = plan_resources(
                 n_rows, len(fe_cols), n_model_cols,
@@ -386,6 +401,8 @@ def ols(
         retain_compressed=retain_compressed,
         collin_tol=collin_tol,
         cleanup_db=_cleanup_db,
+        weights=weights,
+        weights_type=weights_type,
     )
     _demean_extra = resolved_demean
 
@@ -436,6 +453,8 @@ def ols(
                 retain_compressed=retain_compressed,
                 collin_tol=collin_tol,
                 cleanup_db=_cleanup_db,
+                weights=weights,
+                weights_type=weights_type,
                 **_demean_extra,
             )
 

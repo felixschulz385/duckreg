@@ -12,7 +12,9 @@ ols(
   engine = "auto",
   threads = NULL,
   memory_limit = NULL,
-  ssc = NULL
+  ssc = NULL,
+  weights = NULL,
+  weights_type = "aweights"
 )
 }
 \arguments{
@@ -56,13 +58,24 @@ variance by \code{(N-1)/(N-K)}, or by \code{N/(N-K)} for robust standard errors.
 \code{G.df} says which \code{G} several cluster terms use: \code{"min"} (default, the
 smallest) or \code{"conventional"} (each its own). \code{K.exact} and \code{t.df} can only
 have their defaults.}
+
+\item{weights}{Column with the weight of each row, as a formula: \code{~pop}, or a
+transformation of one, such as \code{~log(pop)}. Rows with a missing weight or a
+weight of zero are dropped, the latter with a warning.}
+
+\item{weights_type}{\code{"aweights"} (default): analytic weights as in \code{lm()} and
+\code{fixest}, inverse to the variance of the error, for example the number of
+people behind a mean. Only their relative size matters. \code{"fweights"}:
+frequency weights, whole numbers; a row with weight 3 counts as three equal
+rows.}
 }
 \value{
 A list of class \code{omnireg} with \code{coefficients}, \code{vcov}, \code{nobs},
 \code{df.residual}, \code{estimator}, \code{formula}, \code{se_type}, \code{fixef_vars}, \code{dropped}
 (collinear terms), \code{fit_stats} (RMSE, R2, adjusted and within R2,
 log-likelihood, AIC and BIC), \code{first_stage} (instruments), \code{equations} and
-\code{effects} (mediation), and \code{core_version}. For mediation, \code{coefficients} are those
+\code{effects} (mediation), \code{weights} and \code{weights_type} (only with weights), and
+\code{core_version}. For mediation, \code{coefficients} are those
 of the outcome equation, and \code{effects} has the direct, indirect and total
 effects.
 }

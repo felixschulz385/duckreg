@@ -39,13 +39,13 @@ fn budget(limit: &str) -> f64 {
 }
 
 fn pooled_estimate(spec: &ModelSpec, layout: &SpecLayout, n_rows: usize) -> f64 {
-    let columns = distinct(&layout.cov_names) + usize::from(spec.intercept) + 2 + layout.clusters.len();
+    let columns = distinct(&layout.cov_names) + usize::from(spec.intercept) + 2 + layout.clusters.len() + usize::from(layout.weighted);
     3.0 * n_rows as f64 * 8.0 * columns as f64
 }
 
 /// `key_bytes`: bytes per row of all effects together.
 pub fn effects_estimate(layout: &SpecLayout, n_rows: usize, key_bytes: usize) -> f64 {
-    3.0 * n_rows as f64 * (8 * (distinct(&layout.cov_names) + 1) + key_bytes) as f64
+    3.0 * n_rows as f64 * (8 * (distinct(&layout.cov_names) + 1 + usize::from(layout.weighted)) + key_bytes) as f64
 }
 
 fn distinct(names: &[String]) -> usize {
@@ -95,7 +95,7 @@ pub fn choose_effects(conn: &mut dyn Connection, frame: &mut SqlFrame, layout: &
         let long = ["VARCHAR", "ENUM", "JSON", "BLOB", "STRUCT"].iter().any(|t| dtype.contains(t));
         key_bytes += if long { TEXT_KEY_BYTES } else { 8 };
     }
-    let estimate = effects_estimate(layout, frame.query_n_obs(conn)?, key_bytes);
+    let estimate = effects_estimate(layout, frame.query_n_rows(conn)?, key_bytes);
     Ok((estimate < budget(&memory_limit(conn)?), estimate))
 }
 
@@ -128,7 +128,7 @@ pub fn fetch(
     retain: bool,
 ) -> Result<Fetched> {
     let types = types(conn, frame)?;
-    let values: HashSet<&str> = spec.outcomes.iter().chain(spec.right_hand_side()).map(|t| t.name.as_str()).collect();
+    let values: HashSet<&str> = spec.numeric_terms().map(|t| t.name.as_str()).collect();
     let table = quote_ident(&frame.table);
     let (mut select, mut joins, mut keys) = (Vec::new(), String::new(), HashMap::new());
     let mut wide = HashSet::new();
@@ -213,8 +213,9 @@ impl Fetched {
         table: &str,
         rows: Vec<OwnedColumn>,
         clusters: &[String],
+        analytic: bool,
     ) -> Result<()> {
-        let n_regressors = rows.len() - clusters.len() - 3;
+        let n_regressors = rows.len() - clusters.len() - 3 - usize::from(analytic);
         let (mut select, mut joins) = (Vec::new(), String::new());
         for i in 0..n_regressors {
             select.push(format!("r.c{i} AS x{i}"));
@@ -238,6 +239,9 @@ impl Fetched {
         }
         let c = n_regressors + clusters.len();
         select.push(format!("CAST(r.c{c} AS BIGINT) AS n, r.c{} AS mean, r.c{} AS wss", c + 1, c + 2));
+        if analytic {
+            select.push(format!("r.c{} AS weight", c + 3));
+        }
 
         let mut columns: Vec<(String, Vec<f64>)> = Vec::with_capacity(rows.len());
         for (i, column) in rows.into_iter().enumerate() {
@@ -266,7 +270,9 @@ pub fn plain_spec(spec: &ModelSpec) -> ModelSpec {
         &mut out.outcomes, &mut out.exogenous, &mut out.endogenous, &mut out.instruments, &mut out.mediators,
         &mut out.effects, &mut out.clusters,
     ];
-    for term in terms.into_iter().flatten().chain(out.nested.iter_mut().map(|(_, parent)| parent)) {
+    for term in terms.into_iter().flatten().chain(out.nested.iter_mut().map(|(_, parent)| parent))
+        .chain(out.weights.iter_mut().map(|w| &mut w.term))
+    {
         term.expr = Expr::Col(term.name.clone());
     }
     out.sample.where_expr = None;

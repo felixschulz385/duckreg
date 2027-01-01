@@ -27,7 +27,7 @@ pub use hypothesis::test_coef;
 
 use engine::{
     compress_frame, describe_query, prepare_frame, query_scalar_usize, retain_rows, sample_distinct_ratio,
-    sample_filter_for_source, Engine, SqlEngine, TempCleanup,
+    sample_filter_for_source, Engine, SqlEngine, TempCleanup, WEIGHT_COLUMN,
 };
 use spec::{parse_and_validate_spec, source_relation_sql, Expr, ModelSpec, Term};
 pub use spec::{Compression, EngineChoice, Options};
@@ -43,6 +43,7 @@ pub(crate) struct SpecLayout {
     all_keys: Vec<String>,
     all_terms: Vec<Term>,
     is_fe: bool,
+    weighted: bool,
 }
 
 fn spec_layout(spec: &ModelSpec) -> SpecLayout {
@@ -72,6 +73,7 @@ fn spec_layout(spec: &ModelSpec) -> SpecLayout {
     all_terms.extend(spec.effects.iter().cloned());
     all_terms.extend(spec.clusters.iter().cloned());
     all_terms.extend(spec.nested.iter().map(|(_, parent)| parent.clone()));
+    all_terms.extend(spec.weights.iter().map(|w| w.term.clone()));
 
     let is_fe = !fe_names.is_empty();
     SpecLayout {
@@ -82,6 +84,7 @@ fn spec_layout(spec: &ModelSpec) -> SpecLayout {
         all_keys,
         all_terms,
         is_fe,
+        weighted: spec.weights.is_some(),
     }
 }
 
@@ -166,6 +169,7 @@ fn disambiguate_cluster_names(spec: &mut ModelSpec) {
         .chain(spec.right_hand_side())
         .chain(&spec.effects)
         .chain(spec.nested.iter().map(|(_, p)| p))
+        .chain(spec.weights.iter().map(|w| &w.term))
     {
         reserved.entry(t.name.clone()).or_insert_with(|| t.expr.clone());
     }
@@ -209,6 +213,9 @@ fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
                 "fe_method='mundlak' supports 1 or 2 fixed effects; got {}. Use fe_method='demean' instead.",
                 spec.effects.len()
             )));
+        }
+        if spec.weights.is_some() {
+            return Err(Error::Message("fe_method='mundlak' does not support weights; use fe_method='demean'.".into()));
         }
         // a panel with singletons is not balanced: that is an error, not a smaller sample
         spec.sample.singletons = "keep".into();
@@ -309,7 +316,7 @@ fn fit_chosen(
                 fit_in_memory(conn, &data.columns(), &memory::plain_spec(spec), options, retained, warnings)?;
             fit.sizes.n_dropped_nonfinite += frame.dropped_nonfinite;
             if let Some(table) = &options.retain {
-                data.retain(conn, cleanup, table, rows, &layout.clusters)?;
+                data.retain(conn, cleanup, table, rows, &layout.clusters, spec.weights.as_ref().is_some_and(|w| w.analytic))?;
             }
             fit.estimated_memory = choice.map(|(_, bytes)| bytes);
             return Ok(fit);
@@ -365,7 +372,7 @@ fn fit_in_memory(
 
     let estimate = layout
         .is_fe
-        .then(|| memory::effects_estimate(&layout, frame.n_obs + frame.dropped_singletons, key_bytes));
+        .then(|| memory::effects_estimate(&layout, frame.rows() + frame.dropped_singletons, key_bytes));
 
     let mut levels_map: HashMap<String, usize> = HashMap::new();
     let mut redundant: HashSet<String> = HashSet::new();
@@ -437,6 +444,7 @@ fn fit_in_memory(
         k_fe_nested: nesting.0,
         n_fe_fully_nested: nesting.1,
         distinct_ratio: sampled_ratio,
+        log_weights: frame.log_weights,
     };
 
     let mut out = finish_fit(
@@ -486,6 +494,7 @@ fn fit_in_duckdb(
             .exogenous
             .iter()
             .chain(spec.clusters.iter())
+            .chain(spec.weights.iter().map(|w| &w.term))
             .map(|t| t.expr.to_sql())
             .collect();
         if keys_sql.is_empty() {
@@ -584,18 +593,21 @@ fn fit_in_duckdb(
         for c in &layout.clusters {
             sample_keys.push(frame.k(c)?.to_string());
         }
+        if layout.weighted {
+            sample_keys.push(WEIGHT_COLUMN.to_string());
+        }
         if sample_keys.is_empty() {
             sampled_ratio = Some(0.0);
             true
         } else {
-            let n_obs = frame.query_n_obs(conn)?;
+            let n_rows = frame.query_n_rows(conn)?;
             let ratio = sample_distinct_ratio(
                 conn,
                 &spec::quote_ident(&frame.table),
                 &sample_keys,
                 "",
                 options.seed,
-                Some(n_obs),
+                Some(n_rows),
             )?;
             sampled_ratio = Some(ratio);
             ratio <= COMPRESSION_RATIO_THRESHOLD
@@ -625,13 +637,14 @@ fn fit_in_duckdb(
         retain_rows(conn, cleanup, &frame, table, &regressors, &layout.outcome_name, &layout.clusters)?;
     }
     let sizes = Sizes {
-        n_patterns: if should_compress { Some(frame.query_n_patterns(conn)?) } else { None },
+        n_patterns: if should_compress || layout.weighted { Some(frame.query_n_rows(conn)?) } else { None },
         n_dropped_singletons: frame.dropped_singletons,
         n_dropped_nonfinite: frame.dropped_nonfinite,
         k_fe: levels_map.values().sum(),
         k_fe_nested: nesting.0,
         n_fe_fully_nested: nesting.1,
         distinct_ratio: sampled_ratio,
+        log_weights: frame.log_weights,
     };
 
     let mut out = finish_fit(

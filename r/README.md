@@ -48,6 +48,7 @@ The data can be a data frame, an Arrow table, a file or a folder of Parquet file
 
 - Standard errors are robust to heteroskedasticity (`HC1`) unless you set `vcov`. Cluster formulas accept up to four terms, including interactions such as `vcov = ~firm^year + state`, as a formula or string.
 - `ssc` takes a list such as `list(K.adj = FALSE)`, or a call to `fixest::ssc()`.
+- `weights = ~pop` takes analytic weights, as in `fixest`; `weights_type = "fweights"` makes them frequency weights. With analytic weights, the log-likelihood is that of `lm()`, so it differs from `fixest`, and so do AIC and BIC. R² of models with instruments differs too, see [differences](../docs/algorithms/variance.md#7-differences).
 - `subset` is a formula, `subset = ~ year >= 2000 & state == "CA"`, or SQL text. The formula can use columns of the data only.
 - R functions such as `poly()` do not work in formulas. Create the columns first.
 - Column names with spaces do not work, and neither do two columns whose names differ only in case, such as `x` and `X`.

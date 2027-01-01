@@ -133,13 +133,12 @@ Julia follows later in the same way as R.
 
 ## Later, if there is demand
 
-Tables of descriptive statistics · Varying slopes · imputation and two-stage difference-in-differences (needs the estimated fixed effects of v0.9.5) · Goodman-Bacon decomposition · density test for regression discontinuity · de Chaisemartin-D'Haultfœuille for treatments that switch on and off · Gelbach decomposition · multiple-testing corrections · always-valid inference · PyTorch or a database server as an engine.
+Tables of descriptive statistics · Varying slopes · imputation and two-stage difference-in-differences (needs the estimated fixed effects of v0.9.5) · Goodman-Bacon decomposition · density test for regression discontinuity · de Chaisemartin-D'Haultfœuille for treatments that switch on and off · logit without fixed effects, after Poisson, and with it doubly robust Callaway-Sant'Anna · Gelbach decomposition · multiple-testing corrections · always-valid inference · PyTorch or a database server as an engine.
 
 ## Not planned
 
 - From the original `duckreg`: the Ibis layer, compressed GLMs, DML, ridge estimators, bitpacked Mundlak.
-- Quantile regression, negative binomial, logit and probit, randomization inference, HC2/HC3 with fixed effects.
+- Quantile regression, negative binomial, logit and probit with fixed effects, randomization inference, HC2/HC3 with fixed effects.
 - Synthetic control and synthetic difference-in-differences: the data are usually small once averaged by unit and period, and the work is an optimisation over weights.
 - Honest difference-in-differences (Rambachan-Roth): existing packages need only our coefficients and covariance matrix. An example in the guide is enough.
-- Doubly robust Callaway-Sant'Anna, which needs a logit.
 - Formula macros, GPU solvers for fixed effects.

@@ -111,6 +111,35 @@ Both variables are columns with whole numbers, and `year` is calendar time. `fix
 
 A model can have one `sunab()` with up to 200 effects by cohort and period, for example 10 cohorts in 20 years. Beyond that, shorten the sample with `subset` or combine cohorts. `sunab()` does not work with instruments, mediators, `fe_method="mundlak"`, or inside `*` and `:`.
 
+## Local projections
+
+```python
+fit = ols("lp(y, 0:5) ~ shock + l(shock) | firm + year", data=df, panel="~ firm + year", vcov="~ firm")
+fit.tidy()     # the coefficients of all horizons, with a column `horizon`
+fit.fits[3]    # the ordinary fit for horizon 3
+```
+
+The outcome `lp(y, h)` is `f(y, h) - l(y)`: the change of `y` from the period before to `h` periods after. Each horizon is a regression of its own, on the rows that have both values. Write several horizons as `0:5` or `c(0, 4, 8)`. Negative ones show the development before. Horizon -1 is the reference and is left out. A single horizon, `lp(y, 3)`, returns an ordinary fit.
+
+In R, `tidy(fit)` gives the table and `fit$fits[["3"]]` one fit.
+
+### Difference-in-differences with clean controls
+
+```python
+ols("lp(y, -3:5, clean=treated) ~ d(treated) | year", data=df, panel="~ firm + year", vcov="~ firm")
+```
+
+This is the estimator of [Dube, Girardi, Jordà and Taylor](https://doi.org/10.3386/w31184) for staggered treatment. `treated` is a 0/1 column that is 1 from the first treatment on. `clean=treated` keeps two groups of rows for each horizon `h`:
+
+- units at the time of their first treatment,
+- units that are still untreated at `t + h`, or at `t` for negative horizons.
+
+The coefficient of `d(treated)` is the effect after `h` periods. It weights the cohorts by the variance of the treatment. Without further regressors, no weight is negative.
+
+- A unit whose treatment ends is an error.
+- There is no joint covariance matrix across horizons, so a joint test of several horizons is not possible. For a joint test of the periods before the treatment, use [`sunab()`](#staggered-treatment-sun-abraham).
+- `lp()` works with instruments and weights, but not with `via(...)` or `sunab()`.
+
 ## Factor variables
 
 A factor gives one coefficient per level:

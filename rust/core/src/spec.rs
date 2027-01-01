@@ -128,6 +128,17 @@ pub struct Panel {
     pub time: String,
 }
 
+/// Local projections, the outcome `lp(y, horizons, clean=column)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lp {
+    /// One per outcome; a fit has one.
+    pub horizons: Vec<i64>,
+    /// A 0/1 column that stays 1 after the treatment. The sample is then the rows in which a unit is
+    /// first treated, and those of units that are still untreated at the horizon.
+    pub clean: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelSpec {
     pub outcomes: Vec<Term>,
@@ -154,6 +165,7 @@ pub struct ModelSpec {
     pub weights: Option<Weights>,
     pub sample: SampleSpec,
     pub panel: Option<Panel>,
+    pub lp: Option<Lp>,
     /// Names of the 0/1 variables of sunab(), whose rows the fit counts.
     pub cells: Vec<String>,
 }
@@ -312,6 +324,8 @@ struct RawModelSpec {
     sample: RawSampleSpec,
     #[serde(default)]
     panel: Option<Panel>,
+    #[serde(default)]
+    lp: Option<Lp>,
 }
 
 fn default_true() -> bool {
@@ -651,6 +665,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
             singletons,
         },
         panel: raw.panel,
+        lp: raw.lp,
         cells: Vec::new(),
     };
     crate::panel::check(&spec)?;

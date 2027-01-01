@@ -7,7 +7,7 @@ use crate::arrays::{canonical_factors, ArrayColumn};
 use crate::engine::{as_texts, describe_query, is_float_type, is_numeric_type, reject_case_twin, TempCleanup, TempKind};
 use crate::formula::contains_shift_call;
 use crate::host::{Connection, Error, Interrupt, Result};
-use crate::spec::{quote_ident, source_relation_sql, Expr, ModelSpec, Panel, Term, NAN_SQL};
+use crate::spec::{quote_ident, source_relation_sql, BinaryOp, Expr, ModelSpec, Panel, Term, NAN_SQL};
 
 pub fn missing_panel(term: &str) -> Error {
     Error::Message(format!(
@@ -33,11 +33,27 @@ fn numeric(spec: &ModelSpec) -> impl Iterator<Item = &Term> {
     spec.outcomes.iter().chain(spec.right_hand_side())
 }
 
+/// The column of `lp(..., clean=column)`, and the rows it leaves in the sample: a unit is treated for
+/// the first time, or it is still untreated at the horizon.
+fn clean_controls(spec: &ModelSpec) -> Option<(&str, Expr)> {
+    let lp = spec.lp.as_ref()?;
+    let (column, h) = (lp.clean.as_deref()?, *lp.horizons.first()?);
+    let is = |k: i64, value: f64| Expr::Binary {
+        op: BinaryOp::Eq,
+        left: Box::new(Expr::Shift(column.to_string(), k)),
+        right: Box::new(Expr::Num(value)),
+    };
+    let join = |op, left, right| Expr::Binary { op, left: Box::new(left), right: Box::new(right) };
+    let first_treated = join(BinaryOp::And, is(0, 1.0), is(1, 0.0));
+    Some((column, join(BinaryOp::Or, first_treated, is(-h.max(0), 0.0))))
+}
+
 /// The distinct shifts of the model, without those by zero, which are the column itself.
 pub fn shifts(spec: &ModelSpec) -> BTreeSet<(String, i64)> {
     let mut out = BTreeSet::new();
-    for term in numeric(spec) {
-        walk(&term.expr, &mut |column, k| {
+    let clean = clean_controls(spec).map(|(_, rows)| rows);
+    for expr in numeric(spec).map(|t| &t.expr).chain(&clean) {
+        walk(expr, &mut |column, k| {
             if k != 0 {
                 out.insert((column.to_string(), k));
             }
@@ -121,6 +137,13 @@ fn rewrite(spec: &mut ModelSpec, fresh: impl Fn(usize) -> String) -> Vec<Lag> {
     for term in groups.into_iter().flatten() {
         replace(&mut term.expr, &term.name, &mut lags, &fresh);
     }
+    if let Some((column, mut rows)) = clean_controls(spec).map(|(c, rows)| (c.to_string(), rows)) {
+        replace(&mut rows, &format!("clean={column}"), &mut lags, &fresh);
+        spec.sample.where_expr = Some(match spec.sample.where_expr.take() {
+            Some(w) => Expr::Binary { op: BinaryOp::And, left: Box::new(w), right: Box::new(rows) },
+            None => rows,
+        });
+    }
     lags
 }
 
@@ -168,6 +191,16 @@ fn duplicate(panel: &Panel, unit: &str, time: i64) -> Error {
         "lags need one row per unit and time, but {}={unit}, {}={time} is in several rows",
         panel.unit, panel.time
     ))
+}
+
+fn not_clean(column: &str, found: &str) -> Error {
+    Error::Message(format!(
+        "clean={column} needs a column that is 0 before the treatment of a unit and 1 from then on, but it {found}"
+    ))
+}
+
+fn treatment_ends(column: &str, panel: &Panel, unit: &str, time: i64) -> Error {
+    not_clean(column, &format!("is 0 again for {}={unit} at {}={time}", panel.unit, panel.time))
 }
 
 fn no_row_left(lags: &[&Lag]) -> Error {
@@ -259,6 +292,22 @@ pub fn shift_in_duckdb(
         return Err(duplicate(&panel, unit, time.parse().unwrap_or_default()));
     }
 
+    if let Some(column) = spec.lp.as_ref().and_then(|lp| lp.clean.as_deref()) {
+        let d = format!("CAST({} AS DOUBLE)", present(column)?);
+        let found = conn.query(&format!("SELECT CAST({d} AS VARCHAR) FROM {source} WHERE {d} NOT IN (0, 1) LIMIT 1"))?;
+        if let Some(Some(value)) = as_texts(&found[0])?.first() {
+            return Err(not_clean(column, &format!("has the value {value}")));
+        }
+        let found = conn.query(&format!(
+            "SELECT CAST({u} AS VARCHAR), CAST(max({t}) FILTER ({d} = 0) AS VARCHAR) FROM ({keyed}) _k \
+             WHERE {u} IS NOT NULL AND {t} IS NOT NULL \
+             GROUP BY {u} HAVING max({t}) FILTER ({d} = 0) > min({t}) FILTER ({d} = 1) LIMIT 1"
+        ))?;
+        if let (Some(Some(unit)), Some(Some(time))) = (as_texts(&found[0])?.first(), as_texts(&found[1])?.first()) {
+            return Err(treatment_ends(column, &panel, unit, time.parse().unwrap_or_default()));
+        }
+    }
+
     let shifted: Vec<String> = lags
         .iter()
         .map(|lag| {
@@ -327,6 +376,22 @@ fn times(columns: &HashMap<String, ArrayColumn<'_>>, name: &str) -> Result<Vec<O
     }
 }
 
+/// The values of a column to shift.
+fn numbers(columns: &HashMap<String, ArrayColumn<'_>>, name: &str) -> Result<Vec<f64>> {
+    Ok(match columns.get(name) {
+        Some(ArrayColumn::Float(s)) => s.to_vec(),
+        Some(ArrayColumn::Integer(s)) => {
+            if s.iter().any(|v| v.unsigned_abs() > 1 << 53) {
+                return Err(Error::Unsupported(format!("DuckDB must lag the large integers in '{name}'")));
+            }
+            s.iter().map(|&v| v as f64).collect()
+        }
+        Some(ArrayColumn::Bool(s)) => s.iter().map(|&v| f64::from(u8::from(v))).collect(),
+        Some(_) => return Err(not_numeric(name)),
+        None => return Err(Error::Message(format!("no column '{name}' in input"))),
+    })
+}
+
 /// The lagged columns, with NaN where there is no value.
 pub fn shift_in_memory(
     host: &mut dyn Interrupt,
@@ -355,33 +420,36 @@ pub fn shift_in_memory(
     host.check_interrupt()?;
     rows.sort_unstable();
     host.check_interrupt()?;
+    let unit_label = |row: usize| match &columns[&panel.unit] {
+        ArrayColumn::Float(s) => s[row].to_string(),
+        ArrayColumn::Integer(s) | ArrayColumn::Time(s) => s[row].to_string(),
+        ArrayColumn::Bool(s) => s[row].to_string(),
+        ArrayColumn::Factor { codes, levels } => levels[codes[row] as usize].clone(),
+    };
     if let Some(pair) = rows.windows(2).find(|w| (w[0].0, w[0].1) == (w[1].0, w[1].1)) {
         let (_, time, row) = pair[0];
-        let unit = match &columns[&panel.unit] {
-            ArrayColumn::Float(s) => s[row].to_string(),
-            ArrayColumn::Integer(s) | ArrayColumn::Time(s) => s[row].to_string(),
-            ArrayColumn::Bool(s) => s[row].to_string(),
-            ArrayColumn::Factor { codes, levels } => levels[codes[row] as usize].clone(),
-        };
-        return Err(duplicate(&panel, &unit, time));
+        return Err(duplicate(&panel, &unit_label(row), time));
+    }
+    if let Some(column) = spec.lp.as_ref().and_then(|lp| lp.clean.as_deref()) {
+        let d = numbers(columns, column)?;
+        if let Some(value) = d.iter().find(|v| !v.is_nan() && **v != 0.0 && **v != 1.0) {
+            return Err(not_clean(column, &format!("has the value {value}")));
+        }
+        let mut treated = None;
+        for &(unit, time, row) in &rows {
+            if d[row] == 1.0 {
+                treated = Some(unit);
+            } else if d[row] == 0.0 && treated == Some(unit) {
+                return Err(treatment_ends(column, &panel, &unit_label(row), time));
+            }
+        }
     }
 
     let mut out = Vec::with_capacity(lags.len());
     let mut complete = vec![true; n];
     for lag in &lags {
         host.check_interrupt()?;
-        let source: Vec<f64> = match columns.get(&lag.column) {
-            Some(ArrayColumn::Float(s)) => s.to_vec(),
-            Some(ArrayColumn::Integer(s)) => {
-                if s.iter().any(|v| v.unsigned_abs() > 1 << 53) {
-                    return Err(Error::Unsupported(format!("DuckDB must lag the large integers in '{}'", lag.column)));
-                }
-                s.iter().map(|&v| v as f64).collect()
-            }
-            Some(ArrayColumn::Bool(s)) => s.iter().map(|&v| f64::from(u8::from(v))).collect(),
-            Some(_) => return Err(not_numeric(&lag.column)),
-            None => return Err(Error::Message(format!("no column '{}' in input", lag.column))),
-        };
+        let source = numbers(columns, &lag.column)?;
         let mut values = vec![f64::NAN; n];
         // both the rows and their targets are sorted, so one pointer is enough
         let mut at = 0;

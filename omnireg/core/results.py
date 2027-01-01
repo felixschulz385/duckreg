@@ -356,6 +356,29 @@ class RegressionResults:
 
 
 @dataclass
+class LocalProjections:
+    """The fits of an outcome ``lp(y, 0:5)``, one per horizon."""
+
+    fits: Dict[int, Any]  # horizon -> fitted model
+
+    def tidy(self) -> pd.DataFrame:
+        """The coefficients of all fits, with the horizon in the first column."""
+        tables = [fit.tidy() for fit in self.fits.values()]
+        for horizon, table in zip(self.fits, tables):
+            table.insert(0, "horizon", horizon)
+        return pd.concat(tables, ignore_index=True)
+
+    def summary(self, precision: int = 4) -> str:
+        """The same table as text."""
+        return self.tidy().to_string(index=False, float_format=f"%.{precision}f")
+
+    def close(self) -> None:
+        """Release the resources of every fit."""
+        for fit in self.fits.values():
+            fit.close()
+
+
+@dataclass
 class FirstStageResults:
     """Container for first-stage regression results with instrument diagnostics.
     

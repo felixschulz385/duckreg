@@ -171,6 +171,8 @@ class CoreEstimator(_LinearEstimator):
             needed.update(dict.fromkeys(columns(spec.sample.where)))
         if shifts(spec):
             needed.update(dict.fromkeys((spec.panel.unit, spec.panel.time)))
+        if spec.lp and spec.lp.clean:
+            needed[spec.lp.clean] = None
         try:
             relation = load(self._source, ArrayEngine(), list(needed))
             self._integer_columns = {c for c, v in relation.items() if getattr(v.dtype, "kind", "O") in "biu"}

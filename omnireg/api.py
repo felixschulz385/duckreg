@@ -89,6 +89,10 @@ def ols(
             for staggered treatment, with one coefficient per period relative to
             the treatment. ``fit.aggregate("att")`` gives the average effect on
             the treated.
+            The outcome ``lp(y, 0:5)`` gives local projections: one fit of
+            ``f(y, h) - l(y)`` per horizon ``h``, see ``panel``. With
+            ``lp(y, -3:5, clean=treated)`` the sample of each is the units
+            treated at that time and those still untreated at the horizon.
 
         data: Data source.  Accepts a file path (str/Path) to a .parquet, .csv,
             .tsv, .json, .ndjson, .feather/.arrow file, a directory of .parquet
@@ -193,7 +197,9 @@ def ols(
             * ``seed`` (int) – global random seed (default ``42``).
 
     Returns:
-        Fitted estimator object with results.
+        Fitted estimator object with results. For several horizons in ``lp()``,
+        a ``LocalProjections`` with these objects in ``fits`` and all
+        coefficients in ``tidy()``.
 
     Examples:
         Basic OLS with two-way FE and heteroskedasticity-robust SEs::
@@ -209,11 +215,18 @@ def ols(
 
             ols("y ~ x1 | unit + year | endog ~ z1 + z2", data=df)
 
+        Difference-in-differences by local projections::
+
+            ols("lp(y, -3:5, clean=treated) ~ d(treated) | year", data=df,
+                panel="~ firm + year", vcov="~ firm").tidy()
+
         Mediation through ``m``::
 
             ols("y ~ x + via(m) | unit", data=df)
 
     """
+    given = {**locals()}
+    given.update(given.pop("kwargs"))
     logger.debug("=== omnireg START ===")
 
     if weights is not None and not isinstance(weights, str):
@@ -323,6 +336,20 @@ def ols(
     from .utils.formula_parser import FormulaParser
 
     parsed_formula = FormulaParser().parse(formula)
+    if len(parsed_formula.horizons) > 1:
+        from .core.results import LocalProjections
+
+        right = formula.partition("~")[2]
+        fits = {}
+        try:
+            for horizon, outcome in zip(parsed_formula.horizons, parsed_formula.outcomes):
+                fits[horizon] = ols(**{**given, "formula": f"{outcome.display_name} ~ {right}"})
+        except Exception as exc:
+            LocalProjections(fits).close()
+            if type(exc) is ValueError:
+                raise ValueError(f"{outcome.display_name}: {exc}") from exc
+            raise
+        return LocalProjections(fits)
     if len(parsed_formula.outcomes) > 1:
         raise NotImplementedError(
             "Multiple outcome variables (e.g. 'y1 + y2 ~ x') are not supported. "
@@ -379,7 +406,7 @@ def ols(
             )
             if panel is not None:
                 spec = from_formula(parsed_formula, vcov="iid", panel=panel)
-                n_lags = len(shifts(spec))
+                n_lags = len(shifts(spec)) + (3 if spec.lp and spec.lp.clean else 0)  # the column and two shifts
                 if n_lags:  # a second table with the columns of the model, unit, time and lags
                     n_model_cols += n_model_cols + n_lags + 2
             resource_plan = plan_resources(

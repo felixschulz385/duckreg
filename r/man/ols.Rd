@@ -32,6 +32,10 @@ staggered treatment: one coefficient per period relative to the treatment.
 last one, or a value named as in \code{ref.c = 0}. \code{ref.p = -1} is the reference
 period. \link[=aggregate.omnireg]{aggregate()} gives the average effect on the
 treated.
+The outcome \code{lp(y, 0:5)} gives local projections: one fit of
+\code{f(y, h) - l(y)} per horizon \code{h}, which needs \code{panel}. With
+\code{lp(y, -3:5, clean = treated)} the sample of each is the units treated at
+that time and those still untreated at the horizon.
 Other R functions, such as \code{poly()}, are not available.}
 
 \item{data}{A data frame, an Arrow table, or the path of a Parquet, CSV,
@@ -82,11 +86,11 @@ frequency weights, whole numbers; a row with weight 3 counts as three equal
 rows.}
 
 \item{panel}{The unit and then the time, \code{~ firm + year}. The formula can
-then use lags \code{l(x, k)}, leads \code{f(x, k)} and differences
-\code{d(x, k)}, as in \code{fixest}. A lag is the value at time \code{t - k}, not
-\code{k} rows earlier, and it sees all rows of \code{data}, also those that
-\code{subset} removes. The time must be whole numbers and counts in steps of 1.
-The \code{vcov} shorthands \code{"NW"} and \code{"DK"} also take their columns from here.}
+then use lags \code{l(x, k)}, leads \code{f(x, k)} and differences \code{d(x, k)}, as in
+\code{fixest}. A lag is the value at time \code{t - k}, not \code{k} rows earlier, and it
+sees all rows of \code{data}, also those that \code{subset} removes. The time must be
+whole numbers and counts in steps of 1. The \code{vcov} shorthands \code{"NW"} and
+\code{"DK"} also take their columns from here.}
 }
 \value{
 A list of class \code{omnireg} with \code{coefficients}, \code{vcov}, \code{nobs},
@@ -98,6 +102,9 @@ log-likelihood, AIC and BIC), \code{first_stage} (instruments), \code{equations}
 and \code{core_version}. For mediation, \code{coefficients} are those
 of the outcome equation, and \code{effects} has the direct, indirect and total
 effects.
+
+For several horizons in \code{lp()}, a list of class \code{omnireg_lp} whose element
+\code{fits} has one such model per horizon. \code{tidy()} joins their coefficients.
 }
 \description{
 The formula decides which model is fitted. The result is an
@@ -108,5 +115,6 @@ ordinary R list, which can be saved with \code{\link[=saveRDS]{saveRDS()}}.
 m <- ols(y ~ x + w | unit + year, "panel.parquet", vcov = ~unit)
 summary(m)
 ols(y ~ x | unit | d ~ z, panel, vcov = ~unit)
+ols(lp(y, -3:5, clean = treated) ~ d(treated) | year, df, vcov = ~unit, panel = ~ unit + year)
 }
 }

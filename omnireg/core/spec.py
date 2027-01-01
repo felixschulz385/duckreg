@@ -128,6 +128,12 @@ class NearSpec:
     terms: tuple  # indices of the terms in ``dependence`` with near()
 
 
+@dataclass(frozen=True)
+class LpSpec:
+    horizons: tuple  # of the outcome ``lp(y, horizons)``, one per outcome
+    clean: str | None  # 0/1 column of ``clean=``
+
+
 _TERM_FIELDS = ("outcomes", "exogenous", "endogenous", "instruments", "mediators", "effects", "clusters")
 
 
@@ -149,6 +155,7 @@ class ModelSpec:
     sample: SampleSpec = SampleSpec()
     panel: PanelSpec | None = None
     near: NearSpec | None = None
+    lp: LpSpec | None = None
 
     def __post_init__(self):
         for field in _TERM_FIELDS:
@@ -191,6 +198,8 @@ def from_json(text: str) -> ModelSpec:
         data["panel"] = PanelSpec(**data["panel"])
     if data.get("near"):
         data["near"] = NearSpec(data["near"]["time"], data["near"]["lag"], tuple(data["near"]["terms"]))
+    if data.get("lp"):
+        data["lp"] = LpSpec(tuple(data["lp"]["horizons"]), data["lp"]["clean"])
     return ModelSpec(**data)
 
 

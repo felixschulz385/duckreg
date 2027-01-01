@@ -185,6 +185,9 @@ pub struct FormulaRecord {
     pub mediators: Vec<VariableRecord>,
     pub nested_fes: Vec<NestedFeRecord>,
     pub has_intercept: bool,
+    /// Set if the outcome is `lp(y, 0:5)`, with one outcome per horizon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lp: Option<crate::spec::Lp>,
 }
 
 // ---------------------------------------------------------------------------
@@ -825,6 +828,9 @@ fn parse_single_variable(term: &str) -> Result<VariableRecord> {
     if let Some(("sunab", inner)) = match_transform_call(term) {
         return parse_sunab(term, inner);
     }
+    if let Some(("lp", _)) = match_transform_call(term) {
+        return Err(Error::Unsupported(format!("lp() must be the only outcome of the model, got {}", py_repr(term))));
+    }
     if contains_bare_i_call(term) {
         return Err(Error::Unsupported(format!(
             "Factor variables with i() cannot be part of an expression ({}). \
@@ -1001,6 +1007,51 @@ fn parse_one_variable(term: &str) -> Result<VariableRecord> {
         return Err(Error::Unsupported(format!("only one shift is allowed here, got {}", py_repr(term.trim()))));
     }
     Ok(variables.remove(0))
+}
+
+/// `lp(y, horizons)` or `lp(y, horizons, clean=treated)`: one outcome `f(y, h) - l(y, 1)` per horizon.
+fn parse_lp(term: &str, inner: &str) -> Result<(Vec<VariableRecord>, crate::spec::Lp)> {
+    let wrong = || {
+        Error::Message(format!(
+            "a local projection is written lp(y, 0:5) or lp(y, -3:5, clean=treated), got {}",
+            py_repr(term)
+        ))
+    };
+    let arguments = split_arguments(inner);
+    let (y, horizons, clean) = match arguments[..] {
+        [y, horizons] => (y, horizons, None),
+        [y, horizons, clean] => {
+            let (_, column) = clean.split_once('=').filter(|(name, _)| name.trim() == "clean").ok_or_else(wrong)?;
+            (y, horizons, Some(column.trim()))
+        }
+        _ => return Err(wrong()),
+    };
+    let clean_column = match clean.map(|text| parse_expr_text(text, text, false)) {
+        None => None,
+        Some(SpecExpr::Col(column)) => Some(column),
+        Some(_) => return Err(wrong()),
+    };
+    if y.is_empty() {
+        return Err(wrong());
+    }
+    let mut horizons = parse_shifts(horizons, term)?;
+    horizons.retain(|h| *h != -1);
+    if horizons.is_empty() {
+        return Err(Error::Message(format!(
+            "{} has only the horizon -1, which is the reference and always zero",
+            py_repr(term)
+        )));
+    }
+    let base = parse_one_variable(&format!("l({y}, 1)"))?.expr.ok_or_else(wrong)?;
+    let mut outcomes = Vec::with_capacity(horizons.len());
+    for h in &horizons {
+        let lead = parse_one_variable(&format!("f({y}, {h})"))?.expr.ok_or_else(wrong)?;
+        let clean = clean.map(|c| format!(", clean={c}")).unwrap_or_default();
+        let mut outcome = make_expression_variable(&format!("lp({y}, {h}{clean})"));
+        outcome.expr = Some(SpecExpr::Binary("-", Box::new(lead), Box::new(base.clone())));
+        outcomes.push(outcome);
+    }
+    Ok((outcomes, crate::spec::Lp { horizons, clean: clean_column }))
 }
 
 fn reject_shifts(text: &str, place: &str) -> Result<()> {
@@ -1436,7 +1487,10 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
     }
 
     let (lhs, rhs) = formula.split_once('~').expect("checked '~'");
-    let outcomes = parse_variable_list(lhs.trim())?;
+    let (outcomes, lp) = match match_transform_call(lhs.trim()) {
+        Some(("lp", inner)) => parse_lp(lhs.trim(), inner).map(|(outcomes, lp)| (outcomes, Some(lp)))?,
+        _ => (parse_variable_list(lhs.trim())?, None),
+    };
     reject_factors(&outcomes, "as the outcome")?;
 
     let mut parts: Vec<&str> = rhs.split('|').map(str::trim).collect();
@@ -1487,6 +1541,12 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
     if covariates.iter().filter(|v| v.is_sunab()).count() > 1 {
         return Err(Error::Unsupported("a model can have one sunab() only".into()));
     }
+    if lp.is_some() {
+        if !mediators.is_empty() {
+            return Err(Error::Unsupported("lp() is not supported together with via()".into()));
+        }
+        reject_sunab(&covariates, "together with lp(); both are event studies")?;
+    }
     // an endogenous interaction is no control, as for single variables in model_spec
     fn variables(name: &str) -> BTreeSet<&str> {
         name.split(':').collect()
@@ -1524,6 +1584,7 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
         mediators,
         nested_fes,
         has_intercept,
+        lp,
     };
     deduplicate_sql_names(&mut record);
     Ok(record)
@@ -2623,6 +2684,8 @@ struct ModelSpecJson {
     sample: SpecSample,
     #[serde(skip_serializing_if = "Option::is_none")]
     panel: Option<crate::spec::Panel>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lp: Option<crate::spec::Lp>,
 }
 
 fn variable_to_term(var: &VariableRecord) -> Result<SpecTerm> {
@@ -2858,6 +2921,7 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
             singletons: options.singletons,
         },
         panel,
+        lp: parsed.lp,
     };
 
     serde_json::to_string(&spec)

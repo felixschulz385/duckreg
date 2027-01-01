@@ -6,7 +6,7 @@ from ._version import __version__, get_version, get_version_info
 from .api import ols, SEMethod
 from .utils.api import FEMethod
 from .estimators import DuckRegression, DuckMediation
-from .core.results import RegressionResults, FirstStageResults, ModelSummary, MediationResults, MediationEffects
+from .core.results import RegressionResults, LocalProjections, FirstStageResults, ModelSummary, MediationResults, MediationEffects
 
 __all__ = [
     # Version
@@ -22,6 +22,7 @@ __all__ = [
     "DuckMediation",
     # Result containers
     "RegressionResults",
+    "LocalProjections",
     "FirstStageResults",
     "ModelSummary",
     "MediationResults",

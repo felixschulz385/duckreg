@@ -6,7 +6,8 @@
 #' `tidy()` and `glance()` return the data frames that `broom`
 #' and `modelsummary` expect.
 #'
-#' @param object,x A model fitted with [ols()].
+#' @param object,x A model fitted with [ols()]. `tidy()` and `print()` also take
+#'   local projections, the result for an outcome such as `lp(y, 0:5)`.
 #' @param parm Names or numbers of the coefficients. All by default.
 #' @param level,conf.level Confidence level.
 #' @param conf.int Add the confidence interval?
@@ -112,6 +113,23 @@ tidy.omnireg <- function(x, conf.int = FALSE, conf.level = 0.95, ...) {
     out$conf.high <- unname(ci[, 2])
   }
   out
+}
+
+#' @rdname omnireg-methods
+#' @export
+tidy.omnireg_lp <- function(x, conf.int = FALSE, conf.level = 0.95, ...) {
+  tables <- lapply(names(x$fits), function(h) {
+    cbind(horizon = as.integer(h), tidy.omnireg(x$fits[[h]], conf.int, conf.level))
+  })
+  do.call(rbind, tables)
+}
+
+#' @rdname omnireg-methods
+#' @export
+print.omnireg_lp <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
+  cat("Local projections, ", length(x$fits), " horizons. First: ", x$fits[[1]]$formula, "\n\n", sep = "")
+  print(tidy.omnireg_lp(x), digits = digits, row.names = FALSE)
+  invisible(x)
 }
 
 #' @rdname omnireg-methods

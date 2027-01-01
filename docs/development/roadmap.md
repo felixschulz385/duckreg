@@ -93,7 +93,7 @@ Julia follows later in the same way as R.
 - [x] [Lags, leads and differences](../guide/formulas.md#lags-leads-and-differences), with a check for gaps in time. (M)
 - [x] Driscoll-Kraay and Newey-West standard errors through `near()` in the [`vcov` formula](design/formula-syntax.md#standard-errors), and `panel = ~ firm + year`. (M)
 - [x] [Sun-Abraham](../guide/formulas.md#staggered-treatment-sun-abraham) event studies, `sunab()`. (M)
-- [ ] Local projections, including difference-in-differences with clean controls: treated units are compared with units that are still untreated. This also largely covers stacked difference-in-differences. (M)
+- [x] [Local projections](../guide/formulas.md#local-projections), `lp()`, including difference-in-differences with clean controls: treated units are compared with units that are still untreated. This also largely covers stacked difference-in-differences. (M)
 - [ ] Extended two-way fixed effects (Wooldridge): the effects by cohort and period of `sunab()`, with all untreated periods as the comparison. (S–M)
 - [ ] Conley (spatial) standard errors through `dist()`, also combined with the others. Sum the scores per location first, then pair nearby locations. (L)
 

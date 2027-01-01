@@ -408,3 +408,35 @@ test_that("cohorts treated before the data start are no controls in sunab(), unl
   }
   expect_false(isTRUE(all.equal(aggregate(feols(fml, late, vcov = ~id), "att")[1], aggregate(m)$estimate, tolerance = 1e-3)))
 })
+
+test_that("lp() fits one model per horizon, as fixest with outcomes made by hand", {
+  set.seed(7)
+  long <- expand.grid(firm = 1:60, year = 2000:2009)
+  long$treated <- as.integer(long$year >= c(2003, 2005, 2007, 9999)[long$firm %% 4 + 1])
+  long$x <- rnorm(600)
+  long$y <- long$x + long$treated + rnorm(600)
+  long <- long[sample(600, 560), ]
+  at <- function(column, k) long[[column]][match(paste(long$firm, long$year + k), paste(long$firm, long$year))]
+  for (engine in c("memory", "duckdb")) {
+    m <- ols(lp(y, -2:3, clean = treated) ~ d(treated) + x | year, long, vcov = ~firm, panel = ~ firm + year, engine = engine)
+    expect_s3_class(m, "omnireg_lp")
+    expect_named(m$fits, c("-2", "0", "1", "2", "3"))
+    for (h in c(-2, 0:3)) {
+      hand <- transform(long, long = at("y", h) - at("y", -1), change = treated - at("treated", -1))
+      hand <- hand[which(hand$change == 1 | at("treated", max(h, 0)) == 0), ]
+      ref <- feols(long ~ change + x | year, hand, vcov = ~firm)
+      fit <- m$fits[[as.character(h)]]
+      expect_equal(unname(coef(fit)), unname(coef(ref)), tolerance = 1e-8)
+      expect_equal(unname(vcov(fit)), unname(vcov(ref)), tolerance = 1e-8, ignore_attr = TRUE)
+      expect_equal(nobs(fit), nobs(ref))
+    }
+  }
+  expect_equal(tidy(m)$horizon, rep(c(-2, 0:3), each = 2))
+  expect_named(tidy(m, conf.int = TRUE), c("horizon", names(tidy(fit, conf.int = TRUE))))
+  expect_output(print(m), "Local projections, 5 horizons")
+  expect_s3_class(ols(lp(y, 2) ~ x, long, panel = ~ firm + year), "omnireg")
+  iv <- ols(lp(log(y^2), 0:1) ~ 1 | year | x ~ treated, long, panel = ~ firm + year)
+  expect_equal(iv$fits[["1"]]$estimator, "2SLS")
+  expect_error(ols(lp(y, 0:1) ~ x, long), "needs the panel")
+  expect_error(ols(lp(y, c(0, 40)) ~ x, long, panel = ~ firm + year), "^lp\\(y, 40\\): no row is left")
+})

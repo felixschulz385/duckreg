@@ -16,6 +16,10 @@
 #'   last one, or a value named as in `ref.c = 0`. `ref.p = -1` is the reference
 #'   period. [aggregate()][aggregate.omnireg] gives the average effect on the
 #'   treated.
+#'   The outcome `lp(y, 0:5)` gives local projections: one fit of
+#'   `f(y, h) - l(y)` per horizon `h`, which needs `panel`. With
+#'   `lp(y, -3:5, clean = treated)` the sample of each is the units treated at
+#'   that time and those still untreated at the horizon.
 #'   Other R functions, such as `poly()`, are not available.
 #' @param data A data frame, an Arrow table, or the path of a Parquet, CSV,
 #'   JSON or Feather file, or of a folder of Parquet files.
@@ -72,11 +76,15 @@
 #'   and `core_version`. For mediation, `coefficients` are those
 #'   of the outcome equation, and `effects` has the direct, indirect and total
 #'   effects.
+#'
+#'   For several horizons in `lp()`, a list of class `omnireg_lp` whose element
+#'   `fits` has one such model per horizon. `tidy()` joins their coefficients.
 #' @examples
 #' \dontrun{
 #' m <- ols(y ~ x + w | unit + year, "panel.parquet", vcov = ~unit)
 #' summary(m)
 #' ols(y ~ x | unit | d ~ z, panel, vcov = ~unit)
+#' ols(lp(y, -3:5, clean = treated) ~ d(treated) | year, df, vcov = ~unit, panel = ~ unit + year)
 #' }
 #' @useDynLib omnireg, .registration = TRUE
 #' @export
@@ -97,6 +105,16 @@ ols <- function(fml, data, vcov = "HC1", subset = NULL, engine = "auto",
   )
   json <- .unwrap_result(.Call(C_model_spec, enc2utf8(text), to_json(options)))
   spec <- jsonlite::fromJSON(json, simplifyVector = FALSE)
+  if (length(spec$lp$horizons) > 1) {
+    fits <- lapply(spec$outcomes, function(y) {
+      one <- stats::as.formula(paste(y$name, "~", sub("^[^~]*~", "", text)))
+      tryCatch(
+        ols(one, data, vcov, subset, engine, threads, memory_limit, ssc, weights, weights_type, panel),
+        error = function(e) stop(y$name, ": ", conditionMessage(e), call. = FALSE)
+      )
+    })
+    return(structure(list(fits = stats::setNames(fits, unlist(spec$lp$horizons))), class = "omnireg_lp"))
+  }
 
   source <- as_source(data)
   db <- open_database()
@@ -162,7 +180,8 @@ plan_columns <- function(spec, n) {
   lapply(spec[c("outcomes", "exogenous", "endogenous", "instruments", "mediators")], function(terms) {
     lapply(terms, function(t) walk(t$expr))
   })
-  if (length(shifts)) 2 * n + length(unique(shifts)) + 2 else n
+  # lp(y, h, clean = treated) adds the column and two shifts of it
+  if (length(shifts)) 2 * n + length(unique(shifts)) + 2 + 3 * !is.null(spec$lp$clean) else n
 }
 
 physical_memory <- function(con) {

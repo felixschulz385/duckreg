@@ -75,6 +75,7 @@ fn spec_layout(spec: &ModelSpec) -> SpecLayout {
     let mut all_terms: Vec<Term> = Vec::new();
     all_terms.extend(spec.outcomes.iter().cloned());
     all_terms.extend(spec.right_hand_side().cloned());
+    all_terms.extend(spec.controls.iter().cloned());
     all_terms.extend(spec.effects.iter().cloned());
     all_terms.extend(spec.clusters.iter().cloned());
     all_terms.extend(spec.nested.iter().map(|(_, parent)| parent.clone()));
@@ -155,11 +156,11 @@ fn with_levels(
     mut fit: FitResultJson,
     spec: &ModelSpec,
     Expanded { terms: factor_terms, sunab }: Expanded,
-) -> FitResultJson {
+) -> Result<FitResultJson> {
     let names = |terms: &[Term]| terms.iter().map(|t| t.name.clone()).collect();
     fit.expanded = (!factor_terms.is_empty()).then(|| (names(&spec.exogenous), names(&spec.instruments)));
     if let Some(sunab) = sunab {
-        sunab.average(&mut fit);
+        sunab.average(&mut fit)?;
     }
     if !factor_terms.is_empty() {
         for (_, fs) in &mut fit.first_stages {
@@ -167,7 +168,7 @@ fn with_levels(
         }
         fit.factor_terms = filter_factor_terms(&factor_terms, &fit.coef_names, &fit.dropped_collinear);
     }
-    fit
+    Ok(fit)
 }
 
 fn disambiguate_cluster_names(spec: &mut ModelSpec) {
@@ -267,7 +268,7 @@ pub fn fit(
             EngineChoice::Duckdb => fit_in_duckdb(conn, &mut cleanup, relation, &spec, options),
             _ => fit_chosen(conn, &mut cleanup, relation, &spec, options),
         }?;
-        to_json(&with_levels(fit, &spec, expanded))
+        to_json(&with_levels(fit, &spec, expanded)?)
     });
     if let (Ok(_), Some(table)) = (&res, &options.retain) {
         cleanup.release(table);
@@ -298,16 +299,21 @@ pub fn machine_limits(machine_json: &str) -> Result<(u64, u64)> {
 }
 
 /// The time of near() must be whole numbers and the places of dist() degrees; checked before DuckDB
-/// hands the values on.
-fn check_near_and_dist(conn: &mut dyn Connection, spec: &ModelSpec, frame: &engine::SqlFrame) -> Result<()> {
+/// hands the values on. Without `values`, only the types are checked.
+fn check_near_and_dist(
+    conn: &mut dyn Connection,
+    spec: &ModelSpec,
+    frame: &engine::SqlFrame,
+    values: bool,
+) -> Result<()> {
     if spec.vcov == "none" {
         return Ok(());
     }
     if let Some(near) = &spec.near {
-        panel::check_near_time(conn, &frame.table, frame.k(&near.time)?, &near.time)?;
+        panel::check_near_time(conn, &frame.table, frame.k(&near.time)?, &near.time, values)?;
     }
     if let Some(dist) = &spec.dist {
-        engine::check_places(conn, frame, &dist.lat, &dist.lon)?;
+        engine::check_places(conn, frame, &dist.lat, &dist.lon, values)?;
     }
     Ok(())
 }
@@ -334,7 +340,8 @@ fn fit_chosen(
         let terms = layout.all_terms.clone();
         let mut frame =
             prepare_frame(conn, cleanup, relation, terms, &all_rows, &[], &layout.all_keys, &mut warnings)?;
-        check_near_and_dist(conn, spec, &frame)?;
+        // the values are checked in memory, without the singletons
+        check_near_and_dist(conn, spec, &frame, false)?;
         if auto && layout.is_fe {
             choice = Some(memory::choose_effects(conn, &mut frame, &layout)?);
         }
@@ -380,7 +387,7 @@ pub fn fit_arrays(
     };
     let expanded = factor::expand_in_memory(host, columns, &mut spec)?;
     let fit = fit_in_memory(host, columns, &spec, options, retained, Vec::new())?;
-    to_json(&with_levels(fit, &spec, expanded))
+    to_json(&with_levels(fit, &spec, expanded)?)
 }
 
 fn fit_in_memory(
@@ -576,7 +583,7 @@ fn fit_in_duckdb(
         &mut warnings,
     )?;
 
-    check_near_and_dist(conn, spec, &frame)?;
+    check_near_and_dist(conn, spec, &frame, true)?;
 
     if layout.is_fe && spec.sample.singletons != "keep" && frame.query_n_obs(conn)? == 0 {
         return Err(Error::Message(

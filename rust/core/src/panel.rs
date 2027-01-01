@@ -109,6 +109,13 @@ struct Lag {
     terms: Vec<String>,
 }
 
+impl Lag {
+    /// Not needed in every row: `clean=` asks for one of its two lags only.
+    fn is_optional(&self) -> bool {
+        self.terms.iter().all(|t| t.starts_with("clean="))
+    }
+}
+
 /// Replace every shift by a column named by `fresh`, and list the columns to make.
 fn rewrite(spec: &mut ModelSpec, fresh: impl Fn(usize) -> String) -> Vec<Lag> {
     fn replace(expr: &mut Expr, term: &str, lags: &mut Vec<Lag>, fresh: &impl Fn(usize) -> String) {
@@ -151,15 +158,18 @@ fn not_numeric(column: &str) -> Error {
     Error::Message(format!("l(), f() and d() need a numeric column, but '{column}' is not"))
 }
 
+/// Times must be smaller than this, so that a DOUBLE holds them and their differences exactly.
+pub const MAX_TIME: u64 = 1_000_000_000_000_000;
+
 fn bad_time(time: &str, found: &str) -> Error {
     Error::Message(format!(
-        "the time of the panel must be whole numbers, but '{time}' {found}; turn it into a whole number"
+        "the time of the panel must be whole numbers below 1e15, but '{time}' {found}; turn it into a whole number"
     ))
 }
 
 pub fn bad_near_time(time: &str, found: &str) -> Error {
     Error::Message(format!(
-        "the time in near() must be whole numbers, but '{time}' {found}; turn it into a whole number"
+        "the time in near() must be whole numbers below 1e15, but '{time}' {found}; turn it into a whole number"
     ))
 }
 
@@ -168,13 +178,17 @@ fn not_whole(value: &str) -> String {
     format!("{value} IS NOT NULL AND NOT (abs(CAST({value} AS DOUBLE)) < 1e15 AND {value} = trunc({value}))")
 }
 
-/// `column` of `table` holds the time of near(), which the user calls `name`.
-pub fn check_near_time(conn: &mut dyn Connection, table: &str, column: &str, name: &str) -> Result<()> {
+/// `column` of `table` holds the time of near(), which the user calls `name`. Without `values`, only its
+/// type is checked.
+pub fn check_near_time(conn: &mut dyn Connection, table: &str, column: &str, name: &str, values: bool) -> Result<()> {
     let table = quote_ident(table);
     let found = describe_query(conn, &format!("SELECT {column} FROM {table}"))?;
     let dtype = found[0].1.to_ascii_uppercase();
     if !is_numeric_type(&dtype) || dtype == "BOOLEAN" {
         return Err(bad_near_time(name, &format!("has the type {dtype}")));
+    }
+    if !values {
+        return Ok(());
     }
     let found = conn.query(&format!(
         "SELECT CAST({column} AS VARCHAR) FROM {table} WHERE {} LIMIT 1",
@@ -328,13 +342,17 @@ pub fn shift_in_duckdb(
         shifted.join(", ")
     ))?;
 
-    let all: Vec<String> = lags.iter().map(|l| format!("{} IS NOT NULL", quote_ident(&l.name))).collect();
+    let lags: Vec<&Lag> = lags.iter().filter(|l| !l.is_optional()).collect();
+    if lags.is_empty() {
+        return Ok(Some(quoted));
+    }
+    let all: Vec<String> = lags.iter().map(|l| format!("isfinite(CAST({} AS DOUBLE))", quote_ident(&l.name))).collect();
     let found = conn.query(&format!(
         "SELECT CAST((count(*) > 0 AND count(*) FILTER (WHERE {}) = 0) AS VARCHAR) FROM {quoted}",
         all.join(" AND ")
     ))?;
     if as_texts(&found[0])?.first().and_then(Option::as_deref) == Some("true") {
-        return Err(no_row_left(&lags.iter().collect::<Vec<_>>()));
+        return Err(no_row_left(&lags));
     }
     Ok(Some(quoted))
 }
@@ -357,7 +375,10 @@ fn unit_keys(columns: &HashMap<String, ArrayColumn<'_>>, name: &str, canonical: 
 fn times(columns: &HashMap<String, ArrayColumn<'_>>, name: &str) -> Result<Vec<Option<i64>>> {
     let column = columns.get(name).ok_or_else(|| Error::Message(format!("no column '{name}' in input")))?;
     match column {
-        ArrayColumn::Integer(s) => Ok(s.iter().map(|&v| Some(v)).collect()),
+        ArrayColumn::Integer(s) => match s.iter().find(|v| v.unsigned_abs() >= MAX_TIME) {
+            Some(v) => Err(bad_time(name, &format!("has the value {v}"))),
+            None => Ok(s.iter().map(|&v| Some(v)).collect()),
+        },
         ArrayColumn::Float(s) => s
             .iter()
             .map(|&v| {
@@ -462,11 +483,13 @@ pub fn shift_in_memory(
                 values[row] = source[rows[at].2];
             }
         }
-        complete.iter_mut().zip(&values).for_each(|(c, v)| *c &= v.is_finite());
+        if !lag.is_optional() {
+            complete.iter_mut().zip(&values).for_each(|(c, v)| *c &= v.is_finite());
+        }
         out.push((lag.name.clone(), values));
     }
     if n > 0 && !complete.contains(&true) {
-        return Err(no_row_left(&lags.iter().collect::<Vec<_>>()));
+        return Err(no_row_left(&lags.iter().filter(|l| !l.is_optional()).collect::<Vec<_>>()));
     }
     Ok(out)
 }

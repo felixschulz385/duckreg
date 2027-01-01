@@ -324,3 +324,31 @@ def test_errors_from_the_formula(formula, message):
 def test_not_with_mundlak():
     with pytest.raises((ValueError, NotImplementedError), match="mundlak"):
         ols("y ~ sunab(g, t) | id", panel(holes=0), fe_method="mundlak")
+
+
+@pytest.mark.parametrize("function", ["sunab", "etwfe"])
+@pytest.mark.parametrize("engine", ENGINES)
+def test_each_period_needs_a_control_in_the_final_sample(engine, function):
+    never = DF.g == NEVER + 2000
+    early = DF[~never | (DF.t < 2006)]
+    # untreated rows only from units that have no other row
+    alone = DF[never & (DF.t >= 2006)]
+    alone = alone.assign(id=1000 + np.arange(len(alone)))
+    # or untreated rows that a term cannot use
+    for df, x in [(early, "x"), (pd.concat([early, alone]), "x"),
+                  (DF.assign(p=np.where(never & (DF.t >= 2006), -1, 1 + DF.x**2)), "log(p)")]:
+        with pytest.raises(ValueError, match='equal to 2006 is treated.*subset="~ t < 2006"'):
+            ols(f"y ~ {x} + {function}(g, t) | id + t", df, engine=engine)
+        ols(f"y ~ {x} + {function}(g, t) | id + t", df, engine=engine, subset="~ t < 2006")
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_codes_of_the_never_treated(engine):
+    never = DF.g == NEVER + 2000
+    with pytest.raises(ValueError, match=r"name it instead, as in ref\.c=0"):
+        ols("y ~ sunab(g, t) | id + t", DF.assign(g=DF.g.where(~never, 0)), engine=engine)
+    with pytest.raises(ValueError, match="infinite values"):
+        ols("y ~ sunab(g, t) | id + t", DF.assign(g=DF.g.astype(float).where(~never, np.inf)), engine=engine)
+    # no control is left in any period
+    with pytest.raises(ValueError, match="no untreated row is left"):
+        ols("y ~ log(p) + sunab(g, t) | id + t", DF.assign(p=np.where(never, -1, 1 + DF.x**2)), engine=engine)

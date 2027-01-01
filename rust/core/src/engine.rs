@@ -1653,9 +1653,12 @@ fn dist_meat(
     // Without columns there is one batch, because every place can be near every other one.
     let mut batches = 1;
     if !keys.is_empty() {
-        let cells = format!("SELECT CAST(COUNT(*) AS DOUBLE) FROM (SELECT 1 FROM {rows} GROUP BY {group})");
-        let cells = as_numbers(&conn.query(&cells)?[0])?[0] as usize;
-        batches = (cells * (k + 4) * size_of::<f64>()).div_ceil(BATCH_BYTES).max(1);
+        let counts = conn.query(&format!(
+            "SELECT CAST(COUNT(*) AS DOUBLE), CAST(COUNT(DISTINCT hash({0})) AS DOUBLE) FROM (SELECT {0} FROM {rows} GROUP BY {group})",
+            keys.join(", ")
+        ))?;
+        let (cells, groups) = (as_numbers(&counts[0])?[0] as usize, as_numbers(&counts[1])?[0] as usize);
+        batches = (cells * (k + 4) * size_of::<f64>()).div_ceil(BATCH_BYTES).min(groups).max(1);
     }
     let id = if keys.is_empty() { "0".into() } else { format!("dense_rank() OVER (ORDER BY {})", keys.join(", ")) };
     let sums: Vec<String> = (0..k).map(|i| format!("CAST(SUM(_s{i} * _we) AS DOUBLE) AS a{i}")).collect();
@@ -1687,8 +1690,9 @@ fn dist_meat(
     Ok(Meat { matrix, n_groups: 0 })
 }
 
-/// The columns of dist() must hold degrees; checked before DuckDB hands the values on.
-pub fn check_places(conn: &mut dyn Connection, frame: &SqlFrame, lat: &str, lon: &str) -> Result<()> {
+/// The columns of dist() must hold degrees; checked before DuckDB hands the values on. Without `values`,
+/// only their types are checked.
+pub fn check_places(conn: &mut dyn Connection, frame: &SqlFrame, lat: &str, lon: &str, values: bool) -> Result<()> {
     let table = quote_ident(&frame.table);
     for (name, limit) in [(lat, 90), (lon, 360)] {
         let bad = |found: String| Err(spatial::bad_place(name, limit == 90, &found));
@@ -1696,6 +1700,9 @@ pub fn check_places(conn: &mut dyn Connection, frame: &SqlFrame, lat: &str, lon:
         let dtype = describe_query(conn, &format!("SELECT {column} FROM {table}"))?[0].1.to_ascii_uppercase();
         if !is_numeric_type(&dtype) || dtype == "BOOLEAN" {
             return bad(format!("has the type {dtype}"));
+        }
+        if !values {
+            continue;
         }
         let found = conn.query(&format!(
             "SELECT CAST({column} AS VARCHAR) FROM {table} WHERE NOT (abs(CAST({column} AS DOUBLE)) <= {limit}) LIMIT 1"

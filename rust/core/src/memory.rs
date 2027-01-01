@@ -277,7 +277,7 @@ pub fn plain_spec(spec: &ModelSpec) -> ModelSpec {
     let mut out = spec.clone();
     let terms = [
         &mut out.outcomes, &mut out.exogenous, &mut out.endogenous, &mut out.instruments, &mut out.mediators,
-        &mut out.effects, &mut out.clusters,
+        &mut out.effects, &mut out.clusters, &mut out.controls,
     ];
     for term in terms.into_iter().flatten().chain(out.nested.iter_mut().map(|(_, parent)| parent))
         .chain(out.weights.iter_mut().map(|w| &mut w.term))

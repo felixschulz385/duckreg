@@ -1369,9 +1369,16 @@ fn variance(
                 sandwich(ssc, &parts[0].matrix)
             } else {
                 let matrices: Vec<Vec<f64>> = parts.into_iter().map(|m| m.matrix).collect();
-                let abs_w: Vec<f64> = meta.weights.iter().map(|w| w.abs()).collect();
-                // the same meats with absolute weights give a positive scale for each coefficient
-                let scale = sandwich(ssc.abs(), &weighted_sum(&matrices, &abs_w));
+                // the same meats with absolute weights give a positive scale for each coefficient; a meat with
+                // dist() can be negative itself, so the squares of the scores take its place
+                let abs_w: Vec<f64> =
+                    meta.weights.iter().zip(&by).map(|(w, g)| if g.dist.is_none() { w.abs() } else { 0.0 }).collect();
+                let mut positive = weighted_sum(&matrices, &abs_w);
+                if spec.dist.is_some() {
+                    let squares = one(meats(engine, scores, &[Group::default()])?)?;
+                    positive.iter_mut().zip(&squares.matrix).for_each(|(p, s)| *p += s);
+                }
+                let scale = sandwich(ssc.abs(), &positive);
                 clamp_negative(sandwich(ssc, &weighted_sum(&matrices, &meta.weights)), &scale, k_eff, n_terms, warnings)
             }
         }

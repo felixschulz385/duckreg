@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::absorb::{check_balanced, group_mean_name};
 use crate::engine::{check_weights, dedupe_terms, weight_scale, Engine, Gram, Meat, Scores, Dist, Group, Near};
-use crate::panel::bad_near_time;
+use crate::panel::{bad_near_time, MAX_TIME};
 use crate::spatial;
 use crate::factor::FactorLevels;
 use crate::host::{Error, Interrupt, Result};
@@ -827,7 +827,10 @@ impl ArrayFrame<'_, '_> {
         self.need_group(name)?;
         let bad = |found: String| Err(bad_near_time(name, &found));
         match self.raw.get(name) {
-            Some(KeyData::Integer(s)) => Ok(s.to_vec()),
+            Some(KeyData::Integer(s)) => match s.iter().find(|v| v.unsigned_abs() >= MAX_TIME) {
+                Some(v) => bad(format!("has the value {v}")),
+                None => Ok(s.to_vec()),
+            },
             Some(KeyData::Float(s)) => match s.iter().find(|v| !(v.abs() < 1e15 && v.fract() == 0.0)) {
                 Some(v) => bad(format!("has the value {v}")),
                 None => Ok(s.iter().map(|&v| v as i64).collect()),
@@ -922,6 +925,7 @@ fn near_meat(host: &mut dyn Interrupt, sums: &[f64], k: usize, cells: &Cells) ->
     let mut matrix = vec![0.0f64; k * k];
     let (lag, width) = (u64::from(cells.lag), f64::from(cells.lag) + 1.0);
     let mut earlier = vec![0.0f64; k];
+    // shortcut: one step per pair of periods in the window, running sums if lags of thousands become common
     for (at, &cell) in order.iter().enumerate() {
         timer.poll(host)?;
         let ((group, time), row) = (key[cell], &sums[cell * k..][..k]);
@@ -1206,7 +1210,14 @@ pub fn distinct_pairs(
         ArrayColumn::Integer(s) => Ok((s[i] as f64).to_bits()),
         _ => Err(crate::factor::not_whole(name)),
     };
-    (0..keep.len()).filter(|&i| keep[i]).map(|i| Ok((value(a, i, names[0])?, value(b, i, names[1])?))).collect()
+    let mut found = HashSet::new();
+    for i in (0..keep.len()).filter(|&i| keep[i]) {
+        found.insert((value(a, i, names[0])?, value(b, i, names[1])?));
+        if found.len() > crate::factor::MAX_PAIRS {
+            return Err(crate::factor::too_many_pairs(names[0], names[1]));
+        }
+    }
+    Ok(found)
 }
 
 /// The distinct values of `column` in the kept rows.

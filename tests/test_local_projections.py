@@ -140,3 +140,19 @@ def test_errors(formula, error, text):
 def test_a_column_called_lp():
     df = DF.rename(columns={"y": "lp"})
     assert ols("lp ~ x", df).coef()["x"] == ols("y ~ x", DF).coef()["x"]
+
+
+def test_repeated_horizons_count_once():
+    df = pd.DataFrame([(i, t) for i in range(20) for t in range(6)], columns=["id", "t"])
+    df["x"], df["y"] = np.random.default_rng(0).normal(size=(2, len(df)))
+    assert list(ols("lp(y, c(1, 0, 1)) ~ x", df, panel="~ id + t").tidy().horizon.unique()) == [1, 0]
+    assert ols("lp(y, c(1, 1)) ~ x", df, panel="~ id + t").n_obs == 80
+
+
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
+def test_clean_needs_one_of_its_lags_only(engine):
+    nan = np.nan
+    df = pd.DataFrame([(i, t, ([0, 1, nan] if i < 10 else [nan, 0, 0])[t]) for i in range(20) for t in range(3)],
+                      columns=["id", "t", "d"])
+    df["x"], df["y"] = np.random.default_rng(0).normal(size=(2, len(df)))
+    assert ols("lp(y, 1, clean=d) ~ x", df, panel="~ id + t", engine=engine).n_obs == 20

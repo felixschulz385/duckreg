@@ -205,12 +205,14 @@ def test_missing_places_are_dropped(engine):
     same(fit, ols("y ~ x", df[df.id != 3], vcov="conley(200) ~ lat + lon", engine=engine))
 
 
+@pytest.mark.parametrize("units", [1, 1e6, 1e-6])
 @pytest.mark.parametrize("engine", ENGINES)
-def test_negative_variance(engine):
+def test_negative_variance(engine, units):
     """A sharp cutoff can give a negative variance, also with one term: no standard error, and a warning."""
     # three places in a row; only neighbours are near, and the scores of x are 1, -2, 1
     df = pd.DataFrame({"lat": [0.0, 0.0, 0.0, 50.0, 50.0], "lon": [0.0, 1.0, 2.0, 90.0, 92.0],
                        "x": [1.0, 2.0, 1.0, 0.0, 0.0], "y": [1.0, -1.0, 1.0, 0.0, 0.0]})
+    df["x"] *= units
     with pytest.warns(UserWarning, match="Conley variance-covariance matrix is not positive semi-definite"):
         fit = ols("y ~ x - 1", df, vcov="conley(120) ~ lat + lon", engine=engine)
     assert np.isnan(fit.vcov).all()
@@ -224,3 +226,14 @@ def test_no_temporary_table_left(engine):
     with pytest.raises(ValueError):
         ols("y ~ x", con.table("source"), vcov="~ dist(lat, y, -2)", engine=engine)
     assert con.execute("SELECT count(*) FROM duckdb_tables() WHERE temporary").fetchone()[0] == 0
+
+
+def test_shorthand_takes_no_product():
+    with pytest.raises(ValueError, match="conley takes the latitude and the longitude"):
+        ols("y ~ x", places(), vcov="conley(50) ~ lat + lon^id")
+
+
+def test_retained_rows_keep_a_place_called_count():
+    df = places().rename(columns={"lat": "count"})
+    fit = ols("y ~ x", df, vcov="conley(50) ~ count + lon", engine="duckdb", retain_compressed=True)
+    assert set(fit.df_compressed["count"]) == set(df["count"])

@@ -47,7 +47,7 @@ ols(y ~ x | firm, df, vcov = "DK", panel = ~ firm + year)
 - Without a number, the lag of `NW` and `DK` is `T^0.25`, rounded down, for `T` periods in the estimation sample. `summary()` and the R print show the formula with the lag used and the number of periods.
 - `near()` combines with other terms, as in `"~ state + firm^near(year, 3)"`. `NW` and `DK` take no further terms.
 - A formula has one time variable and one lag.
-- The time must be whole numbers. Rows with a missing time leave the sample.
+- The time must be whole numbers below 1e15. Rows with a missing time leave the sample.
 - A term with `near()` counts the `T` periods as its clusters: the factor is `T / (T - 1)` and t-tests use `T - 1` degrees of freedom. At least 2 periods are needed.
 - Fixed effects nested in a `near()` term still count in `K`.
 - `near(year, 0)` is `year`, a cluster like any other.
@@ -77,7 +77,7 @@ The second model allows correlation between nearby places in the same year, and 
 - Latitude and longitude are columns in degrees, in this order: latitudes from -90 to 90, longitudes from -360 to 360. Other values raise an error. Rows with a missing value leave the sample.
 - The distance is the great circle on a sphere with a radius of 6376 km. The cutoff is in km and required.
 - A formula has one pair of columns and one cutoff.
-- With `dist()` alone, the factor is `N / (N-K)` and t-tests use `N - K` degrees of freedom, as in `fixest`. Next to other terms, `G` is the smallest number of clusters or periods among the terms without `dist()`. There is no convention for such combinations, so this is our choice.
+- If every term has `dist()`, also in a product such as `dist(lat, lon, 50)^year`, the factor is `N / (N-K)` and t-tests use `N - K` degrees of freedom, as in `fixest`. Next to other terms, `G` is the smallest number of clusters or periods among the terms without `dist()`. There is no convention for such combinations, so this is our choice.
 - Fixed effects nested in a `dist()` term still count in `K`.
 - The sharp cutoff can give a variance matrix with negative eigenvalues. They are set to zero with a warning, and a coefficient with a negative variance gets no standard error.
 - Scores are summed by place first, so the time depends on the number of distinct places, or of combinations of place and the other variables in the term. With 1 million rows spread over an area the size of Europe and a cutoff of 50 km, a laptop needs 0.5 seconds for 100,000 places and 14 seconds for 1 million. A larger cutoff takes longer: 500 km needs 2.5 and 110 seconds.

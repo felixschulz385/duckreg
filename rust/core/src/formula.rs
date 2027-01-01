@@ -921,7 +921,7 @@ fn parse_shifts(text: &str, term: &str) -> Result<Vec<i64>> {
             py_repr(term)
         ))
     };
-    let number = |s: &str| s.trim().parse::<i64>().ok().filter(|k| k.abs() <= MAX_SHIFT).ok_or_else(wrong);
+    let number = |s: &str| s.trim().parse::<i64>().ok().filter(|k| (-MAX_SHIFT..=MAX_SHIFT).contains(k)).ok_or_else(wrong);
     let list = text.strip_prefix('c').map(str::trim_start).and_then(|t| t.strip_prefix('(')?.strip_suffix(')'));
     let shifts = if let Some(list) = list {
         list.split(',').map(number).collect::<Result<Vec<_>>>()?
@@ -1039,7 +1039,8 @@ fn parse_lp(term: &str, inner: &str) -> Result<(Vec<VariableRecord>, crate::spec
         return Err(wrong());
     }
     let mut horizons = parse_shifts(horizons, term)?;
-    horizons.retain(|h| *h != -1);
+    let mut seen = HashSet::new();
+    horizons.retain(|h| *h != -1 && seen.insert(*h));
     if horizons.is_empty() {
         return Err(Error::Message(format!(
             "{} has only the horizon -1, which is the reference and always zero",

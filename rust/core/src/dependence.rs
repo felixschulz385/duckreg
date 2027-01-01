@@ -288,12 +288,16 @@ fn parse_conley(
     };
     let km = parse_km(km, method)?;
     let places = rhs.map(|rhs| split_outside_backticks(rhs, '+')).transpose()?.unwrap_or_default();
-    let [lat, lon] = places.as_slice() else {
-        return Err(DependenceError::Invalid(format!(
+    let wrong = || {
+        DependenceError::Invalid(format!(
             "conley takes the latitude and the longitude, as in {EXAMPLE}. To combine terms, write them with \
              dist(), as in '~ dist(lat, lon, 50)^year + firm'."
-        )));
+        ))
     };
+    let [lat, lon] = places.as_slice() else { return Err(wrong()) };
+    if split_outside_backticks(rhs.unwrap_or_default(), '^')?.len() > 1 {
+        return Err(wrong());
+    }
     let (lat, lon) = (parse_name(lat)?, parse_name(lon)?);
     if lat == lon {
         return Err(DependenceError::Invalid(format!("conley needs two different columns, as in {EXAMPLE}.")));

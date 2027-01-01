@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::arrays;
-use crate::engine::{as_numbers, as_texts, filtered_source, is_numeric_type};
+use crate::engine::{as_numbers, as_texts, filtered_source, is_float_type, is_numeric_type};
 use crate::host::{Column, Connection, Error, Interrupt, Result};
 use crate::spec::{quote_ident, BinaryOp, Expr, ModelSpec, Term};
 use crate::vcov::{Averages, FitResultJson};
@@ -76,12 +76,31 @@ pub fn has_factors(spec: &ModelSpec) -> bool {
     spec.right_hand_side().any(|t| matches!(t.expr, Expr::Factor { .. } | Expr::Sunab { .. }))
 }
 
+/// Most combinations of cohort and time; more mean that a column such as the unit was given.
+pub const MAX_PAIRS: usize = 1_000_000;
+
+pub fn too_many_pairs(cohort: &str, time: &str) -> Error {
+    Error::Message(format!(
+        "'{cohort}' and '{time}' have more than {MAX_PAIRS} combinations; the cohort is the time of the first treatment"
+    ))
+}
+
+fn infinite(column: &str) -> Error {
+    Error::Message(format!(
+        "the cohort '{column}' has infinite values; give units that are never treated a time after the last one, such as 9999"
+    ))
+}
+
 pub fn not_whole(column: &str) -> Error {
     Error::Message(format!("the cohort and the time must be whole numbers, but '{column}' has other values"))
 }
 
 fn eq(column: &str, value: i64) -> Expr {
     Expr::Binary { op: BinaryOp::Eq, left: Box::new(Expr::Col(column.into())), right: Box::new(Expr::Num(value as f64)) }
+}
+
+fn not_eq(column: &str, value: i64) -> Expr {
+    Expr::Binary { op: BinaryOp::Ne, left: Box::new(Expr::Col(column.into())), right: Box::new(Expr::Num(value as f64)) }
 }
 
 /// Replace `sunab(cohort, time)` by one 0/1 variable per cohort and relative period, and leave out the
@@ -116,11 +135,8 @@ fn expand_sunab(
     let mut always = Vec::new();
     let mut treated = BTreeMap::new();
     let mut has_control = false;
-    // times with an untreated row
-    let mut untreated = BTreeSet::new();
     for (c, periods) in cohorts {
         let is_control = Some(c) == ref_c || periods.iter().all(|&e| e < 0);
-        untreated.extend(periods.iter().filter(|&&e| is_control || e < 0).map(|&e| c + e));
         if is_control {
             has_control = true;
         } else if periods.iter().all(|&e| e >= 0) {
@@ -130,6 +146,7 @@ fn expand_sunab(
         }
     }
     let mut warnings = Vec::new();
+    let mut hint = String::new();
     if !always.is_empty() {
         if always.len() > MAX_TERMS {
             return Err(Error::Message(format!(
@@ -144,9 +161,14 @@ fn expand_sunab(
              to compare them with. If a value stands for units that are never treated, name it with ref.c=",
             shown.join(", ")
         ));
+        hint = format!(
+            ". The rows of {} do not count, because they are treated in every period; if this value stands for units that \
+             are never treated, name it instead, as in ref.c={}",
+            shown.join(", ") + more,
+            always[0]
+        );
         for &c in &always {
-            let Expr::Binary { left, right, .. } = eq(&cohort, c) else { unreachable!() };
-            let other = Expr::Binary { op: BinaryOp::Ne, left, right };
+            let other = not_eq(&cohort, c);
             spec.sample.where_expr = Some(match spec.sample.where_expr.take() {
                 Some(w) => Expr::Binary { op: BinaryOp::And, left: Box::new(w), right: Box::new(other) },
                 None => other,
@@ -162,7 +184,7 @@ fn expand_sunab(
     if !has_control {
         return Err(Error::Message(format!(
             "every cohort in '{cohort}' is treated at some time, so there is no comparison group. Use the last cohort as \
-             one and end the sample before its treatment, for example with subset=\"~ {time} < {last}\""
+             one and end the sample before its treatment, for example with subset=\"~ {time} < {last}\"{hint}"
         )));
     }
     if let Some(p) = ref_p.filter(|p| !treated.values().any(|periods| periods.contains(p))) {
@@ -177,14 +199,6 @@ fn expand_sunab(
         cells.extend(periods.iter().filter(|&&e| ref_p.map_or(e >= 0, |p| e != p)).map(|&e| (e, c)));
     }
     cells.sort_unstable();
-    // otherwise one cohort would serve as the comparison although it is treated
-    if let Some(t) = cells.iter().map(|(e, c)| e + c).filter(|t| ref_p.is_none() && !untreated.contains(t)).min() {
-        let op = if untreated.range(t..).next().is_some() { "!=" } else { "<" };
-        return Err(Error::Message(format!(
-            "every row with '{time}' equal to {t} is treated, so there is nothing to compare it with; leave such periods \
-             out, for example with subset=\"~ {time} {op} {t}\""
-        )));
-    }
     if cells.len() > MAX_TERMS {
         return Err(Error::Message(format!(
             "{function}() would need {} coefficients, one per cohort and relative period, but {MAX_TERMS} are the limit; \
@@ -197,10 +211,33 @@ fn expand_sunab(
         expr: Expr::Binary { op: BinaryOp::Mul, left: Box::new(eq(&cohort, c)), right: Box::new(eq(&time, c + e)) },
     });
     let terms: Vec<Term> = terms.collect();
+    // the rows to compare with, by time: counted in the final sample, without singletons
+    let mut treated_at: BTreeMap<i64, Vec<i64>> = BTreeMap::new();
+    for (&c, periods) in &treated {
+        for e in periods.iter().filter(|&&e| ref_p.is_some() || e >= 0) {
+            treated_at.entry(c + e).or_default().push(c);
+        }
+    }
+    spec.controls = treated_at
+        .iter()
+        .map(|(t, cohorts)| {
+            // joined with `and`: nested products would make DuckDB's query grow exponentially
+            let others = cohorts.iter().map(|&c| not_eq(&cohort, c)).reduce(|left, right| Expr::Binary {
+                op: BinaryOp::And,
+                left: Box::new(left),
+                right: Box::new(right),
+            });
+            let others = others.unwrap_or(Expr::Num(1.0));
+            Term {
+                name: format!("_omnireg_controls:{time}::{t}"),
+                expr: Expr::Binary { op: BinaryOp::Mul, left: Box::new(eq(&time, *t)), right: Box::new(others) },
+            }
+        })
+        .collect();
     let names = terms.iter().map(|t| t.name.clone());
     let key = format!("{function}({cohort}, {time})");
-    let found = Sunab { key, time, cells: names.zip(cells).collect(), warnings };
-    spec.cells = terms.iter().map(|t| t.name.clone()).collect();
+    let found = Sunab { key, time, cells: names.zip(cells).collect(), times: treated_at.into_keys().collect(), warnings };
+    spec.cells = terms.iter().chain(&spec.controls).map(|t| t.name.clone()).collect();
     spec.exogenous.splice(at..=at, terms);
     Ok(Some(found))
 }
@@ -211,6 +248,8 @@ pub struct Sunab {
     time: String,
     /// The name of each variable with its relative period and cohort.
     cells: Vec<(String, (i64, i64))>,
+    /// The times that need a row to compare with.
+    times: Vec<i64>,
     warnings: Vec<String>,
 }
 
@@ -227,8 +266,24 @@ impl Sunab {
         }
     }
 
+    /// Without an untreated row in a period, a treated cohort would serve as the comparison.
+    fn check_controls(&self, rows: &[f64]) -> Result<()> {
+        let Some(at) = rows.iter().position(|&n| n <= 0.0) else { return Ok(()) };
+        let left_out = "Rows with missing values and units that have one row next to their fixed effect are not in the final sample";
+        if rows.iter().all(|&n| n <= 0.0) {
+            return Err(Error::Message(format!("no untreated row is left to compare with. {left_out}")));
+        }
+        let (time, t) = (&self.time, self.times[at]);
+        let op = if rows[at..].iter().any(|&n| n > 0.0) { "!=" } else { "<" };
+        Err(Error::Message(format!(
+            "every row with '{time}' equal to {t} is treated in the final sample, so there is nothing to compare it with; \
+             leave such periods out, for example with subset=\"~ {time} {op} {t}\". {left_out}"
+        )))
+    }
+
     /// Replace the coefficients of the cohorts and periods by their averages over the rows of each period.
-    pub fn average(&self, fit: &mut FitResultJson) {
+    pub fn average(&self, fit: &mut FitResultJson) -> Result<()> {
+        self.check_controls(&fit.cell_rows[self.cells.len()..])?;
         let cells: HashMap<&String, (i64, i64, f64)> =
             self.cells.iter().zip(&fit.cell_rows).map(|((name, (e, c)), n)| (name, (*e, *c, *n))).collect();
         // position in the fit, rows, period and cohort of each cell that was estimated
@@ -291,6 +346,7 @@ impl Sunab {
         fit.coefficients = coefficients;
         fit.vcov = vcov;
         fit.aggregates = aggregates;
+        Ok(())
     }
 }
 
@@ -479,9 +535,22 @@ pub fn expand_in_duckdb(
             }
         }
         let [c, t] = [cohort, time].map(|column| format!("CAST({} AS DOUBLE)", quote_ident(column)));
-        let found =
-            conn.query(&format!("SELECT DISTINCT {c} AS c, {t} AS t FROM {}{}", source.sql, source.filter))?;
+        if is_float_type(&source.types[cohort]) {
+            let found = conn.query(&format!("SELECT CAST(1 AS DOUBLE) FROM {} WHERE isinf({c}) LIMIT 1", source.sql))?;
+            if !as_numbers(&found[0])?.is_empty() {
+                return Err(infinite(cohort));
+            }
+        }
+        let found = conn.query(&format!(
+            "SELECT DISTINCT {c} AS c, {t} AS t FROM {}{} LIMIT {}",
+            source.sql,
+            source.filter,
+            MAX_PAIRS + 1
+        ))?;
         let [c, t] = found.as_slice() else { return Ok(HashSet::new()) };
+        if as_numbers(c)?.len() > MAX_PAIRS {
+            return Err(too_many_pairs(cohort, time));
+        }
         let bits = |v: &f64| (v + 0.0).to_bits();
         Ok(as_numbers(c)?.iter().map(bits).zip(as_numbers(t)?.iter().map(bits)).collect())
     })?;
@@ -547,6 +616,9 @@ pub fn expand_in_memory(
 ) -> Result<Expanded> {
     let sunab = expand_sunab(spec, |spec, cohort, time| {
         let keep = model_rows(host, columns, spec)?;
+        if matches!(&columns[cohort], arrays::ArrayColumn::Float(s) if s.iter().any(|v| v.is_infinite())) {
+            return Err(infinite(cohort));
+        }
         arrays::distinct_pairs(&columns[cohort], &columns[time], &keep, [cohort, time])
     })?;
     let is_text = |c: &str| matches!(columns.get(c), Some(arrays::ArrayColumn::Factor { .. }));

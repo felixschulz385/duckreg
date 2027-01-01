@@ -74,7 +74,7 @@ In R, the formula for the panel has no quotes: `panel = ~ firm + year`. `panel` 
 
 **Lags see all rows of the data,** also those that `subset` removes. With `subset="~ year >= 2000"`, the lag in 2000 is the value of 1999. If you filter the data yourself before the call, that value is gone.
 
-**The time must be whole numbers,** and one step is always 1. Turn dates or text into whole numbers first. `fixest` takes the smallest step in the data instead, so for data every two years its `l(x)` is two years back. Here, write `l(x, 2)`.
+**The time must be whole numbers** below 1e15, and one step is always 1. Turn dates or text into whole numbers first. `fixest` takes the smallest step in the data instead, so for data every two years its `l(x)` is two years back. Here, write `l(x, 2)`.
 
 - The unit can be a number or text. Rows without a unit or time have no lags and are no source of one.
 - Two rows with the same unit and time are an error.
@@ -101,10 +101,11 @@ fit.aggregate("att")    # average effect on the treated
 
 Each average weights cohorts and periods by their rows, or by the sum of their `weights`. The standard errors treat these shares as known, as `fixest` does.
 
-**The comparison group** is every cohort that is never treated in the sample. Give these units a year after the last one, such as 9999. If your data mark them with another value, name it: `sunab(cohort, year, ref.c=0)`. Rows with a missing cohort leave the sample.
+**The comparison group** is every cohort that is never treated in the sample. Give these units a year after the last one, such as 9999. If your data mark them with another value, name it: `sunab(cohort, year, ref.c=0)`. Rows with a missing cohort leave the sample, and infinite values are an error.
 
 - **Treated in all of its rows:** such a cohort has no untreated period. Its rows leave the sample, with a warning. `fixest` uses cohorts treated before the first year as controls, so its results differ.
 - **No cohort left untreated:** this is an error. Take the last cohort as the comparison group and end the sample before its treatment, for example `subset="~ year < 2010"`. `fixest` drops collinear variables instead.
+- **No untreated row in a period:** this is an error, because a treated cohort would serve as the comparison. It names a `subset` that leaves such periods out. Only the final sample counts, without singletons and missing values. `fixest` gives results in this case.
 - **No row in the reference period:** one effect of such a cohort is collinear and is dropped. The averages leave it out, with a warning.
 
 Both variables are columns with whole numbers, and `year` is calendar time. `fixest` also takes the time relative to the treatment; here that is an error.
@@ -127,7 +128,7 @@ fit.aggregate("att")    # average effect on the treated
 
 `etwfe()` is often more precise because it uses more untreated rows. It is biased if treated and untreated units already develop differently before the treatment, and it cannot show this. Check this with `sunab()` first. In a balanced panel without further regressors, the estimates equal those of the imputation estimator of Borusyak, Jaravel and Spiess.
 
-- **Each period needs an untreated row.** Otherwise a treated cohort would serve as the comparison, so this is an error. It names a `subset` that leaves such periods out.
+- **Each period needs an untreated row,** as for `sunab()`. Rows of units treated later count.
 - **Regressors** enter with one coefficient each. Wooldridge also lets them differ by cohort and period; this is not built in.
 
 ## Local projections

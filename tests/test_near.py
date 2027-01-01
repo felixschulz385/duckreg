@@ -422,3 +422,22 @@ def test_no_temporary_table_left(engine):
     with pytest.raises(ValueError):
         ols("y ~ x", con.table("source"), vcov="~ near(y, 2)", engine=engine)
     assert con.execute("SELECT count(*) FROM duckdb_tables() WHERE temporary").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
+def test_times_that_are_too_large(engine):
+    df = panel(0)
+    df["t"] = df.t + 10**15
+    with pytest.raises(ValueError, match="below 1e15"):
+        ols("y ~ x", df, vcov="DK(2) ~ t", engine=engine)
+    with pytest.raises(ValueError, match="below 1e15"):
+        ols("y ~ l(x)", df, panel="~ id + t", engine=engine)
+
+
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
+def test_the_time_of_a_singleton_does_not_matter(engine):
+    df = panel(0)
+    alone = df.iloc[:1].assign(id=10**6, t=1.5)
+    # SQL that only DuckDB reads, so that it hands the rows on
+    fit = ols("y ~ x | id", pd.concat([df, alone]), vcov="DK(2) ~ t", engine=engine, subset="round(x) < 99")
+    np.testing.assert_allclose(fit.vcov, ols("y ~ x | id", df, vcov="DK(2) ~ t", engine=engine).vcov)

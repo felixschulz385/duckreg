@@ -169,8 +169,10 @@ pub struct ModelSpec {
     pub sample: SampleSpec,
     pub panel: Option<Panel>,
     pub lp: Option<Lp>,
-    /// Names of the 0/1 variables of sunab() or etwfe(), whose rows the fit counts.
+    /// Names of the 0/1 variables of sunab() or etwfe(), and of `controls`, whose rows the fit counts.
     pub cells: Vec<String>,
+    /// One 0/1 variable per time: the rows that sunab() or etwfe() compares with. No regressors.
+    pub controls: Vec<Term>,
 }
 
 impl ModelSpec {
@@ -184,7 +186,7 @@ impl ModelSpec {
 
     /// The terms that must be numbers.
     pub fn numeric_terms(&self) -> impl Iterator<Item = &Term> {
-        self.outcomes.iter().chain(self.right_hand_side()).chain(self.weights.iter().map(|w| &w.term))
+        self.outcomes.iter().chain(self.right_hand_side()).chain(&self.controls).chain(self.weights.iter().map(|w| &w.term))
     }
 
     /// Every numeric term but the outcome and the weights.
@@ -684,6 +686,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         panel: raw.panel,
         lp: raw.lp,
         cells: Vec::new(),
+        controls: Vec::new(),
     };
     crate::panel::check(&spec)?;
     Ok(spec)

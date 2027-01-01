@@ -92,7 +92,8 @@ Julia follows later in the same way as R.
 
 - [x] [Lags, leads and differences](../guide/formulas.md#lags-leads-and-differences), with a check for gaps in time. (M)
 - [x] Driscoll-Kraay and Newey-West standard errors through `near()` in the [`vcov` formula](design/formula-syntax.md#standard-errors), and `panel = ~ firm + year`. (M)
-- [ ] Sun-Abraham, then local projections. (M each)
+- [x] [Sun-Abraham](../guide/formulas.md#staggered-treatment-sun-abraham) event studies, `sunab()`. (M)
+- [ ] Local projections. (M)
 - [ ] Conley (spatial) standard errors through `dist()`, also combined with the others. Sum the scores per location first, then pair nearby locations. (L)
 
 ## v0.9.3: many models, tables and plots

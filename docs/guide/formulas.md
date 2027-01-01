@@ -83,6 +83,34 @@ In R, the formula for the panel has no quotes: `panel = ~ firm + year`. `panel` 
 - They do not work in fixed effects, clusters, `weights` or `subset`.
 - Tests use the names: `fit.test("l(x, 1) = 0, l(x, 2) = 0")`.
 
+## Staggered treatment: Sun-Abraham
+
+```python
+fit = ols("y ~ x + sunab(cohort, year) | firm + year", data=df, vcov="~ firm")
+fit.test("pretrends")   # joint test of the periods before the treatment
+fit.aggregate("att")    # average effect on the treated
+```
+
+`sunab()` is the event study of [Sun and Abraham (2021)](https://doi.org/10.1016/j.jeconom.2020.09.006) for units that are treated at different times. `cohort` is the time of a unit's first treatment. The model has one effect per cohort and relative period, and reports their average for each period relative to the treatment: `year::-2`, `year::0`, `year::1`. The reference is the period before the treatment, or another one with `ref.p=-2`.
+
+| Average | Python | R |
+|---|---|---|
+| by relative period | `fit.coef()`, `fit.aggregate("period")` | `coef(fit)`, `aggregate(fit, "period")` |
+| of all treated rows | `fit.aggregate("att")` | `aggregate(fit, "att")` |
+| by cohort, from the treatment on | `fit.aggregate("cohort")` | `aggregate(fit, "cohort")` |
+
+Each average weights cohorts and periods by their rows, or by the sum of their `weights`. The standard errors treat these shares as known, as `fixest` does.
+
+**The comparison group** is every cohort that is never treated in the sample. Give these units a year after the last one, such as 9999. If your data mark them with another value, name it: `sunab(cohort, year, ref.c=0)`. Rows with a missing cohort leave the sample.
+
+- **Treated in all of its rows:** such a cohort has no untreated period. Its rows leave the sample, with a warning. `fixest` uses cohorts treated before the first year as controls, so its results differ.
+- **No cohort left untreated:** this is an error. Take the last cohort as the comparison group and end the sample before its treatment, for example `subset="~ year < 2010"`. `fixest` drops collinear variables instead.
+- **No row in the reference period:** one effect of such a cohort is collinear and is dropped. The averages leave it out, with a warning.
+
+Both variables are columns with whole numbers, and `year` is calendar time. `fixest` also takes the time relative to the treatment; here that is an error.
+
+A model can have one `sunab()` with up to 200 effects by cohort and period, for example 10 cohorts in 20 years. Beyond that, shorten the sample with `subset` or combine cohorts. `sunab()` does not work with instruments, mediators, `fe_method="mundlak"`, or inside `*` and `:`.
+
 ## Factor variables
 
 A factor gives one coefficient per level:

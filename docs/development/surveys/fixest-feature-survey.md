@@ -109,7 +109,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Feature | fixest | pyfixest | omnireg | Fit for omnireg | Size | Plan |
 |---|:-:|:-:|:-:|---|:-:|:-:|
 | Event study with `i(time, ref)` | ● | ● | ● | | | done |
-| Sun-Abraham | ● | ● | – | Good: interactions, then weighted averages | M | planned |
+| Sun-Abraham | ● | ● | ● | | | done |
 | Local projections | – | ● | – | Good once lags exist | M | planned |
 | Two-stage (Gardner) | – | ● | – | Needs estimated effects and a two-step variance | L | later |
 | Balance table of means | ● | – | – | Easy, but outside regression | S | no |

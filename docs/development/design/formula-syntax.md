@@ -96,7 +96,7 @@ For combinations there is no convention to follow. We use the smallest number of
 | `"i(year) = 0"` | joint F-test of all coefficients of the term |
 | no input | joint F-test of all coefficients but the intercept |
 
-Later shorthands arrive with their features: `"pretrends"` with event studies, `"weak_iv"`, `"overid"` and `"endogeneity"` with the tests for instruments.
+`"pretrends"` tests all periods before the treatment in a model with `sunab()`. Later shorthands arrive with their features: `"weak_iv"`, `"overid"` and `"endogeneity"` with the tests for instruments.
 
 - **Names:** the longest text that is the name of a coefficient or of a term is read as that name. `log(x)` is therefore the coefficient `log(x)` if there is one. Backticks make a name explicit, as in `marginaleffects`.
 - **Computation:** Rust computes the value `g(b)` and its exact derivatives `R` from the parsed expression. The statistic is `g' (R V R')^-1 g / q`, compared with F(q, df). It uses the coefficients and `V` only and does not read the data.

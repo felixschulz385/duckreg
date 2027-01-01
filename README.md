@@ -54,6 +54,7 @@ model.tidy()
 - 2SLS / instrumental-variables regression and mediation models (`via(...)`),
 - analytic and frequency weights for all of these models except Mundlak (`weights="~ pop"`),
 - lags, leads and differences by time, `l()`, `f()` and `d()` (`panel="~ firm + year"`),
+- Sun-Abraham event studies for staggered treatment (`sunab(cohort, year)`),
 - automatic DuckDB memory/scratch resource planning (`resources="auto"`) alongside explicit `memory` and out-of-core `duckdb` engines,
 - collinearity and FE-absorbed regressor dropping with `UserWarning` (parity with `fixest`/`pyfixest`),
 - analytical `iid`, `HC1`, `HC2`, `HC3`, and multi-way `CRV1` cluster formulas (up to four terms, including interactions `a^b`),

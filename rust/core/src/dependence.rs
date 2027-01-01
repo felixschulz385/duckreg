@@ -151,6 +151,11 @@ fn simplify_terms(raw_terms: Vec<Vec<String>>) -> std::result::Result<Vec<Vec<St
 }
 
 pub fn parse_dependence(text: &str) -> std::result::Result<Dependence, DependenceError> {
+    if crate::formula::contains_shift_call(text) {
+        return Err(DependenceError::Invalid(format!(
+            "lags, leads and differences are not supported in vcov, got '{text}'"
+        )));
+    }
     let tilde_parts = split_outside_backticks(text, '~')?;
     if tilde_parts.len() == 1 {
         let trimmed = text.trim();

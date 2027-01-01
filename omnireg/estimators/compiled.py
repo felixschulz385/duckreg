@@ -12,7 +12,7 @@ import pandas as pd
 
 from .. import _core
 from ..core.loaders import ArrayEngine, load
-from ..core.spec import ModelSpec, columns, to_json
+from ..core.spec import ModelSpec, columns, shifts, to_json
 from ..utils.formula_parser import quote_identifier
 from .linear import LinearFitResult, _LinearEstimator
 
@@ -70,6 +70,8 @@ def core_columns(relation, spec: ModelSpec):
     keys = {t.expr[1] for t in (*spec.effects, *spec.clusters) if t.expr[0] == "col"}
     numeric = [t for field in _NUMERIC for t in getattr(spec, field)] + _weight_terms(spec)
     numbers = {c for t in numeric for c in columns(t.expr)}
+    # a row may be the source of another row's lag, so none is removed here
+    lags = bool(shifts(spec))
     out, levels, lost = {}, {}, None
     for name in relation:
         data = relation[name]
@@ -88,7 +90,10 @@ def core_columns(relation, spec: ModelSpec):
                 values = np.where(missing, np.nan, values)
             out[name] = values
         elif kind in "biu" and not (too_big and name in keys - numbers):
-            if missing.any() and name not in in_terms:  # only in `subset`, where a missing value is not False
+            # NaN for a missing value: `subset` does not take it for False, and lags keep the row
+            if missing.any() and (lags or name not in in_terms):
+                if lags and kind == "b" and name in in_terms:
+                    raise NotImplementedError(f"DuckDB reads the missing values in {name!r}")
                 if kind != "b" and np.abs(values).max(initial=0) > 2**53:
                     raise NotImplementedError(f"{name!r} has missing values and integers above 2**53")
                 values = np.where(missing, np.nan, values)
@@ -162,6 +167,8 @@ class CoreEstimator(_LinearEstimator):
         needed = dict.fromkeys(c for t in all_terms for c in columns(t.expr))
         if spec.sample.where is not None:
             needed.update(dict.fromkeys(columns(spec.sample.where)))
+        if shifts(spec):
+            needed.update(dict.fromkeys((spec.panel.unit, spec.panel.time)))
         try:
             relation = load(self._source, ArrayEngine(), list(needed))
             self._integer_columns = {c for c, v in relation.items() if getattr(v.dtype, "kind", "O") in "biu"}

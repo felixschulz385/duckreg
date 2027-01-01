@@ -38,7 +38,7 @@ pub enum OwnedColumn {
 }
 
 impl ArrayColumn<'_> {
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
             Self::Float(s) => s.len(),
             Self::Integer(s) => s.len(),
@@ -890,7 +890,7 @@ fn sum_scores(
 }
 
 /// Check the codes of factors, and give duplicate levels the code of their first occurrence.
-fn canonical_factors(
+pub(crate) fn canonical_factors(
     host: &mut dyn Interrupt,
     columns: &HashMap<String, ArrayColumn<'_>>,
 ) -> Result<HashMap<String, Vec<i32>>> {
@@ -2338,6 +2338,7 @@ fn eval_expr<'a>(
         Expr::Num(v) => Ok((EvalCol::ScalarNum(*v), None)),
         Expr::Str(s) => Ok((EvalCol::ScalarStr(s.clone()), None)),
         Expr::Factor { .. } => unreachable!("factors are expanded first"),
+        Expr::Shift(..) => unreachable!("shifts are replaced first"),
         Expr::Sql(text, _) => Err(Error::Unsupported(format!(
             "this engine cannot evaluate SQL text: {text:?}"
         ))),

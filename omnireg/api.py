@@ -92,13 +92,25 @@ def ols(
             relation object.
         vcov: Standard error method.  Either a string (``'iid'``, ``'HC1'``,
             ``'HC2'``, ``'HC3'``, ``'none'``) or a formula with up to four
-            cluster terms::
+            terms::
 
                 vcov = "~ state"               # one-way clustering
                 vcov = "~ state + year"        # two-way clustering
                 vcov = "~ firm^year + state"   # firm-year cells, or states
 
             ``{"CRV1": "state + year"}`` means ``"~ state + year"``.
+
+            ``near(year, 3)`` allows errors to be correlated if the years are
+            at most 3 apart, with the weight ``1 - d/4`` for a distance ``d``::
+
+                vcov = "~ firm^near(year, 3)"  # Newey-West for panels
+                vcov = "NW(3) ~ firm + year"   # the same
+                vcov = "~ near(year, 3)"       # Driscoll-Kraay
+                vcov = "DK(3) ~ year"          # the same
+
+            With ``panel="~ firm + year"``, ``"NW(3)"`` and ``"DK(3)"`` are
+            enough. Without a lag, as in ``"NW"`` and ``"DK"``, it is
+            ``floor(T**0.25)`` for ``T`` periods. Not for mediation.
 
             For ``'HC2'`` and ``'HC3'``, omnireg matches ``pyfixest`` by
             applying the ``N / (N - dfk)`` small-sample adjustment (unlike
@@ -167,7 +179,8 @@ def ols(
             then use lags ``l(x, k)``, leads ``f(x, k)`` and differences
             ``d(x, k)``. A lag is the value at time ``t - k``, not ``k`` rows
             earlier, and it sees all rows of the data, also those that
-            ``subset`` removes. The time must be whole numbers.
+            ``subset`` removes. The time must be whole numbers. The ``vcov``
+            shorthands ``"NW"`` and ``"DK"`` also take their columns from here.
         **kwargs: DuckDB session and reproducibility settings:
 
             * ``threads`` (int) – number of DuckDB threads.
@@ -396,7 +409,7 @@ def ols(
     # ------------------------------------------------------------------
     no_vcov = isinstance(vcov, str) and vcov.strip() == "none"
     vcov_spec = None if no_vcov else VcovSpec.build(
-        vcov=vcov, has_fixef=bool(fe_cols), is_iv=has_iv, ssc=ssc,
+        vcov=vcov, has_fixef=bool(fe_cols), is_iv=has_iv, ssc=ssc, panel=panel,
     )
 
     # ------------------------------------------------------------------

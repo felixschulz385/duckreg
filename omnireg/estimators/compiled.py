@@ -70,6 +70,8 @@ def core_columns(relation, spec: ModelSpec):
     keys = {t.expr[1] for t in (*spec.effects, *spec.clusters) if t.expr[0] == "col"}
     numeric = [t for field in _NUMERIC for t in getattr(spec, field)] + _weight_terms(spec)
     numbers = {c for t in numeric for c in columns(t.expr)}
+    if spec.near:  # its values count, not only which rows share them
+        numbers.add(spec.near.time)
     # a row may be the source of another row's lag, so none is removed here
     lags = bool(shifts(spec))
     out, levels, lost = {}, {}, None

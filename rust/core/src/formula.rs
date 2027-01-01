@@ -2536,6 +2536,8 @@ struct ModelSpecJson {
     effects: Vec<SpecTerm>,
     clusters: Vec<SpecTerm>,
     dependence: Vec<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    near: Option<crate::dependence::NearSpec>,
     nested: Vec<(String, SpecTerm)>,
     intercept: bool,
     vcov: String,
@@ -2610,7 +2612,7 @@ fn parse_weights(text: &str) -> Result<SpecTerm> {
 }
 
 /// `~ firm + year`: the unit, then the time.
-fn parse_panel(text: &str) -> Result<crate::spec::Panel> {
+pub(crate) fn parse_panel(text: &str) -> Result<crate::spec::Panel> {
     let column = |part: &str| {
         let part = part.trim();
         match part.strip_prefix('`').and_then(|p| p.strip_suffix('`')) {
@@ -2639,7 +2641,8 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
             .map_err(|e| Error::Message(format!("invalid model_spec options: {e}")))?
     };
 
-    let dep = crate::dependence::parse_dependence(&options.vcov)
+    let panel = options.panel.as_deref().map(parse_panel).transpose()?;
+    let dep = crate::dependence::parse_dependence(&options.vcov, panel.as_ref())
         .map_err(crate::dependence::DependenceError::into_core_error)?;
     let parsed = parse_formula_record(formula)?;
 
@@ -2655,7 +2658,7 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         });
     }
 
-    let clusters: Vec<SpecTerm> = crate::dependence::cluster_columns(&dep.terms)
+    let clusters: Vec<SpecTerm> = crate::dependence::cluster_columns(&dep)
         .into_iter()
         .map(|name| SpecTerm {
             expr: SpecExpr::Col(name.clone()),
@@ -2752,7 +2755,6 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         None => None,
     };
 
-    let panel = options.panel.as_deref().map(parse_panel).transpose()?;
     let mut numeric = outcomes.iter().chain(&exogenous).chain(&endogenous).chain(&instruments).chain(&mediators);
     if panel.is_none() {
         if let Some(term) = numeric.find(|t| t.expr.has_shift()) {
@@ -2769,6 +2771,7 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         effects,
         clusters,
         dependence: dep.terms,
+        near: dep.near,
         nested,
         intercept: parsed.has_intercept,
         vcov: dep.method,

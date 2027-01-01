@@ -195,11 +195,10 @@ fn disambiguate_cluster_names(spec: &mut ModelSpec) {
         }
     }
     if !renamed.is_empty() {
-        for term in &mut spec.dependence {
-            for name in term {
-                if let Some(fresh) = renamed.get(name) {
-                    *name = fresh.clone();
-                }
+        let time = spec.near.iter_mut().map(|near| &mut near.time);
+        for name in spec.dependence.iter_mut().flatten().chain(time) {
+            if let Some(fresh) = renamed.get(name) {
+                *name = fresh.clone();
             }
         }
     }
@@ -289,6 +288,14 @@ pub fn machine_limits(machine_json: &str) -> Result<(u64, u64)> {
     Ok((machine.memory_cap(), machine.threads()))
 }
 
+/// The time of near() must be whole numbers; checked before DuckDB hands the values on.
+fn check_near_time(conn: &mut dyn Connection, spec: &ModelSpec, frame: &engine::SqlFrame) -> Result<()> {
+    match spec.near.as_ref().filter(|_| spec.vcov != "none") {
+        Some(near) => panel::check_near_time(conn, &frame.table, frame.k(&near.time)?, &near.time),
+        None => Ok(()),
+    }
+}
+
 /// Fit in memory if asked to or if the data are small enough, else in DuckDB.
 fn fit_chosen(
     conn: &mut dyn Connection,
@@ -311,6 +318,7 @@ fn fit_chosen(
         let terms = layout.all_terms.clone();
         let mut frame =
             prepare_frame(conn, cleanup, relation, terms, &all_rows, &[], &layout.all_keys, &mut warnings)?;
+        check_near_time(conn, spec, &frame)?;
         if auto && layout.is_fe {
             choice = Some(memory::choose_effects(conn, &mut frame, &layout)?);
         }
@@ -549,6 +557,8 @@ fn fit_in_duckdb(
         &layout.all_keys,
         &mut warnings,
     )?;
+
+    check_near_time(conn, spec, &frame)?;
 
     if layout.is_fe && spec.sample.singletons != "keep" && frame.query_n_obs(conn)? == 0 {
         return Err(Error::Message(

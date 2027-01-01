@@ -2,9 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::host::{Error, Result};
+use crate::spec::Panel;
 
 const USUAL_METHODS: &str = "iid, hetero, HC1, HC2, HC3, none";
 const MAX_TERMS: usize = 4;
@@ -13,6 +14,25 @@ const MAX_TERMS: usize = 4;
 pub struct Dependence {
     pub method: String,
     pub terms: Vec<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub near: Option<NearSpec>,
+}
+
+/// `near(time, lag)`, and the terms that have it as a factor besides their columns. A formula has at
+/// most one time variable and one lag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NearSpec {
+    pub time: String,
+    /// `None` for the default, which depends on the number of periods.
+    pub lag: Option<u32>,
+    pub terms: Vec<usize>,
+}
+
+/// A column, or `near(time, lag)`.
+enum Factor {
+    Col(String),
+    Near(String, u32),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +72,7 @@ fn unsupported_method_name(raw: &str) -> Option<&str> {
     };
     matches!(
         base.to_ascii_lowercase().as_str(),
-        "nw" | "dk" | "conley" | "crv3" | "jackknife" | "wild" | "nid"
+        "conley" | "crv3" | "jackknife" | "wild" | "nid"
     )
     .then_some(base)
 }
@@ -102,7 +122,7 @@ fn parse_name(raw: &str) -> std::result::Result<String, DependenceError> {
     if name.contains('(') || name.contains(')') {
         if let Some(open) = name.find('(') {
             let func = name[..open].trim();
-            if matches!(func, "near" | "dist") {
+            if func == "dist" {
                 return Err(DependenceError::Unsupported(format!(
                     "'{name}' in vcov formula is not supported yet."
                 )));
@@ -115,42 +135,160 @@ fn parse_name(raw: &str) -> std::result::Result<String, DependenceError> {
     Ok(name.to_string())
 }
 
-fn simplify_terms(raw_terms: Vec<Vec<String>>) -> std::result::Result<Vec<Vec<String>>, DependenceError> {
-    let mut deduped: Vec<(Vec<String>, BTreeSet<String>)> = Vec::new();
+fn parse_lag(raw: &str, text: &str) -> std::result::Result<u32, DependenceError> {
+    let raw = raw.trim();
+    let digits = !raw.is_empty() && raw.bytes().all(|b| b.is_ascii_digit());
+    digits.then(|| raw.parse().ok()).flatten().ok_or_else(|| {
+        DependenceError::Invalid(format!("the lag in '{text}' must be a whole number of at least 0."))
+    })
+}
+
+fn parse_factor(raw: &str) -> std::result::Result<Factor, DependenceError> {
+    let text = raw.trim();
+    let call = text.split_once('(').filter(|(func, _)| func.trim() == "near");
+    let Some(args) = call.and_then(|(_, rest)| rest.strip_suffix(')')) else {
+        return parse_name(raw).map(Factor::Col);
+    };
+    match split_outside_backticks(args, ',')?.as_slice() {
+        [time, lag] => {
+            let (time, lag) = (parse_name(time)?, parse_lag(lag, text)?);
+            Ok(if lag == 0 { Factor::Col(time) } else { Factor::Near(time, lag) })
+        }
+        _ => Err(DependenceError::Invalid(format!(
+            "near() takes the time and a lag, as in near(year, 3); got '{text}'."
+        ))),
+    }
+}
+
+/// Drop repeated variables, and terms that another term contains. `near(t, L)` is true for all pairs
+/// with equal `t`, so it drops out next to `t`, and a term with `t` contains one with `near`.
+fn simplify_terms(raw_terms: Vec<Vec<Factor>>) -> std::result::Result<Dependence, DependenceError> {
+    let mut near: Option<(String, u32)> = None;
+    for factor in raw_terms.iter().flatten() {
+        if let Factor::Near(time, lag) = factor {
+            if near.as_ref().is_some_and(|(t, l)| t != time || l != lag) {
+                return Err(DependenceError::Unsupported(
+                    "near() with different time variables or lags in one vcov formula is not supported yet.".into(),
+                ));
+            }
+            near = Some((time.clone(), *lag));
+        }
+    }
+    // `None` in a set stands for near()
+    let time = near.as_ref().map(|(time, _)| time.as_str());
+    let mut deduped: Vec<(Vec<String>, bool, BTreeSet<Option<String>>)> = Vec::new();
     for term in raw_terms {
         let mut vars = Vec::new();
         let mut set = BTreeSet::new();
-        for name in term {
-            if set.insert(name.clone()) {
-                vars.push(name);
+        let mut has_near = false;
+        for factor in term {
+            match factor {
+                Factor::Col(name) => {
+                    if set.insert(Some(name.clone())) {
+                        vars.push(name);
+                    }
+                }
+                Factor::Near(..) => has_near = true,
             }
         }
-        if !deduped.iter().any(|(_, existing)| existing == &set) {
-            deduped.push((vars, set));
+        let has_time = time.is_some_and(|t| vars.iter().any(|v| v == t));
+        if has_near || has_time {
+            set.insert(None);
+        }
+        if !deduped.iter().any(|(_, _, existing)| existing == &set) {
+            deduped.push((vars, has_near && !has_time, set));
         }
     }
-    let sets: Vec<&BTreeSet<String>> = deduped.iter().map(|(_, s)| s).collect();
-    let simplified: Vec<Vec<String>> = deduped
+    let kept: Vec<&(Vec<String>, bool, _)> = deduped
         .iter()
         .enumerate()
-        .filter(|(i, (_, si))| {
-            !sets
-                .iter()
-                .enumerate()
-                .any(|(j, sj)| j != *i && sj.is_subset(si))
-        })
-        .map(|(_, (vars, _))| vars.clone())
+        .filter(|(i, (_, _, si))| !deduped.iter().enumerate().any(|(j, (_, _, sj))| j != *i && sj.is_subset(si)))
+        .map(|(_, term)| term)
         .collect();
-    if simplified.len() > MAX_TERMS {
+    if kept.len() > MAX_TERMS {
         return Err(DependenceError::Unsupported(format!(
             "Clustering on {} terms is not supported (at most {MAX_TERMS} terms).",
-            simplified.len()
+            kept.len()
         )));
     }
-    Ok(simplified)
+    let with_near: Vec<usize> = (0..kept.len()).filter(|&i| kept[i].1).collect();
+    let near = near
+        .filter(|_| !with_near.is_empty())
+        .map(|(time, lag)| NearSpec { time, lag: Some(lag), terms: with_near });
+    let terms = kept.into_iter().map(|(vars, _, _)| vars.clone()).collect();
+    Ok(Dependence { method: "CRV1".into(), terms, near })
 }
 
-pub fn parse_dependence(text: &str) -> std::result::Result<Dependence, DependenceError> {
+/// `NW`, `DK`, `NW(3)` or `DK(3)`, in any case: whether it is `NW`, and the text of the lag.
+fn hac_method(text: &str) -> Option<(bool, Option<&str>)> {
+    let text = text.trim();
+    let (name, lag) = match text.split_once('(') {
+        None => (text, None),
+        Some((name, rest)) => (name.trim(), Some(rest.strip_suffix(')')?)),
+    };
+    match name.to_ascii_lowercase().as_str() {
+        "nw" => Some((true, lag)),
+        "dk" => Some((false, lag)),
+        _ => None,
+    }
+}
+
+/// `NW(L) ~ unit + time` is `~ unit^near(time, L)`, and `DK(L) ~ time` is `~ near(time, L)`. Without
+/// a right side the columns are those of `panel`.
+fn parse_hac(
+    text: &str,
+    newey: bool,
+    lag: Option<&str>,
+    rhs: Option<&str>,
+    panel: Option<&Panel>,
+) -> std::result::Result<Dependence, DependenceError> {
+    let lag = lag.map(|lag| parse_lag(lag, text.trim())).transpose()?;
+    let (name, example) =
+        if newey { ("NW", "NW(3) ~ firm + year") } else { ("DK", "DK(3) ~ year") };
+    let (unit, time) = match rhs {
+        None => {
+            let panel = panel.ok_or_else(|| {
+                DependenceError::Invalid(format!(
+                    "'{}' needs the columns: write '{example}', or give panel='~ firm + year'.",
+                    text.trim()
+                ))
+            })?;
+            (newey.then(|| panel.unit.clone()), panel.time.clone())
+        }
+        Some(rhs) => {
+            let parts = split_outside_backticks(rhs, '+')?;
+            if newey && parts.len() == 1 {
+                return Err(DependenceError::Invalid(format!(
+                    "NW needs the unit and the time, as in '{example}'. For a single time series, \
+                     'DK(L) ~ time' is the same."
+                )));
+            }
+            if parts.len() != 1 + usize::from(newey) || split_outside_backticks(rhs, '^')?.len() > 1 {
+                return Err(DependenceError::Invalid(format!(
+                    "{name} takes only {}, as in '{example}'. To combine terms, write them with near(), \
+                     as in '~ firm^near(year, 3) + state'.",
+                    if newey { "the unit and the time" } else { "the time" }
+                )));
+            }
+            let mut names = parts.into_iter().map(parse_name).collect::<std::result::Result<Vec<_>, _>>()?;
+            let time = names.pop().unwrap_or_default();
+            (names.pop(), time)
+        }
+    };
+    if unit.as_ref() == Some(&time) {
+        return Err(DependenceError::Invalid(format!("{name} needs two different columns, as in '{example}'.")));
+    }
+    let mut term: Vec<String> = unit.into_iter().collect();
+    let near = if lag == Some(0) {
+        term.push(time);
+        None
+    } else {
+        Some(NearSpec { time, lag, terms: vec![0] })
+    };
+    Ok(Dependence { method: "CRV1".into(), terms: vec![term], near })
+}
+
+pub fn parse_dependence(text: &str, panel: Option<&Panel>) -> std::result::Result<Dependence, DependenceError> {
     if crate::formula::contains_shift_call(text) {
         return Err(DependenceError::Invalid(format!(
             "lags, leads and differences are not supported in vcov, got '{text}'"
@@ -165,7 +303,10 @@ pub fn parse_dependence(text: &str) -> std::result::Result<Dependence, Dependenc
             )));
         }
         if is_usual_method(trimmed) {
-            return Ok(Dependence { method: trimmed.to_string(), terms: Vec::new() });
+            return Ok(Dependence { method: trimmed.to_string(), terms: Vec::new(), near: None });
+        }
+        if let Some((newey, lag)) = hac_method(trimmed) {
+            return parse_hac(trimmed, newey, lag, None, panel);
         }
         if matches!(trimmed, "CRV1" | "cluster") {
             return Err(DependenceError::Invalid(
@@ -189,8 +330,11 @@ pub fn parse_dependence(text: &str) -> std::result::Result<Dependence, Dependenc
 
     let lhs = tilde_parts[0].trim();
     let rhs = tilde_parts[1];
-    let method = match lhs {
-        "" | "cluster" | "CRV1" => "CRV1".to_string(),
+    if let Some((newey, lag)) = hac_method(lhs) {
+        return parse_hac(text, newey, lag, Some(rhs), panel);
+    }
+    match lhs {
+        "" | "cluster" | "CRV1" => {}
         m if is_usual_method(m) => {
             return Err(DependenceError::Unsupported(format!(
                 "vcov method '{m}' cannot be combined with a formula; use '~ ...' or 'CRV1 ~ ...' for cluster-robust standard errors."
@@ -206,7 +350,7 @@ pub fn parse_dependence(text: &str) -> std::result::Result<Dependence, Dependenc
                 "Unknown vcov method '{other}' before '~'. Supported methods: cluster, CRV1 (or omit the method)."
             )));
         }
-    };
+    }
 
     if rhs.trim().is_empty() {
         return Err(DependenceError::Invalid(
@@ -227,31 +371,58 @@ pub fn parse_dependence(text: &str) -> std::result::Result<Dependence, Dependenc
                     seg.trim()
                 )));
             }
-            factors.push(parse_name(factor)?);
+            factors.push(parse_factor(factor)?);
         }
         raw_terms.push(factors);
     }
 
-    let terms = simplify_terms(raw_terms)?;
-    Ok(Dependence { method, terms })
+    simplify_terms(raw_terms)
 }
 
-pub fn parse_vcov(text: &str) -> Result<String> {
-    let dep = parse_dependence(text).map_err(DependenceError::into_parse_error)?;
+/// `panel` as in `model_spec`; `NW` and `DK` without a right side take their columns from it.
+pub fn parse_vcov(text: &str, panel: Option<&str>) -> Result<String> {
+    let panel = panel.map(crate::formula::parse_panel).transpose()?;
+    let dep = parse_dependence(text, panel.as_ref()).map_err(DependenceError::into_parse_error)?;
     serde_json::to_string(&dep).map_err(|e| Error::Message(format!("failed to serialize vcov: {e}")))
 }
 
-pub fn cluster_columns(terms: &[Vec<String>]) -> Vec<String> {
+/// The columns the terms need, with the time of near().
+pub fn cluster_columns(dep: &Dependence) -> Vec<String> {
     let mut seen = BTreeSet::new();
     let mut cols = Vec::new();
-    for term in terms {
+    for term in &dep.terms {
         for name in term {
             if seen.insert(name.as_str()) {
                 cols.push(name.clone());
             }
         }
     }
+    if let Some(near) = &dep.near {
+        if seen.insert(near.time.as_str()) {
+            cols.push(near.time.clone());
+        }
+    }
     cols
+}
+
+/// The terms as a formula, such as `~ firm^near(year, 3)`.
+pub fn format_terms(terms: &[crate::engine::Group]) -> String {
+    let quote = |name: &str| {
+        if name.contains(['+', '^', '~', '(', ')']) || name != name.trim() {
+            format!("`{name}`")
+        } else {
+            name.to_string()
+        }
+    };
+    let terms: Vec<String> = terms
+        .iter()
+        .map(|term| {
+            let mut factors: Vec<String> = term.cols.iter().map(|c| quote(c)).collect();
+            factors.extend(term.near.iter().map(|n| format!("near({}, {})", quote(&n.time), n.lag)));
+            factors.join("^")
+        })
+        .collect();
+    format!("~ {}", terms.join(" + "))
 }
 
 #[cfg(test)]
@@ -259,7 +430,7 @@ mod tests {
     use super::*;
 
     fn dep(text: &str) -> Dependence {
-        parse_dependence(text).unwrap_or_else(|e| panic!("unexpected error for {text:?}: {e:?}"))
+        parse_dependence(text, None).unwrap_or_else(|e| panic!("unexpected error for {text:?}: {e:?}"))
     }
 
     fn terms(items: &[&[&str]]) -> Vec<Vec<String>> {
@@ -269,27 +440,27 @@ mod tests {
     #[test]
     fn shorthands_and_formulas() {
         for m in ["iid", "HC1", "hetero", "HC2", "HC3", "none"] {
-            assert_eq!(dep(m), Dependence { method: m.into(), terms: vec![] });
-            assert_eq!(dep(&format!("  {m}  ")), Dependence { method: m.into(), terms: vec![] });
+            assert_eq!(dep(m), Dependence { method: m.into(), terms: vec![], near: None });
+            assert_eq!(dep(&format!("  {m}  ")), Dependence { method: m.into(), terms: vec![], near: None });
         }
         for s in ["~ firm", "cluster ~ firm", "CRV1 ~ firm", " ~  firm "] {
-            assert_eq!(dep(s), Dependence { method: "CRV1".into(), terms: terms(&[&["firm"]]) });
+            assert_eq!(dep(s), Dependence { method: "CRV1".into(), terms: terms(&[&["firm"]]), near: None });
         }
         assert_eq!(
             dep("~ firm^year + state"),
-            Dependence { method: "CRV1".into(), terms: terms(&[&["firm", "year"], &["state"]]) }
+            Dependence { method: "CRV1".into(), terms: terms(&[&["firm", "year"], &["state"]]), near: None }
         );
         assert_eq!(
             dep("~ a + b + c + d"),
-            Dependence { method: "CRV1".into(), terms: terms(&[&["a"], &["b"], &["c"], &["d"]]) }
+            Dependence { method: "CRV1".into(), terms: terms(&[&["a"], &["b"], &["c"], &["d"]]), near: None }
         );
         assert_eq!(
             dep("~ near + dist"),
-            Dependence { method: "CRV1".into(), terms: terms(&[&["near"], &["dist"]]) }
+            Dependence { method: "CRV1".into(), terms: terms(&[&["near"], &["dist"]]), near: None }
         );
         assert_eq!(
             dep("~ firm id + year code"),
-            Dependence { method: "CRV1".into(), terms: terms(&[&["firm id"], &["year code"]]) }
+            Dependence { method: "CRV1".into(), terms: terms(&[&["firm id"], &["year code"]]), near: None }
         );
     }
 
@@ -300,11 +471,12 @@ mod tests {
             Dependence {
                 method: "CRV1".into(),
                 terms: terms(&[&["a+b", "c^d"], &[" near(t, 1) "], &["x~y"]]),
+                near: None,
             }
         );
         assert_eq!(
             dep("~ `a+b` + `a+b`^c"),
-            Dependence { method: "CRV1".into(), terms: terms(&[&["a+b"]]) }
+            Dependence { method: "CRV1".into(), terms: terms(&[&["a+b"]]), near: None }
         );
     }
 
@@ -315,16 +487,39 @@ mod tests {
         assert_eq!(dep("~ firm + firm^year").terms, terms(&[&["firm"]]));
         assert_eq!(dep("~ firm^year + firm").terms, terms(&[&["firm"]]));
         assert_eq!(dep("~ a + b + c + d + a^b").terms, terms(&[&["a"], &["b"], &["c"], &["d"]]));
-        assert_eq!(cluster_columns(&dep("~ a^b + b^c + a^c").terms), vec!["a", "b", "c"]);
+        assert_eq!(cluster_columns(&dep("~ a^b + b^c + a^c")), vec!["a", "b", "c"]);
+    }
+
+    #[test]
+    fn near_terms() {
+        let near = |t: &[&[&str]], lag: Option<u32>, at: &[usize]| Dependence {
+            method: "CRV1".into(),
+            terms: terms(t),
+            near: Some(NearSpec { time: "t".into(), lag, terms: at.to_vec() }),
+        };
+        let plain = |t: &[&[&str]]| Dependence { method: "CRV1".into(), terms: terms(t), near: None };
+        assert_eq!(dep("~ firm^near(t, 3)"), near(&[&["firm"]], Some(3), &[0]));
+        assert_eq!(dep("NW(3) ~ firm + t"), near(&[&["firm"]], Some(3), &[0]));
+        assert_eq!(dep("nw ~ firm + t"), near(&[&["firm"]], None, &[0]));
+        assert_eq!(dep("DK(3) ~ t"), near(&[&[]], Some(3), &[0]));
+        assert_eq!(dep("~ t + near(t, 3)"), near(&[&[]], Some(3), &[0]));
+        assert_eq!(dep("~ firm^t + firm^near(t, 3)"), near(&[&["firm"]], Some(3), &[0]));
+        assert_eq!(dep("~ state + firm^near(t, 3)"), near(&[&["state"], &["firm"]], Some(3), &[1]));
+        assert_eq!(dep("~ near(t, 0)"), plain(&[&["t"]]));
+        assert_eq!(dep("~ a^near(t, 0)"), plain(&[&["a", "t"]]));
+        assert_eq!(dep("NW(0) ~ a + t"), plain(&[&["a", "t"]]));
+        assert_eq!(dep("~ t^near(t, 3)"), plain(&[&["t"]]));
+        assert_eq!(dep("~ firm + firm^near(t, 3)"), plain(&[&["firm"]]));
+        assert_eq!(cluster_columns(&dep("~ a^near(t, 3) + b")), vec!["a", "b", "t"]);
+        let panel = Panel { unit: "id".into(), time: "t".into() };
+        for (short, long) in [("NW", "NW ~ id + t"), ("DK(2)", "DK(2) ~ t")] {
+            assert_eq!(parse_dependence(short, Some(&panel)), parse_dependence(long, None));
+        }
     }
 
     #[test]
     fn unsupported_and_invalid_errors() {
         for (input, needle) in [
-            ("NW", "NW"),
-            ("NW(3) ~ year", "NW(3)"),
-            ("DK", "DK"),
-            ("DK(3) ~ year", "DK(3)"),
             ("conley", "conley"),
             ("conley(50) ~ lat + lon", "conley(50)"),
             ("CRV3", "CRV3"),
@@ -332,7 +527,6 @@ mod tests {
             ("jackknife ~ firm", "jackknife"),
             ("wild ~ firm", "wild"),
             ("nid", "nid"),
-            ("~ near(year, 3)", "near(year, 3)"),
             ("~ firm^dist(lat, lon, 50)", "dist(lat, lon, 50)"),
             ("HC1 ~ firm", "HC1"),
             ("HC2 ~ firm", "HC2"),
@@ -341,8 +535,10 @@ mod tests {
             ("hetero ~ firm", "hetero"),
             ("none ~ firm", "none"),
             ("~ a + b + c + d + e", "5 terms"),
+            ("~ near(t, 1) + near(t, 2)", "not supported yet"),
+            ("~ near(t, 1) + a^near(u, 1)", "not supported yet"),
         ] {
-            match parse_dependence(input) {
+            match parse_dependence(input, None) {
                 Err(DependenceError::Unsupported(msg)) => {
                     assert!(msg.contains(needle), "expected {needle:?} in {msg:?} for {input:?}");
                 }
@@ -370,8 +566,19 @@ mod tests {
             ("~ `a`b", "closing backtick"),
             ("~ a ~ b", "only one '~'"),
             ("foo ~ a", "Unknown vcov method"),
+            ("NW", "panel="),
+            ("dk(3)", "panel="),
+            ("NW ~ year", "DK(L) ~ time"),
+            ("NW ~ a + b + c", "near()"),
+            ("DK ~ a + b", "near()"),
+            ("DK ~ a^b", "near()"),
+            ("NW ~ a + a", "two different columns"),
+            ("NW(-1) ~ a + b", "whole number"),
+            ("DK(x) ~ a", "whole number"),
+            ("~ near(year)", "a lag"),
+            ("~ near(year, 1.5)", "whole number"),
         ] {
-            match parse_dependence(input) {
+            match parse_dependence(input, None) {
                 Err(DependenceError::Invalid(msg)) => {
                     assert!(msg.contains(needle), "expected {needle:?} in {msg:?} for {input:?}");
                 }

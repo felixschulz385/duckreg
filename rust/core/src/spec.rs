@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::dependence::NearSpec;
 use crate::host::{Error, Result};
 
 pub const INTERCEPT_MARKER: &str = "_intercept";
@@ -141,6 +142,8 @@ pub struct ModelSpec {
     pub clusters: Vec<Term>,
     /// Cluster terms as lists of names in `clusters`; one single-column term per cluster when omitted in JSON.
     pub dependence: Vec<Vec<String>>,
+    /// `near()` in some of these terms; its time is one of `clusters`.
+    pub near: Option<NearSpec>,
     /// Effects that the user declares to be nested in another variable, which is only checked.
     pub nested: Vec<(String, Term)>,
     pub intercept: bool,
@@ -289,6 +292,8 @@ struct RawModelSpec {
     clusters: Vec<RawTerm>,
     #[serde(default)]
     dependence: Option<Vec<Vec<String>>>,
+    #[serde(default)]
+    near: Option<NearSpec>,
     #[serde(default)]
     nested: Vec<(String, RawTerm)>,
     #[serde(default = "default_true")]
@@ -562,8 +567,8 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
                     dep.len()
                 )));
             }
-            for term in &dep {
-                if term.is_empty() {
+            for (i, term) in dep.iter().enumerate() {
+                if term.is_empty() && !raw.near.as_ref().is_some_and(|n| n.terms.contains(&i)) {
                     return Err(Error::Message("dependence term cannot be empty".into()));
                 }
                 for name in term {
@@ -581,6 +586,16 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         }
         None => clusters.iter().map(|t| vec![t.name.clone()]).collect(),
     };
+    if let Some(near) = &raw.near {
+        if !clusters.iter().any(|c| c.name == near.time) || near.terms.iter().any(|&i| i >= dependence.len()) {
+            return Err(Error::Message("near references an unknown cluster or term".into()));
+        }
+        if !mediators.is_empty() && vcov != "none" {
+            return Err(Error::Unsupported(
+                "near(), NW and DK standard errors are not supported yet for mediation models.".into(),
+            ));
+        }
+    }
     let (children, parents): (Vec<String>, Vec<RawTerm>) = raw.nested.into_iter().unzip();
     let nested = children.into_iter().zip(parse_terms(parents)?).collect();
     let where_expr = raw.sample.where_expr.as_ref().map(parse_expr).transpose()?;
@@ -614,6 +629,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         effects,
         clusters,
         dependence,
+        near: raw.near,
         nested,
         intercept: raw.intercept,
         vcov,

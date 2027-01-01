@@ -134,7 +134,9 @@ pub fn fetch(
     retain: bool,
 ) -> Result<Fetched> {
     let types = types(conn, frame)?;
-    let values: HashSet<&str> = spec.numeric_terms().map(|t| t.name.as_str()).collect();
+    // the time of near() is a key whose value counts, not only which rows share it
+    let time = spec.near.iter().map(|near| near.time.as_str());
+    let values: HashSet<&str> = spec.numeric_terms().map(|t| t.name.as_str()).chain(time).collect();
     let table = quote_ident(&frame.table);
     let (mut select, mut joins, mut keys) = (Vec::new(), String::new(), HashMap::new());
     let mut wide = HashSet::new();

@@ -134,6 +134,35 @@ fn bad_time(time: &str, found: &str) -> Error {
     ))
 }
 
+pub fn bad_near_time(time: &str, found: &str) -> Error {
+    Error::Message(format!(
+        "the time in near() must be whole numbers, but '{time}' {found}; turn it into a whole number"
+    ))
+}
+
+/// A condition for the values of a number column that are not whole numbers.
+fn not_whole(value: &str) -> String {
+    format!("{value} IS NOT NULL AND NOT (abs(CAST({value} AS DOUBLE)) < 1e15 AND {value} = trunc({value}))")
+}
+
+/// `column` of `table` holds the time of near(), which the user calls `name`.
+pub fn check_near_time(conn: &mut dyn Connection, table: &str, column: &str, name: &str) -> Result<()> {
+    let table = quote_ident(table);
+    let found = describe_query(conn, &format!("SELECT {column} FROM {table}"))?;
+    let dtype = found[0].1.to_ascii_uppercase();
+    if !is_numeric_type(&dtype) || dtype == "BOOLEAN" {
+        return Err(bad_near_time(name, &format!("has the type {dtype}")));
+    }
+    let found = conn.query(&format!(
+        "SELECT CAST({column} AS VARCHAR) FROM {table} WHERE {} LIMIT 1",
+        not_whole(column)
+    ))?;
+    match as_texts(&found[0])?.first() {
+        Some(Some(value)) => Err(bad_near_time(name, &format!("has the value {value}"))),
+        _ => Ok(()),
+    }
+}
+
 fn duplicate(panel: &Panel, unit: &str, time: i64) -> Error {
     Error::Message(format!(
         "lags need one row per unit and time, but {}={unit}, {}={time} is in several rows",
@@ -204,8 +233,8 @@ pub fn shift_in_duckdb(
     };
     let time = present(&panel.time)?;
     let found = conn.query(&format!(
-        "SELECT CAST({time} AS VARCHAR) FROM {source} WHERE {time} IS NOT NULL AND \
-         NOT (abs(CAST({time} AS DOUBLE)) < 1e15 AND {time} = trunc({time})) LIMIT 1"
+        "SELECT CAST({time} AS VARCHAR) FROM {source} WHERE {} LIMIT 1",
+        not_whole(&time)
     ))?;
     if let Some(Some(value)) = as_texts(&found[0])?.first() {
         return Err(bad_time(&panel.time, &format!("has the value {value}")));

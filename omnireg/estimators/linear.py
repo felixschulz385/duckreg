@@ -158,6 +158,8 @@ class _LinearEstimator(DuckEstimator):
     def as_dict(self) -> Dict[str, Any]:
         result = super().as_dict()
         result["model_spec"].update(self._option_info())
+        if self.vcov_meta and "n_periods" in self.vcov_meta:
+            result["model_spec"]["n_periods"] = self.vcov_meta["n_periods"]
         return result
 
     @property
@@ -378,6 +380,7 @@ class _LinearEstimator(DuckEstimator):
                 is_iv=self._is_iv,
                 has_cluster_col=bool(self.cluster_col),
                 ssc=self.ssc_config,
+                panel=self.panel,
             )
         elif self.vcov_spec is not None and not self._no_vcov:
             effective = self.vcov_spec.vcov_detail

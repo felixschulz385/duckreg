@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
-use crate::engine::{Engine, Gram, Meat, Scores};
+use crate::dependence::format_terms;
+use crate::engine::{Engine, Gram, Group, Meat, Near, Scores};
 use crate::host::{Error, Result};
 use crate::linalg::{collinear_columns, eigh, matmul, safe_inv, safe_solve, symmetrize};
 use crate::spec::{GDf, KFixef, ModelSpec, Term, INTERCEPT_MARKER};
@@ -51,6 +52,20 @@ pub struct FitResultJson {
     /// Factor terms: canonical name (`i(f)` or `i(f, x)`) to its expanded coefficient names.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub factor_terms: BTreeMap<String, Vec<String>>,
+    /// sunab() and etwfe(): the averages `att` and `cohort`, next to those by period in `coefficients`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub aggregates: BTreeMap<&'static str, Averages>,
+    /// Rows, or their weight, in each of the `cells` of the model.
+    #[serde(skip)]
+    pub cell_rows: Vec<f64>,
+}
+
+/// Averages of coefficients. The standard errors are `None` without a variance.
+#[derive(Serialize)]
+pub struct Averages {
+    pub names: Vec<String>,
+    pub coefficients: Vec<Option<f64>>,
+    pub std_errors: Option<Vec<Option<f64>>>,
 }
 
 /// Fit statistics by name; `None` where one is not defined.
@@ -120,6 +135,11 @@ pub struct VcovMeta {
     pub n_clusters: Option<usize>,
     pub n_clusters_by_var: Option<Vec<usize>>,
     pub n_clusters_intersection: Option<usize>,
+    /// With near(): the terms as a formula, with the lag used, and the number of periods.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formula: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub n_periods: Option<usize>,
 }
 
 fn opt_f64(v: f64) -> Option<f64> {
@@ -182,7 +202,11 @@ pub fn compute_fe_nesting_stats(
             continue;
         }
         let fe_lvl = levels_map.get(&fe.name).copied().unwrap_or(0);
-        for term in &spec.dependence {
+        for (i, term) in spec.dependence.iter().enumerate() {
+            // pairs with near() can differ in any effect
+            if spec.near.as_ref().is_some_and(|near| near.terms.contains(&i)) {
+                continue;
+            }
             if term.len() == 1 && term[0] == fe.name {
                 n_fe_fully_nested += 1;
                 k_fe_nested += fe_lvl;
@@ -968,7 +992,7 @@ pub fn fit_mediation(
         let v_med = |j: usize, k: usize| -> f64 {
             med_fits[k].vcov.as_ref().and_then(|v| v[first + j][first + j]).unwrap_or(f64::NAN)
         };
-        let (by, _) = cluster_terms(&spec.dependence);
+        let (by, _) = cluster_terms(&plain_groups(&spec.dependence));
         // all equations have the same sample, and so the same weights
         let weights = out.vcov_meta.as_ref().map_or(&[][..], |m| &m.weights);
         let ssc = |fit: &FitResultJson| fit.vcov_meta.as_ref().and_then(|m| m.ssc).unwrap_or(f64::NAN);
@@ -978,7 +1002,8 @@ pub fn fit_mediation(
         let mut cov = vec![vec![vec![0.0f64; ne + nm]; nm]; ne];
         if spec.vcov == "CRV1" && ne > 0 {
             for (k, state) in med_states.iter().enumerate() {
-                let meats = engine.cross_meat(&state.scores(), &out_state.scores(), &by)?;
+                let cols: Vec<Vec<String>> = by.iter().map(|g| g.cols.clone()).collect();
+                let meats = engine.cross_meat(&state.scores(), &out_state.scores(), &cols)?;
                 let (p, q) = (state.cols.len(), out_state.cols.len());
                 let weight = (ssc(&med_fits[k]) * ssc(&out)).abs().sqrt();
                 let meat = weighted_sum(&meats, weights);
@@ -1014,7 +1039,7 @@ pub fn fit_mediation(
                 let scale = ssc(&med_fits[0]);
                 let v = if spec.vcov == "iid" {
                     let only_e = [INTERCEPT_MARKER.to_string()];
-                    let rss = one(engine.meat(&Scores { cols: &only_e, robust: false, ..scores }, &[vec![]])?)?.matrix[0];
+                    let rss = one(engine.meat(&Scores { cols: &only_e, robust: false, ..scores }, &[Group::default()])?)?.matrix[0];
                     let sigma2 = rss / (n_obs.saturating_sub(1).max(1) as f64);
                     state.bread.iter().map(|b| b * sigma2).collect()
                 } else {
@@ -1091,40 +1116,77 @@ fn at_least_zero(v: f64) -> f64 {
     if v < 0.0 { 0.0 } else { v }
 }
 
+fn plain_groups(terms: &[Vec<String>]) -> Vec<Group> {
+    terms.iter().map(|cols| Group { cols: cols.clone(), near: None }).collect()
+}
+
+/// The largest `l` with `l^4 <= periods`, the default lag of `fixest`.
+fn default_lag(periods: usize) -> u32 {
+    (1..).take_while(|l: &u32| u64::from(*l).pow(4) <= periods as u64).count() as u32
+}
+
+/// The terms of the spec with the lag of near(), and the periods, if there is near(). Warns if no two
+/// periods are close enough for the lag.
+fn dependence_terms(
+    engine: &mut dyn Engine,
+    spec: &ModelSpec,
+    warnings: &mut Vec<String>,
+) -> Result<(Vec<Group>, Option<usize>)> {
+    let mut terms = plain_groups(&spec.dependence);
+    let Some(near) = &spec.near else { return Ok((terms, None)) };
+    let periods = engine.periods(&near.time)?;
+    let lag = near.lag.unwrap_or_else(|| default_lag(periods.len()));
+    if periods.len() < 2 {
+        return Err(Error::Message("Standard errors with near(), NW or DK require at least 2 periods.".into()));
+    }
+    if lag > 0 && periods.windows(2).all(|w| w[1].abs_diff(w[0]) > u64::from(lag)) {
+        warnings.push(format!(
+            "No two periods of '{}' in the sample are at most {lag} apart, so no pair of different periods \
+             counts. Time counts in steps of 1: for data every two years, a lag of 2 reaches the period before.",
+            near.time
+        ));
+    }
+    for &i in &near.terms {
+        // near(t, L) is 1 for all pairs with equal t
+        if !terms[i].cols.contains(&near.time) {
+            terms[i].near = Some(Near { time: near.time.clone(), lag });
+        }
+    }
+    Ok((terms, Some(periods.len())))
+}
+
 /// Inclusion-exclusion groupings whose meats add up to the clustered meat, with integer weights.
 /// Without terms, the observations themselves.
-fn cluster_terms(terms: &[Vec<String>]) -> (Vec<Vec<String>>, Vec<i64>) {
+fn cluster_terms(terms: &[Group]) -> (Vec<Group>, Vec<i64>) {
     if terms.is_empty() {
-        return (vec![vec![]], vec![1]);
+        return (vec![Group::default()], vec![1]);
     }
     let k = terms.len();
     let mut subsets: Vec<usize> = (1usize..1usize << k).collect();
     subsets.sort_by_key(|m| (m.count_ones(), m.trailing_zeros()));
-    let mut acc: Vec<(std::collections::BTreeSet<String>, i64)> = Vec::new();
+    let mut acc: Vec<(std::collections::BTreeSet<String>, Option<Near>, i64)> = Vec::new();
     for mask in subsets {
         let size = mask.count_ones();
         let sign = if size % 2 == 1 { 1i64 } else { -1i64 };
         let mut union = std::collections::BTreeSet::new();
+        let mut near = None;
         for (i, term) in terms.iter().enumerate() {
             if (mask >> i) & 1 == 1 {
-                union.extend(term.iter().cloned());
+                union.extend(term.cols.iter().cloned());
+                near = near.or_else(|| term.near.clone()); // one weight, however many terms have it
             }
         }
-        if let Some((_, w)) = acc.iter_mut().find(|(s, _)| s == &union) {
+        let near = near.filter(|n| !union.contains(&n.time));
+        if let Some((_, _, w)) = acc.iter_mut().find(|(s, n, _)| *s == union && *n == near) {
             *w += sign;
         } else {
-            acc.push((union, sign));
+            acc.push((union, near, sign));
         }
     }
-    let mut by = Vec::new();
-    let mut weights = Vec::new();
-    for (set, w) in acc {
-        if w != 0 {
-            by.push(set.into_iter().collect());
-            weights.push(w);
-        }
-    }
-    (by, weights)
+    acc.into_iter()
+        .filter(|(_, _, w)| *w != 0)
+        .map(|(set, near, w)| (Group { cols: set.into_iter().collect(), near }, w))
+        .unzip()
 }
 
 fn weighted_sum(parts: &[Vec<f64>], weights: &[f64]) -> Vec<f64> {
@@ -1214,7 +1276,7 @@ fn variance(
         symmetrize(&mut v, dim);
         slice_square(&v, dim, &reported)
     };
-    let meats = |engine: &mut dyn Engine, scores: &Scores, by: &[Vec<String>]| -> Result<Vec<Meat>> {
+    let meats = |engine: &mut dyn Engine, scores: &Scores, by: &[Group]| -> Result<Vec<Meat>> {
         let mut parts = engine.meat(scores, by)?;
         if let Some(l) = map {
             for m in &mut parts {
@@ -1235,12 +1297,18 @@ fn variance(
     };
     let mut vcov_mat = match spec.vcov.as_str() {
         "CRV1" => {
-            let terms = &spec.dependence;
+            let (terms, periods) = dependence_terms(engine, spec, warnings)?;
             let n_terms = terms.len();
-            let (by, weights) = cluster_terms(terms);
-            let parts = meats(engine, scores, &by)?;
-            fn key_set(cols: &[String]) -> std::collections::BTreeSet<&str> {
-                cols.iter().map(String::as_str).collect()
+            let (by, weights) = cluster_terms(&terms);
+            let mut parts = meats(engine, scores, &by)?;
+            // a product with near() counts the periods, not its groups
+            for (group, part) in by.iter().zip(&mut parts) {
+                if let (Some(_), Some(t)) = (&group.near, periods) {
+                    part.n_groups = t;
+                }
+            }
+            fn key_set(g: &Group) -> (std::collections::BTreeSet<&str>, bool) {
+                (g.cols.iter().map(String::as_str).collect(), g.near.is_some())
             }
             let counts: Vec<usize> = terms
                 .iter()
@@ -1248,7 +1316,7 @@ fn variance(
                     let target = key_set(term);
                     by.iter()
                         .zip(&parts)
-                        .find(|(cols, _)| key_set(cols) == target)
+                        .find(|(group, _)| key_set(group) == target)
                         .map_or(0, |(_, m)| m.n_groups)
                 })
                 .collect();
@@ -1278,13 +1346,12 @@ fn variance(
                 meta.n_clusters_by_var = Some(counts);
             }
             if n_terms == 2 {
-                let both: std::collections::BTreeSet<&str> =
-                    terms.iter().flat_map(|t| t.iter().map(String::as_str)).collect();
-                meta.n_clusters_intersection = by
-                    .iter()
-                    .zip(&parts)
-                    .find(|(cols, _)| key_set(cols) == both)
-                    .map(|(_, m)| m.n_groups);
+                // the product of both terms comes last
+                meta.n_clusters_intersection = parts.get(2).map(|m| m.n_groups);
+            }
+            if periods.is_some() {
+                meta.formula = Some(format_terms(&terms));
+                meta.n_periods = periods;
             }
             if n_terms == 1 {
                 sandwich(ssc, &parts[0].matrix)
@@ -1298,7 +1365,7 @@ fn variance(
         }
         "iid" => {
             let only_e = [INTERCEPT_MARKER.to_string()];
-            let rss = one(engine.meat(&Scores { cols: &only_e, robust: false, ..*scores }, &[vec![]])?)?.matrix[0];
+            let rss = one(engine.meat(&Scores { cols: &only_e, robust: false, ..*scores }, &[Group::default()])?)?.matrix[0];
             let sigma2 = rss / (n_obs.saturating_sub(1).max(1) as f64);
             meta.vcov_type = "iid";
             meta.sigma2 = opt_f64(sigma2);
@@ -1308,7 +1375,7 @@ fn variance(
         }
         kind => {
             let leverage = leverage(kind, bread);
-            let m = one(meats(engine, &Scores { leverage, ..*scores }, &[vec![]])?)?;
+            let m = one(meats(engine, &Scores { leverage, ..*scores }, &[Group::default()])?)?;
             sandwich(adj_value, &m.matrix)
         }
     };
@@ -1421,17 +1488,17 @@ fn ssc_adj_value(n_obs: usize, dfk: usize, spec: &ModelSpec, warnings: &mut Vec<
 mod tests {
     use super::*;
 
-    fn to_terms(items: &[&[&str]]) -> Vec<Vec<String>> {
-        items.iter().map(|t| t.iter().map(|s| s.to_string()).collect()).collect()
+    fn to_terms(items: &[&[&str]]) -> Vec<Group> {
+        plain_groups(&items.iter().map(|t| t.iter().map(|s| s.to_string()).collect()).collect::<Vec<_>>())
     }
 
-    fn as_map(by: Vec<Vec<String>>, weights: Vec<i64>) -> BTreeMap<Vec<String>, i64> {
-        by.into_iter().zip(weights).collect()
+    fn as_map(by: Vec<Group>, weights: Vec<i64>) -> BTreeMap<Vec<String>, i64> {
+        by.into_iter().map(|g| g.cols).zip(weights).collect()
     }
 
     #[test]
     fn cluster_terms_inclusion_exclusion() {
-        assert_eq!(cluster_terms(&[]), (vec![vec![]], vec![1]));
+        assert_eq!(cluster_terms(&[]), (vec![Group::default()], vec![1]));
         assert_eq!(
             cluster_terms(&to_terms(&[&["a"]])),
             (to_terms(&[&["a"]]), vec![1])
@@ -1460,6 +1527,32 @@ mod tests {
                 (vec!["a".into(), "b".into(), "c".into()], -1),
                 (vec!["b".into(), "c".into(), "d".into()], -1),
             ])
+        );
+    }
+
+    #[test]
+    fn default_lag_is_the_fourth_root() {
+        for (periods, lag) in [(2, 1), (15, 1), (16, 2), (80, 2), (81, 3)] {
+            assert_eq!(default_lag(periods), lag);
+        }
+    }
+
+    #[test]
+    fn near_in_products() {
+        let near = |cols: &[&str]| Group {
+            cols: cols.iter().map(|s| s.to_string()).collect(),
+            near: Some(Near { time: "t".into(), lag: 3 }),
+        };
+        let plain = |cols: &[&str]| to_terms(&[cols]).remove(0);
+        // the weight of near() once, also in the intersection
+        assert_eq!(
+            cluster_terms(&[near(&["a"]), near(&["b"])]),
+            (vec![near(&["a"]), near(&["b"]), near(&["a", "b"])], vec![1, 1, -1])
+        );
+        // next to its time near() drops out
+        assert_eq!(
+            cluster_terms(&[near(&["a"]), plain(&["t"])]),
+            (vec![near(&["a"]), plain(&["t"]), plain(&["a", "t"])], vec![1, 1, -1])
         );
     }
 }

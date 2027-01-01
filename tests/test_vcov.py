@@ -168,7 +168,7 @@ class TestVcovSpecBuild:
         spec = VcovSpec.build('HC1', ssc={'k_adj': False, 'k_fixef': 'full'})
         assert spec.ssc == SSCConfig(k_adj=False, k_fixef='full')
 
-    @pytest.mark.parametrize("bad_spec", [{"CRV3": "grp"}, "CRV3", "NW", "DK", "nid"])
+    @pytest.mark.parametrize("bad_spec", [{"CRV3": "grp"}, "CRV3", "nid"])
     def test_build_unsupported_types_raise(self, bad_spec):
         with pytest.raises(VcovTypeNotSupportedError):
             VcovSpec.build(bad_spec)
@@ -212,7 +212,7 @@ class TestVcovParsing:
         with pytest.raises(VcovTypeNotSupportedError, match="5 terms"):
             parse_vcov_specification({"CRV1": "s + f + t + u + v"})
 
-    @pytest.mark.parametrize("spec", [{"CRV3": "state"}, "CRV3", "NW", "DK", "nid"])
+    @pytest.mark.parametrize("spec", [{"CRV3": "state"}, "CRV3", "nid"])
     def test_unsupported_se_types_raise(self, spec):
         with pytest.raises(VcovTypeNotSupportedError):
             parse_vcov_specification(spec)

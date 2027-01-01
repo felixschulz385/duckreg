@@ -419,8 +419,9 @@ fn machine_limits(machine_json: &str) -> PyResult<(u64, u64)> {
 }
 
 #[pyfunction]
-fn parse_vcov(text: &str) -> PyResult<String> {
-    core_result_to_py(core_rs::parse_vcov(text))
+#[pyo3(signature = (text, panel=None))]
+fn parse_vcov(text: &str, panel: Option<&str>) -> PyResult<String> {
+    core_result_to_py(core_rs::parse_vcov(text, panel))
 }
 
 #[pyfunction]

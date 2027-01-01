@@ -111,7 +111,11 @@ impl VariableRecord {
     }
 
     fn is_factor(&self) -> bool {
-        matches!(self.expr, Some(SpecExpr::Factor { .. }))
+        matches!(self.expr, Some(SpecExpr::Factor { .. } | SpecExpr::Sunab { .. }))
+    }
+
+    fn is_sunab(&self) -> bool {
+        matches!(self.expr, Some(SpecExpr::Sunab { .. }))
     }
 
     fn is_expr(&self) -> bool {
@@ -736,7 +740,7 @@ fn parse_factor(term: &str, inner: &str) -> Result<VariableRecord> {
             )))
         }
         Some(x) => {
-            let by = parse_single_variable(x)?;
+            let by = parse_one_variable(x)?;
             reject_factors(std::slice::from_ref(&by), "inside another factor")?;
             Some(Box::new(variable_to_term(&by)?))
         }
@@ -746,7 +750,65 @@ fn parse_factor(term: &str, inner: &str) -> Result<VariableRecord> {
     Ok(out)
 }
 
+/// `sunab(cohort, time)`, also with `ref.p = period` and `ref.c = cohort`.
+fn parse_sunab(term: &str, inner: &str) -> Result<VariableRecord> {
+    let wrong = || {
+        Error::Message(format!(
+            "Sun-Abraham is written sunab(cohort, time), with the names of two columns. Got: {}",
+            py_repr(term)
+        ))
+    };
+    let mut columns = Vec::new();
+    let (mut ref_p, mut ref_c) = (None, None);
+    for arg in split_arguments(inner) {
+        let Some((name, value)) = arg.split_once('=').filter(|(name, _)| is_simple_identifier(name.trim())) else {
+            match parse_expr_text(arg, arg, false) {
+                SpecExpr::Col(column) if !arg.is_empty() => columns.push(column),
+                _ => return Err(wrong()),
+            }
+            continue;
+        };
+        let name = name.trim();
+        let slot = match name {
+            "ref.p" => &mut ref_p,
+            "ref.c" => &mut ref_c,
+            _ => {
+                let hint = match name {
+                    "att" | "no_agg" => "; the other averages come from aggregate() after the fit",
+                    _ if name.starts_with("bin") => "; combine the values in the data first",
+                    _ => "",
+                };
+                return Err(Error::Unsupported(format!(
+                    "the argument {} in {} is not supported; sunab() takes the cohort, the time, 'ref.p' and 'ref.c'{hint}",
+                    py_repr(name),
+                    py_repr(term)
+                )));
+            }
+        };
+        let number: String = value.chars().filter(|c| !c.is_whitespace()).collect();
+        let number = number.parse::<f64>().ok().and_then(whole_label).and_then(|label| label.parse::<i64>().ok());
+        let (Some(number), None) = (number, &slot) else {
+            return Err(Error::Message(format!("{name} in {} must be one whole number", py_repr(term))));
+        };
+        *slot = Some(number);
+    }
+    let Ok([cohort, time]) = <[String; 2]>::try_from(columns) else {
+        return Err(wrong());
+    };
+    let mut out = make_expression_variable(term);
+    out.expr = Some(SpecExpr::Sunab { cohort, time, ref_p: ref_p.unwrap_or(-1), ref_c });
+    Ok(out)
+}
+
+fn reject_sunab(variables: &[VariableRecord], place: &str) -> Result<()> {
+    match variables.iter().find(|v| v.is_sunab()) {
+        Some(v) => Err(Error::Unsupported(format!("{} is not supported {place}", v.name))),
+        None => Ok(()),
+    }
+}
+
 fn reject_factors(variables: &[VariableRecord], place: &str) -> Result<()> {
+    reject_sunab(variables, place.split(';').next().unwrap_or(place))?;
     match variables.iter().find(|v| v.is_factor()) {
         Some(v) => Err(Error::Unsupported(format!(
             "Factor variables ({}) are not supported {place}. They can be covariates and instruments.",
@@ -760,6 +822,9 @@ fn parse_single_variable(term: &str) -> Result<VariableRecord> {
     if let Some(inner) = match_factor_call(term) {
         return parse_factor(term, inner);
     }
+    if let Some(("sunab", inner)) = match_transform_call(term) {
+        return parse_sunab(term, inner);
+    }
     if contains_bare_i_call(term) {
         return Err(Error::Unsupported(format!(
             "Factor variables with i() cannot be part of an expression ({}). \
@@ -769,7 +834,7 @@ fn parse_single_variable(term: &str) -> Result<VariableRecord> {
     }
     if is_lag_lead(term) {
         return Err(Error::Unsupported(format!(
-            "Lag/lead syntax ({}) is not supported. Pre-compute lagged or lead columns in your dataset before calling omnireg.",
+            "Lag/lead syntax ({}) is not supported. Write l(x) for a lag and f(x) for a lead, with panel='~ firm + year'.",
             py_repr(term)
         )));
     }
@@ -806,12 +871,154 @@ fn parse_single_variable(term: &str) -> Result<VariableRecord> {
     Ok(make_variable(normalized.to_string(), Transform::None, 0.0, None, false))
 }
 
+/// Largest number of shifts in one call, and the largest shift.
+const MAX_SHIFTS: i64 = 1000;
+const MAX_SHIFT: i64 = 1_000_000_000;
+
+/// Whether the text calls `l()`, `f()` or `d()`, outside of quotes.
+pub(crate) fn contains_shift_call(text: &str) -> bool {
+    let (mut quote, mut prev) = (None, ' ');
+    for (at, ch) in text.char_indices() {
+        match quote {
+            Some(q) if q == ch => quote = None,
+            Some(_) => {}
+            None if matches!(ch, '\'' | '"' | '`') => quote = Some(ch),
+            None if matches!(ch, 'l' | 'f' | 'd')
+                && !(prev.is_alphanumeric() || prev == '_' || prev == '.')
+                && text[at + 1..].trim_start().starts_with('(') => return true,
+            None => {}
+        }
+        prev = ch;
+    }
+    false
+}
+
+/// The function and the arguments of a term that is one call of `l()`, `f()` or `d()`.
+fn match_shift_call(term: &str) -> Option<(char, &str)> {
+    let kind = term.chars().next().filter(|c| matches!(c, 'l' | 'f' | 'd'))?;
+    let open = term.len() - term[1..].trim_start().len();
+    if !term[open..].starts_with('(') || find_matching_paren(term, open) != Some(term.len() - 1) {
+        return None;
+    }
+    Some((kind, &term[open + 1..term.len() - 1]))
+}
+
+/// `2`, `-1`, `1:3`, `-2:2` or `c(1, 3)`.
+fn parse_shifts(text: &str, term: &str) -> Result<Vec<i64>> {
+    let wrong = || {
+        Error::Message(format!(
+            "the shift in {} must be whole numbers, such as 2, -1, 1:3 or c(1, 3)",
+            py_repr(term)
+        ))
+    };
+    let number = |s: &str| s.trim().parse::<i64>().ok().filter(|k| k.abs() <= MAX_SHIFT).ok_or_else(wrong);
+    let list = text.strip_prefix('c').map(str::trim_start).and_then(|t| t.strip_prefix('(')?.strip_suffix(')'));
+    let shifts = if let Some(list) = list {
+        list.split(',').map(number).collect::<Result<Vec<_>>>()?
+    } else if let Some((from, to)) = text.split_once(':') {
+        let (from, to) = (number(from)?, number(to)?);
+        if (to - from).abs() >= MAX_SHIFTS {
+            return Err(wrong());
+        }
+        if from <= to { (from..=to).collect() } else { (to..=from).rev().collect() }
+    } else {
+        vec![number(text)?]
+    };
+    Ok(shifts)
+}
+
+/// Shift every column of `expr` by `k` periods; `None` if the expression cannot be shifted.
+fn shift_columns(expr: &SpecExpr, k: i64, columns: &mut usize) -> Option<SpecExpr> {
+    Some(match expr {
+        SpecExpr::Col(c) => {
+            *columns += 1;
+            SpecExpr::Shift(c.clone(), k)
+        }
+        SpecExpr::Num(_) | SpecExpr::Str(_) => expr.clone(),
+        SpecExpr::Unary(op, arg) => SpecExpr::Unary(op, Box::new(shift_columns(arg, k, columns)?)),
+        SpecExpr::Binary(op, left, right) => SpecExpr::Binary(
+            op,
+            Box::new(shift_columns(left, k, columns)?),
+            Box::new(shift_columns(right, k, columns)?),
+        ),
+        _ => return None,
+    })
+}
+
+/// The variables of a term: one, or one per shift of `l(x, 1:3)`.
+fn parse_variables(term: &str) -> Result<Vec<VariableRecord>> {
+    let term = term.trim();
+    let Some((kind, arguments)) = match_shift_call(term) else {
+        return Ok(vec![parse_single_variable(term)?]);
+    };
+    let arguments = split_arguments(arguments);
+    if arguments.len() > 2 || arguments.iter().any(|a| a.is_empty()) {
+        return Err(Error::Message(format!("write {kind}(x) or {kind}(x, k), got {}", py_repr(term))));
+    }
+    let inner = arguments[0];
+    let wrong = || {
+        Error::Unsupported(format!(
+            "{kind}() takes a numeric column or an expression such as log(x) or I(x*z), got {}",
+            py_repr(term)
+        ))
+    };
+    if contains_shift_call(inner) {
+        return Err(wrong());
+    }
+    let variable = parse_single_variable(inner)?;
+    if variable.is_intercept() {
+        return Err(wrong());
+    }
+    let expr = variable_to_term(&variable)?.expr;
+    // `d` is `x - l(x, k)`, `f` a lag backwards
+    let sign = if kind == 'f' { -1 } else { 1 };
+    let shifts = match arguments.get(1) {
+        Some(text) => parse_shifts(text, term)?,
+        None => vec![1],
+    };
+    let mut out = Vec::with_capacity(shifts.len());
+    for k in shifts {
+        let mut columns = 0;
+        let mut shifted = shift_columns(&expr, sign * k, &mut columns).filter(|_| columns > 0).ok_or_else(wrong)?;
+        if kind == 'd' {
+            shifted = SpecExpr::Binary("-", Box::new(expr.clone()), Box::new(shifted));
+        }
+        let name = match arguments.get(1) {
+            Some(_) => format!("{kind}({inner}, {k})"),
+            None => format!("{kind}({inner})"),
+        };
+        let mut variable = make_expression_variable(&name);
+        variable.expr = Some(shifted);
+        out.push(variable);
+    }
+    Ok(out)
+}
+
+/// The same where only one shift is allowed.
+fn parse_one_variable(term: &str) -> Result<VariableRecord> {
+    let mut variables = parse_variables(term)?;
+    if variables.len() != 1 {
+        return Err(Error::Unsupported(format!("only one shift is allowed here, got {}", py_repr(term.trim()))));
+    }
+    Ok(variables.remove(0))
+}
+
+fn reject_shifts(text: &str, place: &str) -> Result<()> {
+    if contains_shift_call(text) {
+        return Err(Error::Unsupported(format!(
+            "lags, leads and differences are not supported {place}, got {}",
+            py_repr(text)
+        )));
+    }
+    Ok(())
+}
+
 fn parse_variable_list(var_string: &str) -> Result<Vec<VariableRecord>> {
     let mut out = Vec::new();
     for term in split_terms(var_string) {
         let t = term.trim();
         if !t.is_empty() {
-            out.push(parse_single_variable(t)?);
+            out.push(parse_one_variable(t)?);
         }
     }
     Ok(out)
@@ -891,21 +1098,35 @@ fn expand_term(term: &str, seen: &mut HashSet<BTreeSet<TermKey>>) -> Result<Vec<
             py_repr(term)
         )));
     }
+    if !interacted {
+        // `l(x, 1:3)` is several terms
+        let found = parse_variables(&groups[0][0])?;
+        return Ok(found.into_iter().filter(|v| seen.insert(BTreeSet::from([owned_key(v)]))).map(|v| vec![v]).collect());
+    }
     let mut variables: Vec<Vec<VariableRecord>> = Vec::new();
     for group in &groups {
-        variables.push(group.iter().map(|name| parse_single_variable(name)).collect::<Result<_>>()?);
-    }
-    if interacted {
-        let mut keys = HashSet::new();
-        for var in variables.iter().flatten() {
-            reject_factors(std::slice::from_ref(var), "in an interaction; write i(f, x) instead of i(f):x")?;
-            if !keys.insert(owned_key(var)) {
-                return Err(Error::Message(format!(
-                    "{} appears twice in the interaction {}; write I(x^2) for the square of x",
-                    py_repr(&var.display_name),
-                    py_repr(term)
+        let mut parsed = Vec::with_capacity(group.len());
+        for name in group {
+            let mut found = parse_variables(name)?;
+            if found.len() != 1 {
+                return Err(Error::Unsupported(format!(
+                    "a variable in ':' and '*' can have one shift only; write the interactions of {} out",
+                    py_repr(name)
                 )));
             }
+            parsed.append(&mut found);
+        }
+        variables.push(parsed);
+    }
+    let mut keys = HashSet::new();
+    for var in variables.iter().flatten() {
+        reject_factors(std::slice::from_ref(var), "in an interaction; write i(f, x) instead of i(f):x")?;
+        if !keys.insert(owned_key(var)) {
+            return Err(Error::Message(format!(
+                "{} appears twice in the interaction {}; write I(x^2) for the square of x",
+                py_repr(&var.display_name),
+                py_repr(term)
+            )));
         }
     }
     // each subset of the parts joined by '*', lower orders first, as in R
@@ -953,7 +1174,7 @@ fn parse_covariates_with_interactions(
         if let Some(inner) = match_via_call(term) {
             for med_name in split_top_level(inner, ',') {
                 if !med_name.is_empty() {
-                    let var = parse_single_variable(&med_name)?;
+                    let var = parse_one_variable(&med_name)?;
                     if seen.insert(BTreeSet::from([owned_key(&var)])) {
                         mediators.push(var);
                     }
@@ -1003,6 +1224,7 @@ fn parse_fixed_effects(
         if term.is_empty() {
             continue;
         }
+        reject_shifts(term, "in fixed effects")?;
         if term.contains("%in%") {
             let parts: Vec<&str> = term.split("%in%").map(str::trim).collect();
             if parts.len() != 2 || parts[0].is_empty() || parts[1].is_empty() {
@@ -1258,6 +1480,13 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
     } else {
         (Vec::new(), Vec::new())
     };
+    reject_sunab(&instruments, "as an instrument")?;
+    if !endogenous.is_empty() {
+        reject_sunab(&covariates, "in a model with instruments")?;
+    }
+    if covariates.iter().filter(|v| v.is_sunab()).count() > 1 {
+        return Err(Error::Unsupported("a model can have one sunab() only".into()));
+    }
     // an endogenous interaction is no control, as for single variables in model_spec
     fn variables(name: &str) -> BTreeSet<&str> {
         name.split(':').collect()
@@ -1645,7 +1874,10 @@ enum SpecExpr {
     Num(SpecNum),
     Sql(String, Vec<String>),
     Cell(Vec<SpecExpr>),
+    /// The column `k` periods earlier.
+    Shift(String, i64),
     Factor { column: String, reference: Option<String>, by: Option<Box<SpecTerm>> },
+    Sunab { cohort: String, time: String, ref_p: i64, ref_c: Option<i64> },
     Unary(&'static str, Box<SpecExpr>),
     Binary(&'static str, Box<SpecExpr>, Box<SpecExpr>),
 }
@@ -1653,6 +1885,16 @@ enum SpecExpr {
 impl SpecExpr {
     fn is_pow(&self) -> bool {
         matches!(self, SpecExpr::Binary("^", _, _))
+    }
+
+    fn has_shift(&self) -> bool {
+        match self {
+            SpecExpr::Shift(..) => true,
+            SpecExpr::Unary(_, arg) => arg.has_shift(),
+            SpecExpr::Binary(_, left, right) => left.has_shift() || right.has_shift(),
+            SpecExpr::Factor { by, .. } => by.as_ref().is_some_and(|by| by.expr.has_shift()),
+            _ => false,
+        }
     }
 }
 
@@ -1695,9 +1937,13 @@ impl Serialize for SpecExpr {
                 }
                 seq.end()
             }
+            SpecExpr::Shift(c, k) => ("shift", c, k).serialize(serializer),
             SpecExpr::Factor { column, reference, by } => {
                 let by = by.as_ref().map(|by| (&by.name, &by.expr));
                 ("factor", column, reference, by.map(|b| b.0), by.map(|b| b.1)).serialize(serializer)
+            }
+            SpecExpr::Sunab { cohort, time, ref_p, ref_c } => {
+                ("sunab", cohort, time, ref_p, ref_c).serialize(serializer)
             }
             SpecExpr::Unary(op, arg) => {
                 let mut seq = serializer.serialize_seq(Some(2))?;
@@ -2286,9 +2532,11 @@ fn parse_expr_text(text: &str, sql: &str, is_subset: bool) -> SpecExpr {
 
 /// The condition in `subset`: a formula such as `~ year >= 2000 & state != "CA"`, or SQL text.
 fn parse_subset(text: &str) -> Result<SpecExpr> {
+    // SQL text is looked at when the model is fitted, see `panel::check`
     let Some(formula) = text.trim_start().strip_prefix('~') else {
         return Ok(parse_expr_text(text, text, true));
     };
+    reject_shifts(text, "in subset")?;
     let parsed = tokenize_expr(formula, true).and_then(|toks| {
         let mut parser = ExprParser { toks: &toks, pos: 0, is_subset: false };
         let expr = parser.parse_or(0)?;
@@ -2317,6 +2565,7 @@ struct ModelSpecOptions {
     weights_type: String,
     subset: Option<String>,
     singletons: String,
+    panel: Option<String>,
 }
 
 impl Default for ModelSpecOptions {
@@ -2328,6 +2577,7 @@ impl Default for ModelSpecOptions {
             weights_type: "aweights".to_string(),
             subset: None,
             singletons: "iterative".to_string(),
+            panel: None,
         }
     }
 }
@@ -2362,6 +2612,8 @@ struct ModelSpecJson {
     effects: Vec<SpecTerm>,
     clusters: Vec<SpecTerm>,
     dependence: Vec<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    near: Option<crate::dependence::NearSpec>,
     nested: Vec<(String, SpecTerm)>,
     intercept: bool,
     vcov: String,
@@ -2369,6 +2621,8 @@ struct ModelSpecJson {
     #[serde(skip_serializing_if = "Option::is_none")]
     weights: Option<SpecWeights>,
     sample: SpecSample,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    panel: Option<crate::spec::Panel>,
 }
 
 fn variable_to_term(var: &VariableRecord) -> Result<SpecTerm> {
@@ -2409,6 +2663,7 @@ fn parse_weights(text: &str) -> Result<SpecTerm> {
             py_repr(text)
         ))
     };
+    reject_shifts(text, "in weights")?;
     let term = text.trim();
     let term = term.strip_prefix('~').unwrap_or(term);
     if term.contains('~') {
@@ -2426,10 +2681,32 @@ fn parse_weights(text: &str) -> Result<SpecTerm> {
         + parsed.instruments.len()
         + parsed.mediators.len();
     let term = variable_to_term(var)?;
-    if others > 0 || !parsed.has_intercept || matches!(term.expr, SpecExpr::Factor { .. }) {
+    if others > 0 || !parsed.has_intercept || var.is_factor() {
         return Err(wrong());
     }
     Ok(term)
+}
+
+/// `~ firm + year`: the unit, then the time.
+pub(crate) fn parse_panel(text: &str) -> Result<crate::spec::Panel> {
+    let column = |part: &str| {
+        let part = part.trim();
+        match part.strip_prefix('`').and_then(|p| p.strip_suffix('`')) {
+            Some(name) => (!name.is_empty() && !name.contains('`')).then(|| name.to_string()),
+            None => is_simple_identifier(part).then(|| part.to_string()),
+        }
+    };
+    let found = text.trim().strip_prefix('~').and_then(|rest| {
+        let (unit, time) = rest.split_once('+')?;
+        Some((column(unit)?, column(time)?))
+    });
+    match found {
+        Some((unit, time)) if unit != time => Ok(crate::spec::Panel { unit, time }),
+        _ => Err(Error::Message(format!(
+            "panel names two columns, the unit and then the time, as in '~ firm + year', got {}",
+            py_repr(text)
+        ))),
+    }
 }
 
 pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
@@ -2440,7 +2717,8 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
             .map_err(|e| Error::Message(format!("invalid model_spec options: {e}")))?
     };
 
-    let dep = crate::dependence::parse_dependence(&options.vcov)
+    let panel = options.panel.as_deref().map(parse_panel).transpose()?;
+    let dep = crate::dependence::parse_dependence(&options.vcov, panel.as_ref())
         .map_err(crate::dependence::DependenceError::into_core_error)?;
     let parsed = parse_formula_record(formula)?;
 
@@ -2456,7 +2734,7 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         });
     }
 
-    let clusters: Vec<SpecTerm> = crate::dependence::cluster_columns(&dep.terms)
+    let clusters: Vec<SpecTerm> = crate::dependence::cluster_columns(&dep)
         .into_iter()
         .map(|name| SpecTerm {
             expr: SpecExpr::Col(name.clone()),
@@ -2553,6 +2831,13 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         None => None,
     };
 
+    let mut numeric = outcomes.iter().chain(&exogenous).chain(&endogenous).chain(&instruments).chain(&mediators);
+    if panel.is_none() {
+        if let Some(term) = numeric.find(|t| t.expr.has_shift()) {
+            return Err(crate::panel::missing_panel(&term.name));
+        }
+    }
+
     let spec = ModelSpecJson {
         outcomes,
         exogenous,
@@ -2562,6 +2847,7 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
         effects,
         clusters,
         dependence: dep.terms,
+        near: dep.near,
         nested,
         intercept: parsed.has_intercept,
         vcov: dep.method,
@@ -2571,6 +2857,7 @@ pub fn model_spec(formula: &str, options_json: &str) -> Result<String> {
             where_expr,
             singletons: options.singletons,
         },
+        panel,
     };
 
     serde_json::to_string(&spec)

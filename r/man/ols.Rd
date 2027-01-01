@@ -14,7 +14,8 @@ ols(
   memory_limit = NULL,
   ssc = NULL,
   weights = NULL,
-  weights_type = "aweights"
+  weights_type = "aweights",
+  panel = NULL
 )
 }
 \arguments{
@@ -25,6 +26,12 @@ Transformations: \code{log()}, \code{log1p()}, \code{exp()}, \code{sqrt()}, powe
 Factors: \code{i(f)}, \code{i(f, x)} and \code{i(f, ref = 2000)} give one coefficient per
 level, as in \code{fixest}. Text and factor columns are read as \code{i(f)}, with
 their levels in alphabetical order.
+\code{sunab(cohort, year)} is the event study of Sun and Abraham (2021) for
+staggered treatment: one coefficient per period relative to the treatment.
+\code{cohort} is the year of treatment, for never-treated units a year after the
+last one, or a value named as in \code{ref.c = 0}. \code{ref.p = -1} is the reference
+period. \link[=aggregate.omnireg]{aggregate()} gives the average effect on the
+treated.
 Other R functions, such as \code{poly()}, are not available.}
 
 \item{data}{A data frame, an Arrow table, or the path of a Parquet, CSV,
@@ -34,7 +41,12 @@ JSON or Feather file, or of a folder of Parquet files.}
 \code{"HC2"}, \code{"HC3"}, \code{"none"}, or a cluster formula (as a one- or two-sided
 formula or a string) with up to four terms after simplification, such as
 \code{~unit}, \code{~unit + year}, \code{~firm^year + state}, or \code{cluster ~ firm + year}.
-Backticks keep names with operators or spaces literally.}
+Backticks keep names with operators or spaces literally.
+\code{near(year, 3)} allows errors to be correlated if the years are at most 3
+apart: \code{~firm^near(year, 3)}, or \code{NW(3) ~ firm + year}, is Newey-West for
+panels, and \code{~near(year, 3)}, or \code{DK(3) ~ year}, is Driscoll-Kraay. With
+\code{panel}, \code{"NW(3)"} and \code{"DK(3)"} are enough. Without a lag, as in \code{"NW"}
+and \code{"DK"}, it is \code{floor(T^0.25)} for \code{T} periods. Not for mediation.}
 
 \item{subset}{Condition that selects rows, as a formula:
 \code{~ year >= 2000 & state \%in\% c("CA", "NY")}. It can use the columns of
@@ -68,14 +80,22 @@ weight of zero are dropped, the latter with a warning.}
 people behind a mean. Only their relative size matters. \code{"fweights"}:
 frequency weights, whole numbers; a row with weight 3 counts as three equal
 rows.}
+
+\item{panel}{The unit and then the time, \code{~ firm + year}. The formula can
+then use lags \code{l(x, k)}, leads \code{f(x, k)} and differences
+\code{d(x, k)}, as in \code{fixest}. A lag is the value at time \code{t - k}, not
+\code{k} rows earlier, and it sees all rows of \code{data}, also those that
+\code{subset} removes. The time must be whole numbers and counts in steps of 1.
+The \code{vcov} shorthands \code{"NW"} and \code{"DK"} also take their columns from here.}
 }
 \value{
 A list of class \code{omnireg} with \code{coefficients}, \code{vcov}, \code{nobs},
 \code{df.residual}, \code{estimator}, \code{formula}, \code{se_type}, \code{fixef_vars}, \code{dropped}
 (collinear terms), \code{fit_stats} (RMSE, R2, adjusted and within R2,
 log-likelihood, AIC and BIC), \code{first_stage} (instruments), \code{equations} and
-\code{effects} (mediation), \code{weights} and \code{weights_type} (only with weights), and
-\code{core_version}. For mediation, \code{coefficients} are those
+\code{effects} (mediation), \code{weights} and \code{weights_type} (only with weights),
+\code{panel} (only with a panel), \code{aggregates} (only with \code{sunab()}), \code{n_periods} (only with \code{near()}, \code{NW} or \code{DK})
+and \code{core_version}. For mediation, \code{coefficients} are those
 of the outcome equation, and \code{effects} has the direct, indirect and total
 effects.
 }

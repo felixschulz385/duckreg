@@ -211,8 +211,6 @@ pub struct Scores<'a> {
     pub robust: bool,
 }
 
-/// What estimation needs from a prepared (absorbed, compressed) frame, whatever holds the rows.
-/// The specification is `omnireg/core/engines/contract.py`.
 /// Which scores belong together: those with equal `cols`, and with `near` also those whose times
 /// differ by at most `lag`, with the weight `1 - d / (lag + 1)`. Without both, each observation.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -227,6 +225,8 @@ pub struct Near {
     pub lag: u32,
 }
 
+/// What estimation needs from a prepared (absorbed, compressed) frame, whatever holds the rows.
+/// The specification is `omnireg/core/engines/contract.py`.
 pub trait Engine {
     fn gram(&mut self, cols: &[String]) -> Result<Gram>;
     fn count_groups(&mut self, keys: &[String]) -> Result<usize>;

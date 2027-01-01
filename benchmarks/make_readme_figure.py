@@ -2,7 +2,7 @@
 """Generate docs/img/benchmark-speed.svg directly from saved sciCORE benchmark CSVs.
 
 Produces a minimal, transparent-canvas, GitHub light/dark-safe 2-panel SVG:
-  Left:  100M-row memory-cap survival tracks (192 -> 2 GB) for duckreg, fixest, pyfixest
+  Left:  100M-row memory-cap survival tracks (192 -> 2 GB) for omnireg, fixest, pyfixest
   Right: Peak RAM (GiB) & wall time on 100M and 10M Parquet workloads
 """
 
@@ -31,9 +31,9 @@ def _fmt_time(sec: float) -> str:
 def build_svg(
     runs_dir: Path,
     *,
-    std_csv: str = "std_parquet_v07_results.csv",
-    ooc_csv: str = "ooc_v07_results.csv",
-    version: str = "v0.7",
+    std_csv: str = "standard-parquet-v091/results.csv",
+    ooc_csv: str = "ooc-v091/results.csv",
+    version: str = "v0.9.1",
 ) -> str:
     std = pd.read_csv(runs_dir / std_csv)
     ooc = pd.read_csv(runs_dir / ooc_csv)
@@ -47,9 +47,9 @@ def build_svg(
             float(grp["peak_rss_mb"].median()) / 1024.0 if grp["peak_rss_mb"].notna().any() else math.nan,
         )
 
-    dr_ooc = ooc[ooc["package"] == "duckreg"]
+    dr_ooc = ooc[ooc["package"] == "omnireg"]
     if len(dr_ooc) != 30 or (dr_ooc["status"] != "success").any():
-        raise ValueError(f"Expected 30/30 successful duckreg OOC runs, got {dr_ooc['status'].value_counts().to_dict()}")
+        raise ValueError(f"Expected 30/30 successful omnireg OOC runs, got {dr_ooc['status'].value_counts().to_dict()}")
 
     ooc_models = [
         ("Pooled", "ooc_low_fe", "pooled"),
@@ -69,7 +69,7 @@ def build_svg(
             & (std_m["threads"] == threads)
         ]
         out: dict[str, tuple[float, float]] = {}
-        for pkg in ("duckreg", "fixest", "pyfixest"):
+        for pkg in ("omnireg", "fixest", "pyfixest"):
             p = sub[sub["package"] == pkg]
             if p.empty:
                 raise ValueError(f"Missing std-parquet slice for {pkg}: {(track, model, n, k, vcov, threads)}")
@@ -80,7 +80,7 @@ def build_svg(
         return out
 
     row_100m: dict[str, tuple[float, float]] = {}
-    for pkg in ("duckreg", "fixest", "pyfixest"):
+    for pkg in ("omnireg", "fixest", "pyfixest"):
         st, ws, rss = ooc_lookup[("ooc_low_fe", "pooled", 192, pkg)]
         if st != "success" or math.isnan(ws) or math.isnan(rss):
             raise ValueError(f"Missing 100M pooled 192 GB entry for {pkg}")
@@ -97,12 +97,12 @@ def build_svg(
     # Transparent canvas adapts cleanly to GitHub light, dark, and dimmed themes
     # -------------------------------------------------------------------------
     W, H = 880, 384
-    pkgs = [("duckreg", "var(--dr)"), ("fixest", "var(--fx)"), ("pyfixest", "var(--pf)")]
+    pkgs = [("omnireg", "var(--dr)"), ("fixest", "var(--fx)"), ("pyfixest", "var(--pf)")]
 
     parts: list[str] = []
     parts.append(f'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" width="{W}" height="{H}" role="img" aria-labelledby="title desc">
-  <title id="title">duckreg {html.escape(version)} benchmarks</title>
-  <desc id="desc">Comparison of duckreg, R fixest, and pyfixest on 100M-row memory-cap survival down to 2 GB and peak memory usage on 10M-100M Parquet datasets.</desc>
+  <title id="title">omnireg {html.escape(version)} benchmarks</title>
+  <desc id="desc">Comparison of omnireg, R fixest, and pyfixest on 100M-row memory-cap survival down to 2 GB and peak memory usage on 10M-100M Parquet datasets.</desc>
   <style>
     :root {{
       --ink: #1d1d1f;
@@ -149,7 +149,7 @@ def build_svg(
   <!-- Shared Legend (flush right) -->
   <g transform="translate(652, 16)">
     <circle cx="5" cy="5" r="4.5" fill="var(--dr)"/>
-    <text x="15" y="9" class="legend-dr">duckreg</text>
+    <text x="15" y="9" class="legend-dr">omnireg</text>
     <circle cx="84" cy="5" r="4.5" fill="var(--fx)"/>
     <text x="94" y="9" class="legend">fixest</text>
     <circle cx="148" cy="5" r="4.5" fill="var(--pf)"/>
@@ -218,7 +218,7 @@ def build_svg(
             if ok_caps:
                 x_start = cap_xs[ok_caps[0]]
                 x_end = cap_xs[ok_caps[-1]]
-                bar_h = 8.0 if pkg == "duckreg" else 7.2
+                bar_h = 8.0 if pkg == "omnireg" else 7.2
                 r = bar_h / 2.0
                 if len(ok_caps) > 1:
                     parts.append(
@@ -229,8 +229,8 @@ def build_svg(
                 else:
                     parts.append(f'  <circle cx="{x_start:.1f}" cy="{py:.1f}" r="{r + 0.4:.1f}" fill="{color}"/>')
 
-                # Quiet time label only on duckreg at 2 GB
-                if pkg == "duckreg":
+                # Quiet time label only on omnireg at 2 GB
+                if pkg == "omnireg":
                     ws = ooc_lookup[(track, model, ok_caps[-1], pkg)][1]
                     parts.append(
                         f'  <text x="{x_end + 12:.1f}" y="{py + 3.8:.1f}" class="val-dr">{_fmt_time(ws)}</text>'
@@ -275,8 +275,8 @@ def build_svg(
         gb, ws = row_100m[pkg]
         w_bar = max(4.0, (gb / max_100) * b_span)
         parts.append(f'  <rect x="{b_left:.1f}" y="{py:.1f}" width="{w_bar:.1f}" height="{bar_h:.1f}" rx="{bar_h / 2:.1f}" fill="{color}"/>')
-        vcls = "val-dr" if pkg == "duckreg" else "val"
-        gb_txt = f"{gb:.1f} GiB" if pkg == "duckreg" else f"{gb:.1f}"
+        vcls = "val-dr" if pkg == "omnireg" else "val"
+        gb_txt = f"{gb:.1f} GiB" if pkg == "omnireg" else f"{gb:.1f}"
         parts.append(
             f'  <text x="{b_left + w_bar + 7:.1f}" y="{py + 8.0:.1f}" class="{vcls}">{gb_txt}'
             f'<tspan class="val-t">  {_fmt_time(ws)}</tspan></text>'
@@ -305,8 +305,8 @@ def build_svg(
             gb, ws = data[pkg]
             w_bar = max(4.0, (gb / max_10) * b_span)
             parts.append(f'  <rect x="{b_left:.1f}" y="{py:.1f}" width="{w_bar:.1f}" height="{bar_h:.1f}" rx="{bar_h / 2:.1f}" fill="{color}"/>')
-            vcls = "val-dr" if pkg == "duckreg" else "val"
-            gb_txt = f"{gb:.1f} GiB" if pkg == "duckreg" else f"{gb:.1f}"
+            vcls = "val-dr" if pkg == "omnireg" else "val"
+            gb_txt = f"{gb:.1f} GiB" if pkg == "omnireg" else f"{gb:.1f}"
             parts.append(
                 f'  <text x="{b_left + w_bar + 7:.1f}" y="{py + 8.0:.1f}" class="{vcls}">{gb_txt}'
                 f'<tspan class="val-t">  {_fmt_time(ws)}</tspan></text>'
@@ -319,9 +319,9 @@ def build_svg(
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
-    parser.add_argument("--std-csv", default="std_parquet_v07_results.csv")
-    parser.add_argument("--ooc-csv", default="ooc_v07_results.csv")
-    parser.add_argument("--version", default="v0.7")
+    parser.add_argument("--std-csv", default="standard-parquet-v091/results.csv")
+    parser.add_argument("--ooc-csv", default="ooc-v091/results.csv")
+    parser.add_argument("--version", default="v0.9.1")
     parser.add_argument("--out", type=Path, default=DEFAULT_OUT)
     args = parser.parse_args()
 

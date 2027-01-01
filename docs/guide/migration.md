@@ -2,7 +2,7 @@
 
 What to check when you update. The full list of changes is in the [release history](../development/release-history.md).
 
-## 0.9.1 (planned)
+## 0.9.1
 
 - In Python, `se_method` is renamed to `vcov`. Passing `se_method=` to `ols()` raises a `TypeError` that names `vcov`. There is no transition period.
 - `vcov` accepts cluster formulas such as `"~ firm^year + state"` (up to four terms after simplification). `{"CRV1": "a^b"}` always groups by the columns `a` and `b`, without replacing `^` by `_` or emitting a warning. `{"CRV1": "a_b"}` always means the column `a_b`, even when the model has the fixed effect `a^b`.

@@ -55,7 +55,7 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Interactions of three or more | ● | ● | ● | | | done |
 | Factor variables `i(f)`, `C(f)`, text columns | ● | ● | ● | | | done |
 | `i(f, x)`, reference levels, binning | ● | ● | ◐ no binning, one reference level | | | done |
-| Lags, leads, differences `l()`, `f()`, `d()` | ● | – | – | Very good: window functions, with a check for gaps in time | M | planned |
+| Lags, leads, differences `l()`, `f()`, `d()` | ● | – | ● | Very good: window functions, with a check for gaps in time | M | done |
 | Polynomials, splines | ● | ● | – | Splines need knots first, then fixed SQL | M | no |
 | No intercept | ● | ● | ● | | | done |
 | Formula macros and interpolation | ● | – | – | Python f-strings do this | | no |

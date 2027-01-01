@@ -365,3 +365,46 @@ test_that("with a period missing everywhere, near() uses the values of time, unl
   ref <- feols(y ~ x, long, vcov = fixest::DK(2), panel.id = ~ firm + year)
   expect_false(isTRUE(all.equal(unname(vcov(m)), unname(vcov(ref)), tolerance = 1e-8, check.attributes = FALSE)))
 })
+
+test_that("sunab() matches fixest", {
+  data("base_stagg", package = "fixest", envir = environment())
+  did <- base_stagg
+  did$w <- 1 + did$id %% 5
+  set.seed(6)
+  did <- did[sample(nrow(did), 850), ] # unbalanced, in any order
+  for (engine in c("memory", "duckdb")) {
+    for (vcov in list("iid", ~id)) {
+      for (w in list(NULL, ~w)) {
+        m <- ols(y ~ x1 + sunab(year_treated, year) | id + year, did, vcov = vcov, weights = w, engine = engine)
+        ref <- feols(y ~ x1 + sunab(year_treated, year) | id + year, did, vcov = vcov, weights = w)
+        expect_same(m, ref)
+        for (agg in c("att", "cohort")) {
+          expect_equal(as.matrix(aggregate(m, agg)[, -1]), aggregate(ref, agg), tolerance = 1e-6, ignore_attr = TRUE)
+          expect_equal(aggregate(m, agg)$term, unname(rownames(aggregate(ref, agg))))
+        }
+      }
+    }
+    # cohort 2 has no such period, so one of its effects is collinear
+    m <- suppressWarnings(ols(y ~ x1 + sunab(year_treated, year, ref.p = -2) | id + year, did, vcov = ~id, engine = engine))
+    expect_same(m, feols(y ~ x1 + sunab(year_treated, year, ref.p = -2) | id + year, did, vcov = ~id))
+    joint <- test_coef(m, "pretrends")
+    expect_equal(joint$df, sum(grepl("::-", names(coef(m)))))
+  }
+  expect_equal(nrow(aggregate(m, "period")), length(coef(m)) - 1)
+  expect_named(aggregate(m, conf.int = TRUE), names(tidy(m, conf.int = TRUE)))
+  expect_error(aggregate(ols(y ~ x1, did)), "sunab")
+  expect_null(ols(y ~ x1, did)$aggregates)
+  expect_error(aggregate(m, "year"), "`agg`")
+})
+
+test_that("cohorts treated before the data start are no controls in sunab(), unlike in fixest", {
+  data("base_stagg", package = "fixest", envir = environment())
+  late <- base_stagg[base_stagg$year >= 4, ]
+  fml <- y ~ x1 + sunab(year_treated, year) | id + year
+  ref <- feols(fml, late[late$year_treated > 4, ], vcov = ~id)
+  for (engine in c("memory", "duckdb")) {
+    expect_warning(m <- ols(fml, late, vcov = ~id, engine = engine), "cohorts 2, 3, 4: ")
+    expect_same(m, ref)
+  }
+  expect_false(isTRUE(all.equal(aggregate(feols(fml, late, vcov = ~id), "att")[1], aggregate(m)$estimate, tolerance = 1e-3)))
+})

@@ -26,6 +26,12 @@ Transformations: \code{log()}, \code{log1p()}, \code{exp()}, \code{sqrt()}, powe
 Factors: \code{i(f)}, \code{i(f, x)} and \code{i(f, ref = 2000)} give one coefficient per
 level, as in \code{fixest}. Text and factor columns are read as \code{i(f)}, with
 their levels in alphabetical order.
+\code{sunab(cohort, year)} is the event study of Sun and Abraham (2021) for
+staggered treatment: one coefficient per period relative to the treatment.
+\code{cohort} is the year of treatment, for never-treated units a year after the
+last one, or a value named as in \code{ref.c = 0}. \code{ref.p = -1} is the reference
+period. \link[=aggregate.omnireg]{aggregate()} gives the average effect on the
+treated.
 Other R functions, such as \code{poly()}, are not available.}
 
 \item{data}{A data frame, an Arrow table, or the path of a Parquet, CSV,
@@ -88,7 +94,7 @@ A list of class \code{omnireg} with \code{coefficients}, \code{vcov}, \code{nobs
 (collinear terms), \code{fit_stats} (RMSE, R2, adjusted and within R2,
 log-likelihood, AIC and BIC), \code{first_stage} (instruments), \code{equations} and
 \code{effects} (mediation), \code{weights} and \code{weights_type} (only with weights),
-\code{panel} (only with a panel), \code{n_periods} (only with \code{near()}, \code{NW} or \code{DK})
+\code{panel} (only with a panel), \code{aggregates} (only with \code{sunab()}), \code{n_periods} (only with \code{near()}, \code{NW} or \code{DK})
 and \code{core_version}. For mediation, \code{coefficients} are those
 of the outcome equation, and \code{effects} has the direct, indirect and total
 effects.

@@ -42,6 +42,7 @@ The data can be a data frame, an Arrow table, a file or a folder of Parquet file
 | 2SLS | `y ~ x \| unit \| d ~ z` |
 | Mediation | `y ~ x + via(m) \| unit` |
 | Lags, leads, differences | `y ~ l(x, 1:2) + d(z) \| unit`, with `panel = ~ unit + year` |
+| Sun-Abraham event study | `y ~ sunab(cohort, year) \| unit + year`, then `aggregate(m, "att")` |
 | Newey-West, Driscoll-Kraay | `vcov = NW(3) ~ unit + year`, `vcov = DK(3) ~ year` |
 
 `coef()`, `vcov()`, `confint()`, `test_coef()`, `nobs()`, `logLik()`, `AIC()`, `BIC()`, `tidy()` and `glance()` work on the result. `glance()` includes R², adjusted and within R², and RMSE. Models with instruments have no log-likelihood. `modelsummary` also needs the package `broom`. You can save the result with `saveRDS()`.
@@ -54,6 +55,7 @@ The data can be a data frame, an Arrow table, a file or a folder of Parquet file
 - `weights = ~pop` takes analytic weights, as in `fixest`; `weights_type = "fweights"` makes them frequency weights. With analytic weights, the log-likelihood is that of `lm()`, so it differs from `fixest`, and so do AIC and BIC. R² of models with instruments differs too, see [differences](../docs/algorithms/variance.md#7-differences).
 - `subset` is a formula, `subset = ~ year >= 2000 & state == "CA"`, or SQL text. The formula can use columns of the data only.
 - `l()`, `f()` and `d()` take one time step as 1, while `fixest` takes the smallest step in the data. See [lags, leads and differences](../docs/guide/formulas.md#lags-leads-and-differences).
+- `sunab()` leaves out cohorts that are treated in every period, while `fixest` uses those treated before the first period as controls. See [Sun-Abraham](../docs/guide/formulas.md#staggered-treatment-sun-abraham).
 - R functions such as `poly()` do not work in formulas. Create the columns first.
 - Column names with spaces do not work, and neither do two columns whose names differ only in case, such as `x` and `X`.
 - There is no `predict()` or `residuals()` yet.

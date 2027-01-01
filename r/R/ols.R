@@ -10,6 +10,12 @@
 #'   Factors: `i(f)`, `i(f, x)` and `i(f, ref = 2000)` give one coefficient per
 #'   level, as in `fixest`. Text and factor columns are read as `i(f)`, with
 #'   their levels in alphabetical order.
+#'   `sunab(cohort, year)` is the event study of Sun and Abraham (2021) for
+#'   staggered treatment: one coefficient per period relative to the treatment.
+#'   `cohort` is the year of treatment, for never-treated units a year after the
+#'   last one, or a value named as in `ref.c = 0`. `ref.p = -1` is the reference
+#'   period. [aggregate()][aggregate.omnireg] gives the average effect on the
+#'   treated.
 #'   Other R functions, such as `poly()`, are not available.
 #' @param data A data frame, an Arrow table, or the path of a Parquet, CSV,
 #'   JSON or Feather file, or of a folder of Parquet files.
@@ -62,7 +68,7 @@
 #'   (collinear terms), `fit_stats` (RMSE, R2, adjusted and within R2,
 #'   log-likelihood, AIC and BIC), `first_stage` (instruments), `equations` and
 #'   `effects` (mediation), `weights` and `weights_type` (only with weights),
-#'   `panel` (only with a panel), `n_periods` (only with `near()`, `NW` or `DK`)
+#'   `panel` (only with a panel), `aggregates` (only with `sunab()`), `n_periods` (only with `near()`, `NW` or `DK`)
 #'   and `core_version`. For mediation, `coefficients` are those
 #'   of the outcome equation, and `effects` has the direct, indirect and total
 #'   effects.
@@ -368,6 +374,8 @@ new_omnireg <- function(fit, spec, text) {
     list(weights = spec$weights$term$name, weights_type = spec$weights$type)
   }, if (!is.null(fit$vcov_meta$n_periods)) {
     list(n_periods = fit$vcov_meta$n_periods)
+  }, if (length(fit$aggregates)) {
+    list(aggregates = fit$aggregates)
   }, if (!is.null(spec$panel)) {
     list(panel = paste(spec$panel$unit, spec$panel$time, sep = " + "))
   }), class = "omnireg")

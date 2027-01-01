@@ -128,6 +128,39 @@ glance.omnireg <- function(x, ...) {
   )
 }
 
+#' Other averages of a Sun-Abraham event study
+#'
+#' A model with `sunab()` reports the average effect by period relative to the
+#' treatment. This function averages the same estimates in another way, without
+#' a new fit. Each average weights the cohorts and periods by their rows, and
+#' treats these shares as known, as `fixest` does.
+#'
+#' @param x A model fitted with [ols()] and `sunab()` in its formula.
+#' @param agg `"att"`: the average effect on the treated. `"cohort"`: one average
+#'   per cohort. Both are over the periods from the treatment on. `"period"`: the
+#'   averages by relative period that the model reports.
+#' @param ... Passed on to `tidy()`: `conf.int` and `conf.level`.
+#' @return A data frame with the columns of `tidy()`.
+#' @importFrom stats aggregate
+#' @export
+aggregate.omnireg <- function(x, agg = "att", ...) {
+  if (is.null(x$aggregates)) stop("aggregate() needs a model with sunab()", call. = FALSE)
+  if (!is.character(agg) || length(agg) != 1L || !agg %in% c("att", "cohort", "period")) {
+    stop("`agg` must be \"att\", \"cohort\" or \"period\"", call. = FALSE)
+  }
+  if (agg == "period") {
+    table <- tidy.omnireg(x, ...)
+    out <- table[table$term %in% x$factor_terms[[grep("^sunab\\(", names(x$factor_terms))]], ]
+    rownames(out) <- NULL
+    return(out)
+  }
+  found <- x$aggregates[[agg]]
+  names <- as.character(found$names)
+  x$coefficients <- stats::setNames(as.numeric(found$coefficients), names)
+  x$vcov <- if (!is.null(found$std_errors)) diag(as.numeric(found$std_errors)^2, length(names))
+  tidy.omnireg(x, ...)
+}
+
 #' Test a linear or nonlinear hypothesis
 #'
 #' Tests one or more restrictions written as text on the coefficients of a

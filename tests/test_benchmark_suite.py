@@ -331,7 +331,7 @@ def test_compare_versions(tmp_path):
 
     call("gen", "threeway", 8000, tmp_path)
     out = tmp_path / "out.jsonl"
-    call("run", out, 4, 1, tmp_path, f"a={root}:duckdb,b={root}:memory", *(f"threeway:8000:{m}" for m in ("pooled", "hc3", "fe", "iv", "med")))
+    call("run", out, 4, 1, tmp_path, f"a={root}:duckdb,b={root}:memory", *(f"threeway:8000:{m}" for m in ("hc3", "iv", "med")))  # each fit starts Python anew
     records = [json.loads(line) for line in out.read_text().splitlines()]
-    assert [r["engine"] for r in records] == ["duckdb", "memory"] * 5
-    assert len(call("report", out).splitlines()) == 12
+    assert [r["engine"] for r in records] == ["duckdb", "memory"] * 3
+    assert len(call("report", out).splitlines()) == 8

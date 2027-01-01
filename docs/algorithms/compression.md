@@ -74,8 +74,8 @@ The estimation sample. With fixed effects, compression comes after [absorption](
 ## 8. Checks
 
 - Same answers with and without grouping, both engines: `rust/tests/test_arrays.py::test_compression_options`, `rust/tests/test_trial.py::test_compression_options`, `test_vcov.py::test_e2e_pooled_ols_twoway_matches_oracle`
-- HC2 and HC3: `test_audit_v06.py::test_hc23_compressed_equals_raw_without_warning`
+- HC2 and HC3: `test_compression.py::test_hc23_compressed_equals_raw_without_warning`
 - Rounding: the same two tests, and `test_linear_engines.py::test_rounding_of_ties_is_the_same_in_both_engines`
-- Automatic choice: `test_audit_v07.py::test_discrete_transforms_are_compressed`, `::test_continuous_transforms_are_not_compressed`
+- Automatic choice: `test_compression.py::test_discrete_transforms_are_compressed`, `::test_continuous_transforms_are_not_compressed`
 
 Code: `compress`, `gram`, `meat` and the automatic choice are in `engine.rs` and `arrays.rs` in `rust/core/src/`.

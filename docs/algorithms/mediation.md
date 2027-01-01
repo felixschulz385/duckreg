@@ -70,9 +70,9 @@ Cluster, singleton, and two-way non-PSD cases follow [variance](variance.md#6-sp
 ## 8. Checks
 
 - Each equation matches `omnireg` OLS/FE; stacked influence-function SEs for `iid`, `HC1`, `CRV1`, two-way `CRV1`, 0–2 effects, 1 and 3 correlated mediators, mean `1e8` exposure: `test_mediation.py`
-- Clustered cross-equation SEs and non-positive transform drops: `test_audit_v07.py`
-- Correlated mediators and collinearity rules: `test_audit_v06.py`, `test_econ_audit_batch1.py`
+- Clustered cross-equation SEs: `test_mediation.py`; rows with a non-positive value in a logarithm: `test_missing_values.py`
+- Correlated mediators: `test_mediation.py`; collinearity rules: `test_collinearity.py`
 - Saved results of the earlier Python version, with controls, random models, small samples and negative variances: `rust/tests/test_mediation_core.py`
-- Two-way clustering and no-intercept parity: `test_vcov.py`, `test_econ_audit_batch4.py`
+- Two-way clustering and no-intercept parity: `test_vcov.py`, `test_no_intercept.py`
 
 Code: `fit_mediation` in `rust/core/src/vcov.rs`; `DuckMediation` in `omnireg/estimators/DuckMediation.py`.

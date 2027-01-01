@@ -20,7 +20,7 @@ import pandas as pd
 import pytest
 from unittest.mock import patch
 
-from omnireg import _core, ols
+from omnireg import DuckMediation, _core, ols
 from tests.helpers import (
     assert_coef_se_close,
     assert_coef_near_true,
@@ -621,3 +621,161 @@ class TestObservationCount:
             "the compressed row count is used instead of nobs"
         )
         assert model.vcov_meta.get('N', model.nobs) == len(panel_data)
+
+
+@pytest.mark.parametrize("order", ["firm + industry", "industry + firm"])
+def test_fe_nesting_detected_in_either_fe_order(order):
+    rng = np.random.default_rng(9)
+    firm = np.repeat(np.arange(100), 8)
+    industry = (firm % 10)[:]  # each firm maps to one industry; industry is coarser
+    year = np.tile(np.arange(8), 100)
+    x = rng.normal(size=firm.size)
+    y = x + rng.normal(size=firm.size)
+    df = pd.DataFrame({"y": y, "x": x, "firm": firm, "industry": industry, "year": year})
+    m = ols(f"y ~ x | {order} + year", data=df, vcov="HC1", engine="duckdb")
+    k_fe, n_fe, k_nested, n_nested = m.get_vcov_fe_params()
+    assert (k_nested, n_nested) == (10, 1)  # industry (10 levels) is spanned by firm
+    assert k_fe == 100 + 10 + 8 and n_fe == 3
+
+
+def test_fe_nesting_reused_across_backends_and_estimators():
+    rng = np.random.default_rng(55)
+    n_firms, n_years = 60, 6
+    firm = np.repeat(np.arange(n_firms), n_years)
+    industry = firm // 10  # firm nested in industry
+    year = np.tile(np.arange(n_years), n_firms)
+    cluster = firm // 15   # firm & industry also nested in cluster
+    x = rng.standard_normal(len(firm))
+    z = rng.standard_normal(len(firm))
+    endog = 0.8 * z + 0.2 * x + rng.standard_normal(len(firm)) * 0.4
+    med = 0.6 * x + rng.standard_normal(len(firm)) * 0.4
+    y = 1.2 * x + 1.5 * endog + 0.5 * med + 0.1 * firm + 0.2 * year + rng.standard_normal(len(firm))
+    df = pd.DataFrame({
+        "firm": firm, "industry": industry, "year": year, "cluster": cluster,
+        "x": x, "z": z, "endog": endog, "med": med, "y": y,
+    })
+
+    # End-to-end DuckFE (both FE orders, both demean backends, clustered and non-clustered)
+    for fe_formula in ("firm + industry + year", "year + industry + firm"):
+        for se in ("HC1", {"CRV1": "cluster"}):
+            m_duck = ols(f"y ~ x | {fe_formula}", data=df, vcov=se, engine="duckdb")
+            m_np = ols(f"y ~ x | {fe_formula}", data=df, vcov=se, engine="memory")
+            assert m_np.get_vcov_fe_params() == m_duck.get_vcov_fe_params()
+            np.testing.assert_allclose(m_np.vcov, m_duck.vcov, rtol=1e-10, atol=1e-10)
+
+    # Duck2SLS and DuckMediation count nesting as OLS does
+    iv_m = ols("y ~ x | firm + industry + year | (endog ~ z)", data=df, vcov="HC1", engine="memory")
+    med_m = DuckMediation(
+        db_name=":memory:",
+        table_name="med_tbl",
+        outcome="y",
+        exposures=["x"],
+        mediators=["med"],
+        fe_cols=["firm", "industry", "year"],
+        engine="memory",
+        seed=42,
+    )
+    med_m.conn.register("med_tbl", df)
+    med_m.fit(vcov="HC1")
+    assert iv_m.point_estimate is not None and med_m.point_estimate is not None
+    ols_m = ols("y ~ x | firm + industry + year", data=df, vcov="HC1", engine="memory")
+    assert iv_m.get_vcov_fe_params()[1:] == ols_m.get_vcov_fe_params()[1:]
+    assert med_m.get_vcov_fe_params()[1:] == ols_m.get_vcov_fe_params()[1:]
+
+
+def test_bijective_and_3fe_chain():
+    rng = np.random.default_rng(61)
+    n = 120
+    firm = np.repeat(np.arange(30), 4)
+    firm_bij = firm + 100
+    state = firm // 5
+    country = state // 2
+    df = pd.DataFrame({
+        "firm": firm, "firm_bij": firm_bij, "state": state, "country": country,
+        "x": rng.standard_normal(n),
+        "y": rng.standard_normal(n) + 0.2 * firm,
+    })
+    for backend in ("duckdb", "memory"):
+        m_bij = ols("y ~ x | firm + firm_bij", data=df, vcov="HC1", engine=backend)
+        assert m_bij.get_vcov_fe_params() == (60, 2, 30, 1)
+
+        m_chain = ols("y ~ x | country + state + firm", data=df, vcov="HC1", engine=backend)
+        assert m_chain.get_vcov_fe_params() == (39, 3, 9, 2)
+
+
+def test_nested_fe_dof_subtracts_coarser_parent_and_handles_one_to_one():
+    """Nested FE DOF equals finer FE levels, not coarser parent."""
+    rng = np.random.default_rng(101)
+    n_states, firms_per_state, obs_per_firm = 5, 10, 4
+    n = n_states * firms_per_state * obs_per_firm
+    state = np.repeat(np.arange(n_states), firms_per_state * obs_per_firm)
+    firm = np.repeat(np.arange(n_states * firms_per_state), obs_per_firm)
+    x = rng.standard_normal(n)
+    y = 2.0 * x + rng.standard_normal(n_states * firms_per_state)[firm] + rng.normal(0.0, 0.5, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "state": state, "firm": firm, "firm_copy": firm})
+
+    m_nested = ols("y ~ x | state + firm", data=df, vcov="HC1")
+    m_fine_only = ols("y ~ x | firm", data=df, vcov="HC1")
+    assert m_nested.vcov_meta["dfk"] == 1 + n_states * firms_per_state
+    np.testing.assert_allclose(m_nested.se().to_numpy(), m_fine_only.se().to_numpy(), rtol=1e-7)
+
+    # 1-to-1 duplicate FE must subtract only one copy, not both
+    m_dup = ols("y ~ x | firm + firm_copy", data=df, vcov="HC1")
+    assert m_dup.vcov_meta["dfk"] == 1 + n_states * firms_per_state
+    np.testing.assert_allclose(m_dup.se().to_numpy(), m_fine_only.se().to_numpy(), rtol=1e-7)
+
+
+def test_numpy_demean_validates_nesting_and_handles_nulls():
+    """The NumPy backend validates fe_nesting and filters NULLs."""
+    bad_df = pd.DataFrame({
+        "y": [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+        "x": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8],
+        "unit": [1, 1, 2, 2, 3, 3, 4, 4],
+        "region": [10, 20, 10, 20, 10, 20, 10, 20],  # units map to two regions -> not nested
+        "year": [2020, 2021, 2020, 2021, 2020, 2021, 2020, 2021],
+    })
+    with pytest.raises(ValueError, match="not nested"):
+        ols("y ~ x | unit %in% region + region^year", data=bad_df, engine="memory")
+
+    null_df = pd.DataFrame({
+        "y": [1.0, 2.0, 3.0, 4.0, 5.0],
+        "x": [1.0, 2.0, 3.0, 4.0, 5.0],
+        "fe1": [0.0, 0.0, 1.0, 1.0, np.nan],
+    })
+    for backend in ("memory", "duckdb"):
+        m = ols("y ~ x | fe1", data=null_df, vcov="none", engine=backend)
+        assert m.n_obs == 4
+
+
+def test_numpy_demean_converged_flag():
+    """The NumPy backend reports converged accurately."""
+    rng = np.random.default_rng(151)
+    n = 100
+    df = pd.DataFrame({
+        "y": rng.standard_normal(n),
+        "x": rng.standard_normal(n),
+        "const_x": np.full(n, 5.0),
+        "fe": np.repeat(np.arange(10), 10),
+    })
+
+    m = ols(
+        "y ~ x | fe", data=df, engine="memory",
+        demean_kwargs=dict(max_iterations=1), vcov="HC1",
+    )
+    assert m.as_dict()["estimation_info"]["converged"] is True
+
+
+def test_iterative_demean_memory_guard_accounts_for_dense_matrix():
+    # R = 1_500 <= 2_000, so R^2 * 16 = 36 MB; under memory_limit='64MB',
+    # 0.45 * 64MB (~28.8MB) < 36MB -> must fall back to pcg-sql instead of a solve in memory.
+    rng = np.random.default_rng(12)
+    # Random periods connect the units well, so that pcg-sql needs few iterations.
+    n_u, n_t = 3_000, 1_500
+    rows = [(u, t) for u in range(n_u) for t in rng.choice(n_t, 3, replace=False)]
+    df = pd.DataFrame(rows, columns=["u", "t"])
+    df["x"] = rng.normal(size=len(df))
+    df["y"] = 2.0 * df["x"] + 0.01 * df["u"] + 0.02 * df["t"] + rng.normal(0, 0.2, size=len(df))
+
+    for memory_limit, method in (("64MB", "pcg-sql"), ("4GB", "direct")):
+        m = ols("y ~ x | u + t", data=df, vcov="HC1", engine="duckdb", memory_limit=memory_limit, resources="off")
+        assert m.demean_method == method

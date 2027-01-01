@@ -30,6 +30,8 @@ from omnireg.core.vcov import (
     parse_vcov_specification,
     VcovTypeNotSupportedError,
 )
+from omnireg import DuckMediation, ols
+from tests.helpers import discrete_frame
 
 
 # ============================================================================
@@ -638,3 +640,186 @@ class TestTwoWayCluster:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+ENGINES = ["memory", "duckdb"]
+
+
+def test_hc2_hc3_match_across_backends():
+    """The DuckDB backend must apply HC2/HC3 leverage scaling, not return HC1."""
+    rng = np.random.default_rng(11)
+    n = 80
+    x1 = rng.standard_normal(n)
+    x2 = rng.standard_normal(n)
+    # Add high-leverage points so HC1, HC2, HC3 clearly separate.
+    x1[:3] *= 5.0
+    y = 0.5 + 1.5 * x1 - 0.7 * x2 + rng.normal(0.0, 1.0 + np.abs(x1), size=n)
+    df = pd.DataFrame({"y": y, "x1": x1, "x2": x2})
+
+    ses = {}
+    for hc in ("HC1", "HC2", "HC3"):
+        np_m = ols("y ~ x1 + x2", data=df, vcov=hc, engine="memory")
+        db_m = ols("y ~ x1 + x2", data=df, vcov=hc, engine="duckdb")
+        np.testing.assert_allclose(db_m.vcov, np_m.vcov, rtol=1e-6, atol=1e-9)
+        ses[hc] = db_m.se().to_numpy()
+
+    assert np.all(ses["HC2"] > ses["HC1"])
+    assert np.all(ses["HC3"] > ses["HC2"])
+
+
+@pytest.mark.parametrize("vcov", ["HC2", "HC3"])
+def test_leverage_with_many_regressors_on_duckdb(vcov):
+    k = 60  # 40 already exceeded DuckDB's expression depth limit
+    df = pd.DataFrame(np.random.default_rng(3).normal(size=(400, k + 1)), columns=["y", *(f"x{i}" for i in range(k))])
+    formula = "y ~ " + " + ".join(df.columns[1:])
+    a, b = (ols(formula, data=df, vcov=vcov, engine=f) for f in ("memory", "duckdb"))
+    np.testing.assert_allclose(a.vcov, b.vcov, rtol=1e-9, atol=1e-14)
+
+
+def test_twoway_crv1_sql_single_scan_matches_numpy():
+    rng = np.random.default_rng(77)
+    n = 1500
+    c1_int = rng.integers(0, 25, size=n)
+    c2_str = np.array([f"grp_{i}" for i in rng.integers(0, 18, size=n)])
+    fe1 = rng.integers(0, 30, size=n)
+    fe2 = rng.integers(0, 12, size=n)
+    x1 = rng.standard_normal(n) + 0.2 * fe1
+    x2 = rng.integers(0, 4, size=n).astype(float)
+    z = rng.standard_normal(n)
+    endog = 0.7 * z + 0.3 * x1 + rng.standard_normal(n) * 0.5
+    y = 1.5 * x1 - 0.8 * x2 + 2.0 * endog + 0.1 * fe1 + 0.2 * fe2 + rng.standard_normal(n)
+    df = pd.DataFrame({
+        "y": y, "x1": x1, "x2": x2, "z": z, "endog": endog,
+        "fe1": fe1, "fe2": fe2, "c1": c1_int, "c2": c2_str,
+    })
+
+    for formula, compression in (
+        ("y ~ x1 + x2", -1),
+        ("y ~ x2", None),  # compressed strata
+        ("y ~ x1 + x2 | fe1 + fe2", -1),
+        ("y ~ x1 | fe1 + fe2 | (endog ~ z)", -1),
+    ):
+        m_sql = ols(formula, data=df, vcov={"CRV1": "c1 + c2"}, engine="duckdb", compression=compression)
+        m_np = ols(formula, data=df, vcov={"CRV1": "c1 + c2"}, engine="memory", compression=compression)
+        np.testing.assert_allclose(m_sql.point_estimate, m_np.point_estimate, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(m_sql.vcov, m_np.vcov, rtol=1e-10, atol=1e-10)
+
+
+def test_crv1_duckdb_out_of_core_and_mediation_duckdb_parity():
+    """DuckDB CRV1 and DuckMediation(engine='duckdb') match NumPy."""
+    rng = np.random.default_rng(207)
+    G, rep = 20, 15
+    n = G * rep
+    cl = np.repeat(np.arange(G), rep)
+    fe = np.tile(np.arange(5), n // 5)
+    x = rng.normal(size=n)
+    c = rng.normal(size=n)
+    m1 = 0.8 * x + 0.3 * c + rng.normal(0, 0.4, size=n)
+    y = 0.5 * x + 1.2 * m1 + 0.4 * c + rng.normal(0, 0.4, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "c": c, "m1": m1, "cl": cl, "fe": fe})
+
+    # CRV1 DuckDB vs NumPy (OLS and FE)
+    for formula in ("y ~ x + c", "y ~ x + c | fe"):
+        m_np = ols(formula, data=df, engine="memory", vcov={"CRV1": "cl"})
+        m_db = ols(formula, data=df, engine="duckdb", vcov={"CRV1": "cl"})
+        np.testing.assert_allclose(m_db.coef().to_numpy(), m_np.coef().to_numpy(), rtol=1e-7)
+        np.testing.assert_allclose(m_db.se().to_numpy(), m_np.se().to_numpy(), rtol=1e-6)
+
+    # DuckMediation(engine='duckdb') vs NumPy (no FE and with FE, HC1 and CRV1)
+    for formula, se in (
+        ("y ~ x + c + via(m1)", "HC1"),
+        ("y ~ x + c + via(m1) | fe", {"CRV1": "cl"}),
+    ):
+        med_np = ols(formula, data=df, engine="memory", vcov=se)
+        med_db = ols(formula, data=df, engine="duckdb", vcov=se)
+        np.testing.assert_allclose(
+            med_db.mediation_results.outcome_result.coefficients.flatten(),
+            med_np.mediation_results.outcome_result.coefficients.flatten(),
+            rtol=1e-7,
+        )
+        np.testing.assert_allclose(
+            med_db.mediation_results.outcome_result.std_errors,
+            med_np.mediation_results.outcome_result.std_errors,
+            rtol=1e-6,
+        )
+        np.testing.assert_allclose(
+            med_db.mediation_results.effects.total_indirect,
+            med_np.mediation_results.effects.total_indirect,
+            rtol=1e-7,
+        )
+        np.testing.assert_allclose(
+            med_db.mediation_results.effects.total_indirect_se,
+            med_np.mediation_results.effects.total_indirect_se,
+            rtol=1e-6,
+        )
+
+
+def _twoway_warns(seed, scale, engine):
+    r = np.random.default_rng(seed)
+    n = 60
+    df = pd.DataFrame({
+        "x": r.normal(size=n) * scale,
+        "c1": r.integers(0, 4, n),
+        "c2": r.integers(0, 4, n),
+        "y": r.normal(size=n),
+    })
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ols("y ~ x", df, vcov={"CRV1": "c1 + c2"}, engine=engine)
+    return any("positive semi-definite" in str(w.message) for w in caught)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_twoway_psd_warning_does_not_depend_on_units(engine):
+    seeds = range(30)
+    base = [_twoway_warns(s, 1.0, engine) for s in seeds]
+    assert any(base) and not all(base)
+    for scale in (1e6, 1e-6):
+        assert [_twoway_warns(s, scale, engine) for s in seeds] == base
+
+
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
+@pytest.mark.parametrize("vcov", ["iid", "HC1", {"CRV1": "g1 + g2"}])
+def test_saturated_n_le_dfk_warns_and_returns_nan_inference(engine, vcov):
+    df = pd.DataFrame({
+        "y": [1.0, 2.0, 3.0, 4.0],
+        "x1": [1.0, 0.0, 0.0, 0.0],
+        "x2": [0.0, 1.0, 0.0, 0.0],
+        "x3": [0.0, 0.0, 1.0, 0.0],
+        "g1": [0, 0, 1, 1],
+        "g2": [0, 1, 0, 1],
+    })
+    with pytest.warns(UserWarning, match="degrees of freedom"):
+        m = ols("y ~ x1 + x2 + x3", data=df, vcov=vcov, engine=engine)
+    assert np.all(np.isnan(m.se().to_numpy()))
+    assert np.all(np.isnan(m.pvalue().to_numpy()))
+    assert np.all(np.isnan(m.confint().to_numpy()))
+
+
+@pytest.mark.parametrize("engine", ["memory", "duckdb"])
+def test_single_cluster_raises_value_error(engine):
+    df = pd.DataFrame({
+        "y": [1.0, 2.0, 3.0, 4.0],
+        "x": [0.0, 1.0, 2.0, 3.0],
+        "g1": [1, 1, 1, 1],
+        "g2": [1, 2, 1, 2],
+    })
+    with pytest.raises(ValueError, match="at least 2 clusters"):
+        ols("y ~ x", data=df, vcov={"CRV1": "g1"}, engine=engine)
+    with pytest.raises(ValueError, match="at least 2 clusters"):
+        ols("y ~ x", data=df, vcov={"CRV1": "g1 + g2"}, engine=engine)
+
+
+@pytest.mark.parametrize("se", ["CRV1", {"CRV1": ""}, {"CRV1": "  "}])
+@pytest.mark.parametrize("formula", ["y ~ d", "y ~ d | q", "y ~ d + via(c)"])
+def test_bare_crv1_is_rejected_with_the_right_form(formula, se):
+    with pytest.raises(ValueError, match=r"~ cluster_col"):
+        ols(formula, discrete_frame(500), vcov=se)
+
+
+def test_bare_crv1_works_with_a_separate_cluster():
+    assert parse_vcov_specification("CRV1", has_cluster_col=True)[3] is None
+    model = DuckMediation(":memory:", "d", "y", ["d"], cluster_col="c", seed=1)
+    model.conn.register("d", discrete_frame(500))
+    model.fit("CRV1")
+    assert model.mediation_results.se_type == "CRV1"

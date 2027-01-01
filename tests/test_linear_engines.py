@@ -372,3 +372,91 @@ def test_rounding_of_ties_is_the_same_in_both_engines():
         a, b = (ols("y ~ x", df, engine=e, compression=digits) for e in ("memory", "duckdb"))
         assert a.n_compressed_rows == b.n_compressed_rows
         np.testing.assert_allclose(a.point_estimate, b.point_estimate, rtol=1e-10)
+
+
+def test_intercept_only_model_matches_mean_and_se():
+    """y ~ 1 must not duplicate intercept or halve estimate."""
+    rng = np.random.default_rng(43)
+    y = 3.5 + rng.normal(0.0, 2.0, size=200)
+    df = pd.DataFrame({"y": y})
+    expected_mean = float(np.mean(y))
+    expected_se = float(np.std(y, ddof=1) / np.sqrt(len(y)))
+
+    for engine in ("memory", "duckdb"):
+        for compression in (None, -1):
+            m = ols("y ~ 1", data=df, vcov="iid", engine=engine, compression=compression)
+            assert m.coef_names_ == ["Intercept"]
+            assert len(m.point_estimate.flatten()) == 1
+            np.testing.assert_allclose(m.coef()["Intercept"], expected_mean, rtol=1e-6)
+            np.testing.assert_allclose(m.se()["Intercept"], expected_se, rtol=1e-5)
+
+
+def test_errors_match_between_engines():
+    rng = np.random.default_rng(14)
+    n = 600
+    fe = np.repeat(np.arange(30), 20)
+    x = rng.normal(size=n)
+    y = 1.0 + 1.5 * x + 0.3 * (fe % 5) + rng.normal(0, 0.3, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "fe": fe})
+
+    for formula in ("y ~ x", "y ~ x | fe"):
+        for se in ("iid", "HC1", {"CRV1": "fe"}):
+            m_duck = ols(formula, data=df, vcov=se, engine="duckdb", compression=-1)
+            m_np = ols(formula, data=df, vcov=se, engine="memory", compression=-1)
+            np.testing.assert_allclose(m_duck.point_estimate, m_np.point_estimate, rtol=1e-10)
+            np.testing.assert_allclose(m_duck.vcov, m_np.vcov, rtol=1e-10)
+
+
+def test_edge_cases_agree():
+    rng = np.random.default_rng(44)
+    n = 200
+    df = pd.DataFrame({
+        "unit": np.repeat(np.arange(20), 10),
+        "year": np.tile(np.arange(10), 20),
+        "x": rng.standard_normal(n),
+        "x_dup": 0.0,
+        "y": rng.standard_normal(n),
+    })
+    df["x_dup"] = 2.0 * df["x"]
+
+    # 1-way & 2-way cluster collision (2nd cluster is a regressor), iid, compression="auto", collinear drop
+    for formula, se, comp in (
+        ("y ~ x | unit", {"CRV1": "x"}, -1),
+        ("y ~ x | unit", {"CRV1": "unit + x"}, -1),
+        ("y ~ x | unit + year", "iid", "auto"),
+        ("y ~ x + x_dup | unit", "HC1", -1),
+    ):
+        m_np = ols(formula, data=df, vcov=se, engine="memory", compression=comp)
+        m_duck = ols(
+            formula, data=df, vcov=se,
+            engine="duckdb", compression=comp,
+        )
+        np.testing.assert_allclose(m_np.point_estimate, m_duck.point_estimate, rtol=1e-10, atol=1e-10)
+        np.testing.assert_allclose(m_np.vcov, m_duck.vcov, rtol=1e-10, atol=1e-10)
+
+    # retain_compressed=True must NOT bypass df_compressed
+    m_ret = ols(
+        "y ~ x | unit", data=df, vcov="HC1",
+        engine="memory", compression=-1, retain_compressed=True,
+    )
+    assert m_ret.df_compressed is not None
+    assert len(m_ret.df_compressed) == n
+
+
+def test_auto_engine_uses_duckdb_when_a_pooled_fit_exceeds_the_budget():
+    rng = np.random.default_rng(16)
+    n = 55_000
+    x = rng.normal(size=n)
+    g = rng.integers(0, 5, size=n)
+    y = 1.0 + 2.0 * x + 0.5 * g + rng.normal(0, 0.5, size=n)
+    df = pd.DataFrame({"y": y, "x": x, "g": g})
+
+    m_uncomp = ols("y ~ x", data=df, vcov="HC1", engine="auto", compression=-1, memory_limit="10MB", resources="off")
+    assert m_uncomp.resolved_engine == "duckdb"
+    assert m_uncomp.metadata["estimated_memory"] is not None
+
+    m_comp = ols("y ~ g", data=df, vcov="HC1", engine="auto", compression=None, memory_limit="10MB", resources="off")
+    assert m_comp.resolved_engine == "duckdb"
+
+    m_small = ols("y ~ x", data=df, vcov="HC1", engine="auto", compression=-1)
+    assert m_small.resolved_engine == "memory"

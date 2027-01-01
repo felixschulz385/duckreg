@@ -83,10 +83,7 @@ Julia follows later in the same way as R.
 - [x] [Clusters written as a formula](design/formula-syntax.md#standard-errors): `vcov="~ firm^year + state"`, up to four terms. Renames `se_method` to `vcov`. (M)
 - [x] `subset` as a formula, in addition to SQL text. (S)
 - [x] Small-sample correction as a public option. (S)
-- [ ] Sort the Python tests, before weights. (S)
-  - Move the eight files named after past reviews (`test_audit_*`, `test_econ_audit_*`, `test_perf_batch*`, `test_v05_audit_fixes.py`) into files by topic, and update the links in the [algorithm definitions](../algorithms/).
-  - Merge duplicates in separate commits. A test goes only if another one catches the same error, and the commit says which. Tests for past bugs stay.
-  - Install `pyfixest` in the local test environment, so that the comparisons are not skipped. Shorten the two slowest tests.
+- [x] Sort the Python tests by topic, before weights. (S)
 - [ ] Weights: analytic and frequency. Last in this release, because it touches the solvers and every variance. (M–L)
 
 **Done when** a standard results table (controls, factors, weights, clustered errors, fit statistics) needs no other package for estimation.

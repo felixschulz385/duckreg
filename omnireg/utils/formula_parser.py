@@ -110,6 +110,7 @@ class Formula:
     mediators: Tuple[Variable, ...] = ()
     nested_fes: Tuple[NestedFixedEffect, ...] = ()
     has_intercept: bool = True
+    horizons: Tuple[int, ...] = ()  # of the outcome ``lp(y, horizons)``
 
     def get_outcome_names(self) -> List[str]:
         return [var.name for var in self.outcomes]
@@ -192,4 +193,5 @@ class FormulaParser:
             mediators=tuple(_decode_var(v) for v in data["mediators"]),
             nested_fes=tuple(NestedFixedEffect(**n) for n in data["nested_fes"]),
             has_intercept=data["has_intercept"],
+            horizons=tuple((data.get("lp") or {}).get("horizons", ())),
         )

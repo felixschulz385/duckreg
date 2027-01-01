@@ -44,6 +44,8 @@ class RegressionResults:
     # rmse, r2, adj_r2, loglik, aic, bic; with fixed effects also within_r2 and adj_within_r2.
     # 2SLS has no loglik, aic and bic. Empty for Mundlak
     fit_stats: Dict[str, float] = field(default_factory=dict)
+    # sunab(): "att" and "cohort", each with names, coefficients and std_errors
+    aggregates: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # Version and timestamp for reproducibility
     omnireg_version: str = field(default_factory=lambda: __version__)
     computed_at: str = field(default_factory=_get_timestamp)
@@ -227,6 +229,31 @@ class RegressionResults:
             "ci_upper": hi,
         }])
     
+    def aggregate(self, by: str = "att") -> pd.DataFrame:
+        """Average the effects of ``sunab()`` in another way, without a new fit.
+
+        ``"att"`` is the average effect on the treated, ``"cohort"`` gives one
+        average per cohort, both over the periods from the treatment on.
+        ``"period"`` returns the reported averages by relative period. The
+        columns are those of ``tidy()``.
+        """
+        if not self.aggregates:
+            raise ValueError("aggregate() needs a model with sunab(), such as 'y ~ sunab(cohort, year) | firm + year'")
+        if by == "period":
+            key = next(k for k in self.factor_terms if k.startswith("sunab("))
+            table = self.tidy()
+            return table[table["variable"].isin(self.factor_terms[key])].reset_index(drop=True)
+        if by not in self.aggregates:
+            raise ValueError(f"by must be 'att', 'cohort' or 'period', got {by!r}")
+        found = self.aggregates[by]
+        ses = found["std_errors"]
+        return RegressionResults(
+            np.array(found["coefficients"], dtype=float),
+            found["names"],
+            vcov=None if ses is None else np.diag(np.square(np.array(ses, dtype=float))),
+            df_t=self.df_t,
+        ).tidy()
+
     def to_string(self, precision: int = 4) -> str:
         """Generate a printable text summary of results.
         
@@ -323,7 +350,32 @@ class RegressionResults:
             result['dropped_collinear'] = list(self.dropped_collinear)
         if self.factor_terms:
             result['factor_terms'] = {k: list(v) for k, v in self.factor_terms.items()}
+        if self.aggregates:
+            result['aggregates'] = self.aggregates
         return result
+
+
+@dataclass
+class LocalProjections:
+    """The fits of an outcome ``lp(y, 0:5)``, one per horizon."""
+
+    fits: Dict[int, Any]  # horizon -> fitted model
+
+    def tidy(self) -> pd.DataFrame:
+        """The coefficients of all fits, with the horizon in the first column."""
+        tables = [fit.tidy() for fit in self.fits.values()]
+        for horizon, table in zip(self.fits, tables):
+            table.insert(0, "horizon", horizon)
+        return pd.concat(tables, ignore_index=True)
+
+    def summary(self, precision: int = 4) -> str:
+        """The same table as text."""
+        return self.tidy().to_string(index=False, float_format=f"%.{precision}f")
+
+    def close(self) -> None:
+        """Release the resources of every fit."""
+        for fit in self.fits.values():
+            fit.close()
 
 
 @dataclass

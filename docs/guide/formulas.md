@@ -38,7 +38,7 @@ Supported formula features in the parser include:
 - factor variables, see below,
 - boolean expressions inside parentheses where supported by the parser.
 
-Not supported yet: varying slopes (`fe[x]`), lags and leads, stepwise formulas and several outcomes. Create the columns in your data first. The [roadmap](../development/roadmap.md) says when each is planned.
+Not supported yet: varying slopes (`fe[x]`), stepwise formulas and several outcomes. Create the columns in your data first. The [roadmap](../development/roadmap.md) says when each is planned.
 
 ## Interactions
 
@@ -53,6 +53,92 @@ Not supported yet: varying slopes (`fe[x]`), lags and leads, stepwise formulas a
 - `x:z` and `z:x` are the same term. The first one in the formula counts.
 - `x:x` raises an error. Write `I(x^2)` for the square.
 - `*` can join up to 10 variables.
+
+## Lags, leads and differences
+
+```python
+ols("y ~ l(x, 1:2) + d(z) | firm", data=df, panel="~ firm + year")
+```
+
+In R, the formula for the panel has no quotes: `panel = ~ firm + year`. `panel` names the unit and then the time.
+
+| Term | Value | Coefficient names |
+|---|---|---|
+| `l(x)` | `x` at time `t - 1` | `l(x)` |
+| `l(x, 2)` | `x` at time `t - 2` | `l(x, 2)` |
+| `l(x, 1:3)`, `l(x, c(1, 3))` | one term per shift | `l(x, 1)`, `l(x, 2)`, ... |
+| `f(x, k)` | `x` at time `t + k`, the same as `l(x, -k)` | `f(x, 1)` |
+| `d(x, k)` | `x - l(x, k)`, by default `k = 1` | `d(x)` |
+
+**A lag goes by time, not by row.** The order of the rows does not matter. If a unit has no row at time `t - k`, the lag is missing, and the row leaves the sample without a warning, like any row with a missing value.
+
+**Lags see all rows of the data,** also those that `subset` removes. With `subset="~ year >= 2000"`, the lag in 2000 is the value of 1999. If you filter the data yourself before the call, that value is gone.
+
+**The time must be whole numbers,** and one step is always 1. Turn dates or text into whole numbers first. `fixest` takes the smallest step in the data instead, so for data every two years its `l(x)` is two years back. Here, write `l(x, 2)`.
+
+- The unit can be a number or text. Rows without a unit or time have no lags and are no source of one.
+- Two rows with the same unit and time are an error.
+- Inside `l()`, `f()` and `d()` goes a numeric column or an expression of one or more columns, such as `l(log(x))`, `l(x^2)` or `l(I(x*z))`. Factors, SQL functions and `l(l(x))` are not possible, and neither is `log(l(x))`: write `l(log(x))`.
+- They work for the outcome, regressors, endogenous variables, instruments and mediators, in `:` and `*`, and as `i(f, l(x))`. The outcome and each mediator take one shift, and so does each variable in `:` and `*`.
+- They do not work in fixed effects, clusters, `weights` or `subset`.
+- Tests use the names: `fit.test("l(x, 1) = 0, l(x, 2) = 0")`.
+
+## Staggered treatment: Sun-Abraham
+
+```python
+fit = ols("y ~ x + sunab(cohort, year) | firm + year", data=df, vcov="~ firm")
+fit.test("pretrends")   # joint test of the periods before the treatment
+fit.aggregate("att")    # average effect on the treated
+```
+
+`sunab()` is the event study of [Sun and Abraham (2021)](https://doi.org/10.1016/j.jeconom.2020.09.006) for units that are treated at different times. `cohort` is the time of a unit's first treatment. The model has one effect per cohort and relative period, and reports their average for each period relative to the treatment: `year::-2`, `year::0`, `year::1`. The reference is the period before the treatment, or another one with `ref.p=-2`.
+
+| Average | Python | R |
+|---|---|---|
+| by relative period | `fit.coef()`, `fit.aggregate("period")` | `coef(fit)`, `aggregate(fit, "period")` |
+| of all treated rows | `fit.aggregate("att")` | `aggregate(fit, "att")` |
+| by cohort, from the treatment on | `fit.aggregate("cohort")` | `aggregate(fit, "cohort")` |
+
+Each average weights cohorts and periods by their rows, or by the sum of their `weights`. The standard errors treat these shares as known, as `fixest` does.
+
+**The comparison group** is every cohort that is never treated in the sample. Give these units a year after the last one, such as 9999. If your data mark them with another value, name it: `sunab(cohort, year, ref.c=0)`. Rows with a missing cohort leave the sample.
+
+- **Treated in all of its rows:** such a cohort has no untreated period. Its rows leave the sample, with a warning. `fixest` uses cohorts treated before the first year as controls, so its results differ.
+- **No cohort left untreated:** this is an error. Take the last cohort as the comparison group and end the sample before its treatment, for example `subset="~ year < 2010"`. `fixest` drops collinear variables instead.
+- **No row in the reference period:** one effect of such a cohort is collinear and is dropped. The averages leave it out, with a warning.
+
+Both variables are columns with whole numbers, and `year` is calendar time. `fixest` also takes the time relative to the treatment; here that is an error.
+
+A model can have one `sunab()` with up to 200 effects by cohort and period, for example 10 cohorts in 20 years. Beyond that, shorten the sample with `subset` or combine cohorts. `sunab()` does not work with instruments, mediators, `fe_method="mundlak"`, or inside `*` and `:`.
+
+## Local projections
+
+```python
+fit = ols("lp(y, 0:5) ~ shock + l(shock) | firm + year", data=df, panel="~ firm + year", vcov="~ firm")
+fit.tidy()     # the coefficients of all horizons, with a column `horizon`
+fit.fits[3]    # the ordinary fit for horizon 3
+```
+
+The outcome `lp(y, h)` is `f(y, h) - l(y)`: the change of `y` from the period before to `h` periods after. Each horizon is a regression of its own, on the rows that have both values. Write several horizons as `0:5` or `c(0, 4, 8)`. Negative ones show the development before. Horizon -1 is the reference and is left out. A single horizon, `lp(y, 3)`, returns an ordinary fit.
+
+In R, `tidy(fit)` gives the table and `fit$fits[["3"]]` one fit.
+
+### Difference-in-differences with clean controls
+
+```python
+ols("lp(y, -3:5, clean=treated) ~ d(treated) | year", data=df, panel="~ firm + year", vcov="~ firm")
+```
+
+This is the estimator of [Dube, Girardi, Jordà and Taylor](https://doi.org/10.3386/w31184) for staggered treatment. `treated` is a 0/1 column that is 1 from the first treatment on. `clean=treated` keeps two groups of rows for each horizon `h`:
+
+- units at the time of their first treatment,
+- units that are still untreated at `t + h`, or at `t` for negative horizons.
+
+The coefficient of `d(treated)` is the effect after `h` periods. It weights the cohorts by the variance of the treatment. Without further regressors, no weight is negative.
+
+- A unit whose treatment ends is an error.
+- There is no joint covariance matrix across horizons, so a joint test of several horizons is not possible. For a joint test of the periods before the treatment, use [`sunab()`](#staggered-treatment-sun-abraham).
+- `lp()` works with instruments and weights, but not with `via(...)` or `sunab()`.
 
 ## Factor variables
 

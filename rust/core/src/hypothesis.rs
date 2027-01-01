@@ -198,18 +198,15 @@ impl NameTable {
 
     fn match_factor_call_at(&self, text: &str, start: usize, restriction: &str) -> Result<Option<(usize, Target)>> {
         let rest = &text[start..];
-        let after_fn = if let Some(s) = rest.strip_prefix('i') {
-            s
-        } else if let Some(s) = rest.strip_prefix('C') {
-            s
-        } else {
+        let Some((function, after_fn)) = ["i", "C", "sunab"].iter().find_map(|f| Some((*f, rest.strip_prefix(f)?)))
+        else {
             return Ok(None);
         };
         let ws = after_fn.len() - after_fn.trim_start().len();
         if !after_fn[ws..].starts_with('(') {
             return Ok(None);
         }
-        let open = start + 1 + ws;
+        let open = start + function.len() + ws;
         let Some(close) = find_matching_paren(text, open) else {
             return Ok(None);
         };
@@ -225,7 +222,8 @@ impl NameTable {
                 return Ok(None);
             }
             if is_ref_arg(trimmed) {
-                if saw_ref {
+                // sunab() has two of them
+                if saw_ref && function != "sunab" {
                     return Ok(None);
                 }
                 saw_ref = true;
@@ -235,6 +233,7 @@ impl NameTable {
         }
         let canonical = match positional.as_slice() {
             [col] => format!("i({col})"),
+            [cohort, time] if function == "sunab" => format!("sunab({cohort}, {time})"),
             [col, by] => format!("i({col}, {by})"),
             _ => return Ok(None),
         };
@@ -310,7 +309,7 @@ fn is_ref_arg(arg: &str) -> bool {
     let Some((left, right)) = arg.split_once('=') else {
         return false;
     };
-    left.trim() == "ref" && !right.starts_with('=')
+    matches!(left.trim(), "ref" | "ref.p" | "ref.c") && !right.starts_with('=')
 }
 
 fn strip_ws_outside_backticks(s: &str) -> String {

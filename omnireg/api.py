@@ -62,6 +62,7 @@ def ols(
     ssc: Optional[Dict[str, Any]] = None,
     weights: Optional[str] = None,
     weights_type: str = "aweights",
+    panel: Optional[str] = None,
     **kwargs,
 ) -> object:
     """Fit a least-squares model; the formula decides between OLS, 2SLS and mediation.
@@ -84,6 +85,14 @@ def ols(
             themselves; both take more than two.
             ``i(f)``, ``i(f, x)`` and ``i(f, ref=2000)`` give one coefficient
             per level of ``f``; text columns are read as ``i(f)``.
+            ``sunab(cohort, year)`` is the event study of Sun and Abraham (2021)
+            for staggered treatment, with one coefficient per period relative to
+            the treatment. ``fit.aggregate("att")`` gives the average effect on
+            the treated.
+            The outcome ``lp(y, 0:5)`` gives local projections: one fit of
+            ``f(y, h) - l(y)`` per horizon ``h``, see ``panel``. With
+            ``lp(y, -3:5, clean=treated)`` the sample of each is the units
+            treated at that time and those still untreated at the horizon.
 
         data: Data source.  Accepts a file path (str/Path) to a .parquet, .csv,
             .tsv, .json, .ndjson, .feather/.arrow file, a directory of .parquet
@@ -91,13 +100,25 @@ def ols(
             relation object.
         vcov: Standard error method.  Either a string (``'iid'``, ``'HC1'``,
             ``'HC2'``, ``'HC3'``, ``'none'``) or a formula with up to four
-            cluster terms::
+            terms::
 
                 vcov = "~ state"               # one-way clustering
                 vcov = "~ state + year"        # two-way clustering
                 vcov = "~ firm^year + state"   # firm-year cells, or states
 
             ``{"CRV1": "state + year"}`` means ``"~ state + year"``.
+
+            ``near(year, 3)`` allows errors to be correlated if the years are
+            at most 3 apart, with the weight ``1 - d/4`` for a distance ``d``::
+
+                vcov = "~ firm^near(year, 3)"  # Newey-West for panels
+                vcov = "NW(3) ~ firm + year"   # the same
+                vcov = "~ near(year, 3)"       # Driscoll-Kraay
+                vcov = "DK(3) ~ year"          # the same
+
+            With ``panel="~ firm + year"``, ``"NW(3)"`` and ``"DK(3)"`` are
+            enough. Without a lag, as in ``"NW"`` and ``"DK"``, it is
+            ``floor(T**0.25)`` for ``T`` periods. Not for mediation.
 
             For ``'HC2'`` and ``'HC3'``, omnireg matches ``pyfixest`` by
             applying the ``N / (N - dfk)`` small-sample adjustment (unlike
@@ -162,6 +183,12 @@ def ols(
             mean; only their relative size matters. ``'fweights'``: frequency
             weights, whole numbers; a row with weight 3 counts as three equal
             rows.
+        panel: The unit and then the time, ``"~ firm + year"``. The formula can
+            then use lags ``l(x, k)``, leads ``f(x, k)`` and differences
+            ``d(x, k)``. A lag is the value at time ``t - k``, not ``k`` rows
+            earlier, and it sees all rows of the data, also those that
+            ``subset`` removes. The time must be whole numbers. The ``vcov``
+            shorthands ``"NW"`` and ``"DK"`` also take their columns from here.
         **kwargs: DuckDB session and reproducibility settings:
 
             * ``threads`` (int) – number of DuckDB threads.
@@ -170,7 +197,9 @@ def ols(
             * ``seed`` (int) – global random seed (default ``42``).
 
     Returns:
-        Fitted estimator object with results.
+        Fitted estimator object with results. For several horizons in ``lp()``,
+        a ``LocalProjections`` with these objects in ``fits`` and all
+        coefficients in ``tidy()``.
 
     Examples:
         Basic OLS with two-way FE and heteroskedasticity-robust SEs::
@@ -186,15 +215,25 @@ def ols(
 
             ols("y ~ x1 | unit + year | endog ~ z1 + z2", data=df)
 
+        Difference-in-differences by local projections::
+
+            ols("lp(y, -3:5, clean=treated) ~ d(treated) | year", data=df,
+                panel="~ firm + year", vcov="~ firm").tidy()
+
         Mediation through ``m``::
 
             ols("y ~ x + via(m) | unit", data=df)
 
     """
+    given = {**locals()}
+    given.update(given.pop("kwargs"))
     logger.debug("=== omnireg START ===")
 
     if weights is not None and not isinstance(weights, str):
         raise TypeError(f"weights must be text such as '~ pop', got {type(weights).__name__}")
+
+    if panel is not None and not isinstance(panel, str):
+        raise TypeError(f"panel must be text such as '~ firm + year', got {type(panel).__name__}")
 
     if "se_method" in kwargs:
         raise TypeError("ols() no longer accepts 'se_method'; the argument is now called 'vcov'.")
@@ -292,10 +331,25 @@ def ols(
     # ------------------------------------------------------------------
     # 3. Parse formula
     # ------------------------------------------------------------------
+    from .core.spec import from_formula, shifts
     from .estimators import DuckRegression, Duck2SLS, DuckFE
     from .utils.formula_parser import FormulaParser
 
     parsed_formula = FormulaParser().parse(formula)
+    if len(parsed_formula.horizons) > 1:
+        from .core.results import LocalProjections
+
+        right = formula.partition("~")[2]
+        fits = {}
+        try:
+            for horizon, outcome in zip(parsed_formula.horizons, parsed_formula.outcomes):
+                fits[horizon] = ols(**{**given, "formula": f"{outcome.display_name} ~ {right}"})
+        except Exception as exc:
+            LocalProjections(fits).close()
+            if type(exc) is ValueError:
+                raise ValueError(f"{outcome.display_name}: {exc}") from exc
+            raise
+        return LocalProjections(fits)
     if len(parsed_formula.outcomes) > 1:
         raise NotImplementedError(
             "Multiple outcome variables (e.g. 'y1 + y2 ~ x') are not supported. "
@@ -350,6 +404,11 @@ def ols(
                 )
                 + (weights is not None)
             )
+            if panel is not None:
+                spec = from_formula(parsed_formula, vcov="iid", panel=panel)
+                n_lags = len(shifts(spec)) + (3 if spec.lp and spec.lp.clean else 0)  # the column and two shifts
+                if n_lags:  # a second table with the columns of the model, unit, time and lags
+                    n_model_cols += n_model_cols + n_lags + 2
             resource_plan = plan_resources(
                 n_rows, len(fe_cols), n_model_cols,
                 user_memory_limit=memory_limit, user_threads=threads, user_max_temp=max_temp_dir_size,
@@ -381,7 +440,7 @@ def ols(
     # ------------------------------------------------------------------
     no_vcov = isinstance(vcov, str) and vcov.strip() == "none"
     vcov_spec = None if no_vcov else VcovSpec.build(
-        vcov=vcov, has_fixef=bool(fe_cols), is_iv=has_iv, ssc=ssc,
+        vcov=vcov, has_fixef=bool(fe_cols), is_iv=has_iv, ssc=ssc, panel=panel,
     )
 
     # ------------------------------------------------------------------
@@ -403,6 +462,7 @@ def ols(
         cleanup_db=_cleanup_db,
         weights=weights,
         weights_type=weights_type,
+        panel=panel,
     )
     _demean_extra = resolved_demean
 
@@ -455,6 +515,7 @@ def ols(
                 cleanup_db=_cleanup_db,
                 weights=weights,
                 weights_type=weights_type,
+                panel=panel,
                 **_demean_extra,
             )
 

@@ -10,10 +10,10 @@ On 100M-row Parquet files, v0.7.0 (still called `duckreg` in the figure) finishe
 
 ## Installation
 
-Install the wheel for your system from the [v0.9.0 release](https://github.com/felixschulz385/omnireg/releases/tag/v0.9.0), for example on Linux:
+Install the wheel for your system from the [v0.9.1 release](https://github.com/felixschulz385/omnireg/releases/tag/v0.9.1), for example on Linux:
 
 ```bash
-pip install https://github.com/felixschulz385/omnireg/releases/download/v0.9.0/omnireg-0.9.0-cp310-abi3-manylinux_2_28_x86_64.whl
+pip install https://github.com/felixschulz385/omnireg/releases/download/v0.9.1/omnireg-0.9.1-cp310-abi3-manylinux_2_28_x86_64.whl
 ```
 
 On other systems, replace `manylinux_2_28_x86_64`:

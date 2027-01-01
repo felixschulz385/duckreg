@@ -2,6 +2,35 @@
 
 What each release did and why. Current plans are in the [roadmap](roadmap.md). What users must change is in the [migration notes](../guide/migration.md).
 
+## v0.9.1 (January 2027, PRs #58 to #70)
+
+`ols()` now covers a standard results table in Python and R: factors, weights, clustered standard errors and fit statistics. In Python, `se_method` is renamed to `vcov`, and some formulas with interactions change their meaning, see the [migration notes](../guide/migration.md#091).
+
+**Formulas** (PRs #59, #60, #66)
+
+- Factor variables: `i(year, ref=2000)`, `i(event_time, treated)`, `C(year)` and text columns, with up to 200 coefficients per model.
+- Interactions of three and more variables, such as `x*z*w`.
+- The instrument part needs no parentheses: `y ~ x | firm | d ~ z`.
+- `subset` takes a formula, `~ year >= 2000`, in addition to SQL text.
+
+**Weights** (PR #70)
+
+- [Analytic and frequency weights](../guide/options.md#weights) for OLS, fixed effects, 2SLS and mediation, except with `fe_method="mundlak"`.
+- With analytic weights, the log-likelihood, AIC, BIC and the R² of 2SLS [differ from `fixest`](../algorithms/variance.md#7-differences).
+
+**Standard errors and tests** (PRs #63, #65, #68)
+
+- Clusters as a formula with up to four terms: `vcov="~ firm^year + state"`.
+- The small-sample correction is an option, `ssc`.
+- Hypotheses as text, joint and nonlinear: `fit.test("x1 = x2")` in Python, `test_coef(fit, "x1 = x2")` in R.
+
+**Fit statistics** (PR #58)
+
+- R², adjusted and within R², RMSE, log-likelihood, AIC and BIC. 2SLS has no log-likelihood, AIC or BIC.
+- `confint()` in Python takes a `level`.
+
+**Tests** (PR #69): the Python tests are sorted by topic.
+
 ## v0.9.0 (December 2026, PRs #46 to #64)
 
 All models now run in one core written in Rust, which Python and R share. There are no new features. Some options and internal functions are renamed or gone, see the [migration notes](../guide/migration.md#090).

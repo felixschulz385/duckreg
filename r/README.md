@@ -43,6 +43,7 @@ The data can be a data frame, an Arrow table, a file or a folder of Parquet file
 | Mediation | `y ~ x + via(m) \| unit` |
 | Lags, leads, differences | `y ~ l(x, 1:2) + d(z) \| unit`, with `panel = ~ unit + year` |
 | Sun-Abraham event study | `y ~ sunab(cohort, year) \| unit + year`, then `aggregate(m, "att")` |
+| Extended two-way fixed effects | `y ~ etwfe(cohort, year) \| unit + year`, then `aggregate(m, "att")` |
 | Local projections | `lp(y, 0:5) ~ x \| unit + year`, with `panel = ~ unit + year` |
 | Newey-West, Driscoll-Kraay | `vcov = NW(3) ~ unit + year`, `vcov = DK(3) ~ year` |
 

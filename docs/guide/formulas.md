@@ -109,7 +109,26 @@ Each average weights cohorts and periods by their rows, or by the sum of their `
 
 Both variables are columns with whole numbers, and `year` is calendar time. `fixest` also takes the time relative to the treatment; here that is an error.
 
-A model can have one `sunab()` with up to 200 effects by cohort and period, for example 10 cohorts in 20 years. Beyond that, shorten the sample with `subset` or combine cohorts. `sunab()` does not work with instruments, mediators, `fe_method="mundlak"`, or inside `*` and `:`.
+A model can have one `sunab()` or `etwfe()` with up to 200 effects by cohort and period, for example 10 cohorts in 20 years. Beyond that, shorten the sample with `subset` or combine cohorts. `sunab()` does not work with instruments, mediators, `fe_method="mundlak"`, or inside `*` and `:`.
+
+### Extended two-way fixed effects
+
+```python
+fit = ols("y ~ etwfe(cohort, year) | firm + year", data=df, vcov="~ firm")
+fit.aggregate("att")    # average effect on the treated
+```
+
+`etwfe()` is the estimator of [Wooldridge (2021)](https://doi.org/10.2139/ssrn.3906345). It has the same arguments, averages and treatment of cohorts as `sunab()`, without `ref.p`. The difference is the comparison:
+
+| | `sunab()` | `etwfe()` |
+|---|---|---|
+| Compares with | never-treated units, and one period before the treatment | all untreated rows, also of units treated later |
+| Effects before the treatment | yes, with `fit.test("pretrends")` | none, they are assumed to be zero |
+
+`etwfe()` is often more precise because it uses more untreated rows. It is biased if treated and untreated units already develop differently before the treatment, and it cannot show this. Check this with `sunab()` first. In a balanced panel without further regressors, the estimates equal those of the imputation estimator of Borusyak, Jaravel and Spiess.
+
+- **Each period needs an untreated row.** Otherwise a treated cohort would serve as the comparison, so this is an error. It names a `subset` that leaves such periods out.
+- **Regressors** enter with one coefficient each. Wooldridge also lets them differ by cohort and period; this is not built in.
 
 ## Local projections
 

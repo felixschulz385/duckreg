@@ -45,8 +45,9 @@ pub enum Expr {
     Shift(String, i64),
     /// `i(column, by, ref = reference)`. `factor` replaces it before anything is evaluated.
     Factor { column: String, reference: Option<String>, by: Option<Box<Term>> },
-    /// `sunab(cohort, time)`, one variable per cohort and relative period. `factor` replaces it as well.
-    Sunab { cohort: String, time: String, ref_p: i64, ref_c: Option<i64> },
+    /// `sunab(cohort, time)`, one variable per cohort and relative period, or `etwfe(cohort, time)`, with
+    /// those from the treatment on and without `ref_p`. `factor` replaces it as well.
+    Sunab { cohort: String, time: String, ref_p: Option<i64>, ref_c: Option<i64> },
     Unary { op: UnaryOp, arg: Box<Expr> },
     Binary { op: BinaryOp, left: Box<Expr>, right: Box<Expr> },
 }
@@ -166,7 +167,7 @@ pub struct ModelSpec {
     pub sample: SampleSpec,
     pub panel: Option<Panel>,
     pub lp: Option<Lp>,
-    /// Names of the 0/1 variables of sunab(), whose rows the fit counts.
+    /// Names of the 0/1 variables of sunab() or etwfe(), whose rows the fit counts.
     pub cells: Vec<String>,
 }
 
@@ -431,8 +432,7 @@ fn parse_expr(val: &Value) -> Result<Expr> {
             let [Value::String(cohort), Value::String(time), ref_p, ref_c] = args else {
                 return Err(Error::Message("bad 'sunab' node".into()));
             };
-            let ref_p = ref_p.as_i64().ok_or_else(|| Error::Message("bad 'sunab' node".into()))?;
-            Ok(Expr::Sunab { cohort: cohort.clone(), time: time.clone(), ref_p, ref_c: ref_c.as_i64() })
+            Ok(Expr::Sunab { cohort: cohort.clone(), time: time.clone(), ref_p: ref_p.as_i64(), ref_c: ref_c.as_i64() })
         }
         "neg" | "not" | "log" | "log1p" | "exp" | "sqrt" => {
             if args.len() != 1 {

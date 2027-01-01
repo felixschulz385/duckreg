@@ -753,14 +753,16 @@ fn parse_factor(term: &str, inner: &str) -> Result<VariableRecord> {
     Ok(out)
 }
 
-/// `sunab(cohort, time)`, also with `ref.p = period` and `ref.c = cohort`.
-fn parse_sunab(term: &str, inner: &str) -> Result<VariableRecord> {
+/// `sunab(cohort, time)` or `etwfe(cohort, time)`, also with `ref.c = cohort`, and `sunab()` with
+/// `ref.p = period`.
+fn parse_sunab(term: &str, function: &str, inner: &str) -> Result<VariableRecord> {
     let wrong = || {
         Error::Message(format!(
-            "Sun-Abraham is written sunab(cohort, time), with the names of two columns. Got: {}",
+            "{function}() is written {function}(cohort, time), with the names of two columns. Got: {}",
             py_repr(term)
         ))
     };
+    let is_etwfe = function == "etwfe";
     let mut columns = Vec::new();
     let (mut ref_p, mut ref_c) = (None, None);
     for arg in split_arguments(inner) {
@@ -773,16 +775,18 @@ fn parse_sunab(term: &str, inner: &str) -> Result<VariableRecord> {
         };
         let name = name.trim();
         let slot = match name {
-            "ref.p" => &mut ref_p,
+            "ref.p" if !is_etwfe => &mut ref_p,
             "ref.c" => &mut ref_c,
             _ => {
                 let hint = match name {
                     "att" | "no_agg" => "; the other averages come from aggregate() after the fit",
                     _ if name.starts_with("bin") => "; combine the values in the data first",
+                    "ref.p" => "; it compares with all untreated periods",
                     _ => "",
                 };
+                let takes = if is_etwfe { "the time and 'ref.c'" } else { "the time, 'ref.p' and 'ref.c'" };
                 return Err(Error::Unsupported(format!(
-                    "the argument {} in {} is not supported; sunab() takes the cohort, the time, 'ref.p' and 'ref.c'{hint}",
+                    "the argument {} in {} is not supported; {function}() takes the cohort, {takes}{hint}",
                     py_repr(name),
                     py_repr(term)
                 )));
@@ -799,7 +803,7 @@ fn parse_sunab(term: &str, inner: &str) -> Result<VariableRecord> {
         return Err(wrong());
     };
     let mut out = make_expression_variable(term);
-    out.expr = Some(SpecExpr::Sunab { cohort, time, ref_p: ref_p.unwrap_or(-1), ref_c });
+    out.expr = Some(SpecExpr::Sunab { cohort, time, ref_p: (!is_etwfe).then(|| ref_p.unwrap_or(-1)), ref_c });
     Ok(out)
 }
 
@@ -825,8 +829,8 @@ fn parse_single_variable(term: &str) -> Result<VariableRecord> {
     if let Some(inner) = match_factor_call(term) {
         return parse_factor(term, inner);
     }
-    if let Some(("sunab", inner)) = match_transform_call(term) {
-        return parse_sunab(term, inner);
+    if let Some((function @ ("sunab" | "etwfe"), inner)) = match_transform_call(term) {
+        return parse_sunab(term, function, inner);
     }
     if let Some(("lp", _)) = match_transform_call(term) {
         return Err(Error::Unsupported(format!("lp() must be the only outcome of the model, got {}", py_repr(term))));
@@ -1539,7 +1543,7 @@ pub fn parse_formula_record(formula: &str) -> Result<FormulaRecord> {
         reject_sunab(&covariates, "in a model with instruments")?;
     }
     if covariates.iter().filter(|v| v.is_sunab()).count() > 1 {
-        return Err(Error::Unsupported("a model can have one sunab() only".into()));
+        return Err(Error::Unsupported("a model can have one sunab() or etwfe() only".into()));
     }
     if lp.is_some() {
         if !mediators.is_empty() {
@@ -1938,7 +1942,8 @@ enum SpecExpr {
     /// The column `k` periods earlier.
     Shift(String, i64),
     Factor { column: String, reference: Option<String>, by: Option<Box<SpecTerm>> },
-    Sunab { cohort: String, time: String, ref_p: i64, ref_c: Option<i64> },
+    /// `sunab()`, or `etwfe()` if `ref_p` is missing.
+    Sunab { cohort: String, time: String, ref_p: Option<i64>, ref_c: Option<i64> },
     Unary(&'static str, Box<SpecExpr>),
     Binary(&'static str, Box<SpecExpr>, Box<SpecExpr>),
 }

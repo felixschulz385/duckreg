@@ -350,5 +350,5 @@ class DuckEstimator(ABC):
         return self._require_results().test(hypothesis, level)
 
     def aggregate(self, by: str = "att"):
-        """Average the effects of ``sunab()`` in another way, see :meth:`RegressionResults.aggregate`."""
+        """Average the effects of ``sunab()`` or ``etwfe()`` in another way, see :meth:`RegressionResults.aggregate`."""
         return self._require_results().aggregate(by)

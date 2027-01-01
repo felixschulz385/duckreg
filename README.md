@@ -55,6 +55,7 @@ model.tidy()
 - analytic and frequency weights for all of these models except Mundlak (`weights="~ pop"`),
 - lags, leads and differences by time, `l()`, `f()` and `d()` (`panel="~ firm + year"`),
 - Sun-Abraham event studies for staggered treatment (`sunab(cohort, year)`),
+- extended two-way fixed effects for staggered treatment (`etwfe(cohort, year)`),
 - local projections, also for difference-in-differences with clean controls (`lp(y, -3:5, clean=treated)`),
 - automatic DuckDB memory/scratch resource planning (`resources="auto"`) alongside explicit `memory` and out-of-core `duckdb` engines,
 - collinearity and FE-absorbed regressor dropping with `UserWarning` (parity with `fixest`/`pyfixest`),

@@ -198,7 +198,7 @@ impl NameTable {
 
     fn match_factor_call_at(&self, text: &str, start: usize, restriction: &str) -> Result<Option<(usize, Target)>> {
         let rest = &text[start..];
-        let Some((function, after_fn)) = ["i", "C", "sunab"].iter().find_map(|f| Some((*f, rest.strip_prefix(f)?)))
+        let Some((function, after_fn)) = ["i", "C", "sunab", "etwfe"].iter().find_map(|f| Some((*f, rest.strip_prefix(f)?)))
         else {
             return Ok(None);
         };
@@ -214,6 +214,7 @@ impl NameTable {
         let Some(parts) = split_top_level(inner, ',', false) else {
             return Ok(None);
         };
+        let is_event_study = matches!(function, "sunab" | "etwfe");
         let mut positional = Vec::new();
         let mut saw_ref = false;
         for part in parts {
@@ -223,7 +224,7 @@ impl NameTable {
             }
             if is_ref_arg(trimmed) {
                 // sunab() has two of them
-                if saw_ref && function != "sunab" {
+                if saw_ref && !is_event_study {
                     return Ok(None);
                 }
                 saw_ref = true;
@@ -233,7 +234,7 @@ impl NameTable {
         }
         let canonical = match positional.as_slice() {
             [col] => format!("i({col})"),
-            [cohort, time] if function == "sunab" => format!("sunab({cohort}, {time})"),
+            [cohort, time] if is_event_study => format!("{function}({cohort}, {time})"),
             [col, by] => format!("i({col}, {by})"),
             _ => return Ok(None),
         };

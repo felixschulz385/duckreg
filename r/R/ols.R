@@ -15,7 +15,9 @@
 #'   `cohort` is the year of treatment, for never-treated units a year after the
 #'   last one, or a value named as in `ref.c = 0`. `ref.p = -1` is the reference
 #'   period. [aggregate()][aggregate.omnireg] gives the average effect on the
-#'   treated.
+#'   treated. `etwfe(cohort, year)` is the same for extended two-way fixed
+#'   effects (Wooldridge 2021): it compares with all untreated periods, and has
+#'   effects from the treatment on only.
 #'   The outcome `lp(y, 0:5)` gives local projections: one fit of
 #'   `f(y, h) - l(y)` per horizon `h`, which needs `panel`. With
 #'   `lp(y, -3:5, clean = treated)` the sample of each is the units treated at
@@ -72,7 +74,7 @@
 #'   (collinear terms), `fit_stats` (RMSE, R2, adjusted and within R2,
 #'   log-likelihood, AIC and BIC), `first_stage` (instruments), `equations` and
 #'   `effects` (mediation), `weights` and `weights_type` (only with weights),
-#'   `panel` (only with a panel), `aggregates` (only with `sunab()`), `n_periods` (only with `near()`, `NW` or `DK`)
+#'   `panel` (only with a panel), `aggregates` (only with `sunab()` or `etwfe()`), `n_periods` (only with `near()`, `NW` or `DK`)
 #'   and `core_version`. For mediation, `coefficients` are those
 #'   of the outcome equation, and `effects` has the direct, indirect and total
 #'   effects.

@@ -409,6 +409,33 @@ test_that("cohorts treated before the data start are no controls in sunab(), unl
   expect_false(isTRUE(all.equal(aggregate(feols(fml, late, vcov = ~id), "att")[1], aggregate(m)$estimate, tolerance = 1e-3)))
 })
 
+test_that("etwfe() is the average of a fixest model with one effect per treated cohort and year", {
+  data("base_stagg", package = "fixest", envir = environment())
+  set.seed(8)
+  did <- base_stagg[sample(nrow(base_stagg), 850), ]
+  did$w <- 1 + did$id %% 5
+  did$cell <- ifelse(did$year >= did$year_treated, paste(did$year - did$year_treated, did$year_treated), "none")
+  for (w in list(NULL, ~w)) {
+    ref <- feols(y ~ x1 + i(cell, ref = "none") | id + year, did, vcov = ~id, weights = w)
+    cells <- do.call(rbind, strsplit(sub("cell::", "", names(coef(ref))[-1]), " "))
+    rows <- vapply(paste(cells[, 1], cells[, 2]), function(k) {
+      sum(if (is.null(w)) did$cell == k else did$w[did$cell == k])
+    }, 0)
+    average <- function(keep) c(0, rows * keep / sum(rows * keep))
+    same <- function(table, groups) {
+      A <- do.call(rbind, groups)
+      expect_equal(table$estimate, drop(A %*% coef(ref)), tolerance = 1e-6, ignore_attr = TRUE)
+      expect_equal(table$std.error, sqrt(diag(A %*% vcov(ref) %*% t(A))), tolerance = 1e-6, ignore_attr = TRUE)
+    }
+    for (engine in c("memory", "duckdb")) {
+      m <- ols(y ~ x1 + etwfe(year_treated, year) | id + year, did, vcov = ~id, weights = w, engine = engine)
+      same(aggregate(m, "att"), list(average(TRUE)))
+      same(aggregate(m, "period"), lapply(0:8, function(e) average(cells[, 1] == e)))
+      same(aggregate(m, "cohort"), lapply(sort(unique(as.numeric(cells[, 2]))), function(g) average(cells[, 2] == g)))
+    }
+  }
+})
+
 test_that("lp() fits one model per horizon, as fixest with outcomes made by hand", {
   set.seed(7)
   long <- expand.grid(firm = 1:60, year = 2000:2009)

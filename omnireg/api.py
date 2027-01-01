@@ -88,7 +88,9 @@ def ols(
             ``sunab(cohort, year)`` is the event study of Sun and Abraham (2021)
             for staggered treatment, with one coefficient per period relative to
             the treatment. ``fit.aggregate("att")`` gives the average effect on
-            the treated.
+            the treated. ``etwfe(cohort, year)`` is the same for extended two-way
+            fixed effects (Wooldridge 2021): it compares with all untreated
+            periods, and has effects from the treatment on only.
             The outcome ``lp(y, 0:5)`` gives local projections: one fit of
             ``f(y, h) - l(y)`` per horizon ``h``, see ``panel``. With
             ``lp(y, -3:5, clean=treated)`` the sample of each is the units

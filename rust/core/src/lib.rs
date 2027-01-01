@@ -222,7 +222,7 @@ fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
             )));
         }
         if spec.exogenous.iter().any(|t| matches!(t.expr, Expr::Sunab { .. })) {
-            return Err(Error::Unsupported("fe_method='mundlak' does not support sunab(); use fe_method='demean'.".into()));
+            return Err(Error::Unsupported("fe_method='mundlak' supports neither sunab() nor etwfe(); use fe_method='demean'.".into()));
         }
         if spec.weights.is_some() {
             return Err(Error::Message("fe_method='mundlak' does not support weights; use fe_method='demean'.".into()));

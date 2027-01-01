@@ -44,7 +44,7 @@ class RegressionResults:
     # rmse, r2, adj_r2, loglik, aic, bic; with fixed effects also within_r2 and adj_within_r2.
     # 2SLS has no loglik, aic and bic. Empty for Mundlak
     fit_stats: Dict[str, float] = field(default_factory=dict)
-    # sunab(): "att" and "cohort", each with names, coefficients and std_errors
+    # sunab() and etwfe(): "att" and "cohort", each with names, coefficients and std_errors
     aggregates: Dict[str, Dict[str, Any]] = field(default_factory=dict)
     # Version and timestamp for reproducibility
     omnireg_version: str = field(default_factory=lambda: __version__)
@@ -230,7 +230,7 @@ class RegressionResults:
         }])
     
     def aggregate(self, by: str = "att") -> pd.DataFrame:
-        """Average the effects of ``sunab()`` in another way, without a new fit.
+        """Average the effects of ``sunab()`` or ``etwfe()`` in another way, without a new fit.
 
         ``"att"`` is the average effect on the treated, ``"cohort"`` gives one
         average per cohort, both over the periods from the treatment on.
@@ -238,9 +238,9 @@ class RegressionResults:
         columns are those of ``tidy()``.
         """
         if not self.aggregates:
-            raise ValueError("aggregate() needs a model with sunab(), such as 'y ~ sunab(cohort, year) | firm + year'")
+            raise ValueError("aggregate() needs a model with sunab() or etwfe(), such as 'y ~ sunab(cohort, year) | firm + year'")
         if by == "period":
-            key = next(k for k in self.factor_terms if k.startswith("sunab("))
+            key = next(k for k in self.factor_terms if k.startswith(("sunab(", "etwfe(")))
             table = self.tidy()
             return table[table["variable"].isin(self.factor_terms[key])].reset_index(drop=True)
         if by not in self.aggregates:

@@ -1,4 +1,4 @@
-"""``sunab()``: against the regression on hand-made 0/1 variables, averaged in NumPy."""
+"""``sunab()`` and ``etwfe()``: against the regression on hand-made 0/1 variables, averaged in NumPy."""
 
 import warnings
 
@@ -29,11 +29,12 @@ def panel(seed=0, units=60, periods=8, start=2000, cohorts=(2, 4, 5, NEVER), hol
 def by_hand(df, rhs="x", effects=" | id + t", ref=-1, never=NEVER + 2000, weights=None, **kwargs):
     """The regression on 0/1 variables, and a function that averages its coefficients.
 
-    The sample must have no singletons, so that the cells can be counted here.
+    Without ``ref``, only the treated rows have effects, as in ``etwfe()``. The sample must have no
+    singletons, so that the cells can be counted here.
     """
     df = df.copy()
     e = df.t - df.g
-    cells = sorted({(p, c) for p, c in zip(e[df.g != never], df.g[df.g != never]) if p != ref})
+    cells = sorted({(p, c) for p, c in zip(e[df.g != never], df.g[df.g != never]) if (p >= 0 if ref is None else p != ref)})
     for i, (p, c) in enumerate(cells):
         df[f"c{i}"] = ((e == p) & (df.g == c)).astype(float)
     if weights:
@@ -233,7 +234,73 @@ def test_too_many_cells(engine):
     ols("y ~ sunab(g, t) | id + t", df, subset="~ t < 2015", engine=engine)
 
 
+@pytest.mark.parametrize("engine", ENGINES)
+@pytest.mark.parametrize("options", [
+    {"vcov": "iid"}, {"vcov": "~ id"}, {"vcov": "DK(2) ~ t"}, {"vcov": "~ id", "weights": "w"},
+    {"weights": "n", "weights_type": "fweights"},
+], ids=str)
+def test_etwfe_matches_averages_made_by_hand(options, engine):
+    hand = by_hand(DF, ref=None, **options)
+    if "weights" in options:
+        options = options | {"weights": f"~ {options['weights']}"}
+    got = ols("y ~ x + etwfe(g, t) | id + t", DF, engine=engine, **options)
+    check(got, hand)
+    effects = [n for n in got.coef().index if n != "x"]
+    assert effects == [f"t::{e}" for e in range(6)] == list(got.aggregate("period").variable)
+    joint, want = got.test("etwfe(g, t) = 0"), got.test(", ".join(f"{n} = 0" for n in effects))
+    np.testing.assert_allclose(joint.statistic, want.statistic)
+    assert "pretrends" not in got.results.factor_terms
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_etwfe_is_imputation_in_a_balanced_panel(engine):
+    # Borusyak, Jaravel and Spiess: predict the untreated outcome from the untreated rows
+    df = panel(8, holes=0).sort_values(["id", "t"])
+    treated = (df.t >= df.g).to_numpy()
+    dummies = pd.get_dummies(df[["id", "t"]].astype(str), dtype=float).to_numpy()
+    b = np.linalg.lstsq(dummies[~treated], df.y[~treated], rcond=None)[0]
+    effect = df.y[treated] - dummies[treated] @ b
+    got = ols("y ~ etwfe(g, t) | id + t", df, engine=engine)
+    want = effect.groupby(df.t[treated] - df.g[treated]).mean()
+    np.testing.assert_allclose(got.coef().to_numpy(), want, rtol=1e-8)
+    np.testing.assert_allclose(got.aggregate("att").estimate, effect.mean(), rtol=1e-8)
+    np.testing.assert_allclose(got.aggregate("cohort").estimate, effect.groupby(df.g[treated]).mean(), rtol=1e-8)
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_etwfe_samples(engine):
+    zero = DF.assign(g=DF.g.where(DF.g != NEVER + 2000, 0))
+    check(ols("y ~ x + etwfe(g, t, ref.c=0) | id + t", zero, engine=engine), by_hand(DF, ref=None))
+    early = panel(4, cohorts=(0, 2, 4, NEVER))
+    with pytest.warns(UserWarning, match=r"etwfe\(\) left out the rows of the cohorts 2000"):
+        got = ols("y ~ x + etwfe(g, t) | id + t", early, engine=engine)
+    check(got, by_hand(early[early.g > 2000], ref=None))
+    # without its last untreated period, a cohort still has others to compare with
+    df = DF[(DF.g != 2004) | (DF.t != 2003)]
+    check(ols("y ~ x + etwfe(g, t) | id + t", df, engine=engine), by_hand(df, ref=None))
+
+
+@pytest.mark.parametrize("engine", ENGINES)
+def test_etwfe_needs_an_untreated_row_in_each_period(engine):
+    df = panel(5, cohorts=(2, 4, 6))
+    with pytest.raises(ValueError, match=r'no comparison group.*subset="~ t < 2006"'):
+        ols("y ~ x + etwfe(g, t) | id + t", df, engine=engine)
+    early = df[df.t < 2006]
+    check(ols("y ~ x + etwfe(g, t) | id + t", df, subset="~ t < 2006", engine=engine), by_hand(early, ref=None, never=2006))
+    never = DF.g == NEVER + 2000
+    for gone, subset in [(DF.t >= 2006, "t < 2006"), (DF.t == 2006, "t != 2006")]:
+        df = DF[~(never & gone)]
+        with pytest.raises(ValueError, match=f'equal to 2006 is treated.*subset="~ {subset}"'):
+            ols("y ~ x + etwfe(g, t) | id + t", df, engine=engine)
+        check(ols("y ~ x + etwfe(g, t) | id + t", df, subset=f"~ {subset}", engine=engine),
+              by_hand(df.query(subset), ref=None))
+
+
 @pytest.mark.parametrize("formula, message", [
+    ("y ~ etwfe(g) | id", r"etwfe\(cohort, time\)"),
+    ("y ~ etwfe(g, t, ref.p=-2) | id", "all untreated periods"),
+    ("y ~ etwfe(g, t) + sunab(g, t) | id", "one sunab"),
+    ("y ~ etwfe(g, t) | id | x ~ w", "in a model with instruments"),
     ("y ~ sunab(g) | id", "names of two columns"),
     ("y ~ sunab(g, log(t)) | id", "names of two columns"),
     ("y ~ sunab(g, t, ref.p='a') | id", "ref.p in .* must be one whole number"),

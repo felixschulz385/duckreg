@@ -2,12 +2,12 @@
 % Please edit documentation in R/methods.R
 \name{aggregate.omnireg}
 \alias{aggregate.omnireg}
-\title{Other averages of a Sun-Abraham event study}
+\title{Other averages of an event study with staggered treatment}
 \usage{
 \method{aggregate}{omnireg}(x, agg = "att", ...)
 }
 \arguments{
-\item{x}{A model fitted with \code{\link[=ols]{ols()}} and \code{sunab()} in its formula.}
+\item{x}{A model fitted with \code{\link[=ols]{ols()}} and \code{sunab()} or \code{etwfe()} in its formula.}
 
 \item{agg}{\code{"att"}: the average effect on the treated. \code{"cohort"}: one average
 per cohort. Both are over the periods from the treatment on. \code{"period"}: the
@@ -19,7 +19,7 @@ averages by relative period that the model reports.}
 A data frame with the columns of \code{tidy()}.
 }
 \description{
-A model with \code{sunab()} reports the average effect by period relative to the
+A model with \code{sunab()} or \code{etwfe()} reports the average effect by period relative to the
 treatment. This function averages the same estimates in another way, without
 a new fit. Each average weights the cohorts and periods by their rows, and
 treats these shares as known, as \code{fixest} does.

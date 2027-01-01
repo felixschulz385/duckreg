@@ -77,7 +77,7 @@ pub fn has_factors(spec: &ModelSpec) -> bool {
 }
 
 pub fn not_whole(column: &str) -> Error {
-    Error::Message(format!("sunab() needs whole numbers, but '{column}' has other values"))
+    Error::Message(format!("the cohort and the time must be whole numbers, but '{column}' has other values"))
 }
 
 fn eq(column: &str, value: i64) -> Expr {
@@ -85,8 +85,9 @@ fn eq(column: &str, value: i64) -> Expr {
 }
 
 /// Replace `sunab(cohort, time)` by one 0/1 variable per cohort and relative period, and leave out the
-/// cohorts without an untreated row. `find_pairs` returns the distinct values of both columns, as the
-/// bits of numbers, in the rows of the model.
+/// cohorts without an untreated row. `etwfe(cohort, time)` has only the periods from the treatment on.
+/// `find_pairs` returns the distinct values of both columns, as the bits of numbers, in the rows of the
+/// model.
 fn expand_sunab(
     spec: &mut ModelSpec,
     find_pairs: impl FnOnce(&ModelSpec, &str, &str) -> Result<HashSet<(u64, u64)>>,
@@ -95,6 +96,7 @@ fn expand_sunab(
         return Ok(None);
     };
     let Expr::Sunab { cohort, time, ref_p, ref_c } = spec.exogenous[at].expr.clone() else { unreachable!() };
+    let function = if ref_p.is_some() { "sunab" } else { "etwfe" };
     let whole = |bits: u64, column: &str| {
         let v = f64::from_bits(bits);
         whole_label(v).map(|_| v as i64).ok_or_else(|| not_whole(column))
@@ -114,8 +116,12 @@ fn expand_sunab(
     let mut always = Vec::new();
     let mut treated = BTreeMap::new();
     let mut has_control = false;
+    // times with an untreated row
+    let mut untreated = BTreeSet::new();
     for (c, periods) in cohorts {
-        if Some(c) == ref_c || periods.iter().all(|&e| e < 0) {
+        let is_control = Some(c) == ref_c || periods.iter().all(|&e| e < 0);
+        untreated.extend(periods.iter().filter(|&&e| is_control || e < 0).map(|&e| c + e));
+        if is_control {
             has_control = true;
         } else if periods.iter().all(|&e| e >= 0) {
             always.push(c);
@@ -134,8 +140,8 @@ fn expand_sunab(
         let shown: Vec<String> = always.iter().take(5).map(i64::to_string).collect();
         let more = if always.len() > 5 { ", ..." } else { "" };
         warnings.push(format!(
-            "sunab() left out the rows of the cohorts {}{more}: they are treated in every period, so there is nothing to \
-             compare them with. If a value stands for units that are never treated, name it with ref.c=",
+            "{function}() left out the rows of the cohorts {}{more}: they are treated in every period, so there is nothing \
+             to compare them with. If a value stands for units that are never treated, name it with ref.c=",
             shown.join(", ")
         ));
         for &c in &always {
@@ -159,22 +165,30 @@ fn expand_sunab(
              one and end the sample before its treatment, for example with subset=\"~ {time} < {last}\""
         )));
     }
-    if !treated.values().any(|periods| periods.contains(&ref_p)) {
+    if let Some(p) = ref_p.filter(|p| !treated.values().any(|periods| periods.contains(p))) {
         return Err(Error::Message(format!(
-            "the reference period {ref_p} is not among the relative periods of the treated cohorts; choose another one \
-             with ref.p="
+            "the reference period {p} is not among the relative periods of the treated cohorts; choose another one with \
+             ref.p="
         )));
     }
 
     let mut cells = Vec::new();
     for (&c, periods) in &treated {
-        cells.extend(periods.iter().filter(|&&e| e != ref_p).map(|&e| (e, c)));
+        cells.extend(periods.iter().filter(|&&e| ref_p.map_or(e >= 0, |p| e != p)).map(|&e| (e, c)));
     }
     cells.sort_unstable();
+    // otherwise one cohort would serve as the comparison although it is treated
+    if let Some(t) = cells.iter().map(|(e, c)| e + c).filter(|t| ref_p.is_none() && !untreated.contains(t)).min() {
+        let op = if untreated.range(t..).next().is_some() { "!=" } else { "<" };
+        return Err(Error::Message(format!(
+            "every row with '{time}' equal to {t} is treated, so there is nothing to compare it with; leave such periods \
+             out, for example with subset=\"~ {time} {op} {t}\""
+        )));
+    }
     if cells.len() > MAX_TERMS {
         return Err(Error::Message(format!(
-            "sunab() would need {} coefficients, one per cohort and relative period, but {MAX_TERMS} are the limit; use \
-             fewer periods with subset, or combine cohorts",
+            "{function}() would need {} coefficients, one per cohort and relative period, but {MAX_TERMS} are the limit; \
+             use fewer periods with subset, or combine cohorts",
             cells.len()
         )));
     }
@@ -184,13 +198,14 @@ fn expand_sunab(
     });
     let terms: Vec<Term> = terms.collect();
     let names = terms.iter().map(|t| t.name.clone());
-    let found = Sunab { key: format!("sunab({cohort}, {time})"), time, cells: names.zip(cells).collect(), warnings };
+    let key = format!("{function}({cohort}, {time})");
+    let found = Sunab { key, time, cells: names.zip(cells).collect(), warnings };
     spec.cells = terms.iter().map(|t| t.name.clone()).collect();
     spec.exogenous.splice(at..=at, terms);
     Ok(Some(found))
 }
 
-/// A Sun-Abraham term after its expansion.
+/// `sunab()` or `etwfe()` after its expansion.
 pub struct Sunab {
     key: String,
     time: String,
@@ -281,7 +296,7 @@ impl Sunab {
 
 /// What the terms of a model were expanded to.
 pub struct Expanded {
-    /// Each factor term (`i(f)`, `i(f, x)` or `sunab(c, t)`) with the names of its coefficients.
+    /// Each factor term, such as `i(f)`, `i(f, x)` or `sunab(c, t)`, with the names of its coefficients.
     pub terms: BTreeMap<String, Vec<String>>,
     pub sunab: Option<Sunab>,
 }

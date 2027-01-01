@@ -146,14 +146,14 @@ glance.omnireg <- function(x, ...) {
   )
 }
 
-#' Other averages of a Sun-Abraham event study
+#' Other averages of an event study with staggered treatment
 #'
-#' A model with `sunab()` reports the average effect by period relative to the
+#' A model with `sunab()` or `etwfe()` reports the average effect by period relative to the
 #' treatment. This function averages the same estimates in another way, without
 #' a new fit. Each average weights the cohorts and periods by their rows, and
 #' treats these shares as known, as `fixest` does.
 #'
-#' @param x A model fitted with [ols()] and `sunab()` in its formula.
+#' @param x A model fitted with [ols()] and `sunab()` or `etwfe()` in its formula.
 #' @param agg `"att"`: the average effect on the treated. `"cohort"`: one average
 #'   per cohort. Both are over the periods from the treatment on. `"period"`: the
 #'   averages by relative period that the model reports.
@@ -162,13 +162,13 @@ glance.omnireg <- function(x, ...) {
 #' @importFrom stats aggregate
 #' @export
 aggregate.omnireg <- function(x, agg = "att", ...) {
-  if (is.null(x$aggregates)) stop("aggregate() needs a model with sunab()", call. = FALSE)
+  if (is.null(x$aggregates)) stop("aggregate() needs a model with sunab() or etwfe()", call. = FALSE)
   if (!is.character(agg) || length(agg) != 1L || !agg %in% c("att", "cohort", "period")) {
     stop("`agg` must be \"att\", \"cohort\" or \"period\"", call. = FALSE)
   }
   if (agg == "period") {
     table <- tidy.omnireg(x, ...)
-    out <- table[table$term %in% x$factor_terms[[grep("^sunab\\(", names(x$factor_terms))]], ]
+    out <- table[table$term %in% x$factor_terms[[grep("^(sunab|etwfe)\\(", names(x$factor_terms))]], ]
     rownames(out) <- NULL
     return(out)
   }

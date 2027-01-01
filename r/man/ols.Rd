@@ -31,7 +31,9 @@ staggered treatment: one coefficient per period relative to the treatment.
 \code{cohort} is the year of treatment, for never-treated units a year after the
 last one, or a value named as in \code{ref.c = 0}. \code{ref.p = -1} is the reference
 period. \link[=aggregate.omnireg]{aggregate()} gives the average effect on the
-treated.
+treated. \code{etwfe(cohort, year)} is the same for extended two-way fixed
+effects (Wooldridge 2021): it compares with all untreated periods, and has
+effects from the treatment on only.
 The outcome \code{lp(y, 0:5)} gives local projections: one fit of
 \code{f(y, h) - l(y)} per horizon \code{h}, which needs \code{panel}. With
 \code{lp(y, -3:5, clean = treated)} the sample of each is the units treated at
@@ -98,7 +100,7 @@ A list of class \code{omnireg} with \code{coefficients}, \code{vcov}, \code{nobs
 (collinear terms), \code{fit_stats} (RMSE, R2, adjusted and within R2,
 log-likelihood, AIC and BIC), \code{first_stage} (instruments), \code{equations} and
 \code{effects} (mediation), \code{weights} and \code{weights_type} (only with weights),
-\code{panel} (only with a panel), \code{aggregates} (only with \code{sunab()}), \code{n_periods} (only with \code{near()}, \code{NW} or \code{DK})
+\code{panel} (only with a panel), \code{aggregates} (only with \code{sunab()} or \code{etwfe()}), \code{n_periods} (only with \code{near()}, \code{NW} or \code{DK})
 and \code{core_version}. For mediation, \code{coefficients} are those
 of the outcome equation, and \code{effects} has the direct, indirect and total
 effects.

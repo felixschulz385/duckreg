@@ -52,7 +52,7 @@ pub struct FitResultJson {
     /// Factor terms: canonical name (`i(f)` or `i(f, x)`) to its expanded coefficient names.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub factor_terms: BTreeMap<String, Vec<String>>,
-    /// Sun-Abraham: the averages `att` and `cohort`, next to those by period in `coefficients`.
+    /// sunab() and etwfe(): the averages `att` and `cohort`, next to those by period in `coefficients`.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub aggregates: BTreeMap<&'static str, Averages>,
     /// Rows, or their weight, in each of the `cells` of the model.

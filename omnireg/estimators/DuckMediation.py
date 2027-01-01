@@ -265,7 +265,7 @@ class DuckMediation(CoreEstimator):
                 "fe_cols": self.fe_cols,
                 "fe_method": self.fe_method,
                 "cluster_col": " + ".join(self._effective_cluster_cols) or None,
-                **self._weights_info(),
+                **self._option_info(),
             },
             "sample_info": {
                 "n_obs": self.n_obs,
@@ -324,6 +324,8 @@ class DuckMediation(CoreEstimator):
             lines.append(f"Cluster  : {spec['cluster_col']}")
         if "weights" in spec:
             lines.append(f"Weights  : {spec['weights']} ({spec['weights_type']})")
+        if "panel" in spec:
+            lines.append(f"Panel    : {spec['panel']}")
         if spec.get("dropped_collinear"):
             lines.append(f"Dropped  : {', '.join(spec['dropped_collinear'])} (collinear)")
         lines.append(f"SE type  : {self.mediation_results.se_type or '?'}")

@@ -39,13 +39,19 @@ fn budget(limit: &str) -> f64 {
 }
 
 fn pooled_estimate(spec: &ModelSpec, layout: &SpecLayout, n_rows: usize) -> f64 {
-    let columns = distinct(&layout.cov_names) + usize::from(spec.intercept) + 2 + layout.clusters.len() + usize::from(layout.weighted);
+    let columns = distinct(&layout.cov_names) + usize::from(spec.intercept) + 2 + layout.clusters.len() + usize::from(layout.weighted) + lag_columns(layout);
     3.0 * n_rows as f64 * 8.0 * columns as f64
 }
 
 /// `key_bytes`: bytes per row of all effects together.
 pub fn effects_estimate(layout: &SpecLayout, n_rows: usize, key_bytes: usize) -> f64 {
-    3.0 * n_rows as f64 * (8 * (distinct(&layout.cov_names) + 1 + usize::from(layout.weighted)) + key_bytes) as f64
+    let columns = distinct(&layout.cov_names) + 1 + usize::from(layout.weighted) + lag_columns(layout);
+    3.0 * n_rows as f64 * (8 * columns + key_bytes) as f64
+}
+
+/// The lagged columns, and the unit and time to sort by.
+fn lag_columns(layout: &SpecLayout) -> usize {
+    if layout.lag_columns == 0 { 0 } else { layout.lag_columns + 2 }
 }
 
 fn distinct(names: &[String]) -> usize {

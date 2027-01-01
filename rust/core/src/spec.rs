@@ -40,6 +40,8 @@ pub enum Expr {
     Num(f64),
     Sql(String, Vec<String>),
     Cell(Vec<Expr>),
+    /// The column `k` periods earlier. `panel` replaces it before anything is evaluated.
+    Shift(String, i64),
     /// `i(column, by, ref = reference)`. `factor` replaces it before anything is evaluated.
     Factor { column: String, reference: Option<String>, by: Option<Box<Term>> },
     Unary { op: UnaryOp, arg: Box<Expr> },
@@ -115,6 +117,14 @@ pub fn analytic_weights(kind: &str) -> Result<bool> {
     }
 }
 
+/// The columns that say which unit and which time a row belongs to.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Panel {
+    pub unit: String,
+    pub time: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ModelSpec {
     pub outcomes: Vec<Term>,
@@ -138,6 +148,7 @@ pub struct ModelSpec {
     pub ssc: Ssc,
     pub weights: Option<Weights>,
     pub sample: SampleSpec,
+    pub panel: Option<Panel>,
 }
 
 impl ModelSpec {
@@ -290,6 +301,8 @@ struct RawModelSpec {
     weights: Option<RawWeights>,
     #[serde(default = "default_sample")]
     sample: RawSampleSpec,
+    #[serde(default)]
+    panel: Option<Panel>,
 }
 
 fn default_true() -> bool {
@@ -373,6 +386,13 @@ fn parse_expr(val: &Value) -> Result<Expr> {
                 parsed.push(parse_expr(a)?);
             }
             Ok(Expr::Cell(parsed))
+        }
+        "shift" => {
+            let shift = match args {
+                [Value::String(column), k] => k.as_i64().map(|k| Expr::Shift(column.clone(), k)),
+                _ => None,
+            };
+            shift.ok_or_else(|| Error::Message("bad 'shift' node".into()))
         }
         "factor" => {
             let [Value::String(column), reference, name, by] = args else {
@@ -584,7 +604,7 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
         ));
     }
 
-    Ok(ModelSpec {
+    let spec = ModelSpec {
         outcomes,
         exogenous,
         endogenous,
@@ -603,7 +623,10 @@ pub fn parse_and_validate_spec(spec_json: &str) -> Result<ModelSpec> {
             where_expr,
             singletons,
         },
-    })
+        panel: raw.panel,
+    };
+    crate::panel::check(&spec)?;
+    Ok(spec)
 }
 
 pub fn quote_ident(name: &str) -> String {
@@ -643,7 +666,7 @@ pub fn literal_f64(v: f64) -> String {
 impl Expr {
     pub fn collect_columns<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
-            Expr::Col(c) => out.push(c.as_str()),
+            Expr::Col(c) | Expr::Shift(c, _) => out.push(c.as_str()),
             Expr::Sql(_, cols) => {
                 for c in cols {
                     out.push(c.as_str());
@@ -672,7 +695,7 @@ impl Expr {
     pub fn has_sql(&self) -> bool {
         match self {
             Expr::Sql(_, _) => true,
-            Expr::Col(_) | Expr::Num(_) | Expr::Str(_) => false,
+            Expr::Col(_) | Expr::Num(_) | Expr::Str(_) | Expr::Shift(..) => false,
             Expr::Cell(args) => args.iter().any(Expr::has_sql),
             Expr::Factor { by, .. } => by.as_ref().is_some_and(|by| by.expr.has_sql()),
             Expr::Unary { arg, .. } => arg.has_sql(),
@@ -710,6 +733,7 @@ impl Expr {
                 format!("CASE WHEN {any_null} THEN NULL ELSE struct_pack({fields}) END")
             }
             Expr::Factor { .. } => unreachable!("factors are expanded first"),
+            Expr::Shift(..) => unreachable!("shifts are replaced first"),
             Expr::Unary { op, arg } => {
                 let p = arg.to_sql();
                 if *op == UnaryOp::Not {

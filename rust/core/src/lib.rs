@@ -13,6 +13,7 @@ mod host;
 mod hypothesis;
 mod linalg;
 mod memory;
+mod panel;
 mod resources;
 mod spec;
 mod vcov;
@@ -44,6 +45,8 @@ pub(crate) struct SpecLayout {
     all_terms: Vec<Term>,
     is_fe: bool,
     weighted: bool,
+    /// Columns that lags still add; none once they are columns of the data.
+    lag_columns: usize,
 }
 
 fn spec_layout(spec: &ModelSpec) -> SpecLayout {
@@ -85,6 +88,7 @@ fn spec_layout(spec: &ModelSpec) -> SpecLayout {
         all_terms,
         is_fe,
         weighted: spec.weights.is_some(),
+        lag_columns: panel::shifts(spec).len(),
     }
 }
 
@@ -247,13 +251,16 @@ pub fn fit(
     options: &Options,
 ) -> Result<String> {
     let mut spec = read_spec(spec_json, options)?;
-    let factor_terms = factor::expand_in_duckdb(conn, relation, &mut spec)?;
     let mut cleanup = TempCleanup::new();
-    let res = match options.engine {
-        EngineChoice::Duckdb => fit_in_duckdb(conn, &mut cleanup, relation, &spec, options),
-        _ => fit_chosen(conn, &mut cleanup, relation, &spec, options),
-    }
-    .and_then(|fit| to_json(&with_levels(fit, &spec, factor_terms)));
+    let res = panel::shift_in_duckdb(conn, &mut cleanup, relation, &mut spec).and_then(|lagged| {
+        let relation = lagged.as_deref().unwrap_or(relation);
+        let factor_terms = factor::expand_in_duckdb(conn, relation, &mut spec)?;
+        let fit = match options.engine {
+            EngineChoice::Duckdb => fit_in_duckdb(conn, &mut cleanup, relation, &spec, options),
+            _ => fit_chosen(conn, &mut cleanup, relation, &spec, options),
+        }?;
+        to_json(&with_levels(fit, &spec, factor_terms))
+    });
     if let (Ok(_), Some(table)) = (&res, &options.retain) {
         cleanup.release(table);
     }
@@ -338,6 +345,15 @@ pub fn fit_arrays(
     retained: Option<&mut Vec<OwnedColumn>>,
 ) -> Result<String> {
     let mut spec = read_spec(spec_json, options)?;
+    let added = panel::shift_in_memory(host, columns, &mut spec)?;
+    let mut lagged = HashMap::new();
+    let columns = if added.is_empty() {
+        columns
+    } else {
+        lagged.extend(columns.iter().map(|(name, column)| (name.clone(), column.clone())));
+        lagged.extend(added.iter().map(|(name, values)| (name.clone(), ArrayColumn::Float(values))));
+        &lagged
+    };
     let factor_terms = factor::expand_in_memory(host, columns, &mut spec)?;
     let fit = fit_in_memory(host, columns, &spec, options, retained, Vec::new())?;
     to_json(&with_levels(fit, &spec, factor_terms))

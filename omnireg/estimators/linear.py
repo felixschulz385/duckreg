@@ -81,6 +81,7 @@ class _LinearEstimator(DuckEstimator):
         vcov_spec: Optional[VcovSpec] = None,
         weights: Optional[str] = None,
         weights_type: str = "aweights",
+        panel: Optional[str] = None,
         **kwargs,
     ):
         if formula is None and not self._allows_no_formula:
@@ -102,6 +103,7 @@ class _LinearEstimator(DuckEstimator):
         self.vcov_spec = vcov_spec
         self.weights = weights
         self.weights_type = weights_type
+        self.panel = panel
         self._analytic = weights is not None and weights_type == "aweights"
         self.ssc_config = vcov_spec.ssc.to_dict() if vcov_spec is not None else None
 
@@ -144,15 +146,18 @@ class _LinearEstimator(DuckEstimator):
         """Return (k_fe, n_fe, k_fe_nested, n_fe_fully_nested)."""
         return (self._k_fe, len(self.fe_cols), *self._fe_nesting_cache)
 
-    def _weights_info(self) -> Dict[str, str]:
-        """Entries of ``as_dict()["model_spec"]``; none without weights."""
-        if self.weights is None:
-            return {}
-        return {"weights": self.weights.strip().removeprefix("~").strip(), "weights_type": self.weights_type}
+    def _option_info(self) -> Dict[str, str]:
+        """Entries of ``as_dict()["model_spec"]`` for weights and panel, if given."""
+        out = {}
+        if self.weights is not None:
+            out = {"weights": self.weights.strip().removeprefix("~").strip(), "weights_type": self.weights_type}
+        if self.panel is not None:
+            out["panel"] = self.panel.strip().removeprefix("~").strip()
+        return out
 
     def as_dict(self) -> Dict[str, Any]:
         result = super().as_dict()
-        result["model_spec"].update(self._weights_info())
+        result["model_spec"].update(self._option_info())
         return result
 
     @property
@@ -357,6 +362,7 @@ class _LinearEstimator(DuckEstimator):
             singletons=singleton_mode,
             weights=self.weights,
             weights_type=self.weights_type,
+            panel=self.panel,
         )
 
     def fit(self, vcov: str = SEMethod.IID):

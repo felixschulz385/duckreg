@@ -92,6 +92,9 @@ def test_parse_formula_and_model_spec_match_saved_corpus():
             err_msg = err_msg.replace(
                 "Use se_method={'CRV1': 'cluster_var'} instead.",
                 "Use vcov='~ cluster_var' instead.",
+            ).replace(
+                "Pre-compute lagged or lead columns in your dataset before calling omnireg.",
+                "Write l(x) for a lag and f(x) for a lead, with panel='~ firm + year'.",
             )
             exc_cls = ValueError if err_type == "ValueError" else NotImplementedError
             with pytest.raises(exc_cls) as exc_info:
@@ -119,6 +122,9 @@ def test_parse_formula_and_model_spec_match_saved_corpus():
             err_msg = err_msg.replace(
                 "Use se_method={'CRV1': 'cluster_var'} instead.",
                 "Use vcov='~ cluster_var' instead.",
+            ).replace(
+                "Pre-compute lagged or lead columns in your dataset before calling omnireg.",
+                "Write l(x) for a lag and f(x) for a lead, with panel='~ firm + year'.",
             )
             exc_cls = ValueError if err_type == "ValueError" else NotImplementedError
             with pytest.raises(exc_cls) as exc_info:

@@ -1,6 +1,6 @@
 # Plan: formulas for standard errors and tests
 
-Date: 2026-12-29. Status: **decided; the [tests](#tests), the [cluster formulas](#standard-errors) and [`subset`](#other-formulas) (steps 1 to 3) are built.** The order of work is in the [roadmap](../roadmap.md).
+Date: 2026-12-29. Status: **decided; the [tests](#tests), the [cluster formulas](#standard-errors) and [`subset`](#other-formulas) (steps 1 to 3) are built, and `panel` is built for lags, leads and differences.** The order of work is in the [roadmap](../roadmap.md).
 
 A formula will describe three things: the model, which errors may be correlated, and the hypothesis to test. Calls in the style of `fixest` and `pyfixest` keep working, because the usual names are shorthands for these formulas.
 
@@ -111,7 +111,7 @@ The wild cluster bootstrap in v0.9.4 takes its null hypothesis from the same for
 
 - `weights = ~pop`, in v0.9.1 (built, see [weights](../../guide/options.md#weights)).
 - `subset = ~ year >= 2000`, in addition to SQL text, in v0.9.1 (built, see [selecting rows](../../guide/options.md#selecting-rows)).
-- `panel = ~ firm + year`, declared once for lags, `NW(3)` and `DK(3)`, in v0.9.2.
+- `panel = ~ firm + year`, declared once for lags, `NW(3)` and `DK(3)`, in v0.9.2 (built for [lags](../../guide/formulas.md#lags-leads-and-differences)).
 - Later, if there is demand: several equations with tests across them. Mediation already computes the covariance between equations.
 
 Random effects and GLS are left out: they change the estimates, not only the inference.

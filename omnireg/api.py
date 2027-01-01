@@ -62,6 +62,7 @@ def ols(
     ssc: Optional[Dict[str, Any]] = None,
     weights: Optional[str] = None,
     weights_type: str = "aweights",
+    panel: Optional[str] = None,
     **kwargs,
 ) -> object:
     """Fit a least-squares model; the formula decides between OLS, 2SLS and mediation.
@@ -162,6 +163,11 @@ def ols(
             mean; only their relative size matters. ``'fweights'``: frequency
             weights, whole numbers; a row with weight 3 counts as three equal
             rows.
+        panel: The unit and then the time, ``"~ firm + year"``. The formula can
+            then use lags ``l(x, k)``, leads ``f(x, k)`` and differences
+            ``d(x, k)``. A lag is the value at time ``t - k``, not ``k`` rows
+            earlier, and it sees all rows of the data, also those that
+            ``subset`` removes. The time must be whole numbers.
         **kwargs: DuckDB session and reproducibility settings:
 
             * ``threads`` (int) – number of DuckDB threads.
@@ -195,6 +201,9 @@ def ols(
 
     if weights is not None and not isinstance(weights, str):
         raise TypeError(f"weights must be text such as '~ pop', got {type(weights).__name__}")
+
+    if panel is not None and not isinstance(panel, str):
+        raise TypeError(f"panel must be text such as '~ firm + year', got {type(panel).__name__}")
 
     if "se_method" in kwargs:
         raise TypeError("ols() no longer accepts 'se_method'; the argument is now called 'vcov'.")
@@ -292,6 +301,7 @@ def ols(
     # ------------------------------------------------------------------
     # 3. Parse formula
     # ------------------------------------------------------------------
+    from .core.spec import from_formula, shifts
     from .estimators import DuckRegression, Duck2SLS, DuckFE
     from .utils.formula_parser import FormulaParser
 
@@ -350,6 +360,11 @@ def ols(
                 )
                 + (weights is not None)
             )
+            if panel is not None:
+                spec = from_formula(parsed_formula, vcov="iid", panel=panel)
+                n_lags = len(shifts(spec))
+                if n_lags:  # a second table with the columns of the model, unit, time and lags
+                    n_model_cols += n_model_cols + n_lags + 2
             resource_plan = plan_resources(
                 n_rows, len(fe_cols), n_model_cols,
                 user_memory_limit=memory_limit, user_threads=threads, user_max_temp=max_temp_dir_size,
@@ -403,6 +418,7 @@ def ols(
         cleanup_db=_cleanup_db,
         weights=weights,
         weights_type=weights_type,
+        panel=panel,
     )
     _demean_extra = resolved_demean
 
@@ -455,6 +471,7 @@ def ols(
                 cleanup_db=_cleanup_db,
                 weights=weights,
                 weights_type=weights_type,
+                panel=panel,
                 **_demean_extra,
             )
 

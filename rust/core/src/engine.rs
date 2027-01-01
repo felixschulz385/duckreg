@@ -300,7 +300,7 @@ pub fn describe_query(conn: &mut dyn Connection, sql: &str) -> Result<Vec<(Strin
 }
 
 /// DuckDB reads columns `x` and `X` as `x` and `X_1`, and then takes `X` for `x`.
-fn reject_case_twin(name: &str, types: &HashMap<String, String>) -> Result<()> {
+pub fn reject_case_twin(name: &str, types: &HashMap<String, String>) -> Result<()> {
     let renamed = |c: &String| {
         c.strip_prefix(name).and_then(|r| r.strip_prefix('_')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
     };
@@ -332,7 +332,7 @@ pub fn is_numeric_type(dtype: &str) -> bool {
     ) || upper.starts_with("DECIMAL(")
 }
 
-fn is_float_type(dtype: &str) -> bool {
+pub fn is_float_type(dtype: &str) -> bool {
     let upper = dtype.trim().to_ascii_uppercase();
     upper == "FLOAT" || upper == "DOUBLE"
 }

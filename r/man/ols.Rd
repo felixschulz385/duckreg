@@ -14,7 +14,8 @@ ols(
   memory_limit = NULL,
   ssc = NULL,
   weights = NULL,
-  weights_type = "aweights"
+  weights_type = "aweights",
+  panel = NULL
 )
 }
 \arguments{
@@ -68,14 +69,20 @@ weight of zero are dropped, the latter with a warning.}
 people behind a mean. Only their relative size matters. \code{"fweights"}:
 frequency weights, whole numbers; a row with weight 3 counts as three equal
 rows.}
+
+\item{panel}{The unit and then the time, \code{~ firm + year}. The formula can
+then use lags \code{l(x, k)}, leads \code{f(x, k)} and differences
+\code{d(x, k)}, as in \code{fixest}. A lag is the value at time \code{t - k}, not
+\code{k} rows earlier, and it sees all rows of \code{data}, also those that
+\code{subset} removes. The time must be whole numbers and counts in steps of 1.}
 }
 \value{
 A list of class \code{omnireg} with \code{coefficients}, \code{vcov}, \code{nobs},
 \code{df.residual}, \code{estimator}, \code{formula}, \code{se_type}, \code{fixef_vars}, \code{dropped}
 (collinear terms), \code{fit_stats} (RMSE, R2, adjusted and within R2,
 log-likelihood, AIC and BIC), \code{first_stage} (instruments), \code{equations} and
-\code{effects} (mediation), \code{weights} and \code{weights_type} (only with weights), and
-\code{core_version}. For mediation, \code{coefficients} are those
+\code{effects} (mediation), \code{weights} and \code{weights_type} (only with weights),
+\code{panel} (only with a panel) and \code{core_version}. For mediation, \code{coefficients} are those
 of the outcome equation, and \code{effects} has the direct, indirect and total
 effects.
 }

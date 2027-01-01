@@ -36,10 +36,12 @@ Coefficients and standard errors agree to a relative difference of at most 3e-11
 |---|---|---|---|---|---|---|---|---|---|
 | OLS without fixed effects, `HC1` | 4 GB | 4 | 34.5 s | 34.6 s | 1.00 | 1.00 to 1.01 | 1.00 | 1.2 GB | 1.1 GB |
 | OLS without fixed effects, `HC1` | 2 GB | 4 | 35.5 s | 35.8 s | 1.01 | 0.98 to 1.04 | 0.99 | 0.8 GB | 0.8 GB |
+| OLS, small fixed effects | 4 GB | 4 | 363 s | 364 s | 1.00 | 0.97 to 1.02 | 0.99 | 2.6 GB | 2.6 GB |
 | OLS, small fixed effects | 2 GB | 2 | 821 s | 622 s | 0.81 | 0.63 to 0.99 | 0.96 | 1.4 GB | 1.4 GB |
 | 2SLS, small fixed effects | 4 GB | 2 | 862 s | 748 s | 0.94 | 0.74 to 1.15 | 1.01 | 2.6 GB | 2.6 GB |
 | 2SLS, small fixed effects | 2 GB | 2 | 677 s | 674 s | 1.00 | 0.98 to 1.02 | 0.99 | 1.4 GB | 1.4 GB |
 | Mediation, small fixed effects | 4 GB | 2 | 308 s | 301 s | 0.97 | 0.95 to 1.00 | 1.02 | 2.6 GB | 2.6 GB |
+| Mediation, small fixed effects | 2 GB | 4 | 358 s | 358 s | 0.99 | 0.97 to 1.03 | 0.97 | 1.4 GB | 1.4 GB |
 | OLS, two-way, 5 periods per unit | 8 GB | 1 | 616 s | 505 s | 0.82 | one pair | 1.00 | 5.4 GB | 5.4 GB |
 | 2SLS, two-way, 5 periods per unit | 8 GB | 1 | 607 s | 598 s | 0.98 | one pair | 0.98 | 5.4 GB | 5.4 GB |
 | Mediation, two-way, 5 periods per unit | 8 GB | 1 | 268 s | 265 s | 0.99 | one pair | 0.98 | 5.3 GB | 5.3 GB |
@@ -49,7 +51,7 @@ Coefficients and standard errors agree to a relative difference of at most 3e-11
 
 Coefficients and standard errors agree to a relative difference of at most 4e-11.
 
-Two cases are left out because they are being repeated: OLS with small fixed effects at 4 GB (ratio of times 1.20, of processor times 0.97) and mediation with small fixed effects at 2 GB (1.35 and 1.13), two pairs each. Both ran on the same node at the same time. Other jobs were added to that node just while v0.9.1 was running, so these ratios may show the load on the node and not a slower version. Large fixed effects at 2 GB are still running.
+Two cases were run again with four pairs, which the table shows: OLS with small fixed effects at 4 GB and mediation with small fixed effects at 2 GB. Their first two pairs had ratios of times of 1.20 and 1.35, and of processor times of 0.97 and 1.13. Both had run on one node, which other jobs joined while v0.9.1 was running. Large fixed effects at 2 GB are still running.
 
 **Setup.** The published wheel of v0.9.0 against a wheel of `master` at `863a86b`, with [`compare_versions.py`](../../benchmarks/README.md#compare-two-versions-or-two-engines). Both versions alternate on the same node, which other jobs shared, with data and temporary files on its own disk. Four threads, DuckDB 2.0.1 as the engine with 60% of the job's memory, sciCORE, January 2027. Small fixed effects have 1,000 and 100 levels. Large ones have one level per 100 and per 500 rows. Errors are clustered by the first effect unless noted.
 

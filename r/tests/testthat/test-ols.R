@@ -286,3 +286,30 @@ test_that("unusual columns neither break nor change a fit", {
   expect_equal(coef(ols(y ~ x | f, odd)), coef(ols(y ~ x | f, panel)))
   expect_error(ols(y ~ X, odd), "upper and lower case")
 })
+
+test_that("lags, leads and differences match fixest with panel.id", {
+  set.seed(2)
+  long <- expand.grid(firm = 1:60, year = 2000:2011)
+  long$x <- rnorm(nrow(long))
+  long$z <- rnorm(nrow(long))
+  long$d <- long$z + rnorm(nrow(long))
+  long$y <- long$x + long$d + rnorm(nrow(long))
+  long <- long[sample(nrow(long), 600), ] # gaps, in any order
+  ids <- ~ firm + year
+  for (engine in c("memory", "duckdb")) {
+    fit <- function(fml) ols(fml, long, vcov = ~firm, panel = ids, engine = engine)
+    for (fml in list(
+      y ~ l(x) + d(z), y ~ l(x, 1:2) + f(x) | year, y ~ l(x, c(1, 3)) + f(x, 2) + l(x, -1),
+      d(y) ~ l(x, 0) + l(x) * z, y ~ d(x, 1:2) + l(x^2) | firm + year, y ~ z | firm | l(d) ~ l(z, 1:2)
+    )) {
+      ref <- feols(fml, long, vcov = ~firm, panel.id = ids)
+      m <- fit(fml)
+      expect_same(m, ref)
+    }
+  }
+  m <- ols(y ~ l(x), long, panel = "~ firm + year")
+  expect_equal(m$panel, "firm + year")
+  expect_output(print(m), "Panel: firm \\+ year")
+  expect_error(ols(y ~ l(x), long), "panel")
+  expect_error(ols(y ~ l(x), long, panel = y ~ firm + year), "one-sided")
+})

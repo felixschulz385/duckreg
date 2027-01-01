@@ -60,6 +60,7 @@ print.omnireg <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
   cat(x$estimator, ": ", x$formula, "\n", sep = "")
   cat("Observations: ", format(x$nobs, big.mark = ","), "\n", sep = "")
   if (!is.null(x$weights)) cat("Weights: ", x$weights, " (", x$weights_type, ")\n", sep = "")
+  if (!is.null(x$panel)) cat("Panel: ", x$panel, "\n", sep = "")
   if (!is.null(x$se_type)) {
     cat("Standard errors: ", x$se_type, if (!is.null(x$cluster)) paste0(" (", x$cluster, ")"), "\n", sep = "")
   }

@@ -39,13 +39,19 @@ fn budget(limit: &str) -> f64 {
 }
 
 fn pooled_estimate(spec: &ModelSpec, layout: &SpecLayout, n_rows: usize) -> f64 {
-    let columns = distinct(&layout.cov_names) + usize::from(spec.intercept) + 2 + layout.clusters.len() + usize::from(layout.weighted);
+    let columns = distinct(&layout.cov_names) + usize::from(spec.intercept) + 2 + layout.clusters.len() + usize::from(layout.weighted) + lag_columns(layout);
     3.0 * n_rows as f64 * 8.0 * columns as f64
 }
 
 /// `key_bytes`: bytes per row of all effects together.
 pub fn effects_estimate(layout: &SpecLayout, n_rows: usize, key_bytes: usize) -> f64 {
-    3.0 * n_rows as f64 * (8 * (distinct(&layout.cov_names) + 1 + usize::from(layout.weighted)) + key_bytes) as f64
+    let columns = distinct(&layout.cov_names) + 1 + usize::from(layout.weighted) + lag_columns(layout);
+    3.0 * n_rows as f64 * (8 * columns + key_bytes) as f64
+}
+
+/// The lagged columns, and the unit and time to sort by.
+fn lag_columns(layout: &SpecLayout) -> usize {
+    if layout.lag_columns == 0 { 0 } else { layout.lag_columns + 2 }
 }
 
 fn distinct(names: &[String]) -> usize {
@@ -128,7 +134,10 @@ pub fn fetch(
     retain: bool,
 ) -> Result<Fetched> {
     let types = types(conn, frame)?;
-    let values: HashSet<&str> = spec.numeric_terms().map(|t| t.name.as_str()).collect();
+    // the columns of near() and dist() are keys whose values count, not only which rows share them
+    let time = spec.near.iter().map(|near| near.time.as_str());
+    let place = spec.dist.iter().flat_map(|dist| [dist.lat.as_str(), dist.lon.as_str()]);
+    let values: HashSet<&str> = spec.numeric_terms().map(|t| t.name.as_str()).chain(time).chain(place).collect();
     let table = quote_ident(&frame.table);
     let (mut select, mut joins, mut keys) = (Vec::new(), String::new(), HashMap::new());
     let mut wide = HashSet::new();

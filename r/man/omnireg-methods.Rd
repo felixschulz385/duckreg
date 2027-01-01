@@ -9,6 +9,8 @@
 \alias{print.omnireg}
 \alias{summary.omnireg}
 \alias{tidy.omnireg}
+\alias{tidy.omnireg_lp}
+\alias{print.omnireg_lp}
 \alias{glance.omnireg}
 \title{Methods for omnireg models}
 \usage{
@@ -26,10 +28,15 @@
 
 \method{tidy}{omnireg}(x, conf.int = FALSE, conf.level = 0.95, ...)
 
+\method{tidy}{omnireg_lp}(x, conf.int = FALSE, conf.level = 0.95, ...)
+
+\method{print}{omnireg_lp}(x, digits = max(3L, getOption("digits") - 3L), ...)
+
 \method{glance}{omnireg}(x, ...)
 }
 \arguments{
-\item{object, x}{A model fitted with \code{\link[=ols]{ols()}}.}
+\item{object, x}{A model fitted with \code{\link[=ols]{ols()}}. \code{tidy()} and \code{print()} also take
+local projections, the result for an outcome such as \code{lp(y, 0:5)}.}
 
 \item{...}{Not used.}
 

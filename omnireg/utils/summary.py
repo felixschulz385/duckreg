@@ -156,8 +156,12 @@ def format_model_summary(
         cluster_col = model_spec.get('cluster_col')
         if cluster_col:
             lines.append(f"Clustering: {cluster_col}")
+        if 'n_periods' in model_spec:
+            lines.append(f"Periods: {model_spec['n_periods']}")
         if 'weights' in model_spec:
             lines.append(f"Weights: {model_spec['weights']} ({model_spec['weights_type']})")
+        if 'panel' in model_spec:
+            lines.append(f"Panel: {model_spec['panel']}")
     
     # Sample information
     sample_info = model_summary.get('sample_info', {})

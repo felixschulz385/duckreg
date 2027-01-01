@@ -6,7 +6,8 @@
 #' `tidy()` and `glance()` return the data frames that `broom`
 #' and `modelsummary` expect.
 #'
-#' @param object,x A model fitted with [ols()].
+#' @param object,x A model fitted with [ols()]. `tidy()` and `print()` also take
+#'   local projections, the result for an outcome such as `lp(y, 0:5)`.
 #' @param parm Names or numbers of the coefficients. All by default.
 #' @param level,conf.level Confidence level.
 #' @param conf.int Add the confidence interval?
@@ -60,8 +61,9 @@ print.omnireg <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
   cat(x$estimator, ": ", x$formula, "\n", sep = "")
   cat("Observations: ", format(x$nobs, big.mark = ","), "\n", sep = "")
   if (!is.null(x$weights)) cat("Weights: ", x$weights, " (", x$weights_type, ")\n", sep = "")
+  if (!is.null(x$panel)) cat("Panel: ", x$panel, "\n", sep = "")
   if (!is.null(x$se_type)) {
-    cat("Standard errors: ", x$se_type, if (!is.null(x$cluster)) paste0(" (", x$cluster, ")"), "\n", sep = "")
+    cat("Standard errors: ", x$se_type, if (!is.null(x$cluster)) paste0(" (", x$cluster, if (!is.null(x$n_periods)) paste0(", ", x$n_periods, " periods"), ")"), "\n", sep = "")
   }
   if (length(x$dropped)) cat("Dropped (collinear): ", toString(x$dropped), "\n", sep = "")
   cat("\n")
@@ -115,6 +117,23 @@ tidy.omnireg <- function(x, conf.int = FALSE, conf.level = 0.95, ...) {
 
 #' @rdname omnireg-methods
 #' @export
+tidy.omnireg_lp <- function(x, conf.int = FALSE, conf.level = 0.95, ...) {
+  tables <- lapply(names(x$fits), function(h) {
+    cbind(horizon = as.integer(h), tidy.omnireg(x$fits[[h]], conf.int, conf.level))
+  })
+  do.call(rbind, tables)
+}
+
+#' @rdname omnireg-methods
+#' @export
+print.omnireg_lp <- function(x, digits = max(3L, getOption("digits") - 3L), ...) {
+  cat("Local projections, ", length(x$fits), " horizons. First: ", x$fits[[1]]$formula, "\n\n", sep = "")
+  print(tidy.omnireg_lp(x), digits = digits, row.names = FALSE)
+  invisible(x)
+}
+
+#' @rdname omnireg-methods
+#' @export
 glance.omnireg <- function(x, ...) {
   stat <- function(name) if (is.null(x$fit_stats[[name]])) NA_real_ else x$fit_stats[[name]]
   data.frame(
@@ -125,6 +144,39 @@ glance.omnireg <- function(x, ...) {
     within.r.squared = stat("within_r2"), adj.within.r.squared = stat("adj_within_r2"),
     rmse = stat("rmse"), logLik = stat("loglik"), AIC = stat("aic"), BIC = stat("bic")
   )
+}
+
+#' Other averages of an event study with staggered treatment
+#'
+#' A model with `sunab()` or `etwfe()` reports the average effect by period relative to the
+#' treatment. This function averages the same estimates in another way, without
+#' a new fit. Each average weights the cohorts and periods by their rows, and
+#' treats these shares as known, as `fixest` does.
+#'
+#' @param x A model fitted with [ols()] and `sunab()` or `etwfe()` in its formula.
+#' @param agg `"att"`: the average effect on the treated. `"cohort"`: one average
+#'   per cohort. Both are over the periods from the treatment on. `"period"`: the
+#'   averages by relative period that the model reports.
+#' @param ... Passed on to `tidy()`: `conf.int` and `conf.level`.
+#' @return A data frame with the columns of `tidy()`.
+#' @importFrom stats aggregate
+#' @export
+aggregate.omnireg <- function(x, agg = "att", ...) {
+  if (is.null(x$aggregates)) stop("aggregate() needs a model with sunab() or etwfe()", call. = FALSE)
+  if (!is.character(agg) || length(agg) != 1L || !agg %in% c("att", "cohort", "period")) {
+    stop("`agg` must be \"att\", \"cohort\" or \"period\"", call. = FALSE)
+  }
+  if (agg == "period") {
+    table <- tidy.omnireg(x, ...)
+    out <- table[table$term %in% x$factor_terms[[grep("^(sunab|etwfe)\\(", names(x$factor_terms))]], ]
+    rownames(out) <- NULL
+    return(out)
+  }
+  found <- x$aggregates[[agg]]
+  names <- as.character(found$names)
+  x$coefficients <- stats::setNames(as.numeric(found$coefficients), names)
+  x$vcov <- if (!is.null(found$std_errors)) diag(as.numeric(found$std_errors)^2, length(names))
+  tidy.omnireg(x, ...)
 }
 
 #' Test a linear or nonlinear hypothesis

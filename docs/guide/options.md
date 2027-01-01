@@ -20,6 +20,7 @@
 - `demean_kwargs`: optional dict of low-level FE solver knobs (`max_iterations`, `tolerance`, `singleton_pruning`, `fe_order`, `drop_constant_variables`). The last two have no effect any more.
 - `ssc`: small-sample correction, a dict such as `{"k_adj": False}`. See [standard errors](standard-errors.md#small-sample-correction).
 - `weights`, `weights_type`: a weight for each row, such as `weights="~ population"`. See [weights](#weights).
+- `panel`: the unit and then the time, such as `panel="~ firm + year"`. Needed for [lags, leads and differences](formulas.md#lags-leads-and-differences), and read by [`NW` and `DK`](standard-errors.md#serial-correlation-newey-west-and-driscoll-kraay) if they have no right side.
 - DuckDB session `**kwargs`: `threads`, `memory_limit`, `max_temp_directory_size`, `seed`.
 
 ## Selecting rows

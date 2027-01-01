@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated 2026-12-31. This is the only active plan. Finished work is in the [release history](release-history.md).
+Updated 2027-01-01. This is the only active plan. Finished work is in the [release history](release-history.md).
 
 **Goal:** the regressions economists run every day, on data larger than memory, with results that match `fixest`.
 
@@ -90,10 +90,12 @@ Julia follows later in the same way as R.
 
 ## v0.9.2: panels, event studies and spatial errors
 
-- [ ] Lags, leads and differences, with a check for gaps in time. (M)
-- [ ] Driscoll-Kraay and Newey-West standard errors through `near()` in the [`vcov` formula](design/formula-syntax.md#standard-errors), and `panel = ~ firm + year`. (M)
-- [ ] Sun-Abraham, then local projections. (M each)
-- [ ] Conley (spatial) standard errors through `dist()`, also combined with the others. Sum the scores per location first, then pair nearby locations. (L)
+- [x] [Lags, leads and differences](../guide/formulas.md#lags-leads-and-differences), with a check for gaps in time. (M)
+- [x] Driscoll-Kraay and Newey-West standard errors through `near()` in the [`vcov` formula](design/formula-syntax.md#standard-errors), and `panel = ~ firm + year`. (M)
+- [x] [Sun-Abraham](../guide/formulas.md#staggered-treatment-sun-abraham) event studies, `sunab()`. (M)
+- [x] [Local projections](../guide/formulas.md#local-projections), `lp()`, including difference-in-differences with clean controls: treated units are compared with units that are still untreated. This also largely covers stacked difference-in-differences. (M)
+- [x] [Extended two-way fixed effects](../guide/formulas.md#extended-two-way-fixed-effects) (Wooldridge), `etwfe()`: the effects by cohort and period of `sunab()`, with all untreated periods as the comparison. (S–M)
+- [x] [Conley (spatial) standard errors](../guide/standard-errors.md#spatial-correlation-conley) through `dist()`, also combined with the others. (L)
 
 ## v0.9.3: many models, tables and plots
 
@@ -124,12 +126,19 @@ Julia follows later in the same way as R.
 - [ ] Test the running time out of core on 100M rows with a prototype. Each fit repeats a weighted fixed-effects fit about 10 to 25 times.
 - [ ] `ppml()`: Poisson with fixed effects, including a check for observations that are predicted perfectly (separation). (L)
 
+## v0.9.7: research designs
+
+- [ ] Callaway-Sant'Anna, without covariates or with regression adjustment, and with never-treated or not-yet-treated units as controls. (M–L)
+- [ ] `rd()`: regression discontinuity with local linear regression, robust bias correction, automatic bandwidth and the data for a binned plot. The fuzzy design uses 2SLS. (L)
+
 ## Later, if there is demand
 
-Tables of descriptive statistics · Varying slopes · two-stage difference-in-differences · Gelbach decomposition · multiple-testing corrections · always-valid inference · PyTorch or a database server as an engine.
+Tables of descriptive statistics · Varying slopes · imputation and two-stage difference-in-differences (needs the estimated fixed effects of v0.9.5) · Goodman-Bacon decomposition · density test for regression discontinuity · de Chaisemartin-D'Haultfœuille for treatments that switch on and off · logit without fixed effects, after Poisson, and with it doubly robust Callaway-Sant'Anna · Gelbach decomposition · multiple-testing corrections · always-valid inference · PyTorch or a database server as an engine.
 
 ## Not planned
 
 - From the original `duckreg`: the Ibis layer, compressed GLMs, DML, ridge estimators, bitpacked Mundlak.
-- Quantile regression, negative binomial, logit and probit, randomization inference, HC2/HC3 with fixed effects.
+- Quantile regression, negative binomial, logit and probit with fixed effects, randomization inference, HC2/HC3 with fixed effects.
+- Synthetic control and synthetic difference-in-differences: the data are usually small once averaged by unit and period, and the work is an optimisation over weights.
+- Honest difference-in-differences (Rambachan-Roth): existing packages need only our coefficients and covariance matrix. An example in the guide is enough.
 - Formula macros, GPU solvers for fixed effects.

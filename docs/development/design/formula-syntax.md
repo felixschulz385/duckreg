@@ -1,6 +1,6 @@
 # Plan: formulas for standard errors and tests
 
-Date: 2026-12-29. Status: **decided; the [tests](#tests), the [cluster formulas](#standard-errors) and [`subset`](#other-formulas) (steps 1 to 3) are built, and `panel` is built for lags, leads and differences.** The order of work is in the [roadmap](../roadmap.md).
+Date: 2026-12-29. Status: **decided; the [tests](#tests), the [cluster formulas](#standard-errors) and [`subset`](#other-formulas) (steps 1 to 3) are built, as are `near`, `NW` and `DK` (step 4) with `panel`.** The order of work is in the [roadmap](../roadmap.md).
 
 A formula will describe three things: the model, which errors may be correlated, and the hypothesis to test. Calls in the style of `fixest` and `pyfixest` keep working, because the usual names are shorthands for these formulas.
 
@@ -52,13 +52,13 @@ The terms can be combined. `~ dist(lat, lon, 50)^year + firm^near(year, 5)` allo
 M = sum_i sum_j w_ij s_i s_j'
 ```
 
-`s_i` is the score of observation i and `w_ij` the weight from the formula. The parser expands the formula into products with signs. Repeated variables count once and equal products cancel, so `~ firm + firm^year` becomes `~ firm`. Two-way clustering gives `M_a + M_b - M_ab`, which `cluster_terms` in `rust/core/src/vcov.rs` writes out by hand today.
+`s_i` is the score of observation i and `w_ij` the weight from the formula. The parser expands the formula into products with signs. Repeated variables count once and equal products cancel, so `~ firm + firm^year` becomes `~ firm`. `near(t, 0)` is `t`, and `t^near(t, L)` is `t`. A product holds the Bartlett weight once: the intersection of `a^near(t, L)` and `b^near(t, L)` is `a^b^near(t, L)`. A formula has one time variable and one lag for now. Two-way clustering gives `M_a + M_b - M_ab`, which `cluster_terms` in `rust/core/src/vcov.rs` writes out by hand today.
 
 For each product:
 
 1. Sum the scores by its variables, including the time or place variables.
 2. Without `near` and `dist`, add up the products of these sums. This is the present code.
-3. Otherwise join the sums that agree in all `a` terms and are close enough, and weight each pair.
+3. With `near`, sum them by these variables and the time, and add the weighted sums of the `L` periods before: in DuckDB with two window sums per score, in memory with a look-back over the sorted groups. There is no self-join, and `dist` will still need one.
 
 A formula may have up to four terms, which gives at most 15 products.
 
@@ -78,9 +78,10 @@ For combinations there is no convention to follow. We use the smallest number of
 
 - The matrix `M` can have negative eigenvalues, for combinations and for `dist` alone. The treatment stays that of two-way clustering: set them to zero, with a warning.
 - `dist` compares pairs of places. It is slow with many distinct places and no `a` term. The cost has to be measured before release.
-- `near` uses differences in the value of `t`, so `t` must be a whole number. Other types raise an error at first.
+- `near` uses differences in the value of `t`, so `t` must be a whole number. Other types raise an error at first. `fixest` counts the periods that occur in the sample, so the results differ if a period is missing in all rows. Several rows with the same unit and time get the weight 1 in `NW`; `fixest` stops there.
+- A term with `near` does not make a fixed effect nested, so `NW` and `DK` count all levels in `K`, as `fixest` does.
 - HC2 and HC3 cannot be combined with a dependence formula.
-- Mediation needs the same weights in `cross_meat`. Until it has them, `near` and `dist` raise an error there.
+- Mediation needs the same weights in `cross_meat`. Until it has them, `near`, `NW`, `DK` and `dist` raise an error there.
 
 ## Tests
 
@@ -125,7 +126,7 @@ Each step is one pull request, with the parser and the computation in Rust and t
 | 1. Test formulas (built) | v0.9.1 | M |
 | 2. Parser for `vcov`, with `a`, `^`, `+` and the cluster shorthands. Replaces the parsing in `omnireg/core/vcov.py` and `r/R/ols.R`. Renames `se_method` (built) | v0.9.1 | M |
 | 3. `subset` as a formula (built) | v0.9.1 | S |
-| 4. `near`, `NW`, `DK`, `panel` | v0.9.2 | M |
+| 4. `near`, `NW`, `DK`, `panel` (built) | v0.9.2 | M |
 | 5. `dist`, `conley` | v0.9.2 | L |
 | 6. `jackknife ~`, `wild ~` | v0.9.4 | M each |
 
@@ -140,4 +141,4 @@ Each step is one pull request, with the parser and the computation in Rust and t
 
 ## Sources
 
-Read on 2026-12-29: `fixest` manual for [`vcov`](https://lrberge.github.io/fixest/reference/vcov.fixest.html), [NW and DK](https://lrberge.github.io/fixest/reference/vcov_hac.html), [Conley](https://lrberge.github.io/fixest/reference/vcov_conley.html) and [`ssc`](https://lrberge.github.io/fixest/reference/ssc.html); [`pyfixest`](https://pyfixest.org/reference/estimation.api.feols.feols.html); [`marginaleffects`](https://marginaleffects.com/man/r/hypotheses.html); [`car`](https://rdrr.io/cran/car/man/linearHypothesis.html). The `fixest` manual does not name the kernel of `NW` and `DK`; Bartlett has to be confirmed by comparing results in step 4.
+Read on 2026-12-29: `fixest` manual for [`vcov`](https://lrberge.github.io/fixest/reference/vcov.fixest.html), [NW and DK](https://lrberge.github.io/fixest/reference/vcov_hac.html), [Conley](https://lrberge.github.io/fixest/reference/vcov_conley.html) and [`ssc`](https://lrberge.github.io/fixest/reference/ssc.html); [`pyfixest`](https://pyfixest.org/reference/estimation.api.feols.feols.html); [`marginaleffects`](https://marginaleffects.com/man/r/hypotheses.html); [`car`](https://rdrr.io/cran/car/man/linearHypothesis.html). The `fixest` manual does not name the kernel of `NW` and `DK`. Comparing results in step 4 confirmed Bartlett.

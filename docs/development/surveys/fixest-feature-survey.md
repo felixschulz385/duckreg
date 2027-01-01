@@ -85,8 +85,8 @@ The `fixest` column was read, not run: the R version on this machine is older (0
 | Cluster on an interaction `a^b` | ● | – | ● | Good: group by two columns | S | done |
 | Jackknife by cluster (CRV3) | – | ● | – | Very good if effects are nested in clusters: cross-products per cluster | M | planned |
 | Wild cluster bootstrap | – | ● extra package | – | Very good: needs only sums per cluster | M | planned |
-| Driscoll-Kraay | ● | ● | – | Very good: scores per period, then a small matrix | S–M | planned |
-| Newey-West for panels | ● | ● | – | Good: self-join on lagged periods | M | planned |
+| Driscoll-Kraay | ● | ● | ● | Very good: scores per period, then a small matrix | S–M | done |
+| Newey-West for panels | ● | ● | ● | Good: window sums over the lagged periods | M | done |
 | Conley (spatial) | ● | – | – | Possible: pairs of nearby places. Cheap only if many rows share a location | L | planned |
 | Choice of small-sample correction | ● | ● | ● | Expose what exists | S | done |
 | New standard errors without a new fit | ● | ● | – | Good: compute several kinds in one fit | M | planned |

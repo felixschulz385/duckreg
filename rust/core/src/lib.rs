@@ -13,7 +13,9 @@ mod host;
 mod hypothesis;
 mod linalg;
 mod memory;
+mod panel;
 mod resources;
+mod spatial;
 mod spec;
 mod vcov;
 
@@ -29,6 +31,7 @@ use engine::{
     compress_frame, describe_query, prepare_frame, query_scalar_usize, retain_rows, sample_distinct_ratio,
     sample_filter_for_source, Engine, SqlEngine, TempCleanup, WEIGHT_COLUMN,
 };
+use factor::Expanded;
 use spec::{parse_and_validate_spec, source_relation_sql, Expr, ModelSpec, Term};
 pub use spec::{Compression, EngineChoice, Options};
 use vcov::{check_nested, compute_fe_nesting_stats, fit_iv, fit_linear, fit_mediation, FitResultJson, Sizes};
@@ -44,6 +47,8 @@ pub(crate) struct SpecLayout {
     all_terms: Vec<Term>,
     is_fe: bool,
     weighted: bool,
+    /// Columns that lags still add; none once they are columns of the data.
+    lag_columns: usize,
 }
 
 fn spec_layout(spec: &ModelSpec) -> SpecLayout {
@@ -70,6 +75,7 @@ fn spec_layout(spec: &ModelSpec) -> SpecLayout {
     let mut all_terms: Vec<Term> = Vec::new();
     all_terms.extend(spec.outcomes.iter().cloned());
     all_terms.extend(spec.right_hand_side().cloned());
+    all_terms.extend(spec.controls.iter().cloned());
     all_terms.extend(spec.effects.iter().cloned());
     all_terms.extend(spec.clusters.iter().cloned());
     all_terms.extend(spec.nested.iter().map(|(_, parent)| parent.clone()));
@@ -85,6 +91,7 @@ fn spec_layout(spec: &ModelSpec) -> SpecLayout {
         all_terms,
         is_fe,
         weighted: spec.weights.is_some(),
+        lag_columns: panel::shifts(spec).len(),
     }
 }
 
@@ -148,17 +155,20 @@ fn filter_factor_terms(
 fn with_levels(
     mut fit: FitResultJson,
     spec: &ModelSpec,
-    factor_terms: BTreeMap<String, Vec<String>>,
-) -> FitResultJson {
+    Expanded { terms: factor_terms, sunab }: Expanded,
+) -> Result<FitResultJson> {
     let names = |terms: &[Term]| terms.iter().map(|t| t.name.clone()).collect();
     fit.expanded = (!factor_terms.is_empty()).then(|| (names(&spec.exogenous), names(&spec.instruments)));
+    if let Some(sunab) = sunab {
+        sunab.average(&mut fit)?;
+    }
     if !factor_terms.is_empty() {
         for (_, fs) in &mut fit.first_stages {
             fs.factor_terms = filter_factor_terms(&factor_terms, &fs.coef_names, &fs.dropped_collinear);
         }
         fit.factor_terms = filter_factor_terms(&factor_terms, &fit.coef_names, &fit.dropped_collinear);
     }
-    fit
+    Ok(fit)
 }
 
 fn disambiguate_cluster_names(spec: &mut ModelSpec) {
@@ -191,11 +201,11 @@ fn disambiguate_cluster_names(spec: &mut ModelSpec) {
         }
     }
     if !renamed.is_empty() {
-        for term in &mut spec.dependence {
-            for name in term {
-                if let Some(fresh) = renamed.get(name) {
-                    *name = fresh.clone();
-                }
+        let time = spec.near.iter_mut().map(|near| &mut near.time);
+        let place = spec.dist.iter_mut().flat_map(|dist| [&mut dist.lat, &mut dist.lon]);
+        for name in spec.dependence.iter_mut().flatten().chain(time).chain(place) {
+            if let Some(fresh) = renamed.get(name) {
+                *name = fresh.clone();
             }
         }
     }
@@ -213,6 +223,9 @@ fn read_spec(spec_json: &str, options: &Options) -> Result<ModelSpec> {
                 "fe_method='mundlak' supports 1 or 2 fixed effects; got {}. Use fe_method='demean' instead.",
                 spec.effects.len()
             )));
+        }
+        if spec.exogenous.iter().any(|t| matches!(t.expr, Expr::Sunab { .. })) {
+            return Err(Error::Unsupported("fe_method='mundlak' supports neither sunab() nor etwfe(); use fe_method='demean'.".into()));
         }
         if spec.weights.is_some() {
             return Err(Error::Message("fe_method='mundlak' does not support weights; use fe_method='demean'.".into()));
@@ -247,13 +260,16 @@ pub fn fit(
     options: &Options,
 ) -> Result<String> {
     let mut spec = read_spec(spec_json, options)?;
-    let factor_terms = factor::expand_in_duckdb(conn, relation, &mut spec)?;
     let mut cleanup = TempCleanup::new();
-    let res = match options.engine {
-        EngineChoice::Duckdb => fit_in_duckdb(conn, &mut cleanup, relation, &spec, options),
-        _ => fit_chosen(conn, &mut cleanup, relation, &spec, options),
-    }
-    .and_then(|fit| to_json(&with_levels(fit, &spec, factor_terms)));
+    let res = panel::shift_in_duckdb(conn, &mut cleanup, relation, &mut spec).and_then(|lagged| {
+        let relation = lagged.as_deref().unwrap_or(relation);
+        let expanded = factor::expand_in_duckdb(conn, relation, &mut spec)?;
+        let fit = match options.engine {
+            EngineChoice::Duckdb => fit_in_duckdb(conn, &mut cleanup, relation, &spec, options),
+            _ => fit_chosen(conn, &mut cleanup, relation, &spec, options),
+        }?;
+        to_json(&with_levels(fit, &spec, expanded)?)
+    });
     if let (Ok(_), Some(table)) = (&res, &options.retain) {
         cleanup.release(table);
     }
@@ -282,6 +298,26 @@ pub fn machine_limits(machine_json: &str) -> Result<(u64, u64)> {
     Ok((machine.memory_cap(), machine.threads()))
 }
 
+/// The time of near() must be whole numbers and the places of dist() degrees; checked before DuckDB
+/// hands the values on. Without `values`, only the types are checked.
+fn check_near_and_dist(
+    conn: &mut dyn Connection,
+    spec: &ModelSpec,
+    frame: &engine::SqlFrame,
+    values: bool,
+) -> Result<()> {
+    if spec.vcov == "none" {
+        return Ok(());
+    }
+    if let Some(near) = &spec.near {
+        panel::check_near_time(conn, &frame.table, frame.k(&near.time)?, &near.time, values)?;
+    }
+    if let Some(dist) = &spec.dist {
+        engine::check_places(conn, frame, &dist.lat, &dist.lon, values)?;
+    }
+    Ok(())
+}
+
 /// Fit in memory if asked to or if the data are small enough, else in DuckDB.
 fn fit_chosen(
     conn: &mut dyn Connection,
@@ -304,6 +340,8 @@ fn fit_chosen(
         let terms = layout.all_terms.clone();
         let mut frame =
             prepare_frame(conn, cleanup, relation, terms, &all_rows, &[], &layout.all_keys, &mut warnings)?;
+        // the values are checked in memory, without the singletons
+        check_near_and_dist(conn, spec, &frame, false)?;
         if auto && layout.is_fe {
             choice = Some(memory::choose_effects(conn, &mut frame, &layout)?);
         }
@@ -338,9 +376,18 @@ pub fn fit_arrays(
     retained: Option<&mut Vec<OwnedColumn>>,
 ) -> Result<String> {
     let mut spec = read_spec(spec_json, options)?;
-    let factor_terms = factor::expand_in_memory(host, columns, &mut spec)?;
+    let added = panel::shift_in_memory(host, columns, &mut spec)?;
+    let mut lagged = HashMap::new();
+    let columns = if added.is_empty() {
+        columns
+    } else {
+        lagged.extend(columns.iter().map(|(name, column)| (name.clone(), column.clone())));
+        lagged.extend(added.iter().map(|(name, values)| (name.clone(), ArrayColumn::Float(values))));
+        &lagged
+    };
+    let expanded = factor::expand_in_memory(host, columns, &mut spec)?;
     let fit = fit_in_memory(host, columns, &spec, options, retained, Vec::new())?;
-    to_json(&with_levels(fit, &spec, factor_terms))
+    to_json(&with_levels(fit, &spec, expanded)?)
 }
 
 fn fit_in_memory(
@@ -374,6 +421,7 @@ fn fit_in_memory(
         .is_fe
         .then(|| memory::effects_estimate(&layout, frame.rows() + frame.dropped_singletons, key_bytes));
 
+    let cell_rows = if spec.cells.is_empty() { Vec::new() } else { frame.sums(&spec.cells)? };
     let mut levels_map: HashMap<String, usize> = HashMap::new();
     let mut redundant: HashSet<String> = HashSet::new();
     let mut pre_demean_ss: Option<HashMap<String, f64>> = None;
@@ -459,6 +507,7 @@ fn fit_in_memory(
         &mut warnings,
     )?;
     out.engine = "memory";
+    out.cell_rows = cell_rows;
     out.estimated_memory = estimate;
     if let Some(columns) = retained {
         *columns = frame.retain_rows(&regressors, &layout.outcome_name, &layout.clusters);
@@ -534,12 +583,20 @@ fn fit_in_duckdb(
         &mut warnings,
     )?;
 
+    check_near_and_dist(conn, spec, &frame, true)?;
+
     if layout.is_fe && spec.sample.singletons != "keep" && frame.query_n_obs(conn)? == 0 {
         return Err(Error::Message(
             "No observations remain for estimation after filtering/compression: singleton pruning dropped them all.".into(),
         ));
     }
 
+    let mut cell_rows = Vec::new();
+    if !spec.cells.is_empty() {
+        let mut engine = SqlEngine { conn: &mut *conn, frame };
+        cell_rows = engine.sums(&spec.cells)?;
+        frame = engine.frame;
+    }
     let mut levels_map: HashMap<String, usize> = HashMap::new();
     let mut redundant: HashSet<String> = HashSet::new();
     let mut pre_demean_ss: Option<HashMap<String, f64>> = None;
@@ -659,5 +716,6 @@ fn fit_in_duckdb(
         &mut warnings,
     )?;
     out.engine = "duckdb";
+    out.cell_rows = cell_rows;
     Ok(out)
 }

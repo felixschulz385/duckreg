@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use crate::host::{Column, Connection, Error, Result};
+use crate::spatial;
 use crate::spec::{
     literal_f64, quote_ident, source_relation_sql, Expr, ModelSpec, Term, Weights, INTERCEPT_MARKER,
     NAN_SQL,
@@ -211,14 +212,41 @@ pub struct Scores<'a> {
     pub robust: bool,
 }
 
+/// Which scores belong together: those with equal `cols`, and with `near` also those whose times
+/// differ by at most `lag`, with the weight `1 - d / (lag + 1)`. With `dist`, they may lie at most `km`
+/// apart. Without all three, each observation.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Group {
+    pub cols: Vec<String>,
+    pub near: Option<Near>,
+    pub dist: Option<Dist>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Dist {
+    pub lat: String,
+    pub lon: String,
+    pub km: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Near {
+    pub time: String,
+    pub lag: u32,
+}
+
 /// What estimation needs from a prepared (absorbed, compressed) frame, whatever holds the rows.
 /// The specification is `omnireg/core/engines/contract.py`.
 pub trait Engine {
+    /// The weighted sum of each column.
+    fn sums(&mut self, cols: &[String]) -> Result<Vec<f64>>;
     fn gram(&mut self, cols: &[String]) -> Result<Gram>;
     fn count_groups(&mut self, keys: &[String]) -> Result<usize>;
     /// One meat per grouping, in the order of `by`; an empty grouping sums over observations.
     /// Leverage is only defined for the empty grouping.
-    fn meat(&mut self, scores: &Scores, by: &[Vec<String>]) -> Result<Vec<Meat>>;
+    fn meat(&mut self, scores: &Scores, by: &[Group]) -> Result<Vec<Meat>>;
+    /// The distinct values of the time column, sorted.
+    fn periods(&mut self, time: &str) -> Result<Vec<i64>>;
     /// For each grouping the sum over groups of (sum of left scores)(sum of right scores)', with
     /// one row per left score. No leverage and no empty grouping.
     fn cross_meat(&mut self, left: &Scores, right: &Scores, by: &[Vec<String>]) -> Result<Vec<Vec<f64>>>;
@@ -230,6 +258,14 @@ pub struct SqlEngine<'a> {
 }
 
 impl Engine for SqlEngine<'_> {
+    fn sums(&mut self, cols: &[String]) -> Result<Vec<f64>> {
+        let weight = self.frame.weight();
+        let sums = cols.iter().map(|c| Ok(format!("CAST(SUM({weight} * {}) AS DOUBLE)", self.frame.v(c)?)));
+        let sums = sums.collect::<Result<Vec<_>>>()?.join(", ");
+        let found = self.conn.query(&format!("SELECT {sums} FROM {}", quote_ident(&self.frame.table)))?;
+        found.iter().map(|column| Ok(as_numbers(column)?[0])).collect()
+    }
+
     fn gram(&mut self, cols: &[String]) -> Result<Gram> {
         gram(self.conn, &mut self.frame, cols)
     }
@@ -238,7 +274,16 @@ impl Engine for SqlEngine<'_> {
         count_groups(self.conn, &mut self.frame, keys)
     }
 
-    fn meat(&mut self, scores: &Scores, by: &[Vec<String>]) -> Result<Vec<Meat>> {
+    fn periods(&mut self, time: &str) -> Result<Vec<i64>> {
+        let time = self.frame.k(time)?.to_string();
+        let found = self.conn.query(&format!(
+            "SELECT CAST(CAST({time} AS BIGINT) AS DOUBLE) AS t FROM {} GROUP BY t ORDER BY t",
+            quote_ident(&self.frame.table)
+        ))?;
+        Ok(as_numbers(&found[0])?.iter().map(|&t| t as i64).collect())
+    }
+
+    fn meat(&mut self, scores: &Scores, by: &[Group]) -> Result<Vec<Meat>> {
         meat(self.conn, &mut self.frame, scores, by)
     }
 
@@ -300,7 +345,7 @@ pub fn describe_query(conn: &mut dyn Connection, sql: &str) -> Result<Vec<(Strin
 }
 
 /// DuckDB reads columns `x` and `X` as `x` and `X_1`, and then takes `X` for `x`.
-fn reject_case_twin(name: &str, types: &HashMap<String, String>) -> Result<()> {
+pub fn reject_case_twin(name: &str, types: &HashMap<String, String>) -> Result<()> {
     let renamed = |c: &String| {
         c.strip_prefix(name).and_then(|r| r.strip_prefix('_')).is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()))
     };
@@ -332,7 +377,7 @@ pub fn is_numeric_type(dtype: &str) -> bool {
     ) || upper.starts_with("DECIMAL(")
 }
 
-fn is_float_type(dtype: &str) -> bool {
+pub fn is_float_type(dtype: &str) -> bool {
     let upper = dtype.trim().to_ascii_uppercase();
     upper == "FLOAT" || upper == "DOUBLE"
 }
@@ -1386,11 +1431,12 @@ fn meat(
     conn: &mut dyn Connection,
     frame: &mut SqlFrame,
     scores: &Scores,
-    by: &[Vec<String>],
+    by: &[Group],
 ) -> Result<Vec<Meat>> {
     let sql = score_sql(frame, scores)?;
-    let groupings: Vec<&[String]> = by.iter().map(Vec::as_slice).filter(|g| !g.is_empty()).collect();
-    if scores.leverage.is_some() && !groupings.is_empty() {
+    let plain = |g: &&Group| g.near.is_none() && g.dist.is_none() && !g.cols.is_empty();
+    let groupings: Vec<&[String]> = by.iter().filter(plain).map(|g| g.cols.as_slice()).collect();
+    if scores.leverage.is_some() && by.iter().any(|g| *g != Group::default()) {
         return Err(Error::Message("leverage is not defined for grouped scores".into()));
     }
     let mut grouped = if groupings.is_empty() {
@@ -1401,7 +1447,11 @@ fn meat(
     .into_iter();
     by.iter()
         .map(|g| {
-            if g.is_empty() {
+            if let Some(dist) = &g.dist {
+                dist_meat(conn, frame, &sql, &g.cols, g.near.as_ref(), dist)
+            } else if let Some(near) = &g.near {
+                near_meat(conn, frame, &sql, &g.cols, near)
+            } else if g.cols.is_empty() {
                 ungrouped_meat(conn, frame, scores, &sql.0, &sql.1)
             } else {
                 grouped
@@ -1509,6 +1559,159 @@ fn grouped_meats(
             }
         })
         .collect()
+}
+
+/// The meat of a group with near(). With `S` the scores summed by (`cols`, time) and `T_t` the sum of
+/// `(1 - (t - s) / (L + 1)) S_s` over the `L` times before `t`, it is `sum S S' + S T' + T S'`. Two
+/// window sums give `T`, so that the cost does not grow with `L`. `n_groups` is left at 0.
+fn near_meat(
+    conn: &mut dyn Connection,
+    frame: &SqlFrame,
+    (s, e_expr): &(Vec<String>, String),
+    cols: &[String],
+    near: &Near,
+) -> Result<Meat> {
+    let k = s.len();
+    let time = frame.k(&near.time)?;
+    let table = quote_ident(&frame.table);
+    let range = conn.query(&format!(
+        "SELECT CAST(MIN({time}) AS DOUBLE), CAST(MAX({time}) AS DOUBLE) FROM {table}"
+    ))?;
+    let (first, last) = (as_numbers(&range[0])?[0] as i64, as_numbers(&range[1])?[0] as i64);
+
+    let keys: Vec<String> = (0..cols.len()).map(|i| format!("_k{i}")).collect();
+    let mut select = cols
+        .iter()
+        .zip(&keys)
+        .map(|(c, key)| Ok(format!("{} AS {key}", frame.k(c)?)))
+        .collect::<Result<Vec<_>>>()?;
+    select.push(format!("CAST({time} AS BIGINT) - ({first}) AS _t"));
+    select.extend(s.iter().enumerate().map(|(i, sc)| format!("{sc} AS _s{i}")));
+    let w = frame.weight();
+    select.push(if w == "1" { format!("{e_expr} AS _we") } else { format!("{w} * {e_expr} AS _we") });
+
+    let group = keys.iter().map(String::as_str).chain(["_t"]).collect::<Vec<_>>().join(", ");
+    let sums: Vec<String> = (0..k).map(|i| format!("SUM(_s{i} * _we) AS a{i}")).collect();
+    let earlier: Vec<String> = (0..k)
+        .map(|i| {
+            format!(
+                "a{i}, coalesce(SUM(a{i}) OVER _w, 0) - coalesce(_t * SUM(a{i}) OVER _w - SUM(_t * a{i}) OVER _w, 0) \
+                 / {} AS b{i}",
+                literal_f64(f64::from(near.lag) + 1.0)
+            )
+        })
+        .collect();
+    let partition = if keys.is_empty() { String::new() } else { format!("PARTITION BY {} ", keys.join(", ")) };
+    // a lag beyond the first period adds nothing
+    let lag = i64::from(near.lag).min((last - first).max(1));
+    let outer: Vec<String> = (0..k)
+        .flat_map(|i| (i..k).map(move |j| format!("CAST(SUM(a{i} * (a{j} + b{j}) + b{i} * a{j}) AS DOUBLE)")))
+        .collect();
+    let row = conn.query(&format!(
+        "SELECT {} FROM (SELECT {} FROM (SELECT {group}, {} FROM (SELECT {} FROM {table}) GROUP BY {group}) \
+         WINDOW _w AS ({partition}ORDER BY _t RANGE BETWEEN {lag} PRECEDING AND 1 PRECEDING))",
+        outer.join(", "),
+        earlier.join(", "),
+        sums.join(", "),
+        select.join(", ")
+    ))?;
+    Ok(Meat { matrix: unpack_symmetric(&row, k, 0)?, n_groups: 0 })
+}
+
+/// The meat of a group with dist(). DuckDB sums the scores by group, time and place, and the pairs of
+/// places are added up here, as in memory. `n_groups` is left at 0.
+fn dist_meat(
+    conn: &mut dyn Connection,
+    frame: &SqlFrame,
+    (s, e_expr): &(Vec<String>, String),
+    cols: &[String],
+    near: Option<&Near>,
+    dist: &Dist,
+) -> Result<Meat> {
+    const BATCH_BYTES: usize = 256 << 20;
+    let k = s.len();
+    let w = frame.weight();
+    let keys: Vec<String> = (0..cols.len()).map(|i| format!("_k{i}")).collect();
+    let mut select = cols
+        .iter()
+        .zip(&keys)
+        .map(|(c, key)| Ok(format!("{} AS {key}", frame.k(c)?)))
+        .collect::<Result<Vec<_>>>()?;
+    select.push(match near {
+        Some(near) => format!("CAST({} AS BIGINT) AS _t", frame.k(&near.time)?),
+        None => "0 AS _t".into(),
+    });
+    for (column, name) in [(&dist.lat, "_lat"), (&dist.lon, "_lon")] {
+        select.push(format!("CAST({} AS DOUBLE) AS {name}", frame.k(column)?));
+    }
+    select.extend(s.iter().enumerate().map(|(i, sc)| format!("{sc} AS _s{i}")));
+    select.push(if w == "1" { format!("{e_expr} AS _we") } else { format!("{w} * {e_expr} AS _we") });
+    let rows = format!("(SELECT {} FROM {})", select.join(", "), quote_ident(&frame.table));
+    let group = keys.iter().map(String::as_str).chain(["_t", "_lat", "_lon"]).collect::<Vec<_>>().join(", ");
+
+    // shortcut: each batch scans the table again, a temporary table if many batches become common.
+    // Without columns there is one batch, because every place can be near every other one.
+    let mut batches = 1;
+    if !keys.is_empty() {
+        let counts = conn.query(&format!(
+            "SELECT CAST(COUNT(*) AS DOUBLE), CAST(COUNT(DISTINCT hash({0})) AS DOUBLE) FROM (SELECT {0} FROM {rows} GROUP BY {group})",
+            keys.join(", ")
+        ))?;
+        let (cells, groups) = (as_numbers(&counts[0])?[0] as usize, as_numbers(&counts[1])?[0] as usize);
+        batches = (cells * (k + 4) * size_of::<f64>()).div_ceil(BATCH_BYTES).min(groups).max(1);
+    }
+    let id = if keys.is_empty() { "0".into() } else { format!("dense_rank() OVER (ORDER BY {})", keys.join(", ")) };
+    let sums: Vec<String> = (0..k).map(|i| format!("CAST(SUM(_s{i} * _we) AS DOUBLE) AS a{i}")).collect();
+    let mut matrix = vec![0.0f64; k * k];
+    for batch in 0..batches {
+        let only = if batches == 1 {
+            String::new()
+        } else {
+            format!(" WHERE hash({}) % {batches} = {batch}", keys.join(", "))
+        };
+        let found = conn.query(&format!(
+            "SELECT CAST({id} AS DOUBLE) AS g, CAST(_t AS DOUBLE) AS t, _lat, _lon, {} FROM {rows}{only} GROUP BY {group}",
+            sums.join(", ")
+        ))?;
+        let column = found.iter().map(as_numbers).collect::<Result<Vec<_>>>()?;
+        let n = column[0].len();
+        let mut cells = spatial::Cells {
+            key: (0..n).map(|i| (column[0][i] as u32, column[1][i] as i64)).collect(),
+            place: (0..n).map(|i| spatial::point(column[2][i], column[3][i])).collect(),
+            sums: Vec::with_capacity(n * k),
+        };
+        for i in 0..n {
+            cells.sums.extend(column[4..].iter().map(|c| c[i]));
+        }
+        drop(found);
+        let part = spatial::meat(conn, &cells, k, dist.km, near.map_or(0, |near| near.lag))?;
+        matrix.iter_mut().zip(part).for_each(|(m, p)| *m += p);
+    }
+    Ok(Meat { matrix, n_groups: 0 })
+}
+
+/// The columns of dist() must hold degrees; checked before DuckDB hands the values on. Without `values`,
+/// only their types are checked.
+pub fn check_places(conn: &mut dyn Connection, frame: &SqlFrame, lat: &str, lon: &str, values: bool) -> Result<()> {
+    let table = quote_ident(&frame.table);
+    for (name, limit) in [(lat, 90), (lon, 360)] {
+        let bad = |found: String| Err(spatial::bad_place(name, limit == 90, &found));
+        let column = frame.k(name)?;
+        let dtype = describe_query(conn, &format!("SELECT {column} FROM {table}"))?[0].1.to_ascii_uppercase();
+        if !is_numeric_type(&dtype) || dtype == "BOOLEAN" {
+            return bad(format!("has the type {dtype}"));
+        }
+        if !values {
+            continue;
+        }
+        let found = conn.query(&format!(
+            "SELECT CAST({column} AS VARCHAR) FROM {table} WHERE NOT (abs(CAST({column} AS DOUBLE)) <= {limit}) LIMIT 1"
+        ))?;
+        if let Some(Some(value)) = as_texts(&found[0])?.first() {
+            return bad(format!("has the value {value}"));
+        }
+    }
+    Ok(())
 }
 
 fn ungrouped_meat(

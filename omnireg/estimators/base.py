@@ -153,6 +153,9 @@ class DuckEstimator(ABC):
     @property
     def _effective_cluster_cols(self) -> List[str]:
         """Cluster columns resolved from vcov_spec.cluster_vars or explicit cluster_col."""
+        meta = getattr(self, "vcov_meta", None) or {}
+        if "formula" in meta:  # with near() or dist(), the formula with the lag that was used
+            return [meta["formula"]]
         vcov_spec = getattr(self, "vcov_spec", None)
         if (
             vcov_spec is not None
@@ -185,6 +188,7 @@ class DuckEstimator(ABC):
             dropped_collinear=list(getattr(self, "dropped_collinear", []) or []),
             factor_terms=dict(getattr(self, "factor_terms", None) or {}),
             fit_stats=getattr(self, "fit_stats", {}),
+            aggregates=getattr(self, "aggregates", {}),
         )
         return self._results
 
@@ -205,6 +209,7 @@ class DuckEstimator(ABC):
         vcov_spec = getattr(self, "vcov_spec", None)
         if vcov_spec is not None and vcov_spec.terms:
             reserved.update(c for term in vcov_spec.terms for c in term)
+            reserved.update(vcov_spec.value_columns)
         else:
             reserved.update(getattr(self, "_effective_cluster_cols", []) or [])
         return "__omnireg_count__" if "count" in reserved else "count"
@@ -344,3 +349,7 @@ class DuckEstimator(ABC):
     def test(self, hypothesis: Optional[str] = None, level: float = 0.95):
         """Test a linear or nonlinear null hypothesis on the fitted coefficients."""
         return self._require_results().test(hypothesis, level)
+
+    def aggregate(self, by: str = "att"):
+        """Average the effects of ``sunab()`` or ``etwfe()`` in another way, see :meth:`RegressionResults.aggregate`."""
+        return self._require_results().aggregate(by)

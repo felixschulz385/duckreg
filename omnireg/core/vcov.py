@@ -64,6 +64,9 @@ class VcovSpec:
     cluster_vars: Optional[List[str]]  # simplified terms, e.g. ['firm^year', 'state']; None if not clustered
     ssc: SSCConfig = SSCConfig()
     terms: Tuple[Tuple[str, ...], ...] = ()  # column names per term
+    # with near(), dist() or their shorthands: the text as given, which the core reads again with ``panel``
+    raw_text: Optional[str] = None
+    value_columns: Tuple[str, ...] = ()  # the columns of near() and dist()
 
     @classmethod
     def build(
@@ -73,14 +76,15 @@ class VcovSpec:
         has_fixef: bool = False,
         is_iv: bool = False,
         has_cluster_col: bool = False,
+        panel: Optional[str] = None,
     ) -> "VcovSpec":
         """
         Parse vcov into a validated VcovSpec.
         This is the single place where validation and defaulting happens.
         Raises VcovTypeNotSupportedError, TypeError, or ValueError on invalid input.
         """
-        vcov_type, vcov_detail, is_clustered, cluster_vars, terms = _parse_vcov(
-            vcov, has_fixef=has_fixef, is_iv=is_iv, has_cluster_col=has_cluster_col,
+        vcov_type, vcov_detail, is_clustered, cluster_vars, terms, value_columns = _parse_vcov(
+            vcov, has_fixef=has_fixef, is_iv=is_iv, has_cluster_col=has_cluster_col, panel=panel,
         )
         return cls(
             vcov_type=vcov_type,
@@ -89,12 +93,14 @@ class VcovSpec:
             cluster_vars=cluster_vars,
             ssc=SSCConfig.from_dict(ssc),
             terms=terms,
+            raw_text=_to_vcov_text(vcov) if value_columns else None,
+            value_columns=value_columns,
         )
 
     @property
     def formula(self) -> str:
         """Canonical vcov text for the Rust model_spec builder."""
-        return _format_vcov(self.vcov_detail, self.terms)
+        return self.raw_text or _format_vcov(self.vcov_detail, self.terms)
 
     @property
     def needs_cluster_data(self) -> bool:
@@ -145,12 +151,13 @@ def _parse_vcov(
     has_fixef: bool = False,
     is_iv: bool = False,
     has_cluster_col: bool = False,
-) -> tuple[str, str, bool, List[str] | None, Tuple[Tuple[str, ...], ...]]:
+    panel: Optional[str] = None,
+) -> tuple[str, str, bool, List[str] | None, Tuple[Tuple[str, ...], ...], Tuple[str, ...]]:
     text = _to_vcov_text(vcov)
     if has_cluster_col and isinstance(vcov, str) and vcov.strip() == "CRV1":
-        return "CRV", "CRV1", True, None, ()
+        return "CRV", "CRV1", True, None, (), ()
     try:
-        parsed = json.loads(_core.parse_vcov(text))
+        parsed = json.loads(_core.parse_vcov(text, panel))
     except NotImplementedError as exc:
         raise VcovTypeNotSupportedError(str(exc)) from None
 
@@ -158,9 +165,9 @@ def _parse_vcov(
     terms = tuple(tuple(t) for t in parsed["terms"])
 
     if method == "iid":
-        return "iid", "iid", False, None, ()
+        return "iid", "iid", False, None, (), ()
     if method == "none":
-        return "none", "none", False, None, ()
+        return "none", "none", False, None, (), ()
     if method in ("hetero", "HC1", "HC2", "HC3"):
         if method in ("HC2", "HC3"):
             if has_fixef:
@@ -172,10 +179,20 @@ def _parse_vcov(
                 raise VcovTypeNotSupportedError(
                     f"{method} standard errors are not supported for IV regressions."
                 )
-        return "hetero", method, False, None, ()
+        return "hetero", method, False, None, (), ()
     if method == "CRV1":
-        cluster_vars = ["^".join(t) for t in terms] or None
-        return "CRV", "CRV1", True, cluster_vars, terms
+        near, dist = parsed.get("near"), parsed.get("dist")
+        labels = [list(t) for t in terms]
+        if near:
+            lag = "" if near["lag"] is None else f", {near['lag']}"
+            for i in near["terms"]:
+                labels[i].append(f"near({near['time']}{lag})")
+        if dist:
+            for i in dist["terms"]:
+                labels[i].append(f"dist({dist['lat']}, {dist['lon']}, {dist['km']:.15g})")
+        cluster_vars = ["^".join(t) for t in labels] or None
+        value_columns = ((near["time"],) if near else ()) + ((dist["lat"], dist["lon"]) if dist else ())
+        return "CRV", "CRV1", True, cluster_vars, terms, value_columns
     raise ValueError(f"Unknown vcov type '{method}'.")
 
 
@@ -186,7 +203,7 @@ def parse_vcov_specification(
     has_cluster_col: bool = False,
 ) -> tuple[str, str, bool, List[str] | None]:
     """Parse a vcov string or dict via the Rust parser."""
-    vcov_type, vcov_detail, is_clustered, cluster_vars, _ = _parse_vcov(
+    vcov_type, vcov_detail, is_clustered, cluster_vars, _, _ = _parse_vcov(
         vcov, has_fixef=has_fixef, is_iv=is_iv, has_cluster_col=has_cluster_col,
     )
     return vcov_type, vcov_detail, is_clustered, cluster_vars

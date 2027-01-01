@@ -11,6 +11,9 @@ Pass `vcov` to `ols()` in Python (default `"HC1"`) or R (default `"HC1"`).
 | `"~ firm + year"`, `{"CRV1": "firm + year"}` (Python), `~ firm + year` (R) | two-way Cameron–Gelbach–Miller cluster-robust standard errors |
 | `"~ firm^year"` | cluster on combinations of `firm` and `year` |
 | `"~ firm^year + state"` | multi-way clustering (up to four terms after simplification) |
+| `"NW(3) ~ firm + year"`, `"~ firm^near(year, 3)"` | Newey-West for panels: errors of one firm are correlated up to 3 periods apart |
+| `"DK(3) ~ year"`, `"~ near(year, 3)"` | Driscoll-Kraay: errors of all firms are correlated up to 3 periods apart |
+| `"conley(50) ~ lat + lon"`, `"~ dist(lat, lon, 50)"` | Conley: errors of places at most 50 km apart are correlated |
 | `"none"` | skip variance estimation |
 
 In Python, `vcov` accepts a string or a one-entry dictionary such as `{"CRV1": "firm + year"}`. In R, `vcov` accepts a string or a one- or two-sided formula such as `~ firm^year + state` or `cluster ~ firm + year`.
@@ -19,7 +22,71 @@ Column names are the trimmed text between `+` and `^`. Backticks keep any name l
 
 Clustering uses inclusion and exclusion over the remaining terms. The small-sample factor `G / (G - 1)` and the `t`-test degrees of freedom `G - 1` use the smallest number of clusters `G` among the remaining terms (not the interaction products). `fixest` does the same.
 
-`NW`, `DK`, `conley`, `CRV3`, `jackknife`, `wild`, `near(...)`, and `dist(...)` are not supported yet and raise an error. `near` and `dist` without brackets are treated as column names.
+`CRV3`, `jackknife` and `wild` are not supported yet and raise an error. `near` and `dist` without brackets are treated as column names.
+
+## Serial correlation: Newey-West and Driscoll-Kraay
+
+`near(year, 3)` gives two rows the weight `1 - d / 4` if their years differ by `d <= 3`, and 0 otherwise (the Bartlett kernel). In general the weight is `1 - d / (L + 1)` for a lag `L`, a whole number from 0 on. The time goes first, and the lag is required.
+
+```python
+ols("y ~ x | firm", data=df, vcov="NW(3) ~ firm + year")
+ols("y ~ x | firm", data=df, vcov="DK", panel="~ firm + year")
+```
+
+```r
+ols(y ~ x | firm, df, vcov = NW(3) ~ firm + year)
+ols(y ~ x | firm, df, vcov = "DK", panel = ~ firm + year)
+```
+
+| Shorthand | Formula |
+|---|---|
+| `NW(L) ~ unit + time` | `~ unit^near(time, L)` |
+| `DK(L) ~ time` | `~ near(time, L)` |
+
+- With `panel="~ firm + year"`, `"NW(3)"`, `"DK(3)"`, `"NW"` and `"DK"` need no right side.
+- Without a number, the lag of `NW` and `DK` is `T^0.25`, rounded down, for `T` periods in the estimation sample. `summary()` and the R print show the formula with the lag used and the number of periods.
+- `near()` combines with other terms, as in `"~ state + firm^near(year, 3)"`. `NW` and `DK` take no further terms.
+- A formula has one time variable and one lag.
+- The time must be whole numbers below 1e15. Rows with a missing time leave the sample.
+- A term with `near()` counts the `T` periods as its clusters: the factor is `T / (T - 1)` and t-tests use `T - 1` degrees of freedom. At least 2 periods are needed.
+- Fixed effects nested in a `near()` term still count in `K`.
+- `near(year, 0)` is `year`, a cluster like any other.
+- Mediation models do not support `near()`, `NW` or `DK` yet.
+
+Differences from `fixest`:
+
+- `d` is the difference in the value of the time, so one step is always 1, as for [lags](formulas.md#lags-leads-and-differences). `fixest` counts the periods that occur in the sample. The results differ if a period is missing in all rows. For data every two years, use a lag of 2 to reach the period before. A warning says if the lag reaches no other period.
+- `NW` accepts several rows with the same unit and time and gives them the weight 1. `fixest` stops with an error.
+
+## Spatial correlation: Conley
+
+`dist(lat, lon, 50)` gives two rows the weight 1 if their places are at most 50 km apart, and 0 otherwise. `conley(50) ~ lat + lon` is the shorthand for `~ dist(lat, lon, 50)`.
+
+```python
+ols("y ~ x | region", data=df, vcov="conley(50) ~ lat + lon")
+ols("y ~ x | firm + year", data=df, vcov="~ dist(lat, lon, 50)^year + firm^near(year, 3)")
+```
+
+```r
+ols(y ~ x | region, df, vcov = conley(50) ~ lat + lon)
+ols(y ~ x | firm + year, df, vcov = ~ dist(lat, lon, 50)^year + firm^near(year, 3))
+```
+
+The second model allows correlation between nearby places in the same year, and within a firm up to 3 years apart. In a panel, `conley(50)` alone also links nearby places in different years, however far apart.
+
+- Latitude and longitude are columns in degrees, in this order: latitudes from -90 to 90, longitudes from -360 to 360. Other values raise an error. Rows with a missing value leave the sample.
+- The distance is the great circle on a sphere with a radius of 6376 km. The cutoff is in km and required.
+- A formula has one pair of columns and one cutoff.
+- If every term has `dist()`, also in a product such as `dist(lat, lon, 50)^year`, the factor is `N / (N-K)` and t-tests use `N - K` degrees of freedom, as in `fixest`. Next to other terms, `G` is the smallest number of clusters or periods among the terms without `dist()`. There is no convention for such combinations, so this is our choice.
+- Fixed effects nested in a `dist()` term still count in `K`.
+- The sharp cutoff can give a variance matrix with negative eigenvalues. They are set to zero with a warning, and a coefficient with a negative variance gets no standard error.
+- Scores are summed by place first, so the time depends on the number of distinct places, or of combinations of place and the other variables in the term. With 1 million rows spread over an area the size of Europe and a cutoff of 50 km, a laptop needs 0.5 seconds for 100,000 places and 14 seconds for 1 million. A larger cutoff takes longer: 500 km needs 2.5 and 110 seconds.
+- Mediation models do not support `dist()` or `conley` yet.
+
+Differences from `fixest`:
+
+- `omnireg` always uses the exact great-circle distance, which is `conley(50, distance = "spherical")` in `fixest`. The default of `fixest`, `"triangular"`, is an approximation that gives about 0.25% less at short distances and differs more at long ones. Pairs close to the cutoff can therefore fall on different sides, which changes the standard errors.
+- `fixest` also accepts latitudes from 0 to 180 and can choose a cutoff itself. `omnireg` does neither.
 
 ## Small-sample correction
 
@@ -35,7 +102,7 @@ ols(y ~ x | firm, df, vcov = ~firm, ssc = list(K.adj = FALSE))
 
 | Python | R | Default | Meaning |
 |---|---|---|---|
-| `k_adj` | `K.adj` | `True` | multiply by `(N-1) / (N-K)`, or by `N / (N-K)` for `HC1`, `HC2` and `HC3` |
+| `k_adj` | `K.adj` | `True` | multiply by `(N-1) / (N-K)`, or by `N / (N-K)` for `HC1`, `HC2`, `HC3` and `conley` |
 | `k_fixef` | `K.fixef` | `"nonnested"` | levels of the fixed effects that `K` counts: all but those nested in clusters or in another effect; `"full"`: all; `"none"`: none |
 | `G_adj` | `G.adj` | `True` | multiply clustered variances by `G / (G-1)` |
 | `G_df` | `G.df` | `"min"` | with several cluster terms, `G` is the smallest number of clusters; `"conventional"`: each term and each intersection has its own `G` |
